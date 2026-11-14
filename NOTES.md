@@ -643,3 +643,109 @@ Yeah and it literally mentions the talk lol. Interesting qualification on the BS
 Now... the bad part is that there doesn't seem to be a great toolchain? There's `bsc` but it's _so_ much more annoying to get something just working than Amaranth. I have to give Amaranth credit for their build system and toolchain it's just so good. Well, nothing that some Rust can't solve later. In particular, I don't like writing `.xdc`s, I wish the toolchain could just figure it out for my board specifically. Also how's the BSV LSP story? Idk but Zed doesn't seem great for it right now.
 
 This also makes me kinda sad that my shitty HDL project was basically useless (since it was basically just a translation of Amaranth to Rust), but that's how it goes. I'd like to use good tools :)
+
+## 14 Nov
+
+My coursework fucking sucks. Anyway working on the page and pair allocator in BSV now. This is really confusing. So, the page allocator really simple - its literally just a bump alloc + free list. very similar to the allocator.rs from IVM. I already wrote this before. The pair alloc is a whole different beast. I need to do some worked examples here.
+
+Assume we are working exclusively in words. We have a page size of 128, so bottom 7 bits of an addr are offsets into the page:
+```
+             7
+          |-----|
+0b PP..PP OOOOOOO
+   ^^^^^^ ^^^^^^^
+   page   offset
+```
+
+Note: the last bit actually needs special handling, since we also work in pairs, which come a left and right halves. So in practice we need:
+```
+             6
+          |----|
+0b PP..PP OOOOOO H
+   ^^^^^^ ^^^^^^ ^
+   page   offset half
+```
+
+e.g.:
+- `0b 00..0010 000000 1` is page ID 0d2 pair offset 0d0 right half
+  - page ID `0d2`
+  - page pair offset `0d0`
+  - half `0d1`
+  - page offset = `(page pair offset << 1) + half = 0b0 + 0b1 = 0d1`
+- `0b 00..1010 000011 0` is page ID 0d10 pair offset 0d3 left half
+  - page ID `0b1010 = 0d10`
+  - page pair offset `0b11 = 0d3`
+  - half `0d0`
+  - page offset = `(page pair offset << 1) + half = 0b110 + 0b0 = 0b110 = 0d6`
+
+### Worked example 1
+
+When we start, the pair alloc has allocated zero pages. So on our first alloc request, we request a page. We get back page ID `0b0011`. So our base addr for any alloc'd pairs is `0b 0011 0000000`. We reserve the top 2 words of the page for allocator metadata: `0b 0011 1111110` and `0b 0011 1111111`. We represent these as `meta[0]` and `meta[1]`. So we get 128 - 2 = 126 usable words, which is 126 / 2 = 63 usable pairs.
+
+Right after getting a page, we allocate the first pair there, and return it to the caller:
+- `currentPage: PageId <- 0b0011`
+- `nextClean: PagePairOffset <- 0b000001`
+  - this is just a cached view of `pageMeta[currentPage].nextClean`
+- `pageMeta[0b0011] <- { used: 0d1, freeHead: '1 }`
+- `returns: PairAddr <- 0b0011 000000`
+  - this means caller gets addrs:
+    - `0b0011 000000 0`
+    - `0b0011 000000 1`
+  - IMPORTANT: the caller can ONLY write `Port`s into these addresses, to enforce an invariant when freeing. I'm not sure how to enforce this?
+  - The thing with `Port`s: all-ones is an invalid `Port`. So we can use this as a tombstone marker.
+
+We allocate another pair. We have a page, and its next clean address is NOT invalid, so we can bump alloc from it:
+- `nextClean <- 0b000010`
+- `pageMeta[0b0011] <- { used: 0d2 }`
+
+We free the first half of the first pair:
+- `heap[page 0b0011, offset 0b0 half 0] <- '1`
+  - This relies on the caller NEVER writing all `'1`s into the pairs we give it. Otherwise it could fabricate a deallocated word in a pair.
+
+We free the second half of the first pair:
+- `heap[page 0b0011, offset 0b0 half 1] <- '1`
+
+We see that `heap[0b0011, 0b0, 0]`, the other half of this pair, is ALSO `'1` - that means we've previously dealloc'd the other half. And since we've just allocated this half, that means both halves have been dealloc'd. So we can now return this pair to the free list.
+
+When freeing a pair, we have to check if all the pairs in this page have been deallocated. If so, we can return this page to the page allocator. But in this case we can't.
+- `pageMeta[0b0011] <- { used: 0d1, freeHead: 0d0 }`
+- `heap[0b0011, 0d0, 0] <- addr of the last free head = '1`
+
+We free the first and second halves of the second pair:
+- `pageMeta[0b0011] <- { used: 0d0, freeHead: 0d1 }`
+- All pairs in this page have been freed. Return it to the page allocator.
+- `pageAlloc.free(0b0011)`
+- `currentPage <- pageIdInvalid`
+
+If we were to allocate from here again, we'd go back to the first step. This whole example only allocates one page, so it's fairly simple.
+
+### Worked example 2
+
+Our page size is 128 words (64 pairs), with 63 pairs allocatable (1 pair used for metadata). So let's assume that we were to allocate 63 pairs:
+- `currentPage: PageId <- 0b0011`
+- `nextClean: PagePairOffset <- 0b111 111`
+- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1 }`
+
+Now we allocate the 64th pair. `nextClean = 0b111111`, which means our next allocation would be into the page metadata pair; that's invalid, so instead we allocate a new page, and immediately allocate a pair in it:
+- `currentPage <- 0b0100`
+- `nextClean: PagePairOffset <- 0b000 001`
+- `pageMeta[0b0100] <- { used: 0d1, freeHead: '1 }`
+
+So our pages looks like:
+- page `0b0011`: 63 pairs alloc'd, no clean pairs, empty free list
+- page `0b0100`: 1 pair alloc'd, clean pair ptr at `0b01`, empty free list
+
+Now we free a pair in page `0b0011`, let's say we free both halves of `0d42 = 0b101010`. Once we free this pair, we'd like to reuse it for the next alloc. NOTE: This is a *policy decision*, **not** the mechanism! We could very well keep allocating from page `0b0100`, and it would likely be faster since it's just bump allocs. But it would mean that we get pretty fragmented memory, and we'd need a policy to say: when we've run out of space in a page, we first check if there's any capacity in previous pages, instead of immediately allocating a new page. Maybe revisit this decision? Anyways:
+- `currentPage <- 0b0011`
+- `partialPage <- 0b0100` to indicate that `0b0100` still has some capacity
+- `nextClean: PagePairOffset <- 0d63 = pageMeta[0b0011].nextClean`
+  - remember, this is just a cached view of `pageMeta[currentPage].nextClean`
+- `heap[0b0011, 0d42, 0] <- pageMeta[0b0011].freeHead = '1`
+- `pageMeta[0b0011] <- { used: 0d62, freeHead: 0b101010 }`
+
+We allocate a new pair, popping from the page's free list:
+- `returns: PairAddr <- 0b0011 101010`
+- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1 }`
+- And since we've now reached `freeHead: '1` in this page, we'll next have to consume capacity from another page:
+- `currentPage <- 0b0100`, taken from our `partialPage` we stored earlier
+- `nextClean <- pageMeta[0b0100].nextClean`

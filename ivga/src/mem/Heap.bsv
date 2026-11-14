@@ -3,7 +3,7 @@ import BRAM::*;
 // Machine word.
 typedef struct {
     Bit#(64) value;
-} Word deriving (Bits, Eq, Ord, FShow);
+} Word deriving (Bits, FShow, Eq, Ord);
 
 function Word word(Bit#(64) value);
     return Word { value: value };
@@ -15,18 +15,20 @@ endfunction
 // This machine is *not* byte-addressed.
 typedef struct {
     Bit#(45) value;
-} Addr deriving (Bits, Eq, Ord, FShow);
+} Addr deriving (Bits, FShow, Eq, Ord);
 
 function Addr addr(Bit#(45) value);
     return Addr { value: value };
 endfunction
 
+typedef TSub#(SizeOf#(Addr), 1) PairAddrWidth;
+
 /// Address of a pair of words in memory.
 typedef struct {
-    Bit#(44) value;
-} PairAddr deriving (Bits, Eq, Ord, FShow);
+    Bit#(PairAddrWidth) value;
+} PairAddr deriving (Bits, FShow, Eq, Ord);
 
-function PairAddr pairAddr(Bit#(44) value);
+function PairAddr pairAddr(Bit#(PairAddrWidth) value);
     return PairAddr { value: value };
 endfunction
 

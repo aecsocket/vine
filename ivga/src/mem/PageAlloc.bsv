@@ -4,57 +4,67 @@ import Heap::*;
 import BRAM::*;
 import FIFOF::*;
 
-typedef struct {
-    Bit#(40) value;
-} PageId deriving (Bits, Eq, Ord, FShow);
+typedef 7 PageShift;
+Integer wordsInPage = 1 << valueOf(PageShift);
+Integer pairsInPage = 1 << (valueOf(PageShift) - 1);
+typedef TSub#(SizeOf#(Addr), PageShift) PageIdWidth;
 
-function PageId pageId(Bit#(40) value);
+typedef struct {
+    Bit#(PageIdWidth) value;
+} PageId deriving (Bits, FShow, Eq, Ord);
+
+function PageId pageId(Bit#(PageIdWidth) value);
     return PageId { value: value };
 endfunction
 
 function PairAddr pageIdToPairAddr(PageId page);
-    return pairAddr({page.value, 4'b0});
+    return pairAddr(zeroExtend(page.value) << (valueOf(PageShift) - 1));
 endfunction
 
 PageId pageIdInvalid = pageId('1);
+
+typedef struct {
+    Bit#(PageShift) value;
+} PageOffset deriving (Bits, FShow, Eq, Ord);
+
+function PageOffset pageOffset(Bit#(PageShift) value);
+    return PageOffset { value: value };
+endfunction
 
 interface PageAlloc;
     method Action alloc;
     method ActionValue#(PageId) allocPage;
 
     method Action free(PageId page);
-
 endinterface
 
 typedef enum {
     Idle,
-    ReadWait,
-    ReadDone
-} AllocState deriving (Bits, Eq);
+    ReadWait
+} State deriving (Bits, Eq);
 
 module mkPageAlloc#(Heap heap)(PageAlloc);
-    Reg#(PageId) nextPage <- mkReg(pageId(0));
+    Reg#(PageId) nextClean <- mkReg(pageId(0));
     Reg#(PageId) freeHead <- mkReg(pageIdInvalid);
     Reg#(PageId) freeCount <- mkReg(pageId(0));
-
-    Reg#(AllocState) allocState <- mkReg(Idle);
+    Reg#(State) state <- mkReg(Idle);
     FIFOF#(PageId) allocPageOut <- mkSizedFIFOF(4);
 
-    rule allocDone (allocState == ReadWait);
+    rule allocDone (state == ReadWait);
         let nextPage <- heap.even.portA.response.get;
         allocPageOut.enq(freeHead);
         freeHead <= pageId(truncate(nextPage.value));
         freeCount <= pageId(freeCount.value - 1);
-        allocState <= Idle;
+        state <= Idle;
     endrule
 
-    method Action alloc if (allocState == Idle);
+    method Action alloc if (state == Idle);
         if (freeCount == pageId(0)) begin
             // bump allocate
-            dynamicAssert(nextPage != pageIdInvalid, "alloc: OOM"); // TODO
+            dynamicAssert(nextClean != pageIdInvalid, "alloc: OOM"); // TODO
 
-            nextPage <= pageId(nextPage.value + 1);
-            allocPageOut.enq(nextPage);
+            nextClean <= pageId(nextClean.value + 1);
+            allocPageOut.enq(nextClean);
         end else begin
             // reallocate from free list
             // - nextPage <- heap[addr(freeHead)]
@@ -67,7 +77,7 @@ module mkPageAlloc#(Heap heap)(PageAlloc);
                 address: pageIdToPairAddr(freeHead),
                 datain: word(0)
             });
-            allocState <= ReadWait;
+            state <= ReadWait;
         end
     endmethod
 
@@ -77,7 +87,7 @@ module mkPageAlloc#(Heap heap)(PageAlloc);
         return page;
     endmethod
 
-    method Action free(PageId page) if (allocState == Idle);
+    method Action free(PageId page) if (state == Idle);
         dynamicAssert(page != pageIdInvalid, "free: cannot free invalid page");
         dynamicAssert(freeCount < pageIdInvalid, "free: freeing too many pages");
 

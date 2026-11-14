@@ -2,6 +2,7 @@ package Top;
 
 import Heap::*;
 import PageAlloc::*;
+import PairAlloc::*;
 
 interface Leds;
     (* always_ready, result = "led0" *)
@@ -12,6 +13,7 @@ endinterface
 module mkTop(Leds);
     Heap heap <- mkHeap;
     PageAlloc pages <- mkPageAlloc(heap);
+    PairAlloc pairs <- mkPairAlloc(heap, pages);
     Reg#(Bool) ledOn <- mkReg(False);
     Reg#(Bit#(8)) state <- mkReg(0);
     Reg#(PageId) lastPage1 <- mkReg(pageId(0));
