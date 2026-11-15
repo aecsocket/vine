@@ -833,3 +833,7 @@ Free all other 62 pairs in B, ending at freeing `0d62`:
   - `currentPage → A ⇄ C`
 - `pageMeta[A].nextPartial <- C`
 - `pageMeta[C].prevPartial <- A`
+
+---
+
+After working through those worked examples b y myself, I understand how this is gonna work. The only problem is, it doesn't feel like BSV gives me enough tools to implement this safely and sanely. Like, BSV's type system is great (it's Haskell!) and it can do guarded atomic actions, which is great for expressing backpressure and whatnot in hardware. But, there's no (good) LSP, there's no syntax highlighting - I really don't feel like I can work with this. It's so hard to follow the logic. BH isn't any better. GAAAAHHHH. I feel like every solution I think of comes back to writing my own rust HDL layer at some point. Goddamn!!!! The thing is, I know I'm kinda reinventing the wheel here, but every single wheel out there is incredibly jagged, it's closer to a dodecahedron (wait what's a dodecahedron in 2d?) than a circle. Okay, at least bsc looks decent and it has a good type system and whatever... maybe we can make BSV our compile target. I dunno at this point man. The situation with HDLs sucks.
