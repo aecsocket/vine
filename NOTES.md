@@ -686,17 +686,19 @@ Right after getting a page, we allocate the first pair there, and return it to t
 - `currentPage: PageId <- 0b0011`
 - `nextClean: PagePairOffset <- 0b000001`
   - this is just a cached view of `pageMeta[currentPage].nextClean`
-- `pageMeta[0b0011] <- { used: 0d1, freeHead: '1 }`
+- `pageMeta[0b0011] <- { used: 0d1, freeHead: '1, nextClean: 0b000001 }`
 - `returns: PairAddr <- 0b0011 000000`
   - this means caller gets addrs:
     - `0b0011 000000 0`
     - `0b0011 000000 1`
   - IMPORTANT: the caller can ONLY write `Port`s into these addresses, to enforce an invariant when freeing. I'm not sure how to enforce this?
   - The thing with `Port`s: all-ones is an invalid `Port`. So we can use this as a tombstone marker.
+  - The caller is responsible for initializing the pair's words after receiving the allocation. They MUST do this, otherwise it fucks up the tombstone guarantee.
+    - Maybe we zero-init before giving it, actually? Ehh idk.
 
 We allocate another pair. We have a page, and its next clean address is NOT invalid, so we can bump alloc from it:
 - `nextClean <- 0b000010`
-- `pageMeta[0b0011] <- { used: 0d2 }`
+- `pageMeta[0b0011] <- { used: 0d2, nextClean: 0b000010 }`
 
 We free the first half of the first pair:
 - `heap[page 0b0011, offset 0b0 half 0] <- '1`
@@ -705,7 +707,7 @@ We free the first half of the first pair:
 We free the second half of the first pair:
 - `heap[page 0b0011, offset 0b0 half 1] <- '1`
 
-We see that `heap[0b0011, 0b0, 0]`, the other half of this pair, is ALSO `'1` - that means we've previously dealloc'd the other half. And since we've just allocated this half, that means both halves have been dealloc'd. So we can now return this pair to the free list.
+We see that `heap[0b0011, 0b0, 0]`, the other half of this pair, is ALSO `'1` - that means we've previously dealloc'd the other half. And since we've just deallocated this half, that means both halves have been dealloc'd. So we can now return this pair to the free list.
 
 When freeing a pair, we have to check if all the pairs in this page have been deallocated. If so, we can return this page to the page allocator. But in this case we can't.
 - `pageMeta[0b0011] <- { used: 0d1, freeHead: 0d0 }`
@@ -713,9 +715,12 @@ When freeing a pair, we have to check if all the pairs in this page have been de
 
 We free the first and second halves of the second pair:
 - `pageMeta[0b0011] <- { used: 0d0, freeHead: 0d1 }`
-- All pairs in this page have been freed. Return it to the page allocator.
-- `pageAlloc.free(0b0011)`
+
+While freeing the second pair, we need to check: have we deallocated all the pairs in this page? We do this using the `used` counter. Here, we see `used: 0d0` after our free, so we dealloc this page:
+- `pageAlloc.free(currentPage)`
 - `currentPage <- pageIdInvalid`
+
+Note: this is what we need the `used` counter for. If we didn't have it, we'd need to check the length of the free list to see if the `len(free list) == number of clean pairs we alloc'd from this page`. This would require us to do a shitton of pointer chasing, so we just don't.
 
 If we were to allocate from here again, we'd go back to the first step. This whole example only allocates one page, so it's fairly simple.
 
@@ -724,12 +729,12 @@ If we were to allocate from here again, we'd go back to the first step. This who
 Our page size is 128 words (64 pairs), with 63 pairs allocatable (1 pair used for metadata). So let's assume that we were to allocate 63 pairs:
 - `currentPage: PageId <- 0b0011`
 - `nextClean: PagePairOffset <- 0b111 111`
-- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1 }`
+- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1, nextClean: 0b111111 }`
 
 Now we allocate the 64th pair. `nextClean = 0b111111`, which means our next allocation would be into the page metadata pair; that's invalid, so instead we allocate a new page, and immediately allocate a pair in it:
 - `currentPage <- 0b0100`
 - `nextClean: PagePairOffset <- 0b000 001`
-- `pageMeta[0b0100] <- { used: 0d1, freeHead: '1 }`
+- `pageMeta[0b0100] <- { used: 0d1, freeHead: '1, nextClean: 0b000001 }`
 
 So our pages looks like:
 - page `0b0011`: 63 pairs alloc'd, no clean pairs, empty free list
@@ -746,6 +751,85 @@ Now we free a pair in page `0b0011`, let's say we free both halves of `0d42 = 0b
 We allocate a new pair, popping from the page's free list:
 - `returns: PairAddr <- 0b0011 101010`
 - `pageMeta[0b0011] <- { used: 0d63, freeHead: '1 }`
-- And since we've now reached `freeHead: '1` in this page, we'll next have to consume capacity from another page:
+- And since we know there are no more usable pairs in this list (`freeHead == '1 && nextClean == '1`), we'll next have to consume capacity from another page:
 - `currentPage <- 0b0100`, taken from our `partialPage` we stored earlier
 - `nextClean <- pageMeta[0b0100].nextClean`
+
+### Worked example 3
+
+We'll allocate 63 pairs, then another pair, then deallocate all original 63 pairs.
+
+Allocate 63 pairs:
+- `currentPage: PageId <- 0b0011`
+- `nextClean: PagePairOffset <- 0b111 111`
+- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1, nextClean: 0b111111 }`
+
+Allocate 1 pair:
+- `currentPage <- 0b0100`
+- `nextClean <- 0b000 001`
+- `pageMeta[0b0011] <- { used: 0d63, freeHead: '1, nextClean: 0b111111 }`
+- `pageMeta[0b0100] <- { used: 0d1, freeHead: '1, nextClean: 0b000001 }`
+
+Deallocate 1st pair of original 63 pairs:
+- `currentPage <- 0b0011`
+- `nextClean <- 0b111 111`
+- `freeHead <- 0b000 000`
+- `heap[0b0011, 0b000 000, 0] <- '1`
+- `pageMeta[0b0011] <- { used: 0d62, freeHead: 0b000 000, nextClean: 0b111 111 }`
+- save that `0b0100` has some space once we've freed everything in `0b0011`:
+- `pageMeta[0b0011].nextPartial <- 0b0100`
+- `pageMeta[0b0011].prevPartial <- '1`
+
+Deallocate the 2nd pair:
+- `freeHead <- 0b000 001`
+- `heap[0b0011, 0b000 001, 0] <- 0b000 000` (the prev `freeHead`)
+- `pageMeta[0b0011] <- { used: 0d61, freeHead: 0b000 001, nextClean: 0b111 111 }`
+
+And continue until we're deallocing the 63rd pair:
+- `used` would now become `0d0`, so we know we've dealloc'd all the pairs in this page
+- We don't have to do any work, just `pageAlloc.free(0b0011)`
+- And pop off the `partialPages`:
+- `currentPage <- pageMeta[0b0011].nextPartial`
+
+### Worked example 4
+
+We'll allocate 63 pairs (page A), another 63 pairs (page B), and another 1 pair (page C). Then free one whole pair in B, and free one whole pair in A. Then we free the other 62 pairs in B. We'll see how the partial page list works. For simplicity:
+- `A = 0b0011`
+- `B = 0b0100`
+- `C = 0b0101`
+
+Allocate 63 in A:
+- `pageMeta[A] <- { used: 0d63, freeHead: '1, nextClean: '1 }`
+
+Allocate 63 in B:
+- `pageMeta[B] <- { used: 0d63, freeHead: '1, nextClean: '1 }`
+
+Allocate 1 in C:
+- `pageMeta[C] <- { used: 0d1, freeHead: '1, nextClean: 0d1 }`
+- `currentPage <- C`
+
+Free pair `0d42` in B:
+- `pageMeta[B] <- { used: 0d62, freeHead: 0d42, nextClean: '1 }`
+- We want to reuse `0d42`'s allocation next:
+- `pageMeta[B].nextPartial <- currentPage from last step = C`
+- `pageMeta[C].prevPartial <- B`
+- `currentPage <- B`
+
+Free pair `0d41` in A:
+- `pageMeta[A] <- { used: 0d62, freeHead: 0d41, nextClean: '1 }`
+- We want to reuse `0d41`'s allocation next:
+- `pageMeta[A].prevPartial <- '1`
+- `pageMeta[A].nextPartial <- currentPage from last step = B`
+- `pageMeta[B].prevPartial <- A`
+- `currentPage <- A`
+
+Free all other 62 pairs in B, ending at freeing `0d62`:
+- `pageMeta[B] <- { used: 0d0, freeHead: 0d62, nextClean: '1 }`
+- This page is now empty, so we want to free it and continue allocating from `A`:
+- `pageAlloc.free(B)`
+- At this point in our linked list of partial pages, it goes:
+  - `currentPage → A ⇄ B ⇄ C`
+- We need to change this to:
+  - `currentPage → A ⇄ C`
+- `pageMeta[A].nextPartial <- C`
+- `pageMeta[C].prevPartial <- A`
