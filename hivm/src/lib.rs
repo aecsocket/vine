@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use hashbrown::HashMap;
 use ivm::{
   host::{Host, IVM, ext::common, runner::Runner},
   runtime::heap::Heap,
@@ -9,6 +8,7 @@ use ivy::{
   net::FlatNet,
 };
 use minifb::{Key, Window, WindowOptions};
+use vine_util::HashMap;
 
 mod display;
 

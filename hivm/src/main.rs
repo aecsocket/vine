@@ -1,10 +1,17 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use ivy::{name::Table, text::parser::Parser};
 
+#[derive(clap::Parser)]
+struct Cli {
+  src: PathBuf,
+}
+
 fn main() -> Result<()> {
-  let src_contents = fs::read_to_string("example.iv").context("reading source")?;
+  let cli = <Cli as clap::Parser>::parse();
+
+  let src_contents = fs::read_to_string(cli.src).context("reading source")?;
   let table = &mut Table::default();
   let nets =
     Parser::parse(table, &src_contents).map_err(|err| anyhow!("parsing source: {err:?}"))?;
