@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use hashbrown::HashSet;
+use vine_util::HashSet;
 
 use vine_util::register::Register;
 

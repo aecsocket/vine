@@ -1,9 +1,9 @@
 use alloc::{string::String, vec::Vec};
-use hashbrown::HashMap;
 use std::{
   io::{self, Write},
   sync::{Mutex, MutexGuard},
 };
+use vine_util::HashMap;
 
 use ivy::{
   name::{NameId, Table},

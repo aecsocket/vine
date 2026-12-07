@@ -1,4 +1,4 @@
-use hashbrown::HashMap;
+use vine_util::HashMap;
 use std::mem::take;
 
 use vine_util::idx::IdxVec;

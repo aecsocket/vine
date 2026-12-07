@@ -1,4 +1,4 @@
-use hashbrown::{HashMap, HashSet};
+use vine_util::{HashMap, HashSet};
 use std::{collections::BTreeMap, mem::take, slice};
 
 use vine_util::{

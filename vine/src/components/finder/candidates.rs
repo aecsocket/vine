@@ -1,4 +1,4 @@
-use hashbrown::{HashMap, hash_map::Entry};
+use vine_util::{HashMap, hash_map::Entry};
 use std::mem::take;
 
 use vine_util::{

@@ -23,3 +23,5 @@ pub use exact_size::*;
 mod ensure_sufficient_stack;
 #[cfg(feature = "std")]
 pub use ensure_sufficient_stack::*;
+
+pub use hashbrown::{HashMap, HashSet, hash_map};

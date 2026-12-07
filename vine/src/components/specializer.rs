@@ -1,4 +1,4 @@
-use hashbrown::hash_map::Entry;
+use vine_util::hash_map::Entry;
 
 use ivy::name::{Name, NameId, PathId, Table};
 use vine_util::{idx::IdxVec, nat::Nat};

@@ -40,7 +40,7 @@
 
 use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::cell::UnsafeCell;
-use hashbrown::{HashMap, hash_map::Entry};
+use vine_util::{HashMap, hash_map::Entry};
 
 use ivy::{
   name::{FromTable, NameId, Table},

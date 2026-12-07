@@ -1,7 +1,7 @@
 use std::{io, process::exit};
 
 use clap::Args;
-use hashbrown::HashMap;
+use vine_util::HashMap;
 use ivm::{
   host::{
     Host, IVM,

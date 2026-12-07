@@ -1,5 +1,5 @@
 use core::any::TypeId;
-use hashbrown::HashMap;
+use vine_util::HashMap;
 
 use alloc::boxed::Box;
 use ivy::name::NameId;

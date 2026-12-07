@@ -3,7 +3,7 @@ use std::{
   sync::{Arc, Mutex},
 };
 
-use hashbrown::HashMap;
+use vine_util::HashMap;
 use ivm::{
   host::{
     Host,

@@ -16,7 +16,7 @@ use clap::{
   builder::{TypedValueParser, ValueParserFactory},
   error::ErrorKind,
 };
-use hashbrown::HashMap;
+use vine_util::HashMap;
 
 use ivm::{
   host::{Host, IVM, ext::platform},

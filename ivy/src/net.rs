@@ -1,6 +1,6 @@
 use alloc::{string::String, vec::Vec};
 use core::{fmt::Write, mem::take};
-use hashbrown::{HashMap, hash_map::Entry};
+use vine_util::{HashMap, hash_map::Entry};
 
 use vine_util::{idx::Counter, new_idx};
 

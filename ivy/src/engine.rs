@@ -1,6 +1,6 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::{iter, mem::take, ops::Deref};
-use hashbrown::{HashMap, hash_map::Entry};
+use vine_util::{HashMap, hash_map::Entry};
 
 use vine_util::{
   exact_size,

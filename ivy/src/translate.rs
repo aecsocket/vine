@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::mem::take;
-use hashbrown::HashMap;
+use vine_util::HashMap;
 
 use vine_util::{
   idx::Counter,

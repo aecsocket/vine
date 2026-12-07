@@ -1,6 +1,6 @@
 use std::{fmt, mem::take};
 
-use hashbrown::HashMap;
+use vine_util::HashMap;
 use ivy::{
   guide,
   name::{FromTable, NameId, Table},
