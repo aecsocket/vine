@@ -6,6 +6,11 @@ use vine_util::register::Register;
 
 #[derive(Debug)]
 pub struct Framebuffer(pub [u32; 640 * 480]);
+
+pub fn display<'ivm>() -> impl Register<Host<'ivm>> {
+  (ExtFn("hivm:display:next"))
+}
+
 //
 // pub fn display<'ivm>(display: Display) -> impl Register<Host<'ivm>> {
 //   (
