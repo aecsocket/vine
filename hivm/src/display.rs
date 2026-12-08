@@ -1,12 +1,9 @@
 use std::sync::{Mutex, mpsc};
 
 use anyhow::{Context, Result};
-use ivm::{
-  host::{
-    Host,
-    ext::{ExtFn, ExtTyBoxed, Invalid, platform::IO},
-  },
-  runtime::ext::Boxed,
+use ivm::host::{
+  Host,
+  ext::{ExtFn, ExtTyBoxed, Invalid, platform::IO},
 };
 use vine_util::register::Register;
 
@@ -23,6 +20,7 @@ pub enum WindowCommand {
 #[derive(Debug)]
 struct Display {
   tx_command: mpsc::SyncSender<WindowCommand>,
+  width: usize,
   fb: Framebuffer,
 }
 
@@ -31,10 +29,7 @@ impl<'ivm> ExtTyBoxed<'ivm> for Display {
 }
 
 #[derive(Debug)]
-struct Frame {
-  tx_command: mpsc::SyncSender<WindowCommand>,
-  fb: Framebuffer,
-}
+struct Frame(Display);
 
 impl<'ivm> ExtTyBoxed<'ivm> for Frame {
   type With<'x> = Frame;
@@ -46,26 +41,29 @@ pub fn extrinsics<'ivm>(
   tx_command: mpsc::SyncSender<WindowCommand>,
 ) -> impl Register<Host<'ivm>> {
   let fb = vec![0; width * height].into_boxed_slice();
-  let display = Mutex::new(Some(Display { tx_command, fb: Framebuffer(fb) }));
+  let display = Mutex::new(Some(Display { tx_command, width, fb: Framebuffer(fb) }));
 
   (
-    ExtFn("hivm:display:take", move |_: IO| -> Result<(Boxed<Display>, IO), Invalid> {
+    ExtFn("hivm:display:take", move |_: IO| -> Result<(Display, IO), Invalid> {
       let display = display.lock().unwrap().take().ok_or(Invalid)?;
-      Ok((Boxed::new(display), IO))
+      Ok((display, IO))
     }),
-    ExtFn("hivm:display:acquire", |display: Boxed<Display>| -> Boxed<Frame> {
-      let Display { tx_command, fb } = display.into_inner();
-      Boxed::new(Frame { tx_command, fb })
-    }),
-    ExtFn("hivm:display:present", |frame: Boxed<Frame>| -> Result<Display, Invalid> {
-      let frame = frame.into_inner();
+    ExtFn("hivm:display:acquire", |display: Display| -> Frame { Frame(display) }),
+    ExtFn(
+      "hivm:display:frame:write",
+      |(Frame(mut display), x, y, data): (Frame, u32, u32, u32)| -> Frame {
+        display.fb.0[x as usize * display.width + y as usize] = data;
+        Frame(display)
+      },
+    ),
+    ExtFn("hivm:display:frame:present", |Frame(mut display): Frame| -> Result<Display, Invalid> {
       let (tx_done, rx_done) = mpsc::sync_channel(0);
-      frame
+      display
         .tx_command
-        .send(WindowCommand::Present { fb: frame.fb, tx_done })
+        .send(WindowCommand::Present { fb: display.fb, tx_done })
         .map_err(|_| Invalid)?;
-      let fb = rx_done.recv().map_err(|_| Invalid)?;
-      Ok(Display { tx_command: frame.tx_command, fb })
+      display.fb = rx_done.recv().map_err(|_| Invalid)?;
+      Ok(display)
     }),
   )
 }
