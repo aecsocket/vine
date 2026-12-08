@@ -24,7 +24,7 @@ impl Addr {
   /// ## Safety
   /// This address must be a pointer into the heap of the `IVM<'ivm>`.
   #[inline(always)]
-  pub(crate) unsafe fn as_word<'ivm>(self) -> &'ivm AtomicWord {
+  pub unsafe fn as_word<'ivm>(self) -> &'ivm AtomicWord {
     unsafe { &*self.0.cast() }
   }
 

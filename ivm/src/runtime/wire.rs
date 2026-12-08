@@ -44,7 +44,7 @@ impl<'ivm> Wire<'ivm> {
   }
 
   #[inline(always)]
-  pub(crate) fn addr(&self) -> Addr {
+  pub fn addr(&self) -> Addr {
     self.0
   }
 

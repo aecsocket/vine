@@ -79,7 +79,7 @@ impl Word {
 
 /// An atomic 64-bit value with provenance, with only [`Relaxed`] operations.
 #[repr(transparent)]
-pub(crate) struct AtomicWord(#[cfg(not(miri))] AtomicU64, #[cfg(miri)] AtomicPtr<()>);
+pub struct AtomicWord(#[cfg(not(miri))] AtomicU64, #[cfg(miri)] AtomicPtr<()>);
 
 impl AtomicWord {
   #[inline(always)]
