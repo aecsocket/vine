@@ -1,21 +1,6 @@
-use std::{
-  ops::Deref,
-  sync::{Arc, Mutex, mpsc},
-  thread,
-};
-
 use anyhow::{Context, Result};
 use derive_more::{Deref, DerefMut};
-use ivm::{
-  host::{Host, IVM, ext::common, runner::Runner},
-  runtime::{StdHooks, heap::Heap},
-};
-use ivy::{
-  name::{NameId, Table},
-  net::FlatNet,
-};
-use minifb::{Key, WindowOptions};
-use vine_util::HashMap;
+use minifb::WindowOptions;
 
 pub mod display;
 
@@ -44,18 +29,3 @@ impl Window {
     Ok(Self { window, width, height })
   }
 }
-
-//
-// pub fn run(table: Table, nets: HashMap<NameId, FlatNet>) -> Result<()> {
-//   let (tx_window_command, rx_window_command) = mpsc::sync_channel(16);
-//
-//   thread::spawn(move || {
-//     // std::process::exit(0);
-//   });
-//
-//   while window.is_open() && !window.is_key_down(Key::Escape) {
-//     display::update(&mut window, &rx_window_command).context("updating
-// display")?;   }
-//
-//   Ok(())
-// }

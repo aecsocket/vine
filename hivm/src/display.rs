@@ -21,6 +21,7 @@ pub enum WindowCommand {
 struct Display {
   tx_command: mpsc::SyncSender<WindowCommand>,
   width: usize,
+  height: usize,
   fb: Framebuffer,
 }
 
@@ -41,7 +42,7 @@ pub fn extrinsics<'ivm>(
   tx_command: mpsc::SyncSender<WindowCommand>,
 ) -> impl Register<Host<'ivm>> {
   let fb = vec![0; width * height].into_boxed_slice();
-  let display = Mutex::new(Some(Display { tx_command, width, fb: Framebuffer(fb) }));
+  let display = Mutex::new(Some(Display { tx_command, width, height, fb: Framebuffer(fb) }));
 
   (
     ExtFn("hivm:display:take", move |_: IO| -> Result<(Display, IO), Invalid> {
@@ -49,6 +50,9 @@ pub fn extrinsics<'ivm>(
       Ok((display, IO))
     }),
     ExtFn("hivm:display:drop", |_: Display| {}),
+    ExtFn("hivm:display:params", |display: Display| -> (u32, u32, Display) {
+      (display.width as u32, display.height as u32, display)
+    }),
     ExtFn("hivm:display:acquire", |display: Display| -> Frame { Frame(display) }),
     ExtFn(
       "hivm:display:frame:write",
