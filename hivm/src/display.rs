@@ -48,11 +48,12 @@ pub fn extrinsics<'ivm>(
       let display = display.lock().unwrap().take().ok_or(Invalid)?;
       Ok((display, IO))
     }),
+    ExtFn("hivm:display:drop", |_: Display| {}),
     ExtFn("hivm:display:acquire", |display: Display| -> Frame { Frame(display) }),
     ExtFn(
       "hivm:display:frame:write",
       |(Frame(mut display), x, y, data): (Frame, u32, u32, u32)| -> Frame {
-        display.fb.0[x as usize * display.width + y as usize] = data;
+        display.fb.0[y as usize * display.width + x as usize] = data;
         Frame(display)
       },
     ),
