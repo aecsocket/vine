@@ -1,0 +1,184 @@
+# Librw oracle testbench (`exp/librw-oracle`)
+
+Status: **selected & implemented** on branch `exp/librw-oracle` (base
+`9f7f34a9`).  Files live in `vine-city/testbench/librw/**` (harnesses,
+fixtures, README) and this note.  No `vine-city/librw/**` library modules or
+reference clones were modified.  Related notes: `slop/HANDOFF.md`,
+`slop/DISPLAY.md`, `slop/MESH.md`, `librw/README.md`.
+
+## Goal / outcome
+
+Provide a source-of-truth librw oracle for Vine port parity work:
+
+1. NULL-platform data oracle (`librw_dump`) loading DFF/TXD through the
+   unmodified reference librw clone (`RW_NULL`), emitting deterministic JSON
+   with exact values or FNV-1a 64 hashes for frames (names/parents/local+LTM
+   matrices), atomics, geometry buffers/triangles/mesh splits/morphs/bounds,
+   materials (colors/surface props/textures/MatFX/UVAnim/UserData), plugins
+   (Mesh/NativeData/Skin/HAnim/MatFX/UVAnim/UserData/atomic/material rights),
+   raw extension chunk inventory (NodeName, 2dfx, collision, extra colors,
+   etc.), and TXD dictionaries/textures (mip metadata, raw level hashes,
+   decoded RGBA hashes + alpha stats via librw `Raster::toImage()`).
+2. Comparison wrapper (`compare.py`) against the Vine parser (`mesh-base/
+   mesh_lib.vi`, via a temp appended exporter) and existing
+   `mesh_info.json`/`verification.json` reference JSON; fixtures under
+   `vine-city/testbench/librw/fixtures/`.
+3. GL3 offscreen render oracle (`render_capture.cpp`) + reference PPM capture.
+
+## Selected decisions
+
+- **Direct source compilation instead of cmake/premake.**  This shell has
+  `g++ 16.2.1`, `gcc`, `make`, but no `cmake` or `premake5`.  `build.sh`
+  compiles `find src -name '*.cpp'` with `-DRW_NULL -DLODEPNG_NO_COMPILE_CPP`
+  into `/tmp/opencode/librw-oracle-build/null/librw_null.a` (~8 s) and links
+  `librw_dump`.  Reference clone remains read-only.  All platform `.cpp`
+  files compile under their guards, including the CPU `d3d/d3d*.cpp` paths
+  that give usable D3D8/D3D9 TXD parsers and raster level storage under
+  `RW_NULL`.
+- **Register exactly the clumpview plugin set** before `Engine::open/start`:
+  Mesh, NativeData, AtomicRights, MaterialRights, Skin, UserData, HAnim, MatFX,
+  UVAnim.  Skipped PS2 PDS/ADC and Xbox vertex-format plugins (PC VC assets).
+- **Texture resolution:** call `Texture::setLoadTextures(false)` +
+  `Texture::setCreateDummies(true)`.  Paired `--pair DFF,TXD` loads TXD,
+  `TexDictionary::setCurrent(txd)`, then loads DFF so material `Texture*`
+  resolves to the dictionary texture; standalone `--dff` retains name/mask via
+  dummies without touching disk search.
+- **Frame names from raw extension scan.**  librw does not implement
+  NodeName (`0x0253F2FE`); `librw_dump` parses raw FrameList extensions to
+  map raw index -> name, and maps raw frame indices to librw `Frame*` by
+  replicating `addChild` prepend ordering.  All 27 Infernus / 31 wheels
+  names/parents verified against Vine parser.
+- **Raw extension reporting.**  librw has no object model for 2dfx/extra
+  colors/collision/NodeName; a recursive raw chunk scanner emits
+  `raw_extensions[]` with type/name/path/payload length/FNV hash for all
+  extension/plugin chunks (`--raw-chunks` adds full tree).  This gives
+  downstream agents visibility into coll/2dfx/extracolors chunks without
+  inventing librw fields.
+- **Hash definition.**  FNV-1a 64-bit over canonical little-endian bytes
+  (matrix right/up/at/pos, V3d/V2d arrays, RGBA struct byte order for prelit
+  colors, uint16 triangle indices/matId, uint16 mesh indices, exact raw level
+  bytes, top-down RGBA decoded image bytes from librw).  Documented in
+  testbench README; `--values` emits exact arrays when needed.
+- **GL3 offscreen route: compiled `RW_GL3` + `LIBRW_SDL2` against tracked
+  `reVC/vendor/sdl2/include` + `/lib64/libSDL2-2.0.so.0`, run with
+  `SDL_VIDEODRIVER=offscreen` (EGL + Mesa llvmpipe).**  This works with no X11/
+  Wayland server and no cmake.  `render_capture.cpp` converts D3D8/D3D9 rasters
+  via `Raster::convertTexToCurrentPlatform`, renders with same world lights as
+  clumpview, frames using Vine `compute_bounds`-equivalent world vertex bbox
+  (center, half-diagonal radius, dist=radius*2.15), focal 2.1/near .5/far 200,
+  clear `0x1b222c`, reads `camera->frameBuffer->toImage()` (already top-down)
+  and writes P6 PPM + JSON metadata.
+- **Reference render fixture captured:** `fixtures/librw_render_infernus_
+  front34.ppm` 320x240, `fnv1a64=66b46821bd33b6de`,
+  `non_background_pixels=12875`, `unique_colors=3748`.  Eye matches Vine
+  front34 `[3.27332878, 5.50745249, 2.39808726]`; coverage close to Vine's
+  12848 non-bg pixels (shading/pipeline differ; expected renderer difference).
+
+## Alternatives considered (including rejected/deferred)
+
+1. **cmake/premake build** — rejected only because unavailable; direct compile
+   works and avoids generated reference-tree files.  Can switch later if cmake
+   is installed; source list is simply all `src/**/*.cpp` + `glad.c` for GL3.
+2. **GLFW + system headers** — rejected; `libglfw.so.3` exists but no
+   `glfw3.h`; writing a dlopen/header shim was unnecessary because SDL2 vendor
+   headers exist.  System `/usr/include/GL`/EGL/SDL headers absent.
+3. **Direct EGL/GLX minimal backend** — deferred; would need EGL headers or
+   vendored prototypes + a custom RW GL device backend (only SDL2 and GLFW
+   backends exist in librw).  SDL2 offscreen already supplies a GL 4.6 core
+   context via EGL/llvmpipe.
+4. **OSMesa software context** — unavailable (`libOSMesa` not in ldconfig);
+   not needed.
+5. **Modifying the tracked Vine parser to add public fields** — rejected
+   (ownership constraint: testbench only).  Instead `run_vine_parser_dump.py`
+   concatenates `vine_dump_body.vi` to a temporary copy of `mesh_lib.vi`, so
+   the exporter can read module-private fields while leaving tracked
+   `mesh-base/mesh_lib.vi` untouched.
+6. **Streaming JSON character-by-character through a helper `emit(&f,&io)`** —
+   tried and rejected; in this Vine/hivm branch it caused latent net errors /
+   truncated writes once outputs got larger.  Switched to building strings and
+   writing sections once; output is complete and valid.  `hivm` still prints
+   `Error: the net created a vicious circle` after flushing valid JSON; the
+   runner validates JSON and normalizes success.  Needs a separate Vine/hivm
+   compiler/net investigation (not a librw oracle failure).
+7. **Emitting `m.tex_index` in the Vine exporter** — tried; reading that I32
+   field inside the appended string builder triggered the same net-cycle
+   failure (omit it for now; compare material texture names/masks instead).
+   Debug loop printing `tex_index` separately works, so likely an interaction
+   with the appended-module/string path; deferred.
+8. **Storing full pretty oracle JSON fixtures** — chose compact JSON fixture
+   (~214 KB for Infernus+wheels) and compact comparison report (~130 KB);
+   `--values`/`--raw-chunks` available on demand rather than committing huge
+   value arrays.  Build binaries live outside repo in `/tmp/opencode`.
+
+## Findings / comparison results
+
+Verified via `python3 vine-city/testbench/librw/run_oracle.py` and
+`fixtures/comparison_report.json`:
+
+- **Infernus DFF** (paired with infernus.txd): version `0x34003`, build
+  `0xffff`; 27 frames, 12 atomics, 12 geometries, 41 materials, 2429 verts,
+  1915 tris.  **All** frame names/parents/local+LTM matrix hashes, atomic
+  records, geometry flags/counts/bounds, positions/normals/UVs/triangles
+  hashes, and material color/surface/texture checks match the Vine parser
+  exactly.  Oracle-only metadata now available: 12 mesh splits
+  (`total_indices=3693`), MatFX plugin records on 21 materials (raw extension
+  count `MATFX=32`, plus `BINMESH=12`, `HANIM=27`, `MORPH=12`, `NODENAME=27`,
+  `SKYMIPMAP=25`).
+- **Wheels DFF** (paired with wheels.TXD): 31 frames, 20 atomics, 20
+  geometries, 50 materials, 1843 verts, 1460 tris; all frame/atomic/geometry/
+  material checks exact.  Oracle-only: 20 mesh splits (`total_indices=2723`),
+  raw `BINMESH=20`, `MATFX=20`, `MORPH=20`, `NODENAME=31`.
+- **TXD metadata:** all 5 InferNus + 11 wheels textures match version/device/
+  names/masks/format/depth/levels/filter-addressing/compression/level0 size,
+  and librw's raw level0 payload hash matches Vine-reported offset/size.
+- **Discovered mismatch — DXT1 RGB565 expansion:** DXT3 alpha-mask textures
+  `white64a`/`white128a` decoded RGBA hashes match exactly; **all 14 DXT1
+  textures differ** between librw and Vine.  Librw expands 5/6-bit channels as
+  `v*255/(31|63)`; Vine uses bit replication `(v<<3)|(v>>2)` /
+  `(v<<2)|(v>>4)`.  Max channel delta = 1, but it changes decoded colors,
+  `unique_rgba`, and hashes.  Exact differing pixels (in report):
+  Infernus `infernus86speca` 236/4096, `infernus86body128a` 13056/16384,
+  `infernus868bit128` 3797/16384; wheels 11 textures 484..1996 / 4096 each.
+  `unique_rgba` (librw vs Vine): 124/125, 947/965, 831/863 for InferNus.
+  Existing `verification.json` used a Python decoder with the same bit
+  replication as Vine, so it reported `raw_exact_match=true` and missed this
+  librw divergence.  **Next action for RenderWare port:** decide whether Vine
+  DXT decode matches librw (`v*255/(31|63)`) for oracle parity; likely yes
+  since VP/VC D3D8 hardware did `*255/31`.
+- **Existing reference JSON checks:** all top-level dff counts/bounds/
+  geometry_stats/materials and texture metadata/alpha stats pass; only the
+  DXT1 `unique_rgba` + decoded pixel differences above fail.
+- **Generic VC assets test:** `generic.txd` (35 textures, all DXT1/DXT3,
+  levels=1) and paired `arrow.DFF`, `zonecylb.DFF`, `wheels.DFF` all load and
+  dump quickly (~8-15 ms), including mesh splits; useful for broader corpus.
+
+## Verification performed
+
+- `./vine-city/testbench/librw/build.sh all` builds both binaries cleanly
+  from the reference clone to `/tmp/opencode/librw-oracle-build/bin/`.
+- `python3 vine-city/testbench/librw/run_oracle.py` regenerates oracle/Vine
+  fixtures, comparison report, and GL3 PPM capture (exit 0; report
+  `structural_ok=true`, 34 expected DXT1 pixel-decode failures).
+- Generic asset smoke tests: `--txd models/generic.txd`, `--pair` arrow/
+  zonecylb/wheels; all `loaded=1`, expected counts.
+- GL3 capture deterministic across 3 repeated runs (same sha256); outputs P6
+  header `P6\n320 240\n255\n` and `render_capture` metadata fixture.
+- `hivm` release binary built with `cargo build -q --release --bin hivm` for
+  the Vine parser harness; temp mesh_lib copy lives in `/tmp`, not repo.
+
+## Open questions / next experiments
+
+1. Extend oracle comparison to skinned/HAnim/MatFX/UVAnim assets (none in the
+   InferNus/wheels corpus; plugin dump paths implemented but only empty
+   UserData/Skin/HAnim observed, MatFX material/atomic plugin records present).
+2. Add DXT5 / uncompressed / PAL8/PAL4 TXD cases and compare `Raster::toImage`
+   conversion + mip levels against Vine.
+3. Investigate `hivm` net-cycle warning / `tex_index` field issue in appended
+   exporter; improve Vine harness to emit `tex_index` and avoid post-flush
+   error.
+4. Build a render-diff runner comparing `render_capture` PPMs with Vine
+   software renders using matching camera/material/lighting state (current
+   reference shading uses librw's default lighting/pipeline; coverage matches
+   framing, not pixels).
+5. Decide DXT RGB565 rounding policy in Vine port and update fixtures/report
+   once port matches.
