@@ -1,0 +1,94 @@
+# LIBRW_PORT — Vine port of librw (active goal)
+
+Status: **in progress** on integration branch `exp/librw-port` (base
+`9f7f34a9`, branched from `exp/mesh-vine-tiled` handoff `eb139d3c`).
+Goal from user: port librw to Vine using the established architecture
+decisions, validate with librw as an oracle, continue until feature parity,
+using subagents for separate subsystems.
+
+Read `slop/HANDOFF.md` and `vine-city/librw/README.md` first. Library layout:
+`vine-city/librw/librw.vi` + module directories (`base`, `stream`, `geometry`,
+`clump`, `material`, `texture`, `raster`, `image`, `world`, `camera`, `light`,
+`animation`, `plugins`, `render`, `immediate`).
+
+## Active subsystem worktrees / branches
+
+| Subsystem | Branch / worktree | Scope |
+|---|---|---|
+| Oracle harness | `exp/librw-oracle` / `.../exp-librw-oracle` | NULL-platform librw `librw_dump`, fixtures/comparison, GL3 offscreen render oracle feasibility; owns `vine-city/testbench/librw/**` |
+| Core/data | `exp/librw-core` / `.../exp-librw-core` | `base`, `stream`, `geometry`, `clump`, `material`, `texture`, `raster`, `image`; DFF/TXD core objects/formats, image codecs |
+| Render/Device | `exp/librw-render` / `.../exp-librw-render` | `render`, `immediate`; RW render states/material/lighting/clipping/pipelines/Device software backend/im2d/im3d/charset/primitives |
+| Plugins/world/anim | `exp/librw-plugins` / `.../exp-librw-plugins` | `world`, `camera`, `light`, `animation`, `plugins`; WorldSector/camera/lights/Anim/HAnim/Skin/MatFX/UVAnim/UserData/geoplg/etc. |
+| Kernel caps / IO | `exp/librw-caps` / `.../exp-librw-caps` | split `&IO` → `Asset`/`Display`/`Input` caps; ring buffers; inet async frame/next-frame wires; kernel minting boundary |
+
+All branches start from skeleton `9f7f34a9` and own disjoint module paths;
+integration happens by merging/cherry-picking into `exp/librw-port` and
+resolving interfaces in `vine-city/librw`.
+
+## Architecture constraints (must hold in all subsystems)
+
+1. Inets are the async runtime; pending wires = futures. Frame timing/acquire
+   waits must be unresolved wires resolved by events, not blocking host loops.
+2. Capabilities: kernel/HIVM takes `&IO`, mints `Asset`/`Display`/`Input`/
+   etc., and passes caps to Vine City/RenderWare. RenderWare never gets `&IO`.
+3. Surface/display backend abstract enough to swap linear/tiled later; current
+   linear Buffer is fine.
+4. Blob/Shared use linear type ownership/Shared semantics; no VM atomic
+   refcount hooks.
+5. Vine assumes nothing about threads; 16 workers only for benchmark runs.
+6. No hardware acceleration except memcpy/fill for Buffer; no host raster/
+   fixed-function/GPU/raster-tile semantics in Rust host. All RW/raster logic
+   in Vine.
+7. Refs (`&T`) allowed; no cloneable mutable alias to shared mutable RW item
+   (Buffer/Tile/etc.). No shared mutable state.
+8. No process/domain model.
+9. RenderWare is just a library.
+10. Ring buffers for IO as needed, abstract so they can be revisited.
+
+## Feature-parity matrix / integration checklist
+
+Use this checklist as work lands; mark evidence under `vine-city/testbench/`
+and topic notes.
+
+- [ ] **librw core/base**: versions, errors, matrices/vectors, plugin registry,
+      memory helpers, utility conversions.
+- [ ] **Streams/chunks**: file/memory Stream, chunk headers, find/read/write,
+      version/build, extension/plugin chunk dispatch.
+- [ ] **Geometry/clump/DFF**: frames/parent/LTM, atomics, full geometry
+      vertex/normal/multi-UV/prelit colors, index/mesh/BinMesh/native/old
+      formats, morph targets, material list/surface props, DFF plugins hooks.
+- [ ] **TXD/raster/image**: texture dictionary, raster platform formats,
+      D3D8/D3D9 etc metadata, all mip levels, DXT/uncompressed/palette,
+      addressing/filter flags; TGA/BMP/PNG codecs.
+- [ ] **World/camera/light**: WorldSector loading/streaming/culling, sector
+      plugins/prelit, cameras/frustum/clear, ambient/dir/omni/spot lights.
+- [ ] **Render pipeline/Device**: full render states (ztest/zwrite/compare,
+      cull, blend modes, alpha test, fog, stencil, shade, filter/addressing),
+      material/vertex lighting/specular/prelit, clipping, perspective UV,
+      default/skin/matfx pipeline hooks, software Device backend, output
+      capture, 64x64 tiling optional/abstract.
+- [ ] **Immediate mode/fonts**: im2d/im3d primitives/lines/triangles/sprites,
+      RwCharset/fonts, framebuffer/raster handling, canonical scene/UI tests.
+- [ ] **Plugins/animation**: Skin (weights/bones/palette), Anim/HAnim
+      parse+queries/interpolation, MatFX (env/dual/bump/UV), UVAnim,
+      UserData, ExtraVertColour, Breakable, geoplg/collision, 2dfx/NodeName,
+      AtomicRights/MaterialRights/Mesh/NativeData/WEM/vertex format.
+- [ ] **Capabilities/IO**: Asset/Display/Input split, ring-buffer event API,
+      core ring-buffer implementation, async frame timing/promise test,
+      linear capability lifetime/stale checks; no raw &IO to RW.
+- [ ] **Oracle/parity evidence**: NULL-platform librw dump & automated compare
+      on Infernus+wheels and VC corpus; GL3/offscreen render oracle if deps
+      available (or documented build recipe); canonical 192x144 scene compare;
+      feature tests; regression runner in `vine-city/testbench/librw`.
+
+## Known oracle notes
+
+- Existing `vine-city/testbench/` is a Python golden 192×144 flat scene, not
+  a librw oracle; `testbench/reference/infernus` is Python parser/renderer.
+- librw Linux supports `NULL` (no renderer; data/objects/oracle parsing) and
+  `GL3` (GLFW/SDL2/SDL3 + OpenGL≥2.1/ES2); D3D9 is Windows-only. Current shell
+  has g++/make but no cmake and likely no GL/SDL dev headers; NULL-platform
+  C++ harness can be built directly. GL3 headless oracle needs deps or
+  vendored/available GL context; document exact blockers.
+- librw itself is partial; use it as behavioral/asset-semantics oracle, not
+  absolute ground truth for pixel-exact GPU output.
