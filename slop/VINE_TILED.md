@@ -104,3 +104,31 @@ row-major composite). Both same corrected Infernus+wheels workload, 3 views.
 `hivm/src/tiled.rs`, `hivm/hivm/tiled/tiled.vi`, `--tiled-stats` and the
 `TiledRuntime` registration are deleted on this branch.  Old `exp/mesh-tiled`
 remains the historical host-tile experiment.
+
+## Tile-size sweep at 960×540 (16 workers)
+
+Status: **measured**. `tile_size` parameterized; `main_ts*.vi` + `bench_tiles.py`.
+
+| tile | grid | wall | render total | heap peak | maxrss | avg active | outcome |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 256 | 4×3=12 | 5.53 s | 4,978.5 ms | 395.6 MiB | 578.5 MiB | 2.49 | OK; fewer tasks/padding |
+| 128 | 8×5=40 | 4.34 s | 3,797.3 ms | 404.5 MiB | 569.2 MiB | 3.50 | near-best, lower memory |
+| 64 | 15×9=135 | 4.33 s | 3,909.5 ms | 474.7 MiB | 633.6 MiB | 4.32 | fastest |
+| 32 | 30×17=510 | 6.18 s | 5,714.4 ms | 1,328.1 MiB | 1,483.4 MiB | 5.58 | slower, 3× heap/RSS |
+| 16 | 60×34=2040 | — | — | — | — | — | OOM panic in worker (>512 MiB slice), hang/timeout |
+| 8 | 120×68=8160 | — | — | — | — | — | OOM/timeout |
+| 4 | 240×135=32400 | — | — | — | — | — | OOM/timeout |
+| 2 | 480×270=129600 | — | — | — | — | — | OOM/timeout |
+| 1 | 960×540=518400 | — | — | — | — | — | OOM/timeout |
+
+Findings:
+- Smaller tiles do **not** monotonically help. 64/128 already expose enough
+  parallelism at 960×540 while amortizing per-task work; 32×32 adds ~400M
+  interactions and ~900 MiB heap. 1×1 would be 518,400 tasks/Buffers: task
+  tree/bin/composite/alloc overhead dominates, plus OOM.
+- The limiting factor is not raw tile count but per-task overhead and serial
+  work; 64×64/128×128 are better defaults for high resolution. 16×16/1×1
+  would require a different granularity model (e.g. row-band or pixel gather
+  directly over shared read-only geometry, no per-pixel Buffer/task) and/or
+  more per-worker heap.
+- 64×64 output verified pixel-identical to flat reference at 320×240.

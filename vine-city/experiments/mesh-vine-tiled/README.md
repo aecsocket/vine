@@ -116,3 +116,34 @@ python3 vine-city/experiments/mesh-vine-tiled/verify.py --workers 16
 - Depth/blend/texture sampling now go through generic Buffer/Blob ExtFns in
   Vine; future generic bulk/span/mapped-linear memory ops can cut per-word
   interaction overhead without moving rendering semantics into the host.
+
+## Tile-size sweep (960×540, 16 workers)
+
+Tile size is now parameterized in `vine_tiled_lib.vi`; `main_ts{1,2,4,8,16,32,64,128,256}.vi`
+drive `run_bench_ts`.  `bench_tiles.py --workers 16` runs a fresh process per
+size and records raw/log/summary under `results/tiles_w16/960x540/`.
+
+| tile | grid | wall | render total | heap peak | maxrss | avg active workers | result |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 256×256 | 4×3 = 12 | 5.53 s | 4,978.5 ms | 395.6 MiB | 578.5 MiB | 2.49 | OK (2.5× less parallelism, padding) |
+| 128×128 | 8×5 = 40 | 4.34 s | 3,797.3 ms | 404.5 MiB | 569.2 MiB | 3.50 | **best wall/heap tradeoff** |
+| 64×64 | 15×9 = 135 | **4.33 s** | 3,909.5 ms | 474.7 MiB | 633.6 MiB | 4.32 | **fastest** |
+| 32×32 | 30×17 = 510 | 6.18 s | 5,714.4 ms | 1,328.1 MiB | 1,483.4 MiB | 5.58 | baseline; more task/bin overhead |
+| 16×16 | 60×34 = 2,040 | — | — | — | — | — | OOM panic (per-worker heap) / timeout |
+| 8×8 | 120×68 = 8,160 | — | — | — | — | — | OOM / timeout |
+| 4×4 | 240×135 = 32,400 | — | — | — | — | — | OOM / timeout |
+| 2×2 | 480×270 = 129,600 | — | — | — | — | — | OOM / timeout |
+| 1×1 | 960×540 = 518,400 | — | — | — | — | — | OOM / timeout |
+
+- 64×64 and 128×128 beat 32×32 by ~30% at 960×540 and use 3× less heap/RSS.
+- 128×128 has slightly fewer active workers but lower memory; 256×256 loses to
+  reduced parallelism + tile padding.
+- Sizes ≤16×16 panic OOM inside IVM worker heaps (8 GiB / 16 = 512 MiB per
+  worker; a panicked worker leaves the process hung until timeout).  With the
+  current per-tile Buffer + `Array::map_unordered` architecture, **1×1 tiles
+  mean 518,400 tile tasks and Buffers**: per-task/bin/tree overhead dominates
+  and the design is infeasible.  Pixel-level parallelism would need a
+  different design (e.g. direct pixel/row-band tasks with shared read-only
+  scene data and disjoint output regions), not 1×1 per-tile Buffers.
+- 64×64 verification at 320×240 is pixel-identical to the corrected flat
+  reference for all 3 views.

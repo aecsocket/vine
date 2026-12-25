@@ -223,3 +223,11 @@ row-major composite).
 
 Verification: all 3 views x 3 resolutions byte-identical tiled vs flat at 16
 workers (`verification.json`). Old host-tiled 16w was `3.12/4.76/9.23 s`.
+
+### Tile-size sweep at 960×540 (16 workers, Vine-native tiled)
+
+`bench_tiles.py`: 64×64 **4.33 s** (heap 475 MiB / RSS 634 MiB),
+128×128 4.34 s (405 MiB / 569 MiB), 256×256 5.53 s, 32×32 6.18 s
+(1,328 MiB / 1,483 MiB); 16×16 and smaller panic OOM in 512 MiB per-worker
+heap slices (and 1×1 would be 518,400 tile tasks).  Details in
+`slop/VINE_TILED.md`.
