@@ -229,6 +229,38 @@ Independent Python parser/decoder (`verify.py`) confirms:
   dictionary names; they are masks on `white128a`/`white64a` and are resolved
   via the DFF `TEXTURE` name string.
 
+## 1080p OOM diagnosis and fixes (Dec 2026)
+
+- The 1080p failure was IVM internal heap exhaustion (`allocator.rs` OOM),
+  not host pixel-buffer memory (~16 MB for color+depth). The largest graph
+  contributor is the per-pixel raster loop (depth/atlas/color Buffer ExtFns
+  over all pixels/overdraw), plus the full-frame `flush_color_to_surface`
+  16-pixel `write_span` loop (~130k spans / ~2M loads at 1080p).
+- Fixed `Allocator::fork` off-by-one (`len / (count - index)`); `workers=1`
+  previously received only half the 4 GiB heap.
+- Bumped 64-bit `HEAP_SIZE_BYTES` to 8 GiB (`1 << 33`), automatic fallback.
+- Added 32-row-band + 32-pixel-chunk rendering (`render_view_bands`); at
+  1920x1080 single front view: 43.3 s, heap peak 110 MB, 630.6M interactions
+  (144.5M extrinsic). Skipped the full-frame 16px span flush in the high-res
+  path and exported the linear Buffer PPM directly from Vine.
+
+## Misaligned windows/doors/wheels fix (Dec 2026)
+
+Raw vehicle DFF is not a single ready-to-draw car:
+- It contains `*_dam` and `*_ok` pairs (`windscreen_hi_dam/ok`,
+  `door_*_hi_dam/ok`, `bonnet_hi_dam/ok`, `bump_front_hi_dam/ok`) plus
+  `chassis_hi` and `chassis_vlo`. reVC's `HideDamagedAtomicCB` hides `_dam`,
+  and normal rendering uses the `_hi`/`_ok` parts, not `chassis_vlo`.
+  Our first renderer drew all of them, causing overlapping/doubled cracked
+  windscreen and misaligned doors/hood/bumpers.
+- Wheels are separate: DFF only has `wheel_*_dummy` frames; `wheels.DFF` +
+  `wheels.TXD` provide `wheel_rim_l0` (model ID 237, scale 0.74 from
+  `default.ide`), attached to the four dummy frames. We parse NodeName frame
+  plugin chunks, filter `_dam`/`_vlo`/`_lo` atomics, append scaled wheel
+  geometry and atomics, and merge wheel textures into the decode atlas.
+- Corrected renders show the intact tinted windscreen, dark interior, correct
+  doors/hood/bumpers and silver wheel rims.
+
 ## Mesh-tiled experiment (32x32 tiles) — Dec 2026
 
 Branch `exp/mesh-tiled` (based on `exp/mesh-base` @ `a1208f3a`); see

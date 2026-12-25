@@ -20,7 +20,10 @@ impl<'ivm> Allocator<'ivm> {
   }
 
   pub(crate) fn fork(&mut self, index: usize, count: usize) -> Self {
-    Allocator::new(self.empty.chunk(self.empty.0.len() / (count - index + 1)))
+    // The remaining `count - index` workers must share the remaining heap
+    // equally; in particular a single worker gets the whole heap.
+    debug_assert!(index < count);
+    Allocator::new(self.empty.chunk(self.empty.0.len() / (count - index)))
   }
 }
 

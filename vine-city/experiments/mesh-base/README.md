@@ -194,3 +194,51 @@ sampling live in `mesh_lib.vi`. Host Rust only provides the flat linear
   for this 1.9k-triangle car at 320x240 but not a long-term hot-path layout.
 - No `Shared<T>` freeze yet; parsed data uses copyable `struct*`/`Array`
   values and the texture atlas is a single linear `Buffer`.
+
+## 1080p render / tile chunking / IVM fixes (Dec 2026)
+
+- Fixed `Allocator::fork` off-by-one: `len / (count - index)` instead of
+  `len / (count - index + 1)`. With `workers=1` the single worker previously got
+  only half the IVM heap; now it gets the whole heap.
+- Bumped the 64-bit IVM heap target in `ivm/src/runtime/heap.rs` from 4 GiB to
+  8 GiB (`HEAP_SIZE_BYTES`, with automatic fallback if allocation fails).
+- Renderer now processes 32-row bands with 32-pixel inner span chunks
+  (`render_view_bands`, effectively 32x32 tile-sized work units), bounding the
+  lazy interaction graph per tile instead of per frame.
+- For width >= 1600, `run_mesh_base` renders a single 1080p front view and
+  exports `screenshots_1080p/front34.ppm` directly from the Vine Buffer
+  (skipping the three-view pass and the 16-pixel `Surface` present flush, whose
+  ~130k span calls at 1080p would create another huge graph).
+- Verified 1920x1080 render (`front34.ppm`, 6,220,815 B; `front34.png` preview):
+  43.3 s wall (42.8 s normalize), 630,620,884 interactions, 144,487,706
+  extrinsic interactions, IVM heap peak 110,318,832 B. Command:
+
+```sh
+./target/release/hivm vine-city/experiments/mesh-base/main.vi \
+  --lib vine-city/experiments/mesh-base/mesh_lib.vi --lib hivm/hivm \
+  --headless --width 1920 --height 1080 \
+  --bench-raw /tmp/bench_1080.json
+```
+
+## Vehicle part selection / wheels fix (Dec 2026)
+
+The first Infernus renders looked misaligned because the raw DFF contains
+multiple overlapping vehicle variants and the wheels are a separate model:
+
+- `*_dam` atomics are damaged variants (e.g. cracked `windscreen_hi_dam`,
+  deformed `door_*_hi_dam`, `bonnet_hi_dam`, `bump_front_hi_dam`). reVC hides
+  all `_dam` atomics at load (`HideDamagedAtomicCB`) and shows the `_ok` part.
+  We were rendering both, causing doubled/misaligned windows, doors and hood.
+- `chassis_vlo` is a very-low-detail duplicate chassis; reVC assigns it the
+  VLO LOD path (not normal high-detail rendering). We were drawing it on top of
+  `chassis_hi`, creating z-fighting/extra car surfaces.
+- Vehicle wheels are not part of `infernus.dff`: it has only `wheel_*_dummy`
+  frames. reVC attaches wheel model `wheel_rim` (ID 237 from
+  `data/default.ide`, scale `0.74`) from `models/generic/wheels.DFF` /
+  `wheels.TXD` to those four dummy frames. We now parse DFF frame NodeName
+  plugins (`0x0253F2FE`), load the wheel DFF/TXD, merge the wheel texture
+  dictionary, select `wheel_rim_l0` geometry, scale it by 0.74 around its
+  origin, and add four atomics at the wheel dummy frames.
+- `mesh_lib.vi` now parses frame names and performs this static vehicle
+  preprocessing for the Infernus scene; the corrected 320x240 and 1080p renders
+  are in `screenshots/` and `screenshots_1080p/`.
