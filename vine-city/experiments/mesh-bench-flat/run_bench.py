@@ -211,6 +211,12 @@ def main() -> int:
         default=900.0,
         help="per-process timeout in seconds (default 900)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of IVM worker threads passed to hivm --workers (default 1)",
+    )
     args = parser.parse_args()
 
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -254,6 +260,8 @@ def main() -> int:
             "--lib",
             REL_HIVM_LIB,
             "--headless",
+            "--workers",
+            str(args.workers),
             "--width",
             str(width),
             "--height",
@@ -321,6 +329,7 @@ def main() -> int:
 
     summary = {
         "experiment": "mesh-bench-flat",
+        "workers": args.workers,
         "workload": {
             "assets": [
                 "vine-city/references/gtavc/extracted/infernus.dff",

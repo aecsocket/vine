@@ -44,6 +44,9 @@ struct Cli {
   /// Write tiled buffer/pool/operation host stats JSON to this path.
   #[arg(long)]
   tiled_stats: Option<PathBuf>,
+  /// Number of IVM worker threads (1 = one worker thread, >1 = parallel normalization).
+  #[arg(long, default_value_t = 1)]
+  workers: usize,
 }
 
 fn root_source() -> PathBuf {
@@ -119,6 +122,7 @@ fn run_headless(
   tiled_stats: Option<PathBuf>,
   compile_ms: Option<f64>,
   process_start: Instant,
+  workers: usize,
 ) -> Result<()> {
   let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
@@ -137,7 +141,7 @@ fn run_headless(
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
-  let (stats, flags) = runner.normalize(false, 1, StdHooks);
+  let (stats, flags) = runner.normalize(false, workers, StdHooks);
   let normalize_wall_ms = normalize_start.elapsed().as_secs_f64() * 1000.0;
   if !flags.success() {
     eprintln!("{}", flags.error_message(false));
@@ -167,10 +171,11 @@ fn main() -> Result<()> {
   };
 
   let (width, height) = (cli.width, cli.height);
+  let workers = cli.workers;
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone());
 
   if cli.headless {
-    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), cli.tiled_stats.clone(), compile_ms, process_start)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), cli.tiled_stats.clone(), compile_ms, process_start, workers)?;
     return Ok(());
   }
 
@@ -200,7 +205,7 @@ fn main() -> Result<()> {
       tiled.extrinsics(),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
-    let (_stats, flags) = runner.normalize(false, 1, StdHooks);
+    let (_stats, flags) = runner.normalize(false, workers, StdHooks);
     if !flags.success() {
       eprintln!("{}", flags.error_message(false));
     }

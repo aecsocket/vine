@@ -185,3 +185,24 @@ remain process wall / normalize wall / interactions / extrinsic / heap.
 - Compare against the separate tiled benchmark using the same resolutions,
   no-preview/no-present timed workload, and the same `--bench-raw` metrics;
   flat numbers above are 320x240/480x360/960x540 single-process values.
+
+## 16-worker parallel flat run (`--workers 16`)
+
+Status: **implemented and measured**. Added `--workers N` to `hivm` (default 1)
+so `--workers 16` calls IVM `normalize_parallel(16)` instead of the old
+hard-coded 1 worker; flat `run_bench.py` accepts `--workers`.
+
+| res | 1w wall ms | 16w wall ms | wall speedup | 1w render total | 16w render total | render speedup | 1w heap peak | 16w heap peak | 16w maxrss |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 320x240 | 16,605.1 | 11,142.6 | 1.49x | 14,745.0 | 10,297.7 | 1.43x | 96.9 MB | 134.3 MB | 260 MiB |
+| 480x360 | 26,452.6 | 16,823.3 | 1.57x | 24,676.0 | 16,142.8 | 1.53x | 119.3 MB | 139.3 MB | 266 MiB |
+| 960x540 | 41,739.9 | 25,082.4 | 1.66x | 40,024.7 | 24,380.0 | 1.64x | 196.8 MB | 154.3 MB | 282 MiB |
+
+- Flat parallel scaling is only ~1.5–1.7x: one linear color/depth `Buffer`
+  pair and the global `BufferRuntime` mutex serialize most per-pixel work.
+  Interactions/extrinsics are identical; 16-worker 320x240 verification PPMs
+  are byte-identical to references.
+- Tiled 16-worker at the same resolutions is 3.57x / 3.54x / 2.72x faster than
+  flat 16-worker, at the cost of higher parallel heap high-water and RSS.
+  Artifacts: `experiments/mesh-bench-flat/summary_workers16.json`,
+  `results/workers16/*`.

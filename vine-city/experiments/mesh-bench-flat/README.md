@@ -131,3 +131,24 @@ pixel-identical to corrected `mesh-base`). Pixel SHA-256:
   re-transformed per band overlapping them, which is why `tris` rasterized
   exceeds tiled's prepared-triangle count.
 - Verification is a separate process and not part of any timed benchmark.
+
+## 16-worker parallel benchmark (Dec 2026)
+
+`hivm/src/main.rs` now accepts `--workers N` and passes it to
+`Runner::normalize(false, N, StdHooks)`. The flat workload was re-run with
+`--workers 16`:
+
+| resolution | 1-worker wall ms | 16-worker wall ms | wall speedup | 1→16 render-total ms | render speedup | 16w heap peak B | 16w maxrss | 16w user/wall cores |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 320x240 | 16,605.1 | **11,142.6** | 1.49x | 14,745.0 → **10,297.7** | 1.43x | 134,335,936 | 266,356 kB | 1.3 |
+| 480x360 | 26,452.6 | **16,823.3** | 1.57x | 24,676.0 → **16,142.8** | 1.53x | 139,295,872 | 272,048 kB | 1.3 |
+| 960x540 | 41,739.9 | **25,082.4** | 1.66x | 40,024.7 → **24,380.0** | 1.64x | 154,288,160 | 288,712 kB | 1.3 |
+
+- Only ~1.5–1.66x speedup: flat mode uses one reused linear color/depth
+  `Buffer` pair; linear handles and the global `BufferRuntime` mutex serialize
+  most cold work. Interactions are unchanged; `heap_peak_bytes` is worker-sum
+  IVM heap high-water, maxrss from `/usr/bin/time`.
+- Separate 16-worker 320x240 `verify.vi` run produced PPMs byte-identical to
+  `mesh-tiled` references for all three views.
+- Artifacts: `summary_workers16.json`, `results/workers16/*`; runner accepts
+  `--workers 16`.
