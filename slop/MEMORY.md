@@ -157,3 +157,12 @@ See `slop/DISPLAY.md` for the full Surface/Display split experiment (`vine-city/
 - `Array[T]` works for local render targets but its O(log n) tree traversal (`%`, `/`, `/2`, `+1/2` N32 ext arithmetic per level) dominates rasterizer cost (~1 s/scene at 160x120 in release, ~8-14 s in debug for 1-2 frames). This reinforces the case for the Buffer/Blob primitive / bulk ops in this note.
 - Passing pixel spans as `Ext[List[N32]]` from Vine in a hot loop still costs one `ivm:list:push` host call per pixel; a fixed-arity 16-pixel span (64 bytes) was used instead (one extraction per 64-byte chunk). `read_span` using an ExtList is acceptable for low-frequency test readback only.
 - Linear ExtVal handles (`COPY = false`) for both Surface and Display gave deterministic ordering of side-effecting ops via data dependence; copyable handles allowed `release` to be scheduled before `present` in the unordered net evaluation. Table+generation was kept underneath for stale-handle safety.
+
+## Canonical benchmark observation (Dec 2026)
+
+Ran `vine-city-bench-v1` (192x144, 18 flat triangles, full-frame local `Array[N32]` color + `Array[F32]` depth, 6 frames incl. 1 warmup) through the Surface/Display renderer:
+
+- Exact pixel match to `golden.ppm` (0 differing pixels by `check_output.py`).
+- Release: mean 1136.25 ms/frame (median 1133.31), total timed 5681.25 ms for 5 frames, heap peak ~55.3 MB, 227.0 M interactions / 67.8 M extrinsics over the full 6-frame run (~37.8 M interactions and ~11.3 M ext callbacks per frame).
+- Bottleneck is overwhelmingly local `Array` indexing + per-pixel float edge/raster arithmetic in Vine, not Surface bulk spans (1,728 `write_span` calls/frame, 16 px each) or clear/present.
+- Reinforces priority of a real Buffer/Blob linear memory primitive (or intrinsic mapped fast path) and possibly tile-binned rasterization over further host-span API tuning.

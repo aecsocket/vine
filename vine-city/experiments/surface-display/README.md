@@ -98,3 +98,49 @@ scene 3: 160x120 render=0 present=0 checksum=2724270785
 
 `smoke.vi` prints `smoke: ok (64x48, checksum=1754514095)` (checksum depends on
 the fill values, not on the display dimensions).
+
+## Canonical benchmark (`vine-city/testbench`)
+
+`bench/` renders the canonical `vine-city-bench-v1` scene (192x144, 18 flat
+colored triangles, OpenGL lookAt + perspective 55 deg fov, clear RGB(16,16,24),
+flat unlit, cull off, depth less+write) using the same RenderWare-style layer
+and Vine rasterizer, then presents via Display to `bench/out.ppm`.
+
+Files:
+- `bench/bench_scene.vi` — entrypoint calling `render_bench(&io, 6)` (1 warmup
+  + 5 timed frames, final synced present).
+- `bench/run_bench.py` — driver: builds release hivm, runs the Vine benchmark
+  with `--headless --width 192 --height 144 --screenshot bench/out.ppm
+  --bench-raw bench/raw.json`, runs `check_output.py --json`, writes
+  `bench/preview.png` and `bench/bench.json`.
+- `bench/out.ppm`, `bench/preview.png`, `bench/bench.json` — canonical result
+  and metrics.
+
+Exact reproduce command:
+
+```sh
+cd /var/home/boris/Projects/worktrees/vine-city/exp-surface-display
+python3 vine-city/experiments/surface-display/bench/run_bench.py
+```
+
+Latest result (release hivm, single-core IVM):
+- Verification: `check_output.py` → `ok: true`, `mean_abs_channel: 0.0`,
+  `max_channel_diff: 0`, `pct_pixels_any_diff: 0.0`, nonbg 13062 = golden
+  13062, `dominant_colors_missing: []` (exact parity with `golden.ppm`).
+- `render_ms_per_frame`: `[1141.389, 1131.529, 1142.204, 1133.311, 1132.820]`
+  (warmup ~1211.982 ms), median `1133.311 ms`, mean `1136.251 ms`, total timed
+  `5681.253 ms`, `total_wall_ms: 7282.243` (includes ~353 ms Vine compile +
+  final present/PPM write).
+- Full-run IVM stats (all 6 frames + final present/epilogue, not timed only):
+  `interactions_total: 227,041,200`, `extrinsic_interactions: 67,756,563`,
+  `heap_peak_bytes: 55,316,432`.
+- Surface usage: 1 Surface handle created/released, 1,728 `write_span` spans
+  per frame (16 px each), 1 final sync present.
+
+Timing is taken by host `Instant` inside `hivm:bench:begin/end` extrinsics
+bracketing each frame's Surface clear + local clear/rasterize/bulk flush; the
+begin gate is XORed into clear colour and the end result returns the next frame
+id so inet scheduling cannot reorder timer calls around render work. The clear
+is one bulk `Surface::clear` plus local color buffer init; full surface is
+uploaded via 16-px spans every frame. The bottleneck (~1.13 s/frame) is local
+`Array` indexing and per-pixel raster math in Vine, not the Surface bulk API.

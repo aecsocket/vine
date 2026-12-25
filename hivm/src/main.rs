@@ -1,7 +1,7 @@
-use std::{fs, path::PathBuf, sync::mpsc, thread};
+use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, display};
+use hivm::{Window, bench, display};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -38,6 +38,9 @@ struct Cli {
   /// Compile Vine in debug mode.
   #[arg(long)]
   debug: bool,
+  /// Write raw host benchmark timing/interaction metrics JSON to this path.
+  #[arg(long)]
+  bench_raw: Option<PathBuf>,
 }
 
 fn root_source() -> PathBuf {
@@ -109,8 +112,12 @@ fn run_headless(
   table: &mut Table,
   nets: &vine_util::HashMap<NameId, FlatNet>,
   config: display::DisplayConfig,
+  bench_raw: Option<PathBuf>,
+  compile_ms: Option<f64>,
+  process_start: Instant,
 ) -> Result<()> {
   let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+  let recorder = bench::BenchRecorder::new();
   let mut heap = Heap::new();
   let mut ivm = IVM::new();
   let mut host = Host::new(&mut ivm);
@@ -118,30 +125,41 @@ fn run_headless(
     common::all(),
     platform::all(args, std::io::stdin, std::io::stdout),
     display::extrinsics(config),
+    bench::extrinsics(recorder.clone()),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
-  let (_stats, flags) = runner.normalize(false, 1, StdHooks);
+  let normalize_start = Instant::now();
+  let (stats, flags) = runner.normalize(false, 1, StdHooks);
+  let normalize_wall_ms = normalize_start.elapsed().as_secs_f64() * 1000.0;
   if !flags.success() {
     eprintln!("{}", flags.error_message(false));
     std::process::exit(1);
+  }
+  if let Some(path) = bench_raw {
+    let process_wall_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+    bench::write_raw_json(&path, &recorder, &stats, compile_ms, normalize_wall_ms, process_wall_ms)?;
   }
   Ok(())
 }
 
 fn main() -> Result<()> {
+  let process_start = Instant::now();
   let cli = <Cli as clap::Parser>::parse();
 
-  let (mut table, nets) = if cli.src.extension().and_then(|e| e.to_str()) == Some("vi") {
-    compile_vine(&cli.src, &cli.libs, cli.debug)?
+  let (mut table, nets, compile_ms) = if cli.src.extension().and_then(|e| e.to_str()) == Some("vi") {
+    let start = Instant::now();
+    let (table, nets) = compile_vine(&cli.src, &cli.libs, cli.debug)?;
+    (table, nets, Some(start.elapsed().as_secs_f64() * 1000.0))
   } else {
-    parse_ivy(&cli.src)?
+    let (table, nets) = parse_ivy(&cli.src)?;
+    (table, nets, None)
   };
 
   let (width, height) = (cli.width, cli.height);
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone());
 
   if cli.headless {
-    run_headless(&mut table, &nets, config)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start)?;
     return Ok(());
   }
 

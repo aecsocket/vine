@@ -20,3 +20,8 @@ The HIVM host prototype implements the split described above as two linear capab
 - `Display` (`hivm/hivm/display/display.vi`): separate presenter capability with `take`/`release`, `params`, synchronous `present`, and `present_async`/`wait_present` completion tokens. It takes a finished `Surface`; `present`/`present_async` copy it to presenter output (optional minifb window or headless screenshot TGA/PPM) and return the surface.
 
 `hivm` can compile Vine sources directly (`hivm <file.vi> --lib hivm/hivm ...`), and supports `--headless --screenshot <path>` for display-server-free tests. See `vine-city/experiments/surface-display/` and `slop/DISPLAY.md` for the full experiment and findings.
+
+
+# Benchmark timing hooks
+
+`hivm` registers `hivm:bench:begin(frame) -> 0` and `hivm:bench:end(frame, dep) -> next_frame` extrinsics and accepts `--bench-raw <path>` to write per-frame host `Instant` timings plus full-run IVM `Stats` JSON (interactions, extrinsics, heap). Vine code uses dependency gates so timing brackets actual frame work.
