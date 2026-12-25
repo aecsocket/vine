@@ -29,13 +29,6 @@ impl<'ivm> ExtTyBoxed<'ivm> for Display {
   type With<'x> = Display;
 }
 
-#[derive(Debug)]
-struct Frame(Display);
-
-impl<'ivm> ExtTyBoxed<'ivm> for Frame {
-  type With<'x> = Frame;
-}
-
 pub fn extrinsics<'ivm>(
   width: usize,
   height: usize,
@@ -53,15 +46,12 @@ pub fn extrinsics<'ivm>(
     ExtFn("hivm:display:params", |display: Display| -> (u32, u32, Display) {
       (display.width as u32, display.height as u32, display)
     }),
-    ExtFn("hivm:display:acquire", |display: Display| -> Frame { Frame(display) }),
-    ExtFn(
-      "hivm:display:frame:write",
-      |(Frame(mut display), x, y, data): (Frame, u32, u32, u32)| -> Frame {
-        display.fb.0[y as usize * display.width + x as usize] = data;
-        Frame(display)
-      },
-    ),
-    ExtFn("hivm:display:frame:present", |Frame(mut display): Frame| -> Result<Display, Invalid> {
+    ExtFn("hivm:display:acquire", |display: Display| display),
+    ExtFn("hivm:display:write", |(mut display, x, y, data): (Display, u32, u32, u32)| -> Display {
+      display.fb.0[y as usize * display.width + x as usize] = data;
+      display
+    }),
+    ExtFn("hivm:display:present", |mut display: Display| -> Result<Display, Invalid> {
       let (tx_done, rx_done) = mpsc::sync_channel(0);
       display
         .tx_command

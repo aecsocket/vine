@@ -846,4 +846,32 @@ leaving links here so I come back later. relating to coroutines in hardware
 
 ## 11 Dec
 
-How would fractional permissions/capabilities work with the inet? The foundation is obvious: if you never give a program an IO handle it can never have any side effects. For a program where the useful work is also the kernel (like just a regular program as exists today), this works fine. You make a file with `File::open(&io, path)` and read with `file.read(&io)`. Any op involves a `&io`, makes sense. But if we expanded this out to a kernel + subprocesses system, we have a little problem. We can't just pass a `&IO` into all processes, since this `&IO` is like a global god object kinda thing. So if a process gets a `&IO` it can mint a `Display`, a `Keyboard`, etc. which isn't ideal.
+How would fractional permissions/capabilities work with the inet? The foundation is obvious: if you never give a program an IO handle it can never have any side effects. For a program where the useful work is also the kernel (like just a regular program as exists today), this works fine. You make a file with `File::open(&io, path)` and read with `file.read(&io)`. Any op involves a `&io`, makes sense. But if we expanded this out to a kernel + subprocesses system, we have a little problem. We can't just pass a `&IO` into all processes, since this `&IO` is like a global god object kinda thing. So if a process gets a `&IO` it can mint a `Display`, a `Keyboard`, etc. which isn't ideal. 
+
+The most obvious way to solve this is to say: the kernel (or the first program booted by the machine) gets a `&IO`, and never passes that to untrusted child process nets.
+
+This seems like the most obvious solution, it's literally what we just said: if a process doesn't have a `&IO` it can't do IO. And we wrap stuff which actually does do IO behind structs, and untrusted nets aren't allowed to peer into those wrapper structs. Problems:
+- IIUC userland code _could_ still get the `IO` behind a `Display` or whatnot; yes at the type level a `Display` is a `struct? Display(IO)` but at the net level it's still very possible to get the `IO` out.
+- In the existing model, any code without `&IO` is guaranteed to be side-effect-free. In this new model, other tokens can also cause side effects (`Display`, `Keyboard`, etc.); so either you accept that, or you make `Display` functions take a `fn acquire(&Display, &IO)`; but now userland needs the `&IO` token which is bad as discussed.
+
+The core constraints here are:
+- userland code can do whatever it wants at the net level, but it's impossible for it to mint a new token out of thin air, unless some extrinsic function lets it
+- there exists some global value `&IO` which makes any code wielding it omnipotent - therefore it must be carefully controlled
+- the first program launched on startup (the kernel) gains the `&IO`, and can choose how it exposes parts of that to untrusted programs
+
+One extra constraint we could add is the concept of privilege levels; we define an extrinsic which can e.g. do display IO from a `&IO`, but this extrinsic can only be called from an active pair which has a kernel privilege (would nodes need the concept of privilege? let's assume we solve that somehow). Then a process can launch subprocesses with a strictly equal or lower privilege level. But tbh this feels like the wrong way to go, and you're recreating x86 privilege rings for no reason other than "that's what we already do". I'm confident that we can express capabilities, sandboxing, and privileges at the net level using linear tokens.
+
+Really, we need some way to hide the IO token from userland, and restrict what they can do with it. But how?
+
+Now we get into the question of, how does a program request certain capabilities from the kernel?
+1. At startup
+
+  Since the program is essentially one big flatnet that you can graft, its principal port can accept some extra values like capability objects.
+
+2. Through some kind of arbiter object
+
+  We pass in a proxy/arbiter extrinsic into the grafted net; when the program wants to e.g. access the display, it asks the proxy for an extrinsic value of that display. The kernel can, at runtime, choose to allow or deny its request.
+
+My gut tells me that #2 is better, because #1 would require you to know the full set of capabilities you're giving to the process upfront. This makes sense if you have a Linux capabilities style system (`CAP_NET`, `CAP_ADMIN` etc.), but not if you have more fine grained permissions like reading a file at a specific path, or accessing the 2nd HDMI port's display specifically, or something like that. Although that would mean that process spawning becomes potentially kinda slow - if you have 1 process which dispatches 1000 processes, each of those 1000 would have to go through the arbiter mechanism to gain capabilities. So perhaps a hybrid of 1 and 2? A process can choose to pass capabilities directly through the net's input ports (along with any other data, like arguments or file descriptors or something - I mean we're treating capabilities as values here); then if it needs extra ones, it also gains a kernel capabilitity arbiter value which _might_ mint it a new one.
+
+The next problem I see is that, okay let's say you get this display extrinsic, and it's an `ExtVal` port in the program's net. Or we can imagine it's an `ivm:pair` of some kernel metadata, and an `ExtVal`. I'm thinking, you don't want that `ExtVal` to be an IO handle specifically because of the reasons we've outlined - you can steal it out from the net (the type system is just a suggestion here), and do straight bullshit with it. If you had e.g. the IO handle (label 1) has an ExtFn to mint a Display handle (label 2), then sure the kernel can now turn a &IO into a Display, and pass that to the program, and the program has no way to forge an IO handle back from that.
