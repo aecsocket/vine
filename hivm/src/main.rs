@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, bench, buffer::BufferRuntime, display};
+use hivm::{Window, bench, buffer::BufferRuntime, caps, display};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -132,6 +132,7 @@ fn run_headless(
     display::extrinsics(config),
     bench::extrinsics(recorder.clone()),
     buffers.extrinsics(),
+    caps::extrinsics(),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
@@ -192,6 +193,7 @@ fn main() -> Result<()> {
       platform::all(args, std::io::stdin, std::io::stdout),
       display::extrinsics(config),
       buffers.extrinsics(),
+      caps::extrinsics(),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);

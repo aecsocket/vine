@@ -4,6 +4,7 @@ use minifb::WindowOptions;
 
 pub mod bench;
 pub mod buffer;
+pub mod caps;
 pub mod display;
 
 #[derive(Debug, Deref, DerefMut)]
