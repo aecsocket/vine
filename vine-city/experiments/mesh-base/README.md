@@ -219,3 +219,26 @@ sampling live in `mesh_lib.vi`. Host Rust only provides the flat linear
   --headless --width 1920 --height 1080 \
   --bench-raw /tmp/bench_1080.json
 ```
+
+## Vehicle part selection / wheels fix (Dec 2026)
+
+The first Infernus renders looked misaligned because the raw DFF contains
+multiple overlapping vehicle variants and the wheels are a separate model:
+
+- `*_dam` atomics are damaged variants (e.g. cracked `windscreen_hi_dam`,
+  deformed `door_*_hi_dam`, `bonnet_hi_dam`, `bump_front_hi_dam`). reVC hides
+  all `_dam` atomics at load (`HideDamagedAtomicCB`) and shows the `_ok` part.
+  We were rendering both, causing doubled/misaligned windows, doors and hood.
+- `chassis_vlo` is a very-low-detail duplicate chassis; reVC assigns it the
+  VLO LOD path (not normal high-detail rendering). We were drawing it on top of
+  `chassis_hi`, creating z-fighting/extra car surfaces.
+- Vehicle wheels are not part of `infernus.dff`: it has only `wheel_*_dummy`
+  frames. reVC attaches wheel model `wheel_rim` (ID 237 from
+  `data/default.ide`, scale `0.74`) from `models/generic/wheels.DFF` /
+  `wheels.TXD` to those four dummy frames. We now parse DFF frame NodeName
+  plugins (`0x0253F2FE`), load the wheel DFF/TXD, merge the wheel texture
+  dictionary, select `wheel_rim_l0` geometry, scale it by 0.74 around its
+  origin, and add four atomics at the wheel dummy frames.
+- `mesh_lib.vi` now parses frame names and performs this static vehicle
+  preprocessing for the Infernus scene; the corrected 320x240 and 1080p renders
+  are in `screenshots/` and `screenshots_1080p/`.
