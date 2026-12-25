@@ -261,34 +261,48 @@ Raw vehicle DFF is not a single ready-to-draw car:
 - Corrected renders show the intact tinted windscreen, dark interior, correct
   doors/hood/bumpers and silver wheel rims.
 
-## Mesh-tiled experiment (32x32 tiles) — Dec 2026
+## Mesh-tiled experiment (32x32 tiles) — Dec 2026 (updated with corrected vehicle)
 
-Branch `exp/mesh-tiled` (based on `exp/mesh-base` @ `a1208f3a`); see
-`slop/TILED.md` and `vine-city/experiments/mesh-tiled/README.md`.
+Branch `exp/mesh-tiled` (merged `exp/mesh-base` @ `6687386d`, including
+`b77b3f39`); see `slop/TILED.md` and
+`vine-city/experiments/mesh-tiled/README.md`.
 
-- Reused this note's DFF/TXD parser and DXT1/3 decode unchanged in
-  `vine-city/experiments/mesh-tiled/mesh_lib.vi` (only struct contents made
-  `pub` for cross-module reuse) and built `tiled_lib.vi` on top: same frame
-  hierarchy, camera/bounds, projection, backface cull, near-`w` reject, flat
-  directional lighting, material fold and texture atlas, but triangles are
-  binned into 32x32 tiles and rasterized per tile into host-backed color+depth
-  tile pool with page table (`hivm/src/tiled.rs`, `hivm/hivm/tiled/tiled.vi`).
-- Verified results: all three 320x240 views (`rear34`,`top`,`front34`) are
-  **0 differing pixels** vs mesh-base screenshots; `front34` Surface FNV
-  remains `979205580`; independent DFF/TXD/DXT parse/decode matches; `multi3`
-  480x360 renders 3 instances sharing the mesh/atlas.
+- Ported the corrected vehicle preprocessing into
+  `vine-city/experiments/mesh-tiled/mesh_lib.vi` + `tiled_lib.vi`: NodeName
+  frame plugin parsing, hide `_dam`/`_vlo`/`_lo` atomics (6 of 12 hidden:
+  `windscreen_hi_dam`, `door_rf_hi_dam`, `door_lf_hi_dam`,
+  `bump_front_hi_dam`, `bonnet_hi_dam`, `chassis_vlo`), merge Infernus (5) +
+  wheels (11) TXD textures into a 16-texture atlas decoded from the correct
+  source buffer, load `wheel_rim_l0` geometry (113 verts/110 tris, model 237,
+  scale 0.74) from `wheels.DFF`, append geometry 12 and attach atomics at
+  `wheel_rf/rb/lf/lb_dummy`.  Corrected DFF stats: 13 geometries, 10 visible
+  atomics (12 requested), 2,542 vertices, 2,025 triangles, bounds
+  `(-1.359,-2.684,-0.620)..(1.359,2.818,0.686)`, radius `3.13730359`.
+- Kept the 32x32 tiled renderer (tile pool/page table/binning/fused tokens,
+  `hivm/src/tiled.rs`, `hivm/hivm/tiled/tiled.vi`, `tiled_lib.vi`); picked up
+  `b77b3f39` IVM allocator/heap fixes + copied band renderer via merge.
+- Verified: all three 320x240 views (`rear34`,`top`,`front34`) are **0
+  differing pixels** vs corrected `mesh-base` screenshots (intact windows,
+  doors, hood, wheel rims/tyres); `front34` Surface FNV is **`2574759398`**
+  (matches corrected `mesh-base/mesh_info.json`); independent DFF/TXD/DXT
+  parse/decode matches all 16 textures; `multi3` 480x360 renders 3 instances
+  sharing the mesh/merged atlas.
 - Tiling costs 6.67% padding (80 tiles = 655,360 B vs 614,400 B flat at
   320x240; 180 tiles = 1,474,560 B vs 1,382,400 B at 480x360) + 4 B/tile page
-  table; pool peak 180 tiles, 260 allocs/frees with slot reuse; 129 binds for
-  206,597 fragment tests (0.062%).  Single-car tiled render is ~2-3x slower than
-  flat mesh-base on host IVM (prepare/binning/struct allocation), but tiles are
-  independent 8 KiB units for future sparse/parallel/HIVM execution.
-- Gotchas added to TILED.md: plain-N32 side-effecting extrinsics are unordered
-  (needed per-tile dependency token chain for deterministic blend ordering);
-  flexible `struct*` copies cause OOM/heap blowup; benchmark begin gate needs a
-  data dependency; `hivm:bench:begin_dep` was added for per-view timing.
+  table; pool peak 180 tiles, 260 allocs/frees with slot reuse; 112 binds for
+  116,970 fragment tests (0.0958%).  Per-view render_ms: rear34 2,052;
+  top 3,148; front34 3,574; multi3 12,067; process wall 23.06 s, 484.7 M
+  interactions, 128.5 M extrinsic, 514.4 MB heap.  Corrected mesh-base runs
+  setup+DXT+3 views in 14.90 s / 345.5 M interactions / 78.8 M extrinsic /
+  163.4 MB heap; with the extra 3-instance view tiled is ~1.55x wall.  Tiles
+  remain 8 KiB independent units for future sparse/parallel/HIVM execution.
+- Gotchas in TILED.md: plain-N32 side-effecting extrinsics are unordered
+  (needed per-tile dependency token chain for deterministic blend ordering and
+  opaque-before-blend order); flexible `struct*` copies cause OOM/heap blowup;
+  benchmark begin gate needs a data dependency (`hivm:bench:begin_dep`);
+  merged wheel textures must decode from `wheels.TXD`, not Infernus TXD.
 - Alternatives (32 vs 16 vs 64 tile size, host vs Buffer tile backing, fused
   fragment ops vs separate get/put, binning lists vs bitmask, scanline vs edge
   raster, full near-plane clipping, alpha ordering/sorting, texture sampling
-  before vs after depth, compositing/present paths) are recorded in
-  `slop/TILED.md`.
+  before vs after depth, compositing/present paths, wheel-model merge vs separate
+  instance, name-suffix filtering vs geometry deletion) are in `slop/TILED.md`.

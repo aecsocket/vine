@@ -1,10 +1,13 @@
 # TILED / tiled/paged render target experiments
 
-Experiment branch: `exp/mesh-tiled` (based on `exp/mesh-base` @ `a1208f3a`).
-Status: **implemented and verified** — renders real textured Infernus with
-32x32 color+depth tiles, page table, tile pool, per-tile triangle binning and
-rasterization; single-car 320x240 views are pixel-identical to the flat-buffer
-`mesh-base` output, plus a 3-instance 480x360 scene sharing one mesh/atlas.
+Experiment branch: `exp/mesh-tiled` (merged `exp/mesh-base` @ `6687386d`,
+including `b77b3f39` tile-band/IVM fixes and corrected vehicle preprocessing).
+Status: **implemented and verified** — renders the corrected real textured
+Infernus (hidden `_dam`/`_vlo`/`_lo` atomics + scaled `wheel_rim_l0` geometry +
+16-texture merged atlas) with 32x32 color+depth tiles, page table, tile pool,
+per-tile triangle binning and rasterization; single-car 320x240 views are
+pixel-identical to the corrected flat-buffer `mesh-base` output, plus a
+3-instance 480x360 scene sharing one mesh/atlas.
 Artifacts/README: `vine-city/experiments/mesh-tiled/README.md`.
 Related: `slop/MESH.md` (DFF/TXD/DXT loader + flat renderer), `slop/MEMORY.md`
 (Buffer/Blob/tile memory), `slop/DISPLAY.md` (Surface/Display split,
@@ -16,7 +19,11 @@ benchmark).
 - Host binary `hivm` now registers `hivm:bench:begin_dep` and tiled extrinsics
   (`hivm/src/tiled.rs`, `hivm/hivm/tiled/tiled.vi`), plus `--tiled-stats PATH`.
 - Vine `tiled_lib.vi` reuses `mesh_lib.vi`'s RenderWare DFF/TXD parser and
-  DXT1/3/5 decode, then:
+  DXT1/3/5 decode (including NodeName frame plugin parsing), performs the
+  corrected vehicle preprocessing (hide 6 `_dam`/`_vlo`/`_lo` atomics, merge
+  5 Infernus + 11 wheel textures = 16, decode wheel textures from `wheels.TXD`,
+  append `wheel_rim_l0` geometry 12 scaled 0.74 and attach to four wheel dummy
+  frames), then:
   - prepares projected triangles (same transform, backface cull, near `w`
     reject, flat directional lighting/material fold as `mesh-base`);
   - bins each triangle bbox into covering 32x32 tiles (flat per-tile bin lists
@@ -33,10 +40,13 @@ benchmark).
 - Screenshots: `rear34`, `top`, `front34` 320x240 (PPM/TGA/PNG) and `multi3`
   480x360 (3 transformed instances), plus `hero.tga` via the existing
   `Surface`+`Display` present path.
-- Verification: `verify.py` checks independent DFF/TXD parse, independent DXT
-  decode, 0 differing pixels vs `mesh-base` for all three single-car views,
-  `hero.tga == front34.ppm`, Surface FNV `979205580` (same as base), PPM==TGA,
-  multi-scene coverage, and host-vs-Vine tile/fragment/tile-pool counters.
+- Verification: `verify.py` independently parses Infernus + wheels DFF/TXD,
+  redoes the vehicle preprocessing (corrected counts/bounds/wheel refs), checks
+  all 16 decoded textures from the right TXD buffer, 0 differing pixels vs
+  corrected `mesh-base` for all three single-car views, `hero.tga ==
+  front34.ppm`, Surface FNV `2574759398` (matches corrected
+  `mesh-base/mesh_info.json`), PPM==TGA, multi-scene coverage, and
+  host-vs-Vine tile/fragment/tile-pool counters.
 
 ## Metrics (final run, 32x32 tiles)
 
@@ -48,48 +58,61 @@ Tile layout / padding:
 - Pool peak live **180 tiles = 1,474,560 B**; total allocs/frees 260/260
   (80 slots freed by the 320x240 surface reused by the 480x360 surface); final
   live 0; total entries over both surfaces 260 = 1040 B.
-- Page-table indirection: **129 binds for 206,597 fragment tests = 0.0624%**
+- Page-table indirection: **112 binds for 116,970 fragment tests = 0.0958%**
   (one bind per nonempty bin tile; amortized over all fragments in the tile).
 
 Per-view (prepared tris = opaque+blend; bin entries = tile-triangle pairs):
-- rear34 320x240 1 car: 887+56, bins 1,672, max/tile 273, bin-nonempty 27 /
-  fragment-nonempty 22, tested 37,612, passed 23,443, rejected 14,169, blend
-  1,796/917, checksum 1470281981.
-- top 320x240 1 car: 885+91, bins 1,927, max/tile 103, 32/32, tested 65,360,
-  passed 38,420, rejected 26,940, blend 7,787/6,292, checksum 625418600.
-- front34 320x240 1 car: 957+86, bins 1,969, max/tile 196, 34/23, tested
-  48,946, passed 29,953, rejected 18,993, blend 5,713/5,002, checksum
-  1903148260.
-- multi3 480x360 3 instances: 2,860+263, bins 4,620, max/tile 342, 36/32,
-  tested 54,679, passed 33,587, rejected 21,092, blend 5,911/4,902, checksum
-  2137029126.
-- Totals: 206,597 tested / 125,403 passed / 81,194 rejected; 185,390
-  `tile_frag` + 21,207 `tile_blend`; 420 tile clears; 129 binds; 76,800
-  `tb:get` hero readbacks; 4 checksums; 4 saves.
+- rear34 320x240 1 car: 879+48, bins 1,524, max/tile 253, bin-nonempty 21 /
+  fragment-nonempty 20, tested 22,837, passed 16,884, rejected 5,953, blend
+  1,392/1,355, checksum 3646248861.
+- top 320x240 1 car: 957+72, bins 1,812, max/tile 91, 32/32, tested 34,840,
+  passed 25,928, rejected 8,912, blend 4,984/4,978, checksum 915369764.
+- front34 320x240 1 car: 1,104+65, bins 1,874, max/tile 221, 26/23, tested
+  28,425, passed 21,736, rejected 6,689, blend 3,375/3,369, checksum
+  1662832654.
+- multi3 480x360 3 instances: 3,349+202, bins 4,766, max/tile 370, 33/32,
+  tested 30,868, passed 23,543, rejected 7,325, blend 3,426/3,408, checksum
+  2124109131.
+- Totals: 116,970 tested / 88,091 passed / 28,879 rejected; 103,793 `tile_frag`
+  + 13,177 `tile_blend`; 420 tile clears; 112 binds; 76,800 `tb:get` hero
+  readbacks; 4 checksums; 4 saves.  Blend rejects 37/6/6/18; cutout and
+  smooth-alpha-zero discards 0.  Hiding damaged/VLO duplicates cut overdraw
+  substantially vs the pre-fix scene (front34 48,946 -> 28,425 tested).
 
 Timing / interactions / heap (host marks around clear+prepare+bin+raster only):
-- render_ms: rear34 2,477.9; top 3,883.6; front34 4,153.1; multi3 11,571.9
-  (sum 22,086.5 ms). Process wall 23.58 s (compile 0.41 s, normalize 23.16 s);
-  setup (parse+DXT decode/previews+stats/save/present outside view marks) ~1 s.
-- IVM interactions 456,725,354; extrinsic 120,006,672; heap high-water
-  450,859,040 B; allocated == freed words 1,251,611,570.
+- render_ms: rear34 2,052.1; top 3,148.4; front34 3,574.4; multi3 12,066.8
+  (sum 20,841.7 ms). Process wall 23.06 s (compile 0.53 s, normalize 22.52 s);
+  setup (parse+DXT decode/previews+stats/save/present outside view marks) ~1.7 s.
+- IVM interactions 484,735,644; extrinsic 128,464,461; heap high-water
+  514,361,888 B; allocated == freed words 1,318,079,788.
 
-Comparison with `mesh-base`:
-- Pixel-exact match on all 3 single-car views; same Surface checksum.
-- `mesh-base`: parse+DXT+3 flat views in ~5.2 s wall, 103.6 M interactions,
-  25.2 M extrinsic, ~153.8 MB heap.
-- Tiled: same setup + 3 views (sum 10.51 s render_ms) + extra 3-car 480x360 view
-  (11.57 s) => 23.58 s wall, 456.7 M interactions, 120.0 M extrinsic, 450.9 MB
-  heap.  Single-car tiled views are ~2-3x slower than base per view: fused
-  host pixel ops are fewer per fragment, but triangle preparation into
-  `TiledTri` values, explicit binning, per-tile token dependencies and extra
-  allocations dominate in single-threaded IVM.  Tiling is a structural /
-  parallelism experiment, not a host speedup.
+Comparison with corrected `mesh-base`:
+- Corrected `mesh-base` @ `6687386d` (band renderer + merged wheels): 14.90 s
+  wall (14.41 s normalize), 345,452,760 interactions, 78,773,939 extrinsic,
+  163,439,696 B heap; same checksum 2574759398.
+- Pixel-exact match on all 3 single-car views; same Surface checksum 2574759398.
+- Tiled: same setup + 3 views (sum 8.77 s render_ms) + extra 3-car 480x360 view
+  (12.07 s) + hero readback => 23.06 s wall, 484.7 M interactions, 128.5 M
+  extrinsic, 514.4 MB heap.  With the extra view included wall is ~1.55x base
+  and interactions ~1.40x; tiled single-car views are 2.05-3.57 s each
+  (corrected base's band renderer re-runs triangle setup per 32-row band, while
+  tiled prepares once and bins).  Tiling is a structural / parallelism
+  experiment, not a host speedup claim.
+- Atlas grew from 5 textures/57,344 texels (229,376 B) to 16 textures/102,400
+  texels (409,600 B); wheel geometry adds 113 verts/110 tris and 4 atomics;
+  `_dam`/`_vlo`/`_lo` filtering removes 6 of 12 original atomics.
 - Tiling costs +6.67% payload padding +0.05% page table; saves contiguous
   whole-framebuffer allocation and gives 8 KiB independent tiles.
 
 ## Findings / gotchas
 
+- **Corrected vehicle preprocessing came first.**  Raw Infernus drew damaged
+  `_dam` + VLO duplicates over `_ok` parts and had no wheels; parsing NodeName
+  frame chunks, hiding `_dam`/`_vlo`/`_lo` atomics, merging wheels.TXD textures
+  and attaching scaled `wheel_rim_l0` at the four wheel dummies fixed
+  misaligned windows/doors/hood and missing wheel rims.  Tiled output is now
+  pixel-identical to corrected mesh-base (checksum 2574759398); wheel textures
+  decode from `wheels.TXD` while sharing merged index/atlas space.
 - **Side-effecting plain-N32 ExtFns are unordered in Vine/IVM.**  First version
   had tile fragments executing out of opaque/blend order: blend read-modify-
   write raced opaque writes and alpha layers, giving nondeterministic stats and
@@ -284,6 +307,35 @@ Comparison with `mesh-base`:
   (pool/page-table/padding/fragment/tile ops) and `host_metrics.json`
   (interactions/heap/per-view render_ms); `run.py` merges into `stats.json`.
   Direct host stdout parsing rejected as brittle.
+
+### Corrected vehicle asset preprocessing (ported from exp/mesh-base)
+- **Name-suffix filtering of atomics (`_dam`, `_vlo`, `_lo`) (selected)**:
+  parses frame NodeName plugin chunks (`0x0253F2FE`) and hides damaged/VLO
+  duplicates, matching reVC `HideDamagedAtomicCB` behavior.  Alternative
+  deleting hidden geometries from parsed arrays rejected (geometry/material
+  indices and JSON stats get more invasive; atomics keep original geometry
+  table intact).  Hardcoding atomic indices rejected (rename/order fragile).
+- **Wheel model merge into one Clump (selected)**: load `wheels.DFF`/`wheels.TXD`,
+  select frame `wheel_rim_l0` -> its atomic geometry, scale positions/bounds by
+  0.74 (hardcoded model ID 237 from `default.ide` per mesh-base), append as
+  geometry 12 and attach four atomics to `wheel_rf/rb/lf/lb_dummy`.  Alternative
+  parsing `default.ide` dynamically deferred; alternative rendering wheel model
+  as a separate instance transform per wheel rejected (needs per-wheel matrices
+  and separate draw calls, doesn't share Clump/atlas stats).  Four wheel atomics
+  reuse one shared wheel geometry (no geometry duplication).
+- **Merged texture dictionary/atlas with per-source decode (selected)**: append
+  wheel TXD textures after the 5 Infernus textures (indices 0..15), decode
+  Infernus textures from the `infernus.txd` Buffer and wheel textures from the
+  `wheels.TXD` Buffer into one linear atlas `Buffer` (offsets 0..98304+4096,
+  102,400 texels).  Alternative separate wheel atlas rejected (two atlas
+  handles/sampling paths); decoding wheel textures from infernus buffer
+  rejected (wrong file/offsets).  Verify independently checks all 16 decoded
+  pixels and each `source`.
+- **Kept tiled renderer independent of mesh-base band renderer**: picked up
+  `b77b3f39` band renderer in copied `mesh_lib.vi` and IVM allocator/heap fixes
+  via merge, but tiled scenes still use `tiled_lib.vi`'s 32x32 tile binning/fused
+  ops and only reuse corrected parser/preprocessing helpers.  Alternative
+  switching to mesh-base flat bands rejected (would abandon experiment goal).
 
 ## Open questions / next experiments
 

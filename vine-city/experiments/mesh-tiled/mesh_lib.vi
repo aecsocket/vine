@@ -637,6 +637,7 @@ pub struct* Clump(pub {
   num_lights: N32,
   num_cameras: N32,
   frames: Array[FrameInfo],
+  frame_names: Array[String],
   geometries: Array[GeometryInfo],
   atomics: Array[AtomicInfo],
   num_materials: N32,
@@ -880,7 +881,7 @@ fn parse_geometry(&b: &Buffer, g: ChunkHdr, &textures: &Array[TextureInfo]) -> G
 pub fn parse_dff(&b: &Buffer, len: N32, &textures: &Array[TextureInfo]) -> Clump {
   let empty = Clump({
     version: 0, build: 0, requested_atomics: 0, num_lights: 0, num_cameras: 0,
-    frames: Array::empty, geometries: Array::empty, atomics: Array::empty,
+    frames: Array::empty, frame_names: Array::empty, geometries: Array::empty, atomics: Array::empty,
     num_materials: 0, skipped_plugin_chunks: 0,
   });
   let top = find_chunk(&b, 0, len, ID_CLUMP);
@@ -899,6 +900,7 @@ pub fn parse_dff(&b: &Buffer, len: N32, &textures: &Array[TextureInfo]) -> Clump
     num_cameras = ld_u32(&b, st.payload + 8);
   }
   let frames = Array::empty;
+  let frame_names = Array::empty;
   let fl = find_chunk(&b, st.end, top.end, ID_FRAMELIST);
   if fl.ok {
     let fs = find_chunk(&b, fl.payload, fl.end, ID_STRUCT);
@@ -917,6 +919,31 @@ pub fn parse_dff(&b: &Buffer, len: N32, &textures: &Array[TextureInfo]) -> Clump
         });
         frames.push_back(f);
         i += 1;
+      }
+      // Frame plugin extension chunks: each frame has an EXTENSION (0x03)
+      // containing a NodeName plugin child (0x0253F2FE) with the name bytes.
+      let fcur = fs.end;
+      let fi = 0;
+      while fi < nfr {
+        let name = "";
+        if fcur + 12 <= fl.end {
+          let eh = read_chunk_hdr(&b, fcur, fl.end);
+          if eh.ok and eh.typ == ID_EXTENSION {
+            let nc = find_chunk(&b, eh.payload, eh.end, 0x0253F2FE);
+            if nc.ok {
+              name = read_cstr(&b, nc.payload, nc.length);
+            }
+            fcur = eh.end;
+          } else {
+            if eh.ok {
+              fcur = eh.end;
+            } else {
+              fcur = fl.end;
+            }
+          }
+        }
+        frame_names.push_back(name);
+        fi += 1;
       }
     }
   }
@@ -991,9 +1018,86 @@ pub fn parse_dff(&b: &Buffer, len: N32, &textures: &Array[TextureInfo]) -> Clump
   }
   Clump({
     version: top.version, build: top.build, requested_atomics: req_atomics,
-    num_lights, num_cameras, frames, geometries, atomics, num_materials,
+    num_lights, num_cameras, frames, frame_names, geometries, atomics, num_materials,
     skipped_plugin_chunks: skipped_plugins,
   })
+}
+
+pub fn frame_name(&clump: &Clump, idx: N32) -> String {
+  if idx < clump.frame_names.len() {
+    clump.frame_names.get(idx).assume()
+  } else {
+    ""
+  }
+}
+
+pub fn find_frame(&clump: &Clump, name: String) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.frame_names.len() and found < +0 {
+    let n = clump.frame_names.get(i).assume();
+    if n == name {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+pub fn add_wheel_atomic(
+  &atomics: &Array[AtomicInfo],
+  &clump: &Clump,
+  name: String,
+  geometry: N32,
+) {
+  let fidx = find_frame(&clump, name);
+  if fidx >= +0 {
+    atomics.push_back(AtomicInfo({ frame: fidx as N32, geometry, flags: 0x5 }));
+  }
+}
+
+pub fn scale_geometry_positions(g: GeometryInfo, scale: F32) -> GeometryInfo {
+  let scaled = Array::empty;
+  let i = 0;
+  while i < g.positions.len() {
+    let p = g.positions.get(i).assume();
+    scaled.push_back(Vec3({ x: p.x * scale, y: p.y * scale, z: p.z * scale }));
+    i += 1;
+  }
+  GeometryInfo({
+    flags: g.flags,
+    num_vertices: g.num_vertices,
+    num_triangles: g.num_triangles,
+    num_morph: g.num_morph,
+    num_tex_sets: g.num_tex_sets,
+    has_prelit: g.has_prelit,
+    positions: scaled,
+    normals: g.normals,
+    uvs: g.uvs,
+    colors: g.colors,
+    tris: g.tris,
+    materials: g.materials,
+    bound_center: Vec3({
+      x: g.bound_center.x * scale,
+      y: g.bound_center.y * scale,
+      z: g.bound_center.z * scale,
+    }),
+    bound_radius: g.bound_radius * scale,
+    skipped_chunks: g.skipped_chunks,
+  })
+}
+
+pub fn find_frame_atomic_geometry(&clump: &Clump, frame: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.atomics.len() and found < +0 {
+    let a = clump.atomics.get(i).assume();
+    if a.frame == frame {
+      found = a.geometry as I32;
+    }
+    i += 1;
+  }
+  found
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,6 +1207,10 @@ fn min_n32(a: N32, b: N32) -> N32 {
   if a < b { a } else { b }
 }
 
+fn max_n32(a: N32, b: N32) -> N32 {
+  if a > b { a } else { b }
+}
+
 fn ceil_pos_f32(x: F32) -> N32 {
   if x <= 0.0 {
     0
@@ -1157,8 +1265,35 @@ pub fn render_view(
   up: Vec3,
   clear: N32,
 ) -> RenderStats {
-  color.fill(0, width * height, clear).or_use(());
-  depth.fill(0, width * height, 0xFFFFFFFF).or_use(());
+  render_view_band(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    &color, &depth, width, height, eye, target, up, clear, 0, height,
+  )
+}
+
+/// Render one horizontal scanline band [band_y0, band_y1) of a view into the
+/// full-size color/depth Buffers. Only the band's rows are cleared/written;
+/// callers can loop bands to bound IVM graph memory at high resolutions.
+pub fn render_view_band(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+  band_y0: N32,
+  band_y1: N32,
+) -> RenderStats {
+  let band_h = if band_y1 > band_y0 { band_y1 - band_y0 } else { 0 };
+  color.fill(band_y0 * width, band_h * width, clear).or_use(());
+  depth.fill(band_y0 * width, band_h * width, 0xFFFFFFFF).or_use(());
   let wf = width as F32;
   let hf = height as F32;
   let view = Mat4::look_at(eye, target, up);
@@ -1289,8 +1424,8 @@ pub fn render_view(
                     let vw_dx = grad_dx(q0.vw, q1.vw, q2.vw, q0.y, q1.y, q2.y, invdet);
                     let vw_dy = grad_dy(q0.vw, q1.vw, q2.vw, q0.x, q1.x, q2.x, invdet);
 
-                    let py0 = ceil_pos_f32(q0.y - 0.5);
-                    let py1 = min_n32(ceil_pos_f32(q2.y - 0.5), height);
+                    let py0 = max_n32(ceil_pos_f32(q0.y - 0.5), band_y0);
+                    let py1 = min_n32(min_n32(ceil_pos_f32(q2.y - 0.5), height), band_y1);
                     let tw = tinfo.width;
                     let th = tinfo.height;
                     let twf = tw as F32;
@@ -1329,6 +1464,8 @@ pub fn render_view(
                           let px = px0;
                           let row_base = py * width;
                           while px < px1 {
+                            let chunk_end = min_n32(px1, ((px >> 5) + 1) << 5);
+                            while px < chunk_end {
                             let zc = z;
                             let zq = if zc < 0.0 { 0 } else { if zc > 1.0 { 0xFFFFFF } else { (zc * 16777215.0) as N32 } };
                             let idx = row_base + px;
@@ -1407,6 +1544,7 @@ pub fn render_view(
                             uw += uw_dx;
                             vw += vw_dx;
                             px += 1;
+                            }
                           }
                         }
                       }
@@ -1426,6 +1564,54 @@ pub fn render_view(
   }
   RenderStats({
     tris_considered, tris_rasterized, rows, pass_opaque, pass_blend,
+  })
+}
+
+/// Render a full view in bounded scanline bands so high-resolution renders do
+/// not exhaust the IVM heap with one giant lazy reduction graph.
+pub fn render_view_bands(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+) -> RenderStats {
+  // 32-row bands (with 32-pixel inner chunks below) = 32x32 tile-sized work
+  // units, bounding the lazy IVM interaction graph per tile.
+  let band_h = 32;
+  let tc = 0;
+  let tr = 0;
+  let rows = 0;
+  let po = 0;
+  let pb = 0;
+  let y0 = 0;
+  while y0 < height {
+    let y1 = min_n32(y0 + band_h, height);
+    let s = render_view_band(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye, target, up, clear, y0, y1,
+    );
+    tc += s.tris_considered;
+    tr += s.tris_rasterized;
+    rows += s.rows;
+    po += s.pass_opaque;
+    pb += s.pass_blend;
+    y0 = y1;
+  }
+  RenderStats({
+    tris_considered: tc,
+    tris_rasterized: tr,
+    rows,
+    pass_opaque: po,
+    pass_blend: pb,
   })
 }
 
@@ -1482,18 +1668,81 @@ fn dir_scaled(dx: F32, dy: F32, dz: F32, scale: F32) -> Vec3 {
 pub fn run_mesh_base(&io: &IO) {
   let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
   let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wheels_dff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wheels_txd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
   let dff = Buffer::from_file(dff_path).assume();
   let txd = Buffer::from_file(txd_path).assume();
+  let wheels_dff_buf = Buffer::from_file(wheels_dff_path).assume();
+  let wheels_txd_buf = Buffer::from_file(wheels_txd_path).assume();
   let dff_len = dff.byte_len();
   let txd_len = txd.byte_len();
+  let wheels_dff_len = wheels_dff_buf.byte_len();
+  let wheels_txd_len = wheels_txd_buf.byte_len();
   let txd_dict = parse_txd(&txd, txd_len);
-  let clump = parse_dff(&dff, dff_len, &txd_dict.textures);
-  let bounds = compute_bounds(&clump);
-
-  io.println("txd: {txd_dict.textures.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  let wheels_txd = parse_txd(&wheels_txd_buf, wheels_txd_len);
+  let textures = Array::empty;
   let ti = 0;
   while ti < txd_dict.textures.len() {
-    let t = txd_dict.textures.get(ti).assume();
+    textures.push_back(txd_dict.textures.get(ti).assume());
+    ti += 1;
+  }
+  ti = 0;
+  while ti < wheels_txd.textures.len() {
+    textures.push_back(wheels_txd.textures.get(ti).assume());
+    ti += 1;
+  }
+  let clump0 = parse_dff(&dff, dff_len, &textures);
+  let wheels_clump = parse_dff(&wheels_dff_buf, wheels_dff_len, &textures);
+
+  // reVC-style static preprocessing:
+  // - hide damaged variants (`*_dam`) and lower-detail chassis/LOD variants
+  // - attach the model's separate wheel clump geometry to the four wheel
+  //   dummy frames (Infernus: wheel model 237 = wheel_rim, scale 0.74 from
+  //   data/default.ide), scaling the wheel geometry positions about its center.
+  let visible_atomics = Array::empty;
+  let ai0 = 0;
+  while ai0 < clump0.atomics.len() {
+    let at = clump0.atomics.get(ai0).assume();
+    let name = frame_name(&clump0, at.frame);
+    let hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if !hidden {
+      visible_atomics.push_back(at);
+    }
+    ai0 += 1;
+  }
+  let geometries = clump0.geometries;
+  let wheel_geo_index = 0;
+  let wframe = find_frame(&wheels_clump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wheels_clump, wframe as N32);
+  if wgeo >= +0 and (wgeo as N32) < wheels_clump.geometries.len() {
+    let wg = wheels_clump.geometries.get(wgeo as N32).assume();
+    let wheel_geo = scale_geometry_positions(wg, 0.74);
+    wheel_geo_index = geometries.len();
+    geometries.push_back(wheel_geo);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rb_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lb_dummy", wheel_geo_index);
+  }
+  let clump = Clump({
+    version: clump0.version,
+    build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights,
+    num_cameras: clump0.num_cameras,
+    frames: clump0.frames,
+    frame_names: clump0.frame_names,
+    geometries,
+    atomics: visible_atomics,
+    num_materials: clump0.num_materials,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  let bounds = compute_bounds(&clump);
+
+  io.println("txd: {txd_dict.textures.len()} + {wheels_txd.textures.len()} wheel textures = {textures.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  ti = 0;
+  while ti < textures.len() {
+    let t = textures.get(ti).assume();
     io.println("  tex[{ti}] {t.name} mask=\"{t.mask}\" {t.width}x{t.height} fmt={t.format.to_hex()} comp={t.compression} levels={t.num_levels} filter=0x{t.filter_addressing.to_hex_fixed(8)} level0_off={t.level0_offset} level0_size={t.level0_size}");
     ti += 1;
   }
@@ -1527,8 +1776,8 @@ pub fn run_mesh_base(&io: &IO) {
   // Decode all TXD textures into one linear atlas Buffer and export previews.
   let total_px = 0;
   let i = 0;
-  while i < txd_dict.textures.len() {
-    let t = txd_dict.textures.get(i).assume();
+  while i < textures.len() {
+    let t = textures.get(i).assume();
     total_px += t.width * t.height;
     i += 1;
   }
@@ -1537,11 +1786,15 @@ pub fn run_mesh_base(&io: &IO) {
   let tex_alpha_kinds: Array[N32] = Array::empty;
   let atlas_off = 0;
   i = 0;
-  while i < txd_dict.textures.len() {
-    let t = txd_dict.textures.get(i).assume();
+  while i < textures.len() {
+    let t = textures.get(i).assume();
     let n = t.width * t.height;
     let temp = Buffer::alloc(n).assume();
-    let kind = decode_texture(&txd, &temp, t);
+    let kind = if i < txd_dict.textures.len() {
+      decode_texture(&txd, &temp, t)
+    } else {
+      decode_texture(&wheels_txd_buf, &temp, t)
+    };
     let path = "vine-city/experiments/mesh-base/textures/" ++ t.name ++ ".ppm";
     temp.export_ppm(path, t.width, t.height).or_use(());
     // Alpha-composited preview over a dark checkerboard so DXT3 alpha masks are visible.
@@ -1590,41 +1843,56 @@ pub fn run_mesh_base(&io: &IO) {
   let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
   let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
 
-  let stats_side = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_side, center, v3(0.0, 0.0, 1.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/rear34.ppm", width, height).or_use(());
-  io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
+  let empty_stats = RenderStats({ tris_considered: 0, tris_rasterized: 0, rows: 0, pass_opaque: 0, pass_blend: 0 });
+  let stats_side = empty_stats;
+  let stats_top = empty_stats;
+  let stats_front = empty_stats;
+  let checksum = 0;
+  if width >= 1600 {
+    stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots_1080p/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+    display.release();
+  } else {
+    stats_side = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_side, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/rear34.ppm", width, height).or_use(());
+    io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
 
-  let stats_top = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_top, center, v3(0.0, 1.0, 0.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/top.ppm", width, height).or_use(());
-  io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
+    stats_top = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_top, center, v3(0.0, 1.0, 0.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/top.ppm", width, height).or_use(());
+    io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
 
-  let stats_front = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/front34.ppm", width, height).or_use(());
-  io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+    stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
 
-  // Present the front view through the Surface + Display capabilities.
-  let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
-  let flush_status = flush_color_to_surface(&surface, &color, width, height);
-  let checksum = surface.checksum();
-  let present = display.present(&surface);
-  io.println("present: {width}x{height} flush={flush_status} present={present} checksum={checksum}");
-  surface.release();
-  display.release();
+    // Present the front view through the Surface + Display capabilities.
+    let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
+    let flush_status = flush_color_to_surface(&surface, &color, width, height);
+    checksum = surface.checksum();
+    let present = display.present(&surface);
+    io.println("present: {width}x{height} flush={flush_status} present={present} checksum={checksum}");
+    surface.release();
+    display.release();
+  }
 
   // Mesh / texture stats JSON (written with Vine's file API).
   let tex_json = "";
   let ti2 = 0;
-  while ti2 < txd_dict.textures.len() {
-    let t = txd_dict.textures.get(ti2).assume();
+  while ti2 < textures.len() {
+    let t = textures.get(ti2).assume();
     let kind = tex_alpha_kinds.get(ti2).assume();
     let off = tex_offsets.get(ti2).assume();
     if ti2 > 0 {
@@ -1663,4 +1931,6 @@ pub fn run_mesh_base(&io: &IO) {
   depth.free().or_use(());
   txd.free().or_use(());
   dff.free().or_use(());
+  wheels_txd_buf.free().or_use(());
+  wheels_dff_buf.free().or_use(());
 }

@@ -27,6 +27,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 DFF = ROOT / "vine-city/references/gtavc/extracted/infernus.dff"
 TXD = ROOT / "vine-city/references/gtavc/extracted/infernus.txd"
+WHEELS_DFF = ROOT / "vine-city/references/gtavc/models/generic/wheels.DFF"
+WHEELS_TXD = ROOT / "vine-city/references/gtavc/models/generic/wheels.TXD"
 BASE_SHOTS = ROOT / "vine-city/experiments/mesh-base/screenshots"
 SHOTS = HERE / "screenshots"
 TEX = HERE / "textures"
@@ -102,6 +104,22 @@ def parse_dff(data: bytes):
         o = base + i * 56
         vals = [r.f32(o + j * 4) for j in range(12)]
         frames.append((vals, r.i32(o + 48)))
+    # Frame extension NodeName plugin chunks (0x0253F2FE).
+    frame_names = []
+    fcur = fs[4]
+    for _ in range(nframes):
+        name = ""
+        if fcur + 12 <= fl[4]:
+            eh = r.hdr(fcur, fl[4])
+            if eh is not None:
+                if eh[0] == 0x03:
+                    nc = r.find(eh[3], eh[4], 0x0253F2FE)
+                    if nc is not None:
+                        name = r.cstr(nc[3], nc[1])
+                fcur = eh[4]
+            else:
+                fcur = fl[4]
+        frame_names.append(name)
     gl = r.find(fl[4], top[4], 0x1A)
     gls = r.find(gl[3], gl[4], 0x01)
     ngeo = r.u32(gls[3])
@@ -202,6 +220,10 @@ def parse_dff(data: bytes):
         "tex_refs": Counter(m["tex"] for g in geoms for m in g["mats"] if m["textured"]),
         "num_lights": num_lights,
         "num_cameras": num_cameras,
+        "frame_names": frame_names,
+        "ltm": [ltm(i) for i in range(len(frames))],
+        "atomics_list": atomics,
+        "geoms": geoms,
     }
 
 
@@ -315,37 +337,108 @@ def main():
     stats = json.load(open(HERE / "stats.json"))
     info = stats["mesh"]
     dff = parse_dff(DFF.read_bytes())
+    wheels_dff = parse_dff(WHEELS_DFF.read_bytes())
     txd = parse_txd(TXD.read_bytes())
+    wheels_txd = parse_txd(WHEELS_TXD.read_bytes())
     checks = {}
     report = {}
 
+    # Independent reimplementation of the reVC-style static preprocessing:
+    # hide *_dam/*_vlo/*_lo atomics, append wheel_rim_l0 geometry scaled 0.74
+    # from wheels.DFF, attach it at the four wheel dummy frames.
+    def is_hidden(name):
+        return name.endswith("_dam") or name.endswith("_vlo") or name.endswith("_lo")
+
+    hidden = sum(1 for fi, gi, fl in dff["atomics_list"] if is_hidden(dff["frame_names"][fi]))
+    visible = [(fi, gi, fl) for fi, gi, fl in dff["atomics_list"]
+               if not is_hidden(dff["frame_names"][fi])]
+    wfi = wheels_dff["frame_names"].index("wheel_rim_l0")
+    wgeo = next(gi for fi, gi, fl in wheels_dff["atomics_list"] if fi == wfi)
+    wg = wheels_dff["geoms"][wgeo]
+    wheel_geom = {
+        "verts": wg["verts"], "tris": wg["tris"], "mats": wg["mats"], "flags": wg["flags"],
+        "positions": [(x * 0.74, y * 0.74, z * 0.74) for x, y, z in wg["positions"]],
+    }
+    geoms = dff["geoms"] + [wheel_geom]
+    wheel_geo_index = len(dff["geoms"])
+    wheel_atomics = []
+    for dummy in ["wheel_rf_dummy", "wheel_rb_dummy", "wheel_lf_dummy", "wheel_lb_dummy"]:
+        if dummy in dff["frame_names"]:
+            wheel_atomics.append((dff["frame_names"].index(dummy), wheel_geo_index, 0x5))
+    visible_all = visible + wheel_atomics
+    mn = [1e30] * 3
+    mx = [-1e30] * 3
+    for fi, gi, fl in visible_all:
+        m = dff["ltm"][fi]
+        for x, y, z in geoms[gi]["positions"]:
+            w = [m[i][0] * x + m[i][1] * y + m[i][2] * z + m[i][3] for i in range(3)]
+            for k in range(3):
+                mn[k] = min(mn[k], w[k])
+                mx[k] = max(mx[k], w[k])
+    bdx = (mx[0] - mn[0]) * 0.5
+    bdy = (mx[1] - mn[1]) * 0.5
+    bdz = (mx[2] - mn[2]) * 0.5
+    corrected = {
+        "version": dff["version"],
+        "frames": dff["frames"],
+        "geometries": len(geoms),
+        "atomics": len(visible_all),
+        "requested_atomics": len(dff["atomics_list"]),
+        "hidden_atomics": hidden,
+        "materials": sum(len(g["mats"]) for g in dff["geoms"]),
+        "vertices": sum(g["verts"] for g in geoms),
+        "triangles": sum(g["tris"] for g in geoms),
+        "bounds_min": mn,
+        "bounds_max": mx,
+        "radius": (bdx * bdx + bdy * bdy + bdz * bdz) ** 0.5,
+    }
     checks["dff_counts"] = (
-        info["version"] == dff["version"]
-        and info["frames"] == dff["frames"]
-        and info["geometries"] == dff["geometries"]
-        and info["atomics"] == dff["atomics"]
-        and info["materials"] == dff["materials"]
-        and info["vertices"] == dff["vertices"]
-        and info["triangles"] == dff["triangles"]
+        info["version"] == corrected["version"]
+        and info["frames"] == corrected["frames"]
+        and info["geometries"] == corrected["geometries"]
+        and info["atomics"] == corrected["atomics"]
+        and info.get("requested_atomics") == corrected["requested_atomics"]
+        and info.get("hidden_atomics") == corrected["hidden_atomics"]
+        and info["materials"] == corrected["materials"]
+        and info["vertices"] == corrected["vertices"]
+        and info["triangles"] == corrected["triangles"]
     )
     checks["dff_bounds"] = (
-        all(abs(info["bounds"]["min"][i] - dff["bounds_min"][i]) < 1e-4 for i in range(3))
-        and all(abs(info["bounds"]["max"][i] - dff["bounds_max"][i]) < 1e-4 for i in range(3))
+        all(abs(info["bounds"]["min"][i] - corrected["bounds_min"][i]) < 1e-4 for i in range(3))
+        and all(abs(info["bounds"]["max"][i] - corrected["bounds_max"][i]) < 1e-4 for i in range(3))
+        and abs(info["bounds"]["radius"] - corrected["radius"]) < 1e-4
     )
+    wheel_refs = Counter(m["tex"] for m in wg["mats"] if m["textured"] and m["tex"])
     report["dff"] = {
-        "version": hex(dff["version"]),
-        "frames": dff["frames"], "geometries": dff["geometries"], "atomics": dff["atomics"],
-        "materials": dff["materials"], "vertices": dff["vertices"], "triangles": dff["triangles"],
-        "bounds_min": dff["bounds_min"], "bounds_max": dff["bounds_max"],
+        "version": hex(corrected["version"]),
+        "frames": corrected["frames"], "geometries": corrected["geometries"],
+        "atomics": corrected["atomics"], "requested_atomics": corrected["requested_atomics"],
+        "hidden_atomics": corrected["hidden_atomics"],
+        "materials": corrected["materials"], "vertices": corrected["vertices"],
+        "triangles": corrected["triangles"],
+        "bounds_min": mn, "bounds_max": mx, "radius": corrected["radius"],
         "texture_references": dict(dff["tex_refs"]),
+        "wheel": {
+            "frame": "wheel_rim_l0", "frame_index": wfi, "geometry_index": wgeo,
+            "geometries": len(geoms), "vertices": wg["verts"], "triangles": wg["tris"],
+            "scale": 0.74, "texture_refs": dict(wheel_refs),
+            "attached_frames": [f for f, g, fl in wheel_atomics],
+            "hidden_names": sorted(set(dff["frame_names"][fi] for fi, gi, fl in dff["atomics_list"]
+                                      if is_hidden(dff["frame_names"][fi]))),
+        },
     }
 
+    merged_txd = [
+        (t, "infernus", txd) for t in txd["textures"]
+    ] + [
+        (t, "wheels", wheels_txd) for t in wheels_txd["textures"]
+    ]
     tex_stats = []
-    checks["txd_meta"] = len(stats["textures"]) == len(txd["textures"])
+    checks["txd_meta"] = len(stats["textures"]) == len(merged_txd) == 16
     checks["texture_pixels"] = True
     checks["texture_alpha_preview"] = True
     checks["alpha_kinds"] = True
-    for vt, pt in zip(stats["textures"], txd["textures"]):
+    for idx, (vt, (pt, src_name, _src)) in enumerate(zip(stats["textures"], merged_txd)):
         pix = decode_dxt(pt)
         exp_raw = [(r, g, b) for r, g, b, a in pix]
         exp_prev = alpha_preview(pix, pt["width"], pt["height"])
@@ -360,8 +453,10 @@ def main():
         alpha = Counter(p[3] for p in pix)
         kind = 2 if any(0 < a < 255 for a in alpha) else (1 if 0 in alpha else 0)
         checks["alpha_kinds"] &= (vt["alpha_kind"] == kind)
+        expected_source = "infernus" if idx < len(txd["textures"]) else "wheels"
         checks["txd_meta"] &= (
             vt["name"] == pt["name"] and vt["mask"] == pt["mask"]
+            and vt.get("source") == expected_source
             and vt["width"] == pt["width"] and vt["height"] == pt["height"]
             and vt["format"] == pt["format"] and vt["compression"] == pt["compression"]
             and vt["levels"] == pt["levels"]
@@ -369,15 +464,17 @@ def main():
         raw_im.save(TEX / f"{pt['name']}.png")
         prev_im.save(TEX / f"{pt['name']}_alpha.png")
         tex_stats.append({
-            "name": pt["name"], "mask": pt["mask"], "width": pt["width"], "height": pt["height"],
+            "name": pt["name"], "mask": pt["mask"], "source": expected_source,
+            "width": pt["width"], "height": pt["height"],
             "format": hex(pt["format"]), "compression": pt["compression"], "levels": pt["levels"],
             "alpha_kind": kind, "unique_rgba": len(set(pix)),
             "raw_exact_match": same_raw, "alpha_preview_exact_match": same_prev,
         })
     report["textures"] = tex_stats
-    txd_names = {t["name"] for t in txd["textures"]}
+    txd_names = {t[0]["name"] for t in merged_txd}
     checks["texture_refs_resolve"] = all(
-        name in txd_names and (TEX / f"{name}.ppm").exists() for name in dff["tex_refs"]
+        name in txd_names and (TEX / f"{name}.ppm").exists()
+        for name in list(dff["tex_refs"]) + list(wheel_refs)
     )
 
     bg = (0x1B, 0x22, 0x2C)
@@ -435,10 +532,14 @@ def main():
         and render["flush_status"] == 0
         and render["composited_read"] == 320 * 240
     )
-    checks["present_checksum_expected"] = front_fnv == 979205580
+    base_info = json.load(open(ROOT / "vine-city/experiments/mesh-base/mesh_info.json"))
+    checks["present_checksum_expected"] = (
+        front_fnv == 2574759398 == base_info["renders"]["present_checksum"]
+    )
     report["hero_tga"] = {
         "size": list(hero.size), "matches_front34_ppm": checks["hero_tga_matches_front_ppm"],
         "front34_fnv": front_fnv, "present_checksum": render["present_checksum"],
+        "corrected_mesh_base_checksum": base_info["renders"]["present_checksum"],
     }
 
     # ---- tiled host vs Vine per-view counters ----

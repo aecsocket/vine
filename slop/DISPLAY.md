@@ -125,21 +125,24 @@ For Vine City, start with the rendering/IO path: write the software rasterizer a
 
 ## Cross-link: tiled render target + Surface/Display present (Dec 2026)
 
-Branch `exp/mesh-tiled`; full experiment in `slop/TILED.md` and
+Branch `exp/mesh-tiled` (merged corrected `exp/mesh-base` @ `6687386d`);
+full experiment in `slop/TILED.md` and
 `vine-city/experiments/mesh-tiled/README.md`.
 
-- Implemented a 32x32 tiled/paged render target for the textured Infernus
-  (color+depth tiles in host tile pool, page table, bound tile handles, fused
-  depth-test/alpha-blend extrinsics; Vine triangle prep/binning/scanline raster
-  with perspective-correct UV and shared atlas sampling).  Single-car 320x240
-  views are pixel-identical to flat-buffer mesh-base (0 differing pixels) and
-  hero front34 composite presented through Surface+Display has the same FNV
-  checksum 979205580 / `hero.tga == front34.ppm`.
+- Implemented a 32x32 tiled/paged render target for the corrected textured
+  Infernus (hidden `_dam`/`_vlo`/`_lo` atomics + scaled `wheel_rim_l0` geometry
+  at four wheel dummies + 16-texture merged atlas; color+depth tiles in host
+  tile pool, page table, bound tile handles, fused depth-test/alpha-blend
+  extrinsics; Vine triangle prep/binning/scanline raster with perspective-
+  correct UV and shared atlas sampling).  Single-car 320x240 views are
+  pixel-identical to corrected flat-buffer mesh-base (0 differing pixels) and
+  hero front34 composite presented through Surface+Display has corrected FNV
+  checksum **2574759398** / `hero.tga == front34.ppm`.
 - Tile layout/pool: 8192 B/tile, 80/180 tiles for 320x240/480x360, 6.67%
-  padding, page table 0.049%, 129 binds / 206,597 fragments; pool peak 180
-  tiles, 260 allocs/frees reused across surfaces.  Tiled render is ~2-3x
-  slower per single-car view than flat on single-threaded IVM (the canonical
-  prior bench also saw flat 107.8 ms vs tiled 123.3 ms); flat remains preferred
+  padding, page table 0.049%, 112 binds / 116,970 fragments; pool peak 180
+  tiles, 260 allocs/frees reused across surfaces.  Tiled run (setup+decode + 3
+  single-car views + 3-instance 480x360 view + present readback) is 23.06 s
+  wall vs corrected mesh-base 14.90 s for setup+3 views; flat remains preferred
   for the display-facing surface, while tiled remains the renderer-internal
   strategy for sparse allocation/parallel tile work (see Buffer regions +
   Shared<T> in MEMORY.md and tile-independence notes in TILED.md).
@@ -153,5 +156,5 @@ Branch `exp/mesh-tiled`; full experiment in `slop/TILED.md` and
   and views chain clear salts + `hivm:bench:begin_dep`; transparency ordering
   within a tile is serialized by the token, preserving base two-pass results.
   Alternative display/parallel designs, tile sizes (32 selected; 16/64
-  considered), compositing/present paths and all rejected options are recorded
-  in `slop/TILED.md`.
+  considered), compositing/present paths, wheel/texture merge choices and all
+  rejected options are recorded in `slop/TILED.md`.

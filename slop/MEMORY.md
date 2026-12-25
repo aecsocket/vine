@@ -179,27 +179,31 @@ Second primitive alongside `Buffer`: `Shared<T>` = fixed, immutable, ref-counted
 
 ## Cross-link: tiled/paged render target experiment (Dec 2026)
 
-Branch `exp/mesh-tiled`; details in `slop/TILED.md` and
-`vine-city/experiments/mesh-tiled/README.md`.
+Branch `exp/mesh-tiled` (merged corrected `exp/mesh-base` @ `6687386d`);
+details in `slop/TILED.md` and `vine-city/experiments/mesh-tiled/README.md`.
 
-- Implemented a 32x32 tile pool/page-table render target for the real Infernus
-  (host Rust backing in `hivm/src/tiled.rs` + `hivm/hivm/tiled/tiled.vi`,
+- Implemented a 32x32 tile pool/page-table render target for the corrected
+  Infernus (host Rust backing in `hivm/src/tiled.rs` + `hivm/hivm/tiled/tiled.vi`,
   Vine rasterization in `tiled_lib.vi`): each tile is 8192 B (32*32 u32 color +
   32*32 u32 depth), page table 4 B/tile, lazy allocation/free list, bound tile
-  handle per nonempty tile (129 binds / 206,597 fragment tests = 0.062%).
+  handle per nonempty tile (112 binds / 116,970 fragment tests = 0.0958%).
+  Vehicle preprocessing hides `_dam`/`_vlo`/`_lo` atomics, attaches scaled
+  `wheel_rim_l0` geometry to four wheel dummies, and merges 5 Infernus + 11
+  wheels TXD textures into one 16-texture linear atlas (102,400 texels =
+  409,600 B; wheel textures decode from the `wheels.TXD` buffer).
 - Memory tradeoff measured: 320x240 tiled payload 655,360 B vs flat 614,400 B
   (+6.67% padding), 480x360 1,474,560 B vs 1,382,400 B (+6.67%); page table
   320/720 B (0.049%).  Pool peak 180 tiles (1.47 MB), 260 allocs/frees with 80
-  freed slots reused by the larger surface; final live 0.  Tiles are
-  contiguous linear per-tile color/depth arrays behind host backing; future
-  HIVM mapping is tile-major linear Buffer regions / `split`/`join` disjoint
-  regions (this note's Buffer-region design) or host page-table walk unit.
+  freed slots reused by the larger surface; final live 0.  Tiles are contiguous
+  linear per-tile color/depth arrays behind host backing; future HIVM mapping
+  is tile-major linear Buffer regions / `split`/`join` disjoint regions (this
+  note's Buffer-region design) or host page-table walk unit.
 - Shared read-only atlas `Buffer` (one `load_u32` per tested fragment) works
-  for single-threaded IVM and multi-instance sharing; parallel tile workers
-  will need frozen `Shared<Blob>`/`Shared<T>` (above) rather than shared mutable
-  buffers.  Tile-by-tile compositing goes through page table via host Rust;
-  hero present read back 76,800 pixels via `tb:get` into flat Buffer ->
-  Surface -> Display (checksum matches mesh-base).
+  for single-threaded IVM and multi-instance/wheel sharing; parallel tile
+  workers will need frozen `Shared<Blob>`/`Shared<T>` (above) rather than shared
+  mutable buffers.  Tile-by-tile compositing goes through page table via host
+  Rust; hero present read back 76,800 pixels via `tb:get` into flat Buffer ->
+  Surface -> Display (corrected checksum 2574759398 matches mesh-base).
 - Ordering finding: plain-N32 side-effecting ExtFns are unordered by IVM nets,
   so tile fragment updates needed explicit dependency tokens (per tile:
   `dep -> (dep+2 masked)|passed` low bit pass/fail) and clear/bind/save salts;
@@ -207,10 +211,12 @@ Branch `exp/mesh-tiled`; details in `slop/TILED.md` and
   deterministic.  Also flexible `struct*` value copies in hot paths fork
   contained arrays/strings (avoid by refs/`.at()`), which is another argument
   for flat linear Buffer streams (SoA) later.
-- Result: pixel-identical to flat mesh-base for the three 320x240 views and
-  same 979205580 Surface checksum; host runtime ~23.5 s vs mesh-base ~5.2 s
-  (extra 3-instance view included; tiled ~2-3x slower per single-car view due
-  to prepare/binning in single-threaded IVM).  Full alternatives/tradeoffs
-  (16x16/64x64 tiles, per-tile Buffer handles, bitmask vs list binning, fused
-  vs separate fragment ops, alpha sorting, sampling/depth order, composite/present)
-  in `slop/TILED.md`.
+- Result: corrected 320x240 views pixel-identical to corrected mesh-base, same
+  2574759398 Surface checksum; host run 23.06 s / 484.7 M interactions / 128.5 M
+  extrinsic / 514.4 MB heap for setup+decode + 3 single-car views + extra
+  3-instance 480x360 view + hero present (corrected mesh-base: 14.90 s / 345.5 M
+  interactions / 78.8 M extrinsic / 163.4 MB heap for setup+3 flat views).
+  Full alternatives/tradeoffs (16x16/64x64 tiles, per-tile Buffer handles,
+  bitmask vs list binning, fused vs separate fragment ops, alpha sorting,
+  sampling/depth order, composite/present, wheel merge vs separate instance,
+  name-suffix filtering) in `slop/TILED.md`.
