@@ -57,11 +57,16 @@ impl BenchRecorder {
 
 pub fn extrinsics<'ivm>(recorder: BenchRecorder) -> impl Register<Host<'ivm>> {
   let rec_begin = recorder.clone();
+  let rec_begin_dep = recorder.clone();
   let rec_end = recorder;
   (
     ExtFn("hivm:bench:begin", move |frame: u32| -> u32 {
       rec_begin.begin(frame);
       0
+    }),
+    ExtFn("hivm:bench:begin_dep", move |(frame, dep): (u32, u32)| -> u32 {
+      rec_begin_dep.begin(frame);
+      dep.wrapping_add(1)
     }),
     ExtFn("hivm:bench:end", move |(frame, dep): (u32, u32)| -> u32 {
       rec_end.end(frame);

@@ -5,6 +5,7 @@ use minifb::WindowOptions;
 pub mod bench;
 pub mod buffer;
 pub mod display;
+pub mod tiled;
 
 #[derive(Debug, Deref, DerefMut)]
 pub struct Window {

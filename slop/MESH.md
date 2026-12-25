@@ -228,3 +228,35 @@ Independent Python parser/decoder (`verify.py`) confirms:
 - Treating texture mask names (`crackedglass128a`, `scratcha64`) as texture
   dictionary names; they are masks on `white128a`/`white64a` and are resolved
   via the DFF `TEXTURE` name string.
+
+## Mesh-tiled experiment (32x32 tiles) — Dec 2026
+
+Branch `exp/mesh-tiled` (based on `exp/mesh-base` @ `a1208f3a`); see
+`slop/TILED.md` and `vine-city/experiments/mesh-tiled/README.md`.
+
+- Reused this note's DFF/TXD parser and DXT1/3 decode unchanged in
+  `vine-city/experiments/mesh-tiled/mesh_lib.vi` (only struct contents made
+  `pub` for cross-module reuse) and built `tiled_lib.vi` on top: same frame
+  hierarchy, camera/bounds, projection, backface cull, near-`w` reject, flat
+  directional lighting, material fold and texture atlas, but triangles are
+  binned into 32x32 tiles and rasterized per tile into host-backed color+depth
+  tile pool with page table (`hivm/src/tiled.rs`, `hivm/hivm/tiled/tiled.vi`).
+- Verified results: all three 320x240 views (`rear34`,`top`,`front34`) are
+  **0 differing pixels** vs mesh-base screenshots; `front34` Surface FNV
+  remains `979205580`; independent DFF/TXD/DXT parse/decode matches; `multi3`
+  480x360 renders 3 instances sharing the mesh/atlas.
+- Tiling costs 6.67% padding (80 tiles = 655,360 B vs 614,400 B flat at
+  320x240; 180 tiles = 1,474,560 B vs 1,382,400 B at 480x360) + 4 B/tile page
+  table; pool peak 180 tiles, 260 allocs/frees with slot reuse; 129 binds for
+  206,597 fragment tests (0.062%).  Single-car tiled render is ~2-3x slower than
+  flat mesh-base on host IVM (prepare/binning/struct allocation), but tiles are
+  independent 8 KiB units for future sparse/parallel/HIVM execution.
+- Gotchas added to TILED.md: plain-N32 side-effecting extrinsics are unordered
+  (needed per-tile dependency token chain for deterministic blend ordering);
+  flexible `struct*` copies cause OOM/heap blowup; benchmark begin gate needs a
+  data dependency; `hivm:bench:begin_dep` was added for per-view timing.
+- Alternatives (32 vs 16 vs 64 tile size, host vs Buffer tile backing, fused
+  fragment ops vs separate get/put, binning lists vs bitmask, scanline vs edge
+  raster, full near-plane clipping, alpha ordering/sorting, texture sampling
+  before vs after depth, compositing/present paths) are recorded in
+  `slop/TILED.md`.

@@ -4,29 +4,7 @@
 
 For Vine City, start with the rendering/IO path: write the software rasterizer and RenderWare-compatible layer in Vine, hook the rasterizer to the HIVM display model, and hook the other end to RenderWare calls. This note tracks the display, IO, capability, and sandboxing design space, including all alternatives considered so far.
 
-## Current state after the Surface/Display split experiment (Dec 2026)
-
-The split is implemented and verified on HIVM (host simulation) with a Vine software rasterizer. See `vine-city/experiments/surface-display/README.md` for run commands and screenshots.
-
-- **Surface capability (render target, owned by renderer).**
-  - Rust: `hivm/src/display.rs`, table `(slot: u8, generation: 24-bit)` handle in `u32` ExtVal; explicit `release` clears pixels and bumps generation; stale handles return `ERR_STALE_HANDLE`. Max 256 surfaces, max 4096x4096, format 0 = `0x00RRGGBB`.
-  - **Linear ExtTy (`COPY = false`)**: every op except `release` consumes the `SurfaceHandle` and returns it again. IVM flags accidental copy/erase. Vine type `Surface` has no `Fork`/`Drop`; methods take `&Surface` and write the capability back through the reference/expectation (`${~self}`), like `root::IO::File`.
-  - Ops: `create(&io,w,h,format)` (IO-minted), `params` (packed w<<16|h), `format`, `clear(color)`, `fill_rect(x,y,w,h,color)`, `write_span(x,y,count,c0..c15)` (up to 16 pixels/call, 20 inputs), `write_pixel` helper, `read_pixel`, `read_span` (bulk List[N32] via host ExtList), `checksum`, `release`.
-  - All fallible ops return `u32` status (`0` ok); they still return the capability so ownership is never lost on error.
-- **Display capability (presenter, separate authority).**
-  - Linear `DisplayHandle` (`COPY = false`), table+generation single slot; `Display::take(&io)` mints it, `release` consumes/relinquishes it. No pixels owned by Display; it has output `(width,height)` matching `DisplayConfig`.
-  - Ops: `params` (packed), `present(&surface)` synchronous blit/scanout copy, `present_async(&surface)` returns completion token, `wait_present(token)` blocks on token completion, `release`.
-  - Host presenter has a worker thread with an mpsc job queue; each present snapshots the surface pixels and the worker writes the optional headless screenshot (TGA 24-bit or PPM) and/or sends a frame to the minifb window channel. `present_async` returns before the job completes; `wait_present` waits on `Arc<Pending>` (`Mutex<Option<u32>> + Condvar`) — this is the host simulation of a completion promise wire. Tokens are monotonic u32 ids in a token map; unknown token -> error.
-  - HIVM CLI: `hivm <src.vi|src.iv> [--width W --height H] [--headless] [--screenshot PATH] [--lib PATH] [--debug]`; `.vi` sources are compiled in-process with the Vine compiler (root auto-loaded + `--lib` modules), `.iv` still works; `--headless` skips minifb and writes screenshots through the presenter path; window mode remains optional.
-- **Vine RenderWare-style layer + rasterizer** (`vine-city/experiments/surface-display/renderer.vi`):
-  - math types `Vec3/Vec4/Color/Mat4` (column-vector 4x4, perspective/look_at/rotation/translation/scale), `Frame`, `Mesh` (`Vertex`/`Tri`), `Material` (`flat` with world-space directional lighting or `gouraud`, backface `cull` flag), `Atomic`, `Camera` (view/projection/viewport/clear), `Raster` (owns one `Surface`, width/height).
-  - Software rasterizer in **Vine** (device-side code): transform to clip space, near-plane Sutherland-Hodgman clip, perspective divide/project to screen, signed-area backface cull/flip, bbox-clamped edge-function barycentric fill, depth buffer (`Array[F32]`), flat + (affine) Gouraud shading, viewport scissor.
-  - Local full-frame Vine buffers (`Array[N32]` color, `Array[F32]` depth) are used for all per-pixel work; no per-pixel host calls. `Raster::flush` uploads the finished frame row-by-row in 16-pixel `write_span` chunks to the Surface.
-  - Scene 2 exercises double buffering with two Surfaces and async presents; scene 3 exercises an inset viewport and near-plane clipping; determinism verified by checksums/screenshots.
-- **Note on ordering found empirically:** with copyable handles and side-effecting ExtFns not threaded through values, Vine/inets may evaluate `display.release()` before `present` (we observed release executing immediately after `params`), invalidating the handle. Copying the capability into every call loses ordering; making handles linear and returning them from each op restored deterministic ordering by data dependence. This matches `slop/DISPLAY.md` option B + C hybrid: table/generation for stale safety, linear ownership for flow/ordering.
-- **Verification:** `smoke.vi` checks clear/fill/write_span/read_pixel/read_span/checksum/out-of-bounds/mismatch/sync+async present/take-release-retake; `cargo test -p hivm` tests table generation/stale release; 3 scenes write valid non-blank 160x120 TGAs under `vine-city/experiments/surface-display/screenshots/`; both `--release` (~1s/scene) and debug (`cargo run` ~8-14s/scene) run.
-
-## Prior state in the repo (before surface/display split)
+## Current state in the repo
 
 - `hivm/README.md` describes:
   - `IO` handle is the entry point into the whole machine, passed to the kernel.
@@ -138,87 +116,42 @@ The split is implemented and verified on HIVM (host simulation) with a Vine soft
 - Exact seam between RenderWare/rasterizer and Vine code: commands, render states, vertex/index formats, immediate-mode im2d/im3d vs retained World/Clump/Atomic.
 - Minimal capability/display API for HIVM simulation prototype first.
 
-## Surface / Display split experiment: alternatives considered and decisions (Dec 2026)
+## Refinement: Display capability + library Surface + Buffer regions
 
-Status legend: selected / rejected / deferred / open.
+- `Display` is a machine capability taken via `&IO` (singleton output/scanout authority); present/flip/async are the only display-bound operations.
+- `Surface` is a hivm-library type, not an ExtTy: `{ width, height, stride, format, buffer: Buffer }` where `Buffer` is a generic HIVM linear-memory region primitive. Any code (subject to memory quota) can create/clear/draw into surfaces without holding `Display`.
+- Flat buffer (approach 1) is preferred for the display-facing surface: fastest benchmark (107.8 ms/frame vs 123.3 tiled), linear `base+stride` scanout/readback, direct RenderWare raster mapping, no tile padding/composite step. Tiled/paged can remain an optional renderer-internal strategy (split buffer into bands or tile-major backing) that composites/joins before present.
+- `Buffer` supports disjoint regions via `split`/`join`: a single linear handle serializes writes even to disjoint ranges; split consumes a region into two independent region handles (disjointness invariant), operations thread/consume only their region, join merges adjacent regions (or surface joins bands before present). Enables parallel fragment work on disjoint bands/tiles; see `slop/MEMORY.md`.
 
-### Capability handle / lifetime representation
-- **Copyable table handle + generation + explicit release** (initially explored, then rejected as sole model):
-  - Idea: `u32 = (gen << 8) | slot`, `COPY = true`, ops take handle by value, explicit `release` frees slot and bumps generation; stale handles fail.
-  - Pros: ergonomic, reusable handle, table validates every op, no host pointer leaks, stale safety via generation.
-  - Cons/failure: side-effecting ExtFns on a copyable handle have no ordering dependency; inets can reorder independent effects. In our first test, `display.release()` at the end of the program ran before `display.present(...)`, producing `ERR_STALE_HANDLE` (2). A copyable handle also allows silent duplication/erasure with no IVM warning.
-  - Status: **rejected as sole semantics**, but table+generation validity retained underneath.
-- **Linear handle (ExtTy `COPY = false`) + table/generation hybrid (selected):**
-  - Idea: same opaque `(slot,gen)` table handle, but non-copyable ExtVal; every op consumes and returns the handle; Vine type has no `Fork`/`Drop`; methods borrow and thread the handle through references; IVM flags accidental copy/erase. `release` consumes the handle definitively. Display same.
-  - Pros: deterministic ordering by data dependence, ownership is explicit and compile-checked in Vine, runtime flags catch raw-net misuse, stale generation still protects against forged/old handles and host table bugs, supports fallible ops returning status *and* handle, matches hardware linear-capability direction.
-  - Cons: no ergonomic implicit sharing of a surface handle; caller must thread mutable variables/references; raw hardware still needs table/check or capability word; generation wrap needs a quiescence story (24-bit gen in prototype).
-  - Status: **selected**.
-- **Pure linear handle without table** (open/deferred): capability word directly identifies host `Box`/object; simplest but no stale detection/revocation/compositor fractional caps; hostile with host pointers and no hardware safety. Good candidate if HIVM hardware enforces affine/linear caps with no revocation, but table+gen is safer prototype architecture.
-- **Copyable handle + refcount-on-dup/erase** (deferred): would need IVM/wiring hooks (COPY bit is static; no refcount callbacks), not available; unsuitable for explicit linear `Display` authority anyway.
-- **Boxed host pointer ExtVal** (rejected long-term, used for old Display/File): no validation/revocation/table; fine only as temporary host shortcut. We replaced Display with table handle and Surface with table handle.
-- **Per-op consumed handle on failure** (rejected): fallible op returning no capability would destroy authority on transient errors/OOB; instead ops return `(status, handle)` so authority survives failure. `release` is the only consuming throwaway failure-tolerant op.
+## Cross-link: tiled render target + Surface/Display present (Dec 2026)
 
-### Surface operation granularity and bulk transfer
-- **Per-pixel host ExtFn writes (`surface.write_pixel` in hot loop)** (rejected): 1 host interaction/pixel; hypothesis explicitly forbids; display authority would serialize on every pixel; would blur Surface/Display split.
-- **Bulk arbitrary-length span taking `Ext[List[N32]]` / Vine `List[N32]` in hot loop** (rejected for hot path, kept for readback): Vine's `Ext[List]` encoding calls `ivm:list:push` per element, so it is still one host ExtFn per pixel plus ExtList allocation; useful only for low-frequency test readback (`read_span`).
-- **Fixed-arity 16-pixel `write_span(handle,x,y,count,c0..c15)`** (selected): one interaction per 64-byte span/chunk; 20 ExtFn inputs (handle,x,y,count,16 colors) are packed via nested `ivm:pair`/merge by IVM; renderer uploads each row in `ceil(width/16)` calls (10 calls/row at 160px, 1200/frame). Ignores colors after `count`; supports arbitrary widths via `count = min(16, remaining)`. Tradeoff: large inline ivy node/argument list and fixed max span; later hardware DMA would want larger/fuller tile op.
-- **Tile-based `write_tile` (e.g. 8x8/16x16 with tile buffer handle)** (deferred): fewer crossings and maps to future tile hardware/renderer; requires an on-device tile buffer/blob (or 64+ ExtFn args); span chunking already proves local-buffer + bulk upload and avoids needing a second mutable capability. Worth revisiting with the Buffer/Blob primitive from `slop/MEMORY.md`.
-- **`fill_rect` + `clear`** (selected as convenience bulk ops): flat background/fill in one call; renderer actually uploads every pixel via write_span (no overlapping write ordering needed), but clear/fill_rect are tested and useful for scene setup/backgrounds.
-- **`read_pixels` as single-pixel only** (rejected): implemented both `read_pixel` (single) and `read_span` (bulk List output) plus `checksum` for test verification. Pixel readback is not on the render hot path.
-- **Mapped local buffer / intrinsic blob loads & stores** (open): `Array` indexing is O(log n) with inet arithmetic ext calls; measured rasterizer cost dominated by `Array[F32]` depth and `Array[N32]` color indexing (~1s/scene release at 160x120 with many bbox tests). A native Buffer/Blob or fast path would be the next big win (see `slop/MEMORY.md`).
+Branch `exp/mesh-tiled`; full experiment in `slop/TILED.md` and
+`vine-city/experiments/mesh-tiled/README.md`.
 
-### Presenter / display model
-- **Display-as-pixel-sink** (rejected, see earlier section): mixes render target and output authority; no offscreen surfaces/framebuffers; poor bulk semantics.
-- **Surface/Display split with Display blit-copy present** (selected prototype): renderer owns Surface; present validates size and copies surface pixels into presenter output/frame (worker thread). Simple, capability-safe, headless screenshot naturally lives in presenter; copy cost exists but 160x120 is tiny. Surface remains owned by renderer after present (returned through linear borrow).
-- **Zero-copy swap/flip between surfaces (page-flip model)** (deferred/open): present would take ownership of back surface and return previous front, avoiding copy and matching double-buffer scanout; requires Display to track front surface identity and swap handles/tables, and headless screenshot from front buffer. Our scene 2 tests double buffering *around* copy-present (two render surfaces alternating + async tokens), not zero-copy swap. Best next step for hardware DRM/framebuffer flip.
-- **Single framebuffer round-trip present (`send fb -> window -> recv fb`)** (rejected for new model; old HIVM shortcut): blocks worker, conflates surface and display, prevents double buffering/offscreen; retained only in historical code replaced by copy-present + worker queue.
-- **Synchronous-only present** (rejected as complete model): implemented sync `present` for simplicity and `present_async` + `wait_present` token; presenter worker thread simulates deferred completion. Token is a host table handle + Condvar rather than a genuine inet promise wire (ExtFns are synchronous host calls). A true promise wire resolved by a later presenter interaction/interrupt remains open.
-- **Real completion promise wire / vblank event stream** (deferred/open): need HIVM event/interrupt or external value resolution mechanism; current token + wait blocks the calling IVM thread on a Condvar (which is fine for host simulation but would stall a single-threaded hardware core).
-- **Screenshot capture inside renderer via `File` IO** (rejected): would bypass presenter and not test Display output path; presenter worker writes TGA (24-bit BGR top-left) or PPM (P6) selected by extension; path supplied by CLI `--screenshot`. Window mode still sends frames over channel to minifb. Headless mode requires no X/display server. `--headless` with no screenshot just drains presents; `--screenshot` without `--headless` also writes files while opening window.
-- **Surface dimensions mismatch** (selected): presenter rejects present with `ERR_MISMATCH` instead of scaling/clipping; tests check mismatch rejection. Scaling/letterboxing is compositor policy, not presenter core.
-- **Display params / mode surface format** (partially implemented): `params` returns packed width/height, format fixed `RGB888`; `format` query on Surface; no mode-set op yet (open).
-
-### Renderer / rasterizer design in Vine
-- **Full-frame local `Array[N32]` color + `Array[F32]` depth in Vine, flush at end** (selected for experiment): keeps all per-pixel rasterization and depth logic in Vine device-side code; only bulk flush crosses to Surface (~1200 calls/frame); no per-pixel host calls. Cost: O(log n) Array access via inet arithmetic; acceptable at 160x120 (~1s release / 8-14s debug), motivates blob/mapped buffer primitive.
-- **Rasterizing directly into Surface per pixel / surface-depth-test op** (rejected): moves depth test/interpolation into host Rust (violates rasterizer must be device-side) or creates per-pixel host calls; both rejected even though faster.
-- **Tile-binned rasterizer with per-tile local buffers + resolve** (deferred): better locality/parallelism/tile bulk upload; complex in Vine with current per-pixel Array cost; full-frame local buffer is simpler first proof. Could combine with 16x16 `write_tile` later.
-- **Depth buffer in a second Surface capability attachment** (rejected for now): surface is color capability; adding depth attachment op API would tempt host-side depth tests; keep depth local to renderer. Could later expose a depth-only Surface if hardware wants depth unit.
-- **Scanline span fill / edge-function triangle fill** (selected edge-function barycentric fill): straightforward, matches standard software rasterizer; bbox clamped to viewport and raster; flat and Gouraud shading; affine Gouraud (not perspective-correct) documented as approximation; depth z linearly interpolated in screen space (correct for NDC depth under perspective).
-- **Triangle clipping** (selected near-plane only): Sutherland-Hodgman split against clip `z+w >= 0`, output 1 or 2 triangles, clip vertex colors interpolated. Viewport/frustum clipping deferred; off-screen triangles still rasterize only bbox-clamped; far-plane/other planes not clipped (scenes near/far chosen safe). Backface culling via signed screen area (y-down front = negative); non-culled backfaces flip winding.
-- **Flat/Gouraud shading** (selected): flat uses material color modulated by world-space face normal dot fixed key light (adds 3D cues even with single-color material); Gouraud interpolates per-vertex colors (affine). Material supports cull toggle; no textures/alpha/blending yet.
-- **Scene construction in Vine** (selected): programmatic cube/pyramid/terrain mesh builders; deterministic constant rotation matrices (cos/sin constants, no trig ext needed); scene 1 Gouraud cube + flat lit pyramid + terrain, scene 2 double-buffered async flat overlapping pyramids, scene 3 inset viewport + near-clipped terrain + cube + flat pyramid.
-
-### HIVM runner / language integration
-- **HIVM binary compiles `.vi` via Vine compiler in-process** (selected): adds `vine` dependency to hivm; accepts `.iv` unchanged. Root auto-loaded from workspace root; `--lib` loads extra modules (`hivm/hivm`, `renderer.vi`); uses default `main` entrypoint. `platform::all` registered in hivm so Vine IO works for diagnostics; headless runs on main thread, window mode spawns worker thread as before.
-- **Run Vine renderer through vine CLI/Ivm only** (rejected): vine CLI doesn't register HIVM Surface/Display extrinsics, so cannot use the presenter/headless path; needed integration in hivm.
-- **Ivy-only renderer** (fallback considered, not needed): raw Ivy could call the same ExtFns without Vine compiler integration, but Vine code is required/cleaner for RenderWare-shaped layer and rasterizer; only `hivm` binary needed a small Vine compile path.
-- **CLI args via `root:io:args`** (open): current hivm passes empty args list; scene selection via separate tiny wrapper files (`scene1.vi` etc) rather than configurable const/args. Could add `--config` passthrough later.
-
-### Other findings / constraints
-- Headless testing works without X/minifb: worker writes screenshot on each present completion; `wait_present` ensures file exists before process exit; `--screenshot` path should be writable; TGA 24-bit top-left is simple and PIL/ImageMagick-readable. PPM P6 supported for `.ppm`.
-- Double buffering observation: because present copies rather than flips, two surfaces are truly independent; async tokens queue FIFO on worker, final screenshot is last presented frame; no surface corruption; zero-copy swap would need ownership-return API.
-- `Array[N32]`/`Array[F32]` local buffers in Vine are copyable (Fork/Drop) and built with `Array::new`, but updating via `.at(i).assume().* = v` / `.get(i).assume()` dominates runtime and heap churn; worth quantifying against a future Buffer/Blob primitive (`slop/MEMORY.md`).
-- All current HIVM host-side table storage is still host Rust (not hardware DRAM/MMU); ExtVal payload 45 bits comfortably holds 32-bit handle; `COPY=false` triggers IVM error flags on raw copy/erase which is useful for testing.
-- `hivm/examples/checkerboard.iv` was already stale before this experiment (referenced old `hivm:display:frame:*` extrinsics); not updated, new usage lives in experiment `.vi` files + `smoke.vi`.
-- Verification: `cargo test -q -p hivm` (2 table tests), smoke program (`smoke.vi`, checks all ops/errors/retake), three scene runs writing valid 160x120 non-blank screenshots with checksums printed; release timings ~0.87s/1.40s/1.17s, debug ~8-14s.
-
-## Canonical benchmark result: vine-city-bench-v1 (Dec 2026)
-
-The experiment now reproduces `vine-city/testbench/scene.json` and passes `check_output.py` with **zero differing pixels**.
-
-- **Implementation path:** `vine-city/experiments/surface-display/renderer.vi` adds `build_canonical_scene()` (18 triangles from `scene.json`, each an `Atomic` with `Material::flat_unlit(color, cull=false)` so exact RGB colours, cull off, no lighting/vertex colour interpolation) and `render_bench(&io, 6)` (1 warm-up + 5 timed frames into the same `Surface`, then one final sync `present` to `bench/out.ppm`).
-- **Convention fixes needed to match the reference:**
-  - Camera: OpenGL `look_at(eye=(0,1.8,6.5), target=(0,0.2,0), up=(0,1,0))`, perspective with `focal = 1/tan(55°/2) = 1.920982126971166`, aspect `192/144`, near `0.5`, far `100`, screen y flip, NDC depth `0.5*ndc.z+0.5`.
-  - Clear depth changed from `10.0` to canonical `1.0`; depth test is strict `z < depth` with write.
-  - Flat material was split into `lit: Bool`: existing scene1/2/3 retain lit flat shading, canonical bench uses `flat_unlit` exact RGB. `Material::flat_unlit` is also useful for RenderWare `rwMATERIAL` without lighting.
-  - Triangle orientation fix for the canonical/reference contract: when signed screen area is negative, swap vertex 0 and vertex 2 (same convention as `render_reference.py`); barycentric weights computed directly from the three edge functions rather than `1 - w0 - w1`; degenerate threshold `1e-12`. Existing scene screenshots remain byte-identical after this change.
-  - `Raster::clear` calls the bulk `Surface::clear` op; frames also initialize their local color buffer to clear color and upload every pixel via 16-pixel `write_span` spans, with the final frame presented via Display to P6 PPM (`--screenshot bench/out.ppm`).
-- **Host timing/stats harness:** added `hivm/src/bench.rs` with `hivm:bench:begin(frame) -> gate(0)` and `hivm:bench:end(frame, flush_status) -> next_frame`. The begin result is XORed into the frame clear colour and the end result becomes the next loop frame id, so data dependence starts/stops the host `Instant` timer around the actual Vine clear/rasterize/flush work and serializes frames. `hivm` CLI gained `--bench-raw <json>` writing per-frame host timings + IVM `Stats` (interactions/extrinsics/heap) for the full normalized run; `bench/run_bench.py` runs release hivm, runs `check_output.py`, writes PNG preview, and assembles `bench/bench.json`.
-- **Verification metrics (`check_output.py --json`):** `ok: true`, width 192 height 144, pixels 27648, `mean_abs_channel: 0.0`, `max_channel_diff: 0`, `pct_pixels_any_diff: 0.0`, `pct_pixels_diff_gt2: 0.0`, `pct_pixels_diff_gt8: 0.0`, `nonbg_candidate: 13062`, `nonbg_golden: 13062`, `nonbg_relative_error: 0.0`, `dominant_colors_missing: []`.
-- **Benchmark numbers (release, latest run):** `render_ms_per_frame = [1141.389, 1131.529, 1142.204, 1133.311, 1132.820]`, median `1133.311 ms`, mean `1136.251 ms`, total timed `5681.253 ms`, warm-up frame `1211.982 ms`, `total_wall_ms = 7282.243`, `setup_or_compile_ms = 353.351`. IVM stats for the full run (all 6 frames + final present/screenshot + epilogue): `interactions_total = 227,041,200`, `extrinsic_interactions = 67,756,563`, `heap_peak_bytes = 55,316,432` (~52.7 MiB), breakdown annihilate 95,369,239 / commute 40,802 / copy 35,835,202 / erase 10,488,073 / graft 17,551,321 / extrinsic 67,756,563. Surface: 1 handle created/released; 1,728 bulk `write_span` spans/frame (10,368 across 6 frames); 1 final synchronous present.
-- **Findings:**
-  - Exact pixel parity is achievable with the reference conventions in F32 (no double-precision camera/barycentric needed for this scene; checker also tolerates edge differences, but implementation matched exactly).
-  - Canonical 192x144 costs ~1.13 s/frame in release (single core IVM), ~37.8 M interactions/frame, ~11.3 M extrinsics/frame; nearly all cost is local `Array` tree indexing for depth/colour and per-pixel edge/float arithmetic over bbox pixels (including full-screen floor triangles with cull none). This is a strong motivation for a Buffer/Blob primitive or mapped fast path (`slop/MEMORY.md`) and possibly tile binning.
-  - Clear+full-frame upload (1 host clear + 1,728 span calls/frame) is negligible compared to rasterization; bulk span boundary is not the bottleneck at this resolution.
-  - Host timing extrinsics must be data-dependent on the render work; the same linear-ordering lesson as capability handles. Begin/end gate via clear color XOR and next-frame id works reliably; without it the net could schedule timer calls early/late.
-- **Reproduce:** `python3 vine-city/experiments/surface-display/bench/run_bench.py` (builds release hivm, renders `bench/out.ppm`, verifies, writes `bench/bench.json` + `bench/preview.png`). Direct hivm invocation is in `bench.json.command`. Committed files under `vine-city/experiments/surface-display/bench/` and `hivm/src/bench.rs`; `vine-city/testbench/` untouched.
+- Implemented a 32x32 tiled/paged render target for the textured Infernus
+  (color+depth tiles in host tile pool, page table, bound tile handles, fused
+  depth-test/alpha-blend extrinsics; Vine triangle prep/binning/scanline raster
+  with perspective-correct UV and shared atlas sampling).  Single-car 320x240
+  views are pixel-identical to flat-buffer mesh-base (0 differing pixels) and
+  hero front34 composite presented through Surface+Display has the same FNV
+  checksum 979205580 / `hero.tga == front34.ppm`.
+- Tile layout/pool: 8192 B/tile, 80/180 tiles for 320x240/480x360, 6.67%
+  padding, page table 0.049%, 129 binds / 206,597 fragments; pool peak 180
+  tiles, 260 allocs/frees reused across surfaces.  Tiled render is ~2-3x
+  slower per single-car view than flat on single-threaded IVM (the canonical
+  prior bench also saw flat 107.8 ms vs tiled 123.3 ms); flat remains preferred
+  for the display-facing surface, while tiled remains the renderer-internal
+  strategy for sparse allocation/parallel tile work (see Buffer regions +
+  Shared<T> in MEMORY.md and tile-independence notes in TILED.md).
+- Presentation/compositing: host tile compositor walks page table into flat
+  PPM/TGA screenshots; hero present read tiles via `tb:get` into a flat Buffer
+  and flushed via 16-pixel `write_span` to Surface then `Display::present`.
+  Direct tile->Surface DMA/bulk blit is deferred; the 76,800 readback
+  extrinsics are acceptable for verification only.
+- Side-effecting plain-N32 ExtFns are unordered by IVM nets; tile fragment/blend
+  updates had to thread explicit per-tile dependency tokens (low bit pass/fail)
+  and views chain clear salts + `hivm:bench:begin_dep`; transparency ordering
+  within a tile is serialized by the token, preserving base two-pass results.
+  Alternative display/parallel designs, tile sizes (32 selected; 16/64
+  considered), compositing/present paths and all rejected options are recorded
+  in `slop/TILED.md`.

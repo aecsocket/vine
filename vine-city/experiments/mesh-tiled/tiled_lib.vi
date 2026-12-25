@@ -1,0 +1,998 @@
+/// Tiled/paged textured renderer for the mesh-tiled experiment.
+///
+/// Reuses the Vine RenderWare DFF/TXD parser and DXT decoder from
+/// `mesh_lib.vi`; all triangle setup, tile binning, per-tile rasterization,
+/// perspective-correct UV interpolation, texture sampling, shading and alpha
+/// classification are Vine code.  The host tiled-buffer ext module only owns
+/// 32x32 colour+depth tile storage, the per-surface page table, fused
+/// fragment updates and tile-by-tile compositing/readback.
+
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #hivm::display::{Display, surface::Surface};
+use #mesh_lib::{
+  Vec2, Vec3, Vec4, Mat4, SV, TextureInfo, Clump, Bounds,
+  GeometryInfo, TriIdx, MaterialInfo,
+  parse_txd, parse_dff, decode_texture, frame_ltm, compute_bounds,
+};
+use #hivm::tiled::{new as tb_new};
+use #hivm::tiled::{destroy as tb_destroy};
+use #hivm::tiled::{tile_count as tb_tile_count};
+use #hivm::tiled::{alloc_tiles as tb_alloc_tiles};
+use #hivm::tiled::{tile_key as tb_tile_key};
+use #hivm::tiled::{pixel_key_at as tb_pixel_key_at};
+use #hivm::tiled::{clear_surface_dep as tb_clear_surface_dep};
+use #hivm::tiled::{get as tb_get};
+use #hivm::tiled::{bind_tile as tb_bind_tile};
+use #hivm::tiled::{tile_frag as tb_tile_frag};
+use #hivm::tiled::{tile_blend as tb_tile_blend};
+use #hivm::tiled::{checksum as tb_checksum};
+use #hivm::tiled::{save as tb_save};
+use #hivm::tiled::{bench_begin_dep as tb_bench_begin_dep};
+use #hivm::tiled::{bench_end as tb_bench_end};
+use #hivm::tiled::invalid_slot;
+
+pub const tile_size: N32 = 32;
+
+fn min_f32(a: F32, b: F32) -> F32 {
+  if a < b { a } else { b }
+}
+
+fn max_f32(a: F32, b: F32) -> F32 {
+  if a > b { a } else { b }
+}
+
+fn min_n32(a: N32, b: N32) -> N32 {
+  if a < b { a } else { b }
+}
+
+fn max_n32(a: N32, b: N32) -> N32 {
+  if a > b { a } else { b }
+}
+
+fn ceil_pos_f32(x: F32) -> N32 {
+  if x <= 0.0 {
+    0
+  } else {
+    let n = x as N32;
+    if (n as F32) < x { n + 1 } else { n }
+  }
+}
+
+fn clamp_lo_i(f: F32, limit: N32) -> N32 {
+  if f <= 0.0 {
+    0
+  } else {
+    let n = f as N32;
+    if n >= limit { limit } else { n }
+  }
+}
+
+fn clamp_hi_i(f: F32, limit: N32) -> N32 {
+  if f <= 0.0 {
+    0
+  } else {
+    if f >= limit as F32 {
+      limit
+    } else {
+      let n = f as N32;
+      if (n as F32) < f {
+        if n + 1 > limit { limit } else { n + 1 }
+      } else {
+        n
+      }
+    }
+  }
+}
+
+fn wrap01(x: F32) -> F32 {
+  let i = (x as I32) as F32;
+  let f = x - i;
+  if f < 0.0 { f + 1.0 } else { f }
+}
+
+fn grad_dx(a0: F32, a1: F32, a2: F32, y0: F32, y1: F32, y2: F32, invdet: F32) -> F32 {
+  ((a1 - a0) * (y2 - y0) - (a2 - a0) * (y1 - y0)) * invdet
+}
+
+fn grad_dy(a0: F32, a1: F32, a2: F32, x0: F32, x1: F32, x2: F32, invdet: F32) -> F32 {
+  ((x1 - x0) * (a2 - a0) - (x2 - x0) * (a1 - a0)) * invdet
+}
+
+fn pack_rgb_n(r: N32, g: N32, b: N32) -> N32 {
+  ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+fn v3(x: F32, y: F32, z: F32) -> Vec3 {
+  Vec3({ x, y, z })
+}
+
+fn dir_scaled(dx: F32, dy: F32, dz: F32, scale: F32) -> Vec3 {
+  let n = Vec3::normalize(Vec3({ x: dx, y: dy, z: dz }));
+  Vec3({ x: n.x * scale, y: n.y * scale, z: n.z * scale })
+}
+
+fn translation(x: F32, y: F32, z: F32) -> Mat4 {
+  Mat4((
+    Vec4({ x: 1.0, y: 0.0, z: 0.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: 1.0, z: 0.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: 0.0, z: 1.0, w: 0.0 }),
+    Vec4({ x, y, z, w: 1.0 }),
+  ))
+}
+
+/// Rotation about the car's vertical (model Z) axis.
+fn rotation_z(c: F32, s: F32) -> Mat4 {
+  Mat4((
+    Vec4({ x: c, y: s, z: 0.0, w: 0.0 }),
+    Vec4({ x: -s, y: c, z: 0.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: 0.0, z: 1.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+  ))
+}
+
+fn scaling_z(s: F32) -> Mat4 {
+  Mat4((
+    Vec4({ x: s, y: 0.0, z: 0.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: s, z: 0.0, w: 0.0 }),
+    Vec4({ x: 0.0, y: 0.0, z: s, w: 0.0 }),
+    Vec4({ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+  ))
+}
+
+/// One screen-space triangle prepared for tile binning/rasterization.
+/// `q0,q1,q2` are sorted by screen y. Plane gradients interpolate z (already
+/// screen-linear), iw=1/w, uw=u/w, vw=v/w from q0.
+pub struct* TiledTri(pub {
+  q0: SV,
+  q1: SV,
+  q2: SV,
+  z_dx: F32,
+  z_dy: F32,
+  iw_dx: F32,
+  iw_dy: F32,
+  uw_dx: F32,
+  uw_dy: F32,
+  vw_dx: F32,
+  vw_dy: F32,
+  minx: N32,
+  maxx: N32,
+  miny: N32,
+  maxy: N32,
+  mat_r: N32,
+  mat_g: N32,
+  mat_b: N32,
+  mat_a: N32,
+  mat_rgb: N32,
+  has_tex: Bool,
+  tex_tw: N32,
+  tex_th: N32,
+  tex_offset: N32,
+  tex_alpha: N32,
+  is_blend: Bool,
+});
+
+fn make_tiled_tri(
+  geo: &GeometryInfo,
+  tri: TriIdx,
+  mat: &MaterialInfo,
+  mvp: Mat4,
+  model: Mat4,
+  width: N32,
+  height: N32,
+  has_tex: Bool,
+  tex_tw: N32,
+  tex_th: N32,
+  tex_offset: N32,
+  tex_alpha: N32,
+  is_blend: Bool,
+) -> Option[TiledTri] {
+  let nverts = geo.*.positions.len();
+  let p0 = geo.*.positions.get(tri.a).assume();
+  let p1 = geo.*.positions.get(tri.b).assume();
+  let p2 = geo.*.positions.get(tri.c).assume();
+  let c0 = Mat4::mul_vec4(mvp, Vec4({ x: p0.x, y: p0.y, z: p0.z, w: 1.0 }));
+  let c1 = Mat4::mul_vec4(mvp, Vec4({ x: p1.x, y: p1.y, z: p1.z, w: 1.0 }));
+  let c2 = Mat4::mul_vec4(mvp, Vec4({ x: p2.x, y: p2.y, z: p2.z, w: 1.0 }));
+  if c0.w <= 0.001 or c1.w <= 0.001 or c2.w <= 0.001 {
+    return None();
+  }
+  let wf = width as F32;
+  let hf = height as F32;
+  let iw0 = 1.0 / c0.w;
+  let iw1 = 1.0 / c1.w;
+  let iw2 = 1.0 / c2.w;
+  let sx0 = (c0.x * iw0 * 0.5 + 0.5) * wf;
+  let sy0 = (0.5 - c0.y * iw0 * 0.5) * hf;
+  let sz0 = (c0.z * iw0) * 0.5 + 0.5;
+  let sx1 = (c1.x * iw1 * 0.5 + 0.5) * wf;
+  let sy1 = (0.5 - c1.y * iw1 * 0.5) * hf;
+  let sz1 = (c1.z * iw1) * 0.5 + 0.5;
+  let sx2 = (c2.x * iw2 * 0.5 + 0.5) * wf;
+  let sy2 = (0.5 - c2.y * iw2 * 0.5) * hf;
+  let sz2 = (c2.z * iw2) * 0.5 + 0.5;
+  let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+  // Right-handed CCW front faces are clockwise on screen (area < 0): cull back faces.
+  if area >= -0.000001 {
+    return None();
+  }
+  let mat_a = (mat.*.color >> 24) & 0xFF;
+  let mat_r = (mat.*.color >> 16) & 0xFF;
+  let mat_g = (mat.*.color >> 8) & 0xFF;
+  let mat_b = mat.*.color & 0xFF;
+
+  let has_normals = geo.*.normals.len() == nverts;
+  let nrm = if has_normals {
+    let n0 = geo.*.normals.get(tri.a).assume();
+    let n1 = geo.*.normals.get(tri.b).assume();
+    let n2 = geo.*.normals.get(tri.c).assume();
+    Vec3({
+      x: n0.x + n1.x + n2.x,
+      y: n0.y + n1.y + n2.y,
+      z: n0.z + n1.z + n2.z,
+    })
+  } else {
+    let e1 = Vec3::sub(p1, p0);
+    let e2 = Vec3::sub(p2, p0);
+    Vec3::cross(e1, e2)
+  };
+  let Mat4((mc0, mc1, mc2, _)) = model;
+  let wn = Vec3::normalize(Vec3({
+    x: mc0.x * nrm.x + mc1.x * nrm.y + mc2.x * nrm.z,
+    y: mc0.y * nrm.x + mc1.y * nrm.y + mc2.y * nrm.z,
+    z: mc0.z * nrm.x + mc1.z * nrm.y + mc2.z * nrm.z,
+  }));
+  let ndl = wn.x * -0.25 + wn.y * 0.55 + wn.z * 0.80;
+  let dcl = if ndl > 0.0 { ndl } else { 0.0 };
+  let shade = 0.62 + 0.38 * dcl;
+  let mr = ((mat_r as F32) * shade) as N32;
+  let mg = ((mat_g as F32) * shade) as N32;
+  let mb = ((mat_b as F32) * shade) as N32;
+  let mat_rgb = pack_rgb_n(mr, mg, mb);
+
+  let has_uvs = geo.*.uvs.len() == nverts;
+  let u0 = if has_tex and has_uvs { geo.*.uvs.get(tri.a).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let u1 = if has_tex and has_uvs { geo.*.uvs.get(tri.b).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let u2 = if has_tex and has_uvs { geo.*.uvs.get(tri.c).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let uw0 = u0.u * iw0;
+  let vw0 = u0.v * iw0;
+  let uw1 = u1.u * iw1;
+  let vw1 = u1.v * iw1;
+  let uw2 = u2.u * iw2;
+  let vw2 = u2.v * iw2;
+
+  let q0 = SV({ x: sx0, y: sy0, z: sz0, iw: iw0, uw: uw0, vw: vw0 });
+  let q1 = SV({ x: sx1, y: sy1, z: sz1, iw: iw1, uw: uw1, vw: vw1 });
+  let q2 = SV({ x: sx2, y: sy2, z: sz2, iw: iw2, uw: uw2, vw: vw2 });
+  if q1.y < q0.y {
+    let tmp = q0; q0 = q1; q1 = tmp;
+  }
+  if q2.y < q1.y {
+    let tmp = q1; q1 = q2; q2 = tmp;
+  }
+  if q1.y < q0.y {
+    let tmp = q0; q0 = q1; q1 = tmp;
+  }
+  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+  if det > -0.000001 and det < 0.000001 {
+    return None();
+  }
+  let invdet = 1.0 / det;
+  let z_dx = grad_dx(q0.z, q1.z, q2.z, q0.y, q1.y, q2.y, invdet);
+  let z_dy = grad_dy(q0.z, q1.z, q2.z, q0.x, q1.x, q2.x, invdet);
+  let iw_dx = grad_dx(q0.iw, q1.iw, q2.iw, q0.y, q1.y, q2.y, invdet);
+  let iw_dy = grad_dy(q0.iw, q1.iw, q2.iw, q0.x, q1.x, q2.x, invdet);
+  let uw_dx = grad_dx(q0.uw, q1.uw, q2.uw, q0.y, q1.y, q2.y, invdet);
+  let uw_dy = grad_dy(q0.uw, q1.uw, q2.uw, q0.x, q1.x, q2.x, invdet);
+  let vw_dx = grad_dx(q0.vw, q1.vw, q2.vw, q0.y, q1.y, q2.y, invdet);
+  let vw_dy = grad_dy(q0.vw, q1.vw, q2.vw, q0.x, q1.x, q2.x, invdet);
+
+  let py0 = ceil_pos_f32(q0.y - 0.5);
+  let py1 = min_n32(ceil_pos_f32(q2.y - 0.5), height);
+  if py0 >= py1 {
+    return None();
+  }
+  let min_xf = min_f32(q0.x, min_f32(q1.x, q2.x));
+  let max_xf = max_f32(q0.x, max_f32(q1.x, q2.x));
+  let minx = clamp_lo_i(min_xf, width);
+  let maxx = clamp_hi_i(max_xf, width);
+  if minx >= maxx {
+    return None();
+  }
+  Some(TiledTri({
+    q0: q0, q1: q1, q2: q2,
+    z_dx: z_dx, z_dy: z_dy,
+    iw_dx: iw_dx, iw_dy: iw_dy,
+    uw_dx: uw_dx, uw_dy: uw_dy,
+    vw_dx: vw_dx, vw_dy: vw_dy,
+    minx: minx, maxx: maxx, miny: py0, maxy: py1,
+    mat_r: mr, mat_g: mg, mat_b: mb, mat_a: mat_a, mat_rgb: mat_rgb,
+    has_tex: has_tex, tex_tw: tex_tw, tex_th: tex_th,
+    tex_offset: tex_offset, tex_alpha: tex_alpha,
+    is_blend: is_blend,
+  }))
+}
+
+pub struct* ViewStats(pub {
+  width: N32,
+  height: N32,
+  tiles_x: N32,
+  tiles_y: N32,
+  tile_count: N32,
+  instances: N32,
+  prepared_opaque: N32,
+  prepared_blend: N32,
+  bin_entries: N32,
+  max_tris_tile: N32,
+  bin_nonempty_tiles: N32,
+  nonempty_tiles: N32,
+  rows: N32,
+  fragments_tested: N32,
+  fragments_passed: N32,
+  fragments_rejected: N32,
+  cutout_discarded: N32,
+  blend_tested: N32,
+  blend_passed: N32,
+  blend_rejected: N32,
+  blend_alpha_discarded: N32,
+  tiles_cleared: N32,
+  allocated_tiles: N32,
+  composited_tiles: N32,
+  tile_checksum: N32,
+});
+
+/// Render one camera view of `clump` (one or more transformed instances
+/// sharing the parsed mesh + atlas) into a tiled surface, binning triangles
+/// into covering 32x32 tiles and rasterizing each tile independently.
+pub fn render_tiled_view(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  surface: N32,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+  &instances: &Array[Mat4],
+  view_id: N32,
+  dep_in: N32,
+) -> ViewStats {
+  let tiles_x = (width + tile_size - 1) / tile_size;
+  let tiles_y = (height + tile_size - 1) / tile_size;
+  let total_tiles = tiles_x * tiles_y;
+
+  // Host timing gate + tile clear (dependency salt flows into tile bind/frags).
+  let gate = tb_bench_begin_dep(view_id, dep_in);
+  let cleared = tb_clear_surface_dep(surface, tiles_x, tiles_y, clear, dep_in ^ gate);
+  let salt = (cleared & 63) << 26;
+  // Data-dependent zero so triangle preparation is evaluated inside this
+  // view's timed window (and after the clear dependency chain).
+  let gate_zero = (gate & 1) - (gate & 1);
+  let prep_w = width + gate_zero;
+  let prep_h = height + gate_zero;
+
+  let view = Mat4::look_at(eye, target, up);
+  let projection = Mat4::perspective(2.1, width as F32 / height as F32, 0.5, 200.0);
+  let vp = Mat4::mul(projection, view);
+
+  // ---- pass 0 opaque/cutout, then pass 1 smooth alpha: prepared list order
+  // preserves opaque-before-blend per tile so each tile can rasterize alone. ----
+  let prepared: List[TiledTri] = [];
+  let prepared_opaque = 0;
+  let prepared_blend = 0;
+  let n_instances = instances.len();
+  let pass = 0;
+  while pass < 2 {
+      let ai = 0;
+    let na = clump.atomics.len();
+    while ai < na {
+      let at = clump.atomics.get(ai).assume();
+      if at.geometry < clump.geometries.len() and at.frame < clump.frames.len() and (at.flags & 0x04) != 0 {
+        let geo = clump.geometries.at(at.geometry).assume();
+        let ltm = frame_ltm(&clump.frames, at.frame as I32);
+        let ntri = geo.*.tris.len();
+        let nmat = geo.*.materials.len();
+        let nverts = geo.*.positions.len();
+        let ii = 0;
+        while ii < n_instances {
+          let inst = instances.get(ii).assume();
+          let model = Mat4::mul(inst, ltm);
+          let mvp = Mat4::mul(vp, model);
+          let ti = 0;
+          while ti < ntri {
+            let tri = geo.*.tris.get(ti).assume();
+            if tri.mat < nmat and tri.a < nverts and tri.b < nverts and tri.c < nverts {
+              let mat = geo.*.materials.at(tri.mat).assume();
+              let mat_a = (mat.*.color >> 24) & 0xFF;
+              let has_tex = mat.*.textured and mat.*.tex_index >= +0 and (mat.*.tex_index as N32) < textures.len();
+              let tex_slot = if has_tex { mat.*.tex_index as N32 } else { 0 };
+              let tinfo = textures.at(tex_slot).assume();
+              let t_alpha = tex_alpha_kinds.get(tex_slot).assume();
+              let t_offset = tex_offsets.get(tex_slot).assume();
+              let is_blend = mat_a < 250 or (has_tex and t_alpha == 2);
+              let active = if pass == 0 { !is_blend } else { is_blend };
+              if active {
+                let tw = if has_tex { tinfo.*.width } else { 1 };
+                let th = if has_tex { tinfo.*.height } else { 1 };
+                let toff = if has_tex { t_offset } else { 0 };
+                let tkind = if has_tex { t_alpha } else { 0 };
+                if make_tiled_tri(
+                  geo, tri, mat, mvp, model, prep_w, prep_h,
+                  has_tex, tw, th, toff, tkind, is_blend,
+                ) is Some(p) {
+                  prepared.push_back(p);
+                  if pass == 0 { prepared_opaque += 1; } else { prepared_blend += 1; }
+                }
+              }
+            }
+            ti += 1;
+          }
+          ii += 1;
+        }
+      }
+      ai += 1;
+    }
+    pass += 1;
+  }
+
+  // ---- explicit tile binning: tile bbox overlap -> flat per-tile index lists ----
+  let nprep = prepared.len();
+  let all_tris: Array[TiledTri] = prepared as Array;
+  let bin_indices: List[N32] = [];
+  let bin_counts: List[N32] = [];
+  let total_bins = 0;
+  let max_bins = 0;
+  let bin_nonempty_tiles = 0;
+  let tile = 0;
+  while tile < total_tiles {
+    let tx = tile % tiles_x;
+    let ty = tile / tiles_x;
+    let tx0 = tx * tile_size;
+    let ty0 = ty * tile_size;
+    let tx1 = min_n32(tx0 + tile_size, width);
+    let ty1 = min_n32(ty0 + tile_size, height);
+    let count = 0;
+    let idx = 0;
+    while idx < nprep {
+      let t = all_tris.at(idx).assume();
+      if t.*.maxx > tx0 and t.*.minx < tx1 and t.*.maxy > ty0 and t.*.miny < ty1 {
+        bin_indices.push_back(idx);
+        count += 1;
+      }
+      idx += 1;
+    }
+    bin_counts.push_back(count);
+    total_bins += count;
+    if count > max_bins { max_bins = count; }
+    if count > 0 { bin_nonempty_tiles += 1; }
+    tile += 1;
+  }
+
+  // ---- per-tile rasterization: independent once tile handle is bound ----
+  let tested = 0;
+  let passed = 0;
+  let rejected = 0;
+  let cutout_discarded = 0;
+  let blend_tested = 0;
+  let blend_passed = 0;
+  let blend_rejected = 0;
+  let blend_alpha_discarded = 0;
+  let rows = 0;
+  let nonempty_tiles = 0;
+  tile = 0;
+  while tile < total_tiles {
+    let count = bin_counts.pop_front().assume();
+    if count > 0 {
+      let tx = tile % tiles_x;
+      let ty = tile / tiles_x;
+      let tx0 = tx * tile_size;
+      let ty0 = ty * tile_size;
+      let tx1 = min_n32(tx0 + tile_size, width);
+      let ty1 = min_n32(ty0 + tile_size, height);
+      let tx0f = tx0 as F32;
+      let tx1f = tx1 as F32;
+      // One page-table lookup + lazy allocation per tile (not per fragment).
+      let tile_handle = tb_bind_tile(tb_tile_key(surface, tile) | salt);
+      if tile_handle != invalid_slot {
+        let tile_tested = 0;
+        let token = tile_handle;
+        let k = 0;
+        while k < count {
+          let idx = bin_indices.pop_front().assume();
+          let tri = all_tris.at(idx).assume();
+          let miny = tri.*.miny;
+          let maxy = tri.*.maxy;
+          let q0x = tri.*.q0.x;
+          let q0y = tri.*.q0.y;
+          let q0z = tri.*.q0.z;
+          let q0iw = tri.*.q0.iw;
+          let q0uw = tri.*.q0.uw;
+          let q0vw = tri.*.q0.vw;
+          let q1x = tri.*.q1.x;
+          let q1y = tri.*.q1.y;
+          let q2x = tri.*.q2.x;
+          let q2y = tri.*.q2.y;
+          let z_dx = tri.*.z_dx;
+          let z_dy = tri.*.z_dy;
+          let iw_dx = tri.*.iw_dx;
+          let iw_dy = tri.*.iw_dy;
+          let uw_dx = tri.*.uw_dx;
+          let uw_dy = tri.*.uw_dy;
+          let vw_dx = tri.*.vw_dx;
+          let vw_dy = tri.*.vw_dy;
+          let has_tex = tri.*.has_tex;
+          let t_alpha_local = tri.*.tex_alpha;
+          let is_blend = tri.*.is_blend;
+          let mat_r = tri.*.mat_r;
+          let mat_g = tri.*.mat_g;
+          let mat_b = tri.*.mat_b;
+          let mat_a = tri.*.mat_a;
+          let mat_rgb = tri.*.mat_rgb;
+          let tex_tw = tri.*.tex_tw;
+          let tex_th = tri.*.tex_th;
+          let tex_offset = tri.*.tex_offset;
+          let py_start = max_n32(miny, ty0);
+          let py_end = min_n32(maxy, ty1);
+          let py = py_start;
+          while py < py_end {
+            let cy = py as F32 + 0.5;
+            let x_main = q0x + (q2x - q0x) * ((cy - q0y) / (q2y - q0y));
+            let x_other = if cy < q1y {
+              q0x + (q1x - q0x) * ((cy - q0y) / (q1y - q0y))
+            } else {
+              q1x + (q2x - q1x) * ((cy - q1y) / (q2y - q1y))
+            };
+            let xl = min_f32(x_main, x_other);
+            let xr = max_f32(x_main, x_other);
+            if xr > tx0f and xl < tx1f {
+              let gpx0 = if xl <= 0.5 { 0 } else { ceil_pos_f32(xl - 0.5) };
+              let gpx1 = min_n32(ceil_pos_f32(xr - 0.5), width);
+              let px0 = max_n32(gpx0, tx0);
+              let px1 = min_n32(gpx1, tx1);
+              if px1 > px0 {
+                rows += 1;
+                // Advance attributes from the row's global start with the same
+                // incremental F32 steps as the flat-buffer mesh-base renderer so
+                // tile-clipped spans produce identical interpolated values.
+                let cgx = gpx0 as F32 + 0.5;
+                let bdx = cgx - q0x;
+                let bdy = cy - q0y;
+                let z = q0z + z_dx * bdx + z_dy * bdy;
+                let iw = q0iw + iw_dx * bdx + iw_dy * bdy;
+                let uw = q0uw + uw_dx * bdx + uw_dy * bdy;
+                let vw = q0vw + vw_dx * bdx + vw_dy * bdy;
+                let g = gpx0;
+                while g < px0 {
+                  z += z_dx;
+                  iw += iw_dx;
+                  uw += uw_dx;
+                  vw += vw_dx;
+                  g += 1;
+                }
+                let px = px0;
+                let key = tile_handle | ((px0 - tx0) << 16) | ((py - ty0) << 21);
+                while px < px1 {
+                  let zc = z;
+                  let zq = if zc < 0.0 { 0 } else { if zc > 1.0 { 0xFFFFFF } else { (zc * 16777215.0) as N32 } };
+                  if !is_blend {
+                    if has_tex {
+                      let fu = wrap01(uw / iw);
+                      let fv = wrap01(vw / iw);
+                      let txp0 = (fu * (tex_tw as F32)) as N32;
+                      let typ0 = (fv * (tex_th as F32)) as N32;
+                      let txp = if txp0 >= tex_tw { tex_tw - 1 } else { txp0 };
+                      let typ = if typ0 >= tex_th { tex_th - 1 } else { typ0 };
+                      let texpix = atlas.load_u32(tex_offset + typ * tex_tw + txp).or_use(0);
+                      let ta = (texpix >> 24) & 0xFF;
+                      let alpha = (ta * mat_a) >> 8;
+                      if t_alpha_local == 0 or alpha >= 128 {
+                        let tr = (texpix >> 16) & 0xFF;
+                        let tg = (texpix >> 8) & 0xFF;
+                        let tb = texpix & 0xFF;
+                        let r = (tr * mat_r) >> 8;
+                        let g = (tg * mat_g) >> 8;
+                        let b = (tb * mat_b) >> 8;
+                        tested += 1;
+                        tile_tested += 1;
+                        let out = tb_tile_frag(key, pack_rgb_n(r, g, b), zq, token);
+                        let ok = out & 1;
+                        token = out;
+                        passed += ok;
+                        rejected += 1 - ok;
+                      } else {
+                        cutout_discarded += 1;
+                      }
+                    } else {
+                      tested += 1;
+                      tile_tested += 1;
+                      let out = tb_tile_frag(key, mat_rgb, zq, token);
+                      let ok = out & 1;
+                      token = out;
+                      passed += ok;
+                      rejected += 1 - ok;
+                    }
+                  } else {
+                    let sr = 0;
+                    let sg = 0;
+                    let sb = 0;
+                    let alpha = if has_tex {
+                      let fu = wrap01(uw / iw);
+                      let fv = wrap01(vw / iw);
+                      let txp0 = (fu * (tex_tw as F32)) as N32;
+                      let typ0 = (fv * (tex_th as F32)) as N32;
+                      let txp = if txp0 >= tex_tw { tex_tw - 1 } else { txp0 };
+                      let typ = if typ0 >= tex_th { tex_th - 1 } else { typ0 };
+                      let texpix = atlas.load_u32(tex_offset + typ * tex_tw + txp).or_use(0);
+                      let ta = (texpix >> 24) & 0xFF;
+                      let tr = (texpix >> 16) & 0xFF;
+                      let tg = (texpix >> 8) & 0xFF;
+                      let tb = texpix & 0xFF;
+                      sr = (tr * mat_r) >> 8;
+                      sg = (tg * mat_g) >> 8;
+                      sb = (tb * mat_b) >> 8;
+                      (ta * mat_a) >> 8
+                    } else {
+                      sr = mat_r;
+                      sg = mat_g;
+                      sb = mat_b;
+                      mat_a
+                    };
+                    if alpha > 0 {
+                      let color_alpha = (alpha << 24) | pack_rgb_n(sr, sg, sb);
+                      blend_tested += 1;
+                      tested += 1;
+                      tile_tested += 1;
+                      let out = tb_tile_blend(key, color_alpha, zq, token);
+                      let ok = out & 1;
+                      token = out;
+                      blend_passed += ok;
+                      passed += ok;
+                      blend_rejected += 1 - ok;
+                      rejected += 1 - ok;
+                    } else {
+                      blend_alpha_discarded += 1;
+                    }
+                  }
+                  z += z_dx;
+                  iw += iw_dx;
+                  uw += uw_dx;
+                  vw += vw_dx;
+                  key += 65536;
+                  px += 1;
+                }
+              }
+            }
+            py += 1;
+          }
+          k += 1;
+        }
+        if tile_tested > 0 { nonempty_tiles += 1; }
+      }
+    }
+    tile += 1;
+  }
+
+  // Close the timed render window (clear + prepare + bin + raster) before
+  // checksum/composite/save.
+  let render_dep = tested * 1024 + passed + blend_tested + 1;
+  let end_tok = tb_bench_end(view_id, render_dep);
+  let allocated = tb_alloc_tiles(surface, end_tok);
+  let csum = tb_checksum(surface, end_tok);
+  let saved = tb_save(surface, view_id, csum ^ allocated ^ end_tok);
+
+  ViewStats({
+    width: width, height: height, tiles_x: tiles_x, tiles_y: tiles_y,
+    tile_count: total_tiles, instances: n_instances,
+    prepared_opaque: prepared_opaque, prepared_blend: prepared_blend,
+    bin_entries: total_bins, max_tris_tile: max_bins,
+    bin_nonempty_tiles: bin_nonempty_tiles, nonempty_tiles: nonempty_tiles,
+    rows: rows, fragments_tested: tested, fragments_passed: passed,
+    fragments_rejected: rejected, cutout_discarded: cutout_discarded,
+    blend_tested: blend_tested, blend_passed: blend_passed,
+    blend_rejected: blend_rejected, blend_alpha_discarded: blend_alpha_discarded,
+    tiles_cleared: cleared, allocated_tiles: allocated,
+    composited_tiles: saved, tile_checksum: csum,
+  })
+}
+
+/// Copy composited tile pixels through the page table into a flat linear
+/// colour Buffer (used to present the hero view via Surface + Display).
+pub fn composite_tiled_to_buffer(
+  surface: N32,
+  width: N32,
+  height: N32,
+  &color: &Buffer,
+  dep: N32,
+) -> N32 {
+  let tiles_x = (width + tile_size - 1) / tile_size;
+  let salt = (dep & 31) << 26;
+  let y = 0;
+  let read = 0;
+  while y < height {
+    let row: List[N32] = [];
+    let x = 0;
+    while x < width {
+      let c = tb_get(tb_pixel_key_at(surface, x, y, tiles_x) | salt);
+      row.push_back(c);
+      x += 1;
+    }
+    color.write_u32s(y * width, row).or_use(());
+    read += width;
+    y += 1;
+  }
+  read
+}
+
+fn flush_color_to_surface(
+  &surface: &Surface,
+  &color: &Buffer,
+  width: N32,
+  height: N32,
+) -> N32 {
+  let status = 0;
+  let y = 0;
+  while y < height and status == 0 {
+    let x = 0;
+    while x < width and status == 0 {
+      let n = min_n32(16, width - x);
+      let base = y * width + x;
+      let c0 = color.load_u32(base + 0).or_use(0);
+      let c1 = color.load_u32(base + 1).or_use(0);
+      let c2 = color.load_u32(base + 2).or_use(0);
+      let c3 = color.load_u32(base + 3).or_use(0);
+      let c4 = color.load_u32(base + 4).or_use(0);
+      let c5 = color.load_u32(base + 5).or_use(0);
+      let c6 = color.load_u32(base + 6).or_use(0);
+      let c7 = color.load_u32(base + 7).or_use(0);
+      let c8 = color.load_u32(base + 8).or_use(0);
+      let c9 = color.load_u32(base + 9).or_use(0);
+      let c10 = color.load_u32(base + 10).or_use(0);
+      let c11 = color.load_u32(base + 11).or_use(0);
+      let c12 = color.load_u32(base + 12).or_use(0);
+      let c13 = color.load_u32(base + 13).or_use(0);
+      let c14 = color.load_u32(base + 14).or_use(0);
+      let c15 = color.load_u32(base + 15).or_use(0);
+      status = surface.write_span(
+        x, y, n,
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        c8, c9, c10, c11, c12, c13, c14, c15,
+      );
+      x += 16;
+    }
+    y += 1;
+  }
+  status
+}
+
+fn bounds_for_instances(bounds: Bounds, &instances: &Array[Mat4]) -> Bounds {
+  let mnx = 1.0e30;
+  let mny = 1.0e30;
+  let mnz = 1.0e30;
+  let mxx = -1.0e30;
+  let mxy = -1.0e30;
+  let mxz = -1.0e30;
+  let ii = 0;
+  while ii < instances.len() {
+    let inst = instances.get(ii).assume();
+    let a = 0;
+    while a < 2 {
+      let b = 0;
+      while b < 2 {
+        let c = 0;
+        while c < 2 {
+          let x = if a == 0 { bounds.min.x } else { bounds.max.x };
+          let y = if b == 0 { bounds.min.y } else { bounds.max.y };
+          let z = if c == 0 { bounds.min.z } else { bounds.max.z };
+          let p = Vec4({ x: x, y: y, z: z, w: 1.0 });
+          let w = Mat4::mul_vec4(inst, p);
+          if w.x < mnx { mnx = w.x; }
+          if w.y < mny { mny = w.y; }
+          if w.z < mnz { mnz = w.z; }
+          if w.x > mxx { mxx = w.x; }
+          if w.y > mxy { mxy = w.y; }
+          if w.z > mxz { mxz = w.z; }
+          c += 1;
+        }
+        b += 1;
+      }
+      a += 1;
+    }
+    ii += 1;
+  }
+  let cx = (mnx + mxx) * 0.5;
+  let cy = (mny + mxy) * 0.5;
+  let cz = (mnz + mxz) * 0.5;
+  let dx = (mxx - mnx) * 0.5;
+  let dy = (mxy - mny) * 0.5;
+  let dz = (mxz - mnz) * 0.5;
+  let r = (dx * dx + dy * dy + dz * dz).sqrt();
+  Bounds({
+    min: Vec3({ x: mnx, y: mny, z: mnz }),
+    max: Vec3({ x: mxx, y: mxy, z: mxz }),
+    center: Vec3({ x: cx, y: cy, z: cz }),
+    radius: r,
+  })
+}
+
+fn view_json(name: String, s: ViewStats) -> String {
+  "\{\"name\":\"" ++ name ++ "\",\"width\":" ++ (s.width as String) ++ ",\"height\":" ++ (s.height as String) ++ ",\"tiles_x\":" ++ (s.tiles_x as String) ++ ",\"tiles_y\":" ++ (s.tiles_y as String) ++ ",\"tile_count\":" ++ (s.tile_count as String) ++ ",\"instances\":" ++ (s.instances as String) ++ ",\"prepared_opaque\":" ++ (s.prepared_opaque as String) ++ ",\"prepared_blend\":" ++ (s.prepared_blend as String) ++ ",\"bin_entries\":" ++ (s.bin_entries as String) ++ ",\"max_tris_tile\":" ++ (s.max_tris_tile as String) ++ ",\"bin_nonempty_tiles\":" ++ (s.bin_nonempty_tiles as String) ++ ",\"nonempty_tiles\":" ++ (s.nonempty_tiles as String) ++ ",\"rows\":" ++ (s.rows as String) ++ ",\"fragments_tested\":" ++ (s.fragments_tested as String) ++ ",\"fragments_passed\":" ++ (s.fragments_passed as String) ++ ",\"fragments_rejected\":" ++ (s.fragments_rejected as String) ++ ",\"cutout_discarded\":" ++ (s.cutout_discarded as String) ++ ",\"blend_tested\":" ++ (s.blend_tested as String) ++ ",\"blend_passed\":" ++ (s.blend_passed as String) ++ ",\"blend_rejected\":" ++ (s.blend_rejected as String) ++ ",\"blend_alpha_discarded\":" ++ (s.blend_alpha_discarded as String) ++ ",\"tiles_cleared\":" ++ (s.tiles_cleared as String) ++ ",\"allocated_tiles\":" ++ (s.allocated_tiles as String) ++ ",\"composited_tiles\":" ++ (s.composited_tiles as String) ++ ",\"tile_checksum\":" ++ (s.tile_checksum as String) ++ "}"
+}
+
+pub fn run_mesh_tiled(&io: &IO) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let txd_dict = parse_txd(&txd, txd_len);
+  let clump = parse_dff(&dff, dff_len, &txd_dict.textures);
+  let bounds = compute_bounds(&clump);
+
+  io.println("txd: {txd_dict.textures.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  io.println("dff: {clump.requested_atomics} atomics, {clump.frames.len()} frames, {clump.geometries.len()} geometries, {clump.num_materials} materials, version {clump.version.to_hex()}");
+
+  // Decode all TXD textures into one linear atlas Buffer (Vine DXT decode).
+  let total_px = 0;
+  let i = 0;
+  while i < txd_dict.textures.len() {
+    let t = txd_dict.textures.get(i).assume();
+    total_px += t.width * t.height;
+    i += 1;
+  }
+  let atlas = Buffer::alloc(total_px).assume();
+  let tex_offsets: Array[N32] = Array::empty;
+  let tex_alpha_kinds: Array[N32] = Array::empty;
+  let atlas_off = 0;
+  i = 0;
+  while i < txd_dict.textures.len() {
+    let t = txd_dict.textures.get(i).assume();
+    let n = t.width * t.height;
+    let temp = Buffer::alloc(n).assume();
+    let kind = decode_texture(&txd, &temp, t);
+    let path = "vine-city/experiments/mesh-tiled/textures/" ++ t.name ++ ".ppm";
+    temp.export_ppm(path, t.width, t.height).or_use(());
+    let preview = Buffer::alloc(n).assume();
+    let pi = 0;
+    while pi < n {
+      let src = temp.load_u32(pi).or_use(0);
+      let pa = (src >> 24) & 0xFF;
+      let pxx = pi % t.width;
+      let pyy = pi / t.width;
+      let bg = if ((((pxx >> 4) + (pyy >> 4)) & 1) == 0) { 48 } else { 96 };
+      let sr = (src >> 16) & 0xFF;
+      let sg = (src >> 8) & 0xFF;
+      let sb = src & 0xFF;
+      let inv = 255 - pa;
+      let pr = (sr * pa + bg * inv) >> 8;
+      let pg = (sg * pa + bg * inv) >> 8;
+      let pb = (sb * pa + bg * inv) >> 8;
+      preview.store_u32(pi, pack_rgb_n(pr, pg, pb)).or_use(());
+      pi += 1;
+    }
+    let apath = "vine-city/experiments/mesh-tiled/textures/" ++ t.name ++ "_alpha.ppm";
+    preview.export_ppm(apath, t.width, t.height).or_use(());
+    preview.free().or_use(());
+    let list = temp.read_u32s(0, n).assume();
+    atlas.write_u32s(atlas_off, list).or_use(());
+    tex_offsets.push_back(atlas_off);
+    tex_alpha_kinds.push_back(kind);
+    io.println("  decoded {t.name} {t.width}x{t.height} alpha_kind={kind} atlas_offset={atlas_off}");
+    atlas_off += n;
+    temp.free().or_use(());
+    i += 1;
+  }
+
+  let dep_init = (atlas.len() ^ total_px) + 1;
+  let display = Display::take(&io).assume();
+  let params = display.params();
+  let width = params >> 16;
+  let height = params & 0xFFFF;
+  let clear = 0x1b222c;
+  let center = bounds.center;
+  let dist = bounds.radius * 2.15;
+  let eye_side = Vec3::add(center, dir_scaled(-0.95, -1.15, 0.48, dist));
+  let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
+  let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
+  let up_z = v3(0.0, 0.0, 1.0);
+  let up_y = v3(0.0, 1.0, 0.0);
+
+  let instances_one: Array[Mat4] = Array::empty;
+  instances_one.push_back(Mat4::identity());
+
+  // Single-car views on one reused tiled surface (same cameras as mesh-base).
+  let tiled_surface = tb_new(width, height);
+  let tc = tb_tile_count(tiled_surface);
+  io.println("tiled surface {width}x{height}: {tc} tiles of 32x32");
+  let stats_rear = render_tiled_view(
+    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    tiled_surface, width, height, eye_side, center, up_z, clear, &instances_one, 0, dep_init,
+  );
+  io.println("view rear34: tiles={stats_rear.tiles_x}x{stats_rear.tiles_y} prep={stats_rear.prepared_opaque}+{stats_rear.prepared_blend} bins={stats_rear.bin_entries} max/tile={stats_rear.max_tris_tile} tested={stats_rear.fragments_tested} passed={stats_rear.fragments_passed} rejected={stats_rear.fragments_rejected} blend={stats_rear.blend_tested}/{stats_rear.blend_passed} cutout={stats_rear.cutout_discarded} checksum={stats_rear.tile_checksum}");
+  let stats_top = render_tiled_view(
+    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    tiled_surface, width, height, eye_top, center, up_y, clear, &instances_one, 1, stats_rear.tile_checksum ^ stats_rear.composited_tiles ^ stats_rear.fragments_passed ^ 1,
+  );
+  io.println("view top: tiles={stats_top.tiles_x}x{stats_top.tiles_y} prep={stats_top.prepared_opaque}+{stats_top.prepared_blend} bins={stats_top.bin_entries} max/tile={stats_top.max_tris_tile} tested={stats_top.fragments_tested} passed={stats_top.fragments_passed} rejected={stats_top.fragments_rejected} blend={stats_top.blend_tested}/{stats_top.blend_passed} cutout={stats_top.cutout_discarded} checksum={stats_top.tile_checksum}");
+  let stats_front = render_tiled_view(
+    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    tiled_surface, width, height, eye_front, center, up_z, clear, &instances_one, 2, stats_top.tile_checksum ^ stats_top.composited_tiles ^ stats_top.fragments_passed ^ 1,
+  );
+  io.println("view front34: tiles={stats_front.tiles_x}x{stats_front.tiles_y} prep={stats_front.prepared_opaque}+{stats_front.prepared_blend} bins={stats_front.bin_entries} max/tile={stats_front.max_tris_tile} tested={stats_front.fragments_tested} passed={stats_front.fragments_passed} rejected={stats_front.fragments_rejected} blend={stats_front.blend_tested}/{stats_front.blend_passed} cutout={stats_front.cutout_discarded} checksum={stats_front.tile_checksum}");
+
+  // Composite the front view tile-by-tile into a flat Buffer and present via
+  // the existing Surface + Display split (hero.tga).
+  let color = Buffer::alloc(width * height).assume();
+  let read = composite_tiled_to_buffer(tiled_surface, width, height, &color, stats_front.fragments_tested ^ stats_front.composited_tiles ^ stats_front.tile_checksum);
+  let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
+  let flush_status = flush_color_to_surface(&surface, &color, width, height);
+  let present_checksum = surface.checksum();
+  let present = display.present(&surface);
+  io.println("present: {width}x{height} read={read} flush={flush_status} present={present} checksum={present_checksum}");
+  surface.release();
+  color.free().or_use(());
+  let destroyed0 = tb_destroy(tiled_surface, present_checksum ^ read);
+
+  // Multi-instance scene: three transformed copies share the parsed mesh/atlas.
+  let mw = 480;
+  let mh = 360;
+  let instances_multi: Array[Mat4] = Array::empty;
+  instances_multi.push_back(Mat4::mul(
+    translation(-4.55, 0.35, 0.0),
+    Mat4::mul(rotation_z(0.9394, 0.3429), scaling_z(1.0)),
+  ));
+  instances_multi.push_back(Mat4::mul(
+    translation(0.0, -0.45, 0.0),
+    Mat4::mul(rotation_z(0.9950, -0.0998), scaling_z(1.0)),
+  ));
+  instances_multi.push_back(Mat4::mul(
+    translation(4.65, 0.55, 0.0),
+    Mat4::mul(rotation_z(0.7317, 0.6816), scaling_z(0.95)),
+  ));
+  let mb = bounds_for_instances(bounds, &instances_multi);
+  let mdist = mb.radius * 2.05;
+  let meye = Vec3::add(mb.center, dir_scaled(0.62, 1.22, 0.60, mdist));
+  let multi_surface = tb_new(mw, mh);
+  let stats_multi = render_tiled_view(
+    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    multi_surface, mw, mh, meye, mb.center, up_z, clear, &instances_multi, 3, destroyed0 ^ 1,
+  );
+  io.println("view multi3: {mw}x{mh} tiles={stats_multi.tiles_x}x{stats_multi.tiles_y} instances={stats_multi.instances} prep={stats_multi.prepared_opaque}+{stats_multi.prepared_blend} bins={stats_multi.bin_entries} max/tile={stats_multi.max_tris_tile} tested={stats_multi.fragments_tested} passed={stats_multi.fragments_passed} rejected={stats_multi.fragments_rejected} blend={stats_multi.blend_tested}/{stats_multi.blend_passed} cutout={stats_multi.cutout_discarded} checksum={stats_multi.tile_checksum}");
+  let destroyed1 = tb_destroy(multi_surface, stats_multi.tile_checksum ^ stats_multi.fragments_passed);
+
+  // Stats / mesh JSON (Vine File API).
+  let tex_json = "";
+  let ti2 = 0;
+  while ti2 < txd_dict.textures.len() {
+    let t = txd_dict.textures.get(ti2).assume();
+    let kind = tex_alpha_kinds.get(ti2).assume();
+    let off = tex_offsets.get(ti2).assume();
+    if ti2 > 0 { tex_json ++= ","; }
+    tex_json ++= "\{\"name\":\"" ++ t.name ++ "\",\"mask\":\"" ++ t.mask ++ "\",\"width\":" ++ (t.width as String) ++ ",\"height\":" ++ (t.height as String) ++ ",\"format\":" ++ (t.format as String) ++ ",\"compression\":" ++ (t.compression as String) ++ ",\"levels\":" ++ (t.num_levels as String) ++ ",\"level0_size\":" ++ (t.level0_size as String) ++ ",\"filter_addressing\":" ++ (t.filter_addressing as String) ++ ",\"alpha_kind\":" ++ (kind as String) ++ ",\"atlas_offset\":" ++ (off as String) ++ "}";
+    ti2 += 1;
+  }
+  let total_tris = 0;
+  let total_verts = 0;
+  let gi = 0;
+  while gi < clump.geometries.len() {
+    let g = clump.geometries.get(gi).assume();
+    total_tris += g.tris.len();
+    total_verts += g.positions.len();
+    gi += 1;
+  }
+  let views_json = view_json("rear34", stats_rear) ++ "," ++ view_json("top", stats_top) ++ "," ++ view_json("front34", stats_front) ++ "," ++ view_json("multi3", stats_multi);
+  let json = "\{\"dff\":\{\"version\":" ++ (clump.version as String) ++ ",\"frames\":" ++ (clump.frames.len() as String) ++ ",\"geometries\":" ++ (clump.geometries.len() as String) ++ ",\"atomics\":" ++ (clump.atomics.len() as String) ++ ",\"materials\":" ++ (clump.num_materials as String) ++ ",\"vertices\":" ++ (total_verts as String) ++ ",\"triangles\":" ++ (total_tris as String) ++ ",\"bounds\":\{\"min\":[" ++ (bounds.min.x as String) ++ "," ++ (bounds.min.y as String) ++ "," ++ (bounds.min.z as String) ++ "],\"max\":[" ++ (bounds.max.x as String) ++ "," ++ (bounds.max.y as String) ++ "," ++ (bounds.max.z as String) ++ "],\"radius\":" ++ (bounds.radius as String) ++ "}},\"render\":\{\"size\":[" ++ (width as String) ++ "," ++ (height as String) ++ "],\"present_checksum\":" ++ (present_checksum as String) ++ ",\"present\":\"" ++ (present as String) ++ "\",\"flush_status\":" ++ (flush_status as String) ++ ",\"composited_read\":" ++ (read as String) ++ ",\"multi_size\":[" ++ (mw as String) ++ "," ++ (mh as String) ++ "],\"multi_center\":[" ++ (mb.center.x as String) ++ "," ++ (mb.center.y as String) ++ "," ++ (mb.center.z as String) ++ "],\"multi_radius\":" ++ (mb.radius as String) ++ ",\"destroyed\":[" ++ (destroyed0 as String) ++ "," ++ (destroyed1 as String) ++ "]},\"textures\":[" ++ tex_json ++ "],\"views\":[" ++ views_json ++ "]}";
+  let file = File::create(&io, "vine-city/experiments/mesh-tiled/views_stats.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+
+  display.release();
+  atlas.free().or_use(());
+  txd.free().or_use(());
+  dff.free().or_use(());
+}

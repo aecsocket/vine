@@ -149,20 +149,68 @@ Buffer::freeze(self) -> Blob   // or copy/CoW variant
 - Security/zeroing/quota expectations if untrusted domains are in scope.
 - How do RenderWare/librw rasters, textures, geometry streams, and image codecs map onto `Blob`/`Buffer`/views? (librw details in `vine-city/references/librw`; target input/output and testbench notes elsewhere.)
 
-## Cross-link: observations from Surface/Display experiment (Dec 2026)
+## Buffer regions with split/join (selected direction)
 
-See `slop/DISPLAY.md` for the full Surface/Display split experiment (`vine-city/experiments/surface-display/`).
+A whole-buffer linear handle serializes all operations on it, even disjoint ranges:
+writing `buf[0]` then `buf[1]` consumes/returns the same handle and creates a total order. For parallel inet/HIVM work we need disjoint regions that are independent capabilities.
 
-- Renderer kept a full-frame local `Array[N32]` colour buffer + `Array[F32]` depth buffer in Vine and uploaded the completed frame with 16-pixel bulk `write_span` calls to a linear `Surface` capability. No per-pixel host/display ExtFn calls were used.
-- `Array[T]` works for local render targets but its O(log n) tree traversal (`%`, `/`, `/2`, `+1/2` N32 ext arithmetic per level) dominates rasterizer cost (~1 s/scene at 160x120 in release, ~8-14 s in debug for 1-2 frames). This reinforces the case for the Buffer/Blob primitive / bulk ops in this note.
-- Passing pixel spans as `Ext[List[N32]]` from Vine in a hot loop still costs one `ivm:list:push` host call per pixel; a fixed-arity 16-pixel span (64 bytes) was used instead (one extraction per 64-byte chunk). `read_span` using an ExtList is acceptable for low-frequency test readback only.
-- Linear ExtVal handles (`COPY = false`) for both Surface and Display gave deterministic ordering of side-effecting ops via data dependence; copyable handles allowed `release` to be scheduled before `present` in the unordered net evaluation. Table+generation was kept underneath for stale-handle safety.
+Design:
+- `Buffer` is a generic HIVM primitive (not graphics-specific): a linear, uniquely-owned **contiguous region** capability (`COPY = false`), backed by a refcounted allocation table.
+- A handle represents `(allocation, offset, len, generation)`; allocations are freed when the last live region is freed/consumed. Invariant: all live regions of an allocation are disjoint.
+- Primitive operations: `alloc(len)`, `len`, `split(self, at) -> Result<(Buffer, Buffer), (Buffer, Err)>` (consumes region, returns `[0,at)` and `[at,len)`), `join(left, right) -> Result<Buffer, (Buffer, Buffer, Err)>` (same allocation, adjacent ranges; failure returns both handles so linearity is preserved), `free`, plus load/store/fill/copy/read/write range. Operations thread/consume the region handle and bounds-check against the region.
+- Splitting recursively partitions a buffer; children have no data dependency on each other and may be reduced/executed in parallel. `join` consumes the returned child handles and is the natural frame-end synchronization before scanout/present.
+- `Surface` (a hivm-library type, not an ExtTy) wraps a root `Buffer` + width/height/stride/format. A renderer can split the root buffer into disjoint **row bands** (contiguous in row-major) for parallel fragment work, then join before `Display::present`. For 2D tiles, either use tile-major backing layout (each tile contiguous) or the approach-2 tile pool + explicit composite into a flat front buffer.
+- Read-only sharing is a separate concept: mutable `Buffer` regions remain linear; textures/shared assets should use an immutable `Blob` (copyable/refcounted or hardware read-only) so many fragment workers can read it concurrently without serialization.
+- Linearity handles overlap too, as long as the region handle stays linear and every mutation threads it: overlapping writes inside one region are serialized by the single handle/place dependency (same way `&IO` orders async IO calls); disjoint regions from `split` have no dependency and run in parallel with no races. The old caveat only applies if the handle is made forkable/copyable or an operation mutates aliased/raw memory without threading the linear handle. Linearity guarantees serialization/mutual exclusion, not a particular source order or value semantics: if overlapping fragments must resolve deterministically (depth/painter), impose dependencies or use atomic depth-test/ownership (as approach 2's `frag` did). Parallel read-only access still needs immutable `Blob`/shared RO handles.
+- Host prototype caveat: a global mutex in the host table would still serialize simulated parallel work; per-allocation/region synchronization (or trusting disjointness with unsafe/sharded access) is needed to actually exercise parallelism. IVM's current host runner is single-threaded; the dataflow independence is what matters for HIVM scheduling.
 
-## Canonical benchmark observation (Dec 2026)
+## Shared<T>: immutables with refcounted handles
 
-Ran `vine-city-bench-v1` (192x144, 18 flat triangles, full-frame local `Array[N32]` color + `Array[F32]` depth, 6 frames incl. 1 warmup) through the Surface/Display renderer:
+Second primitive alongside `Buffer`: `Shared<T>` = fixed, immutable, ref-counted value of arbitrary shareable Vine type `T`.
 
-- Exact pixel match to `golden.ppm` (0 differing pixels by `check_output.py`).
-- Release: mean 1136.25 ms/frame (median 1133.31), total timed 5681.25 ms for 5 frames, heap peak ~55.3 MB, 227.0 M interactions / 67.8 M extrinsics over the full 6-frame run (~37.8 M interactions and ~11.3 M ext callbacks per frame).
-- Bottleneck is overwhelmingly local `Array` indexing + per-pixel float edge/raster arithmetic in Vine, not Surface bulk spans (1,728 `write_span` calls/frame, 16 px each) or clear/present.
-- Reinforces priority of a real Buffer/Blob linear memory primitive (or intrinsic mapped fast path) and possibly tile-binned rasterization over further host-span API tuning.
+- Surface: opaque generic Vine type wrapping a machine handle `(slot, generation)`; `T` is compile-time only (erased at runtime), kind of like `File`/`Ext[T]`. Wrapper implements `Fork[Shared<T>]` (retain handle / increment rc) and `Drop[Shared<T>]` (release / decrement rc, free at 0); `T` need not be Forkable just to copy the handle, but `get`/thaw requires `T: Fork` (or use read-only `with`/borrow).
+- Machine payload: ideally a frozen closed Vine value/net graph in immutable memory (template) + rc/len/metadata; `freeze(value)` snapshots/moves the value into read-only store; `get` instantiates/fork a fresh copy from the template (or `with`/read-only view reads it in place without copying). This supports arbitrary pure data without per-type serialization. Needs VM/hardware support for graph freeze/copy or read-only references; cannot freeze linear resources (`IO`, `Buffer`, places) or anything needing interior mutation; `T+`/Fork bound or `Shareable` marker enforces.
+- Prototype alternative (current IVM/host): restrict to `T` with an `Ext[T]`/codec encoding (structural derive covers most data types) and store encoded blob/object in host table; `get` decodes a copy. Simpler but not truly arbitrary T and pays copy/encode cost.
+- Refcount variants: (a) underlying handle linear `COPY=false` + explicit `shared:retain`/`shared:release` ExtFns called by wrapper `Fork`/`Drop` (works with today's IVM; accidental raw dup/erase faults); (b) hardware/VM-level refcounted copyable ExtVal where fan/eraser/dup automatically inc/dec rc (zero-overhead wrapper, requires ExtVal hook/hardware atomics). Refcount must be atomic/linearized for concurrent retain/release; free table slot/pages on zero and bump generation.
+- `Shared<T>` is immutable/copyable/shareable only; mutable data stays in linear `Buffer` regions split disjointly. Textures/asset blobs/geometry caches naturally use `Shared<Blob>`/`Shared<Geometry>`; `Shared<T>` values must be closed/pure and not contain mutable Buffer handles or resources needing side-effecting drop.
+- API sketch: `Shared::new[T+](value: T) -> Shared[T]`, `Shared::get[T+](&self) -> T`, optionally `Shared::with[R, T](&self, f: fn(&T)->R) -> R` for zero-copy read-only access; `Fork`/`Drop` on the wrapper for refcounting.
+- At the net/ExtVal level, freezing an ExtVal can store its `(ty_id, 45-bit payload)` in an immutable shared cell and hand consumers a read-only ExtVal/view sharing the same payload (same bits, distinct frozen/read-only ExtTy or checked frozen flag). This is only sound if (a) the payload is genuinely immutable/reference-like, (b) consumers cannot call mutating ExtFns on it (separate frozen type id or frozen bit check), (c) ownership/lifetime is tracked (Shared wrapper retain/release, or VM copy/erase refcount hooks; do not hand out untracked raw copies), and (d) `freeze` consumes/owns or copies the backing so the caller has no mutable alias. For structural Vine values that are not a single ExtVal, need frozen net-graph snapshot or an `Ext[T]`/codec representation.
+- Byte-array/shared-blob access should get bulk range ExtFns rather than per-element calls: `shared:len`, `shared:load_u8/u32(offset)`, `shared:slice(offset,len)` (refcounted view into same backing, no copy), `shared:copy_out(offset, dst Buffer, dst_off, len)` / `shared:read_range` into mutable disjoint buffer, optional checksum. Bounds/alignment checked; parallel reads are safe without locks because backing is immutable. `Shared<Blob>`/`Shared<Bytes>` is the practical core; generic `Shared<T>` wraps it for structured values.
+
+## Cross-link: tiled/paged render target experiment (Dec 2026)
+
+Branch `exp/mesh-tiled`; details in `slop/TILED.md` and
+`vine-city/experiments/mesh-tiled/README.md`.
+
+- Implemented a 32x32 tile pool/page-table render target for the real Infernus
+  (host Rust backing in `hivm/src/tiled.rs` + `hivm/hivm/tiled/tiled.vi`,
+  Vine rasterization in `tiled_lib.vi`): each tile is 8192 B (32*32 u32 color +
+  32*32 u32 depth), page table 4 B/tile, lazy allocation/free list, bound tile
+  handle per nonempty tile (129 binds / 206,597 fragment tests = 0.062%).
+- Memory tradeoff measured: 320x240 tiled payload 655,360 B vs flat 614,400 B
+  (+6.67% padding), 480x360 1,474,560 B vs 1,382,400 B (+6.67%); page table
+  320/720 B (0.049%).  Pool peak 180 tiles (1.47 MB), 260 allocs/frees with 80
+  freed slots reused by the larger surface; final live 0.  Tiles are
+  contiguous linear per-tile color/depth arrays behind host backing; future
+  HIVM mapping is tile-major linear Buffer regions / `split`/`join` disjoint
+  regions (this note's Buffer-region design) or host page-table walk unit.
+- Shared read-only atlas `Buffer` (one `load_u32` per tested fragment) works
+  for single-threaded IVM and multi-instance sharing; parallel tile workers
+  will need frozen `Shared<Blob>`/`Shared<T>` (above) rather than shared mutable
+  buffers.  Tile-by-tile compositing goes through page table via host Rust;
+  hero present read back 76,800 pixels via `tb:get` into flat Buffer ->
+  Surface -> Display (checksum matches mesh-base).
+- Ordering finding: plain-N32 side-effecting ExtFns are unordered by IVM nets,
+  so tile fragment updates needed explicit dependency tokens (per tile:
+  `dep -> (dep+2 masked)|passed` low bit pass/fail) and clear/bind/save salts;
+  per-tile tokens preserve tile independence while making blend RMW
+  deterministic.  Also flexible `struct*` value copies in hot paths fork
+  contained arrays/strings (avoid by refs/`.at()`), which is another argument
+  for flat linear Buffer streams (SoA) later.
+- Result: pixel-identical to flat mesh-base for the three 320x240 views and
+  same 979205580 Surface checksum; host runtime ~23.5 s vs mesh-base ~5.2 s
+  (extra 3-instance view included; tiled ~2-3x slower per single-car view due
+  to prepare/binning in single-threaded IVM).  Full alternatives/tradeoffs
+  (16x16/64x64 tiles, per-tile Buffer handles, bitmask vs list binning, fused
+  vs separate fragment ops, alpha sorting, sampling/depth order, composite/present)
+  in `slop/TILED.md`.
