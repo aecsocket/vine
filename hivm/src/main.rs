@@ -3,11 +3,21 @@ use std::{fs, path::PathBuf, sync::mpsc, thread};
 use anyhow::{Context, Result, anyhow};
 use hivm::{Window, display};
 use ivm::{
-  host::{Host, IVM, ext::common, runner::Runner},
+  host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
 };
-use ivy::{name::Table, text::parser::Parser};
+use ivy::{
+  name::{NameId, Table},
+  net::FlatNet,
+  text::parser::Parser,
+};
 use minifb::{Key, WindowOptions};
+use vine::{
+  backend::{BackendConfig, Target, backend},
+  compiler::Compiler,
+  components::loader::{Loader, RealFS},
+  structures::ast::Ident,
+};
 
 #[derive(clap::Parser)]
 struct Cli {
@@ -16,18 +26,125 @@ struct Cli {
   width: usize,
   #[arg(long, default_value_t = 480)]
   height: usize,
+  /// Run without opening a minifb window.
+  #[arg(long)]
+  headless: bool,
+  /// Write each presented frame to this path (.tga or .ppm).
+  #[arg(long)]
+  screenshot: Option<PathBuf>,
+  /// Additional Vine library source/path (e.g. `hivm/hivm` or `name=path`).
+  #[arg(long = "lib")]
+  libs: Vec<String>,
+  /// Compile Vine in debug mode.
+  #[arg(long)]
+  debug: bool,
+}
+
+fn root_source() -> PathBuf {
+  if let Ok(root) = std::env::var("VINE_ROOT_PATH") {
+    return PathBuf::from(root);
+  }
+  PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("root")
+}
+
+fn compile_vine(src: &PathBuf, libs: &[String], debug: bool) -> Result<(Table, vine_util::HashMap<NameId, FlatNet>)> {
+  let mut compiler = Compiler::new(debug, Some(vec![Ident::new("main").unwrap()]), Default::default());
+  let mut loader = Loader::new(&mut compiler, RealFS, None);
+
+  loader.load_mod(Ident::new("root".into()).ok_or_else(|| anyhow!("invalid root name"))?, root_source());
+  for spec in libs {
+    let (name, path) = match spec.split_once('=') {
+      Some((name, path)) => (
+        Ident::new(name).ok_or_else(|| anyhow!("invalid lib name `{name}`"))?,
+        PathBuf::from(path),
+      ),
+      None => {
+        let path = PathBuf::from(spec);
+        let name = RealFS::detect_name(&path)
+          .ok_or_else(|| anyhow!("could not detect lib name for `{spec}`"))?;
+        (name, path)
+      }
+    };
+    loader.load_mod(name, path);
+  }
+
+  let main_name = RealFS::detect_name(src).ok_or_else(|| anyhow!("could not detect main name for `{}`", src.display()))?;
+  loader.load_main_mod(main_name, src.clone());
+
+  let mut table = Table::default();
+  let mut nets = Default::default();
+  if compiler.compile(&mut table, &mut nets, ()).is_err() {
+    for spans in compiler.format_diags() {
+      let mut line = String::new();
+      for span in spans {
+        line.push_str(&span.content);
+      }
+      eprintln!("{line}");
+    }
+    return Err(anyhow!("Vine compilation failed"));
+  }
+
+  let config = BackendConfig {
+    target: Target::Ivm,
+    entrypoints: None,
+    optimize: true,
+    optimize_all: false,
+    optimize_limit: None,
+    prune: true,
+  };
+  backend(&mut table, &config, &mut nets);
+  Ok((table, nets))
+}
+
+fn parse_ivy(src: &PathBuf) -> Result<(Table, vine_util::HashMap<NameId, FlatNet>)> {
+  let src_contents = fs::read_to_string(src).context("reading source")?;
+  let mut table = Table::default();
+  let nets =
+    Parser::parse(&mut table, &src_contents).map_err(|err| anyhow!("parsing source: {err:?}"))?;
+  let nets = nets.to_flat_nets().map_err(|err| anyhow!("creating flat nets: {err:?}"))?;
+  Ok((table, nets))
+}
+
+fn run_headless(
+  table: &mut Table,
+  nets: &vine_util::HashMap<NameId, FlatNet>,
+  config: display::DisplayConfig,
+) -> Result<()> {
+  let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+  let mut heap = Heap::new();
+  let mut ivm = IVM::new();
+  let mut host = Host::new(&mut ivm);
+  let extrinsics = (
+    common::all(),
+    platform::all(args, std::io::stdin, std::io::stdout),
+    display::extrinsics(config),
+  );
+  let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
+  let (_stats, flags) = runner.normalize(false, 1, StdHooks);
+  if !flags.success() {
+    eprintln!("{}", flags.error_message(false));
+    std::process::exit(1);
+  }
+  Ok(())
 }
 
 fn main() -> Result<()> {
   let cli = <Cli as clap::Parser>::parse();
 
-  let src_contents = fs::read_to_string(cli.src).context("reading source")?;
-  let mut table = Table::default();
-  let nets =
-    Parser::parse(&mut table, &src_contents).map_err(|err| anyhow!("parsing source: {err:?}"))?;
-  let nets = nets.to_flat_nets().map_err(|err| anyhow!("creating flat nets: {err:?}"))?;
+  let (mut table, nets) = if cli.src.extension().and_then(|e| e.to_str()) == Some("vi") {
+    compile_vine(&cli.src, &cli.libs, cli.debug)?
+  } else {
+    parse_ivy(&cli.src)?
+  };
 
   let (width, height) = (cli.width, cli.height);
+  let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone());
+
+  if cli.headless {
+    run_headless(&mut table, &nets, config)?;
+    return Ok(());
+  }
+
   let mut window = Window::new(
     "HIVM",
     width,
@@ -37,14 +154,23 @@ fn main() -> Result<()> {
   )
   .context("creating window")?;
   let (tx_window_command, rx_window_command) = mpsc::sync_channel(16);
+  config = config.with_window(tx_window_command);
 
   thread::spawn(move || {
+    let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
     let mut heap = Heap::new();
     let mut ivm = IVM::new();
     let mut host = Host::new(&mut ivm);
-    let extrinsics = (common::all(), display::extrinsics(width, height, tx_window_command));
+    let extrinsics = (
+      common::all(),
+      platform::all(args, std::io::stdin, std::io::stdout),
+      display::extrinsics(config),
+    );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
-    runner.normalize(false, 1, StdHooks);
+    let (_stats, flags) = runner.normalize(false, 1, StdHooks);
+    if !flags.success() {
+      eprintln!("{}", flags.error_message(false));
+    }
   });
 
   while window.is_open() && !window.is_key_down(Key::Escape) {
