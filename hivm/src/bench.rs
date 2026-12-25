@@ -101,6 +101,14 @@ pub fn write_raw_json(
   writeln!(&mut out, "  \"process_wall_ms\": {process_wall_ms:.6},").unwrap();
   writeln!(&mut out, "  \"interactions_total\": {},", stats.interactions()).unwrap();
   writeln!(&mut out, "  \"extrinsic_interactions\": {},", stats.extrinsic).unwrap();
+  writeln!(&mut out, "  \"workers_spawned\": {},", stats.workers_spawned).unwrap();
+  writeln!(&mut out, "  \"workers_used\": {},", stats.workers_used).unwrap();
+  writeln!(&mut out, "  \"worker_min\": {},", stats.worker_min).unwrap();
+  writeln!(&mut out, "  \"worker_avg\": {},", stats.worker_avg()).unwrap();
+  writeln!(&mut out, "  \"worker_max\": {},", stats.worker_max).unwrap();
+  writeln!(&mut out, "  \"work_move\": {},", stats.work_move).unwrap();
+  writeln!(&mut out, "  \"time_clock_ms\": {:.6},", stats.time_clock.as_secs_f64() * 1000.0).unwrap();
+  writeln!(&mut out, "  \"time_total_ms\": {:.6},", stats.time_total.as_secs_f64() * 1000.0).unwrap();
   writeln!(&mut out, "  \"interactions_breakdown\": {{").unwrap();
   writeln!(&mut out, "    \"annihilate\": {},", stats.annihilate).unwrap();
   writeln!(&mut out, "    \"commute\": {},", stats.commute).unwrap();
