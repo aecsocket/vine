@@ -383,3 +383,16 @@ Comparison with corrected `mesh-base`:
   overhead measurement.
 - Faking pixels / reference screenshots (all pixels from parsed DFF + Vine DXT
   decode + Vine rasterization into tiles).
+
+## Superseded path: Vine-native tiling (Dec 2026, `exp/mesh-vine-tiled`)
+
+The host `TiledRuntime` described above was a prototype shortcut.  Proper
+layering puts tiling in Vine over generic linear memory: host only provides
+mutable linear `Buffer`s and immutable read-only `Blob`s (no TiledRuntime,
+no tile keys/page table/pool, no fused fragment ops, no host save/composite).
+`Array::map_unordered` fans independent tile tasks over disjoint per-tile
+Buffers; triangle/bin/atlas data is packed into frozen Blobs; depth/blend
+runs in Vine.  At 16 workers: 2.50/3.19/5.44 s vs flat 10.90/16.42/24.27 s
+(4.36×/5.15×/4.46×), pixel-identical at 320/480/960; heap/RSS is higher for
+tiled (1.33 GiB heap / 1.49 GiB RSS at 960×540).  Details and alternatives:
+`slop/VINE_TILED.md`.  The old host-tile branch remains historical only.

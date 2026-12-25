@@ -206,3 +206,20 @@ hard-coded 1 worker; flat `run_bench.py` accepts `--workers`.
   flat 16-worker, at the cost of higher parallel heap high-water and RSS.
   Artifacts: `experiments/mesh-bench-flat/summary_workers16.json`,
   `results/workers16/*`.
+
+## 16-worker flat vs Vine-native tiled benchmark (new branch `exp/mesh-vine-tiled`)
+
+See `slop/VINE_TILED.md` and `experiments/mesh-vine-tiled/README.md`.
+Host `TiledRuntime` removed; generic lock-free linear `Buffer` + `Blob`
+implemented; tiling moved into Vine (`Array::map_unordered` tile tasks,
+per-tile linear Buffers, immutable tri/bin/atlas Blobs, Vine depth/blend,
+row-major composite).
+
+| res | flat 16w wall | tiled 16w wall | speedup | flat heap | tiled heap | flat maxrss | tiled maxrss |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 320×240 | 10.90 s | 2.50 s | 4.36× | 144.7 MiB | 277.6 MiB | 275.5 MiB | 422.6 MiB |
+| 480×360 | 16.42 s | 3.19 s | 5.15× | 144.3 MiB | 538.7 MiB | 276.6 MiB | 686.7 MiB |
+| 960×540 | 24.27 s | 5.44 s | 4.46× | 188.7 MiB | 1,332.9 MiB | 323.4 MiB | 1,492.1 MiB |
+
+Verification: all 3 views x 3 resolutions byte-identical tiled vs flat at 16
+workers (`verification.json`). Old host-tiled 16w was `3.12/4.76/9.23 s`.

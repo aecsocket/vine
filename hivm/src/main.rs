@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, bench, buffer::BufferRuntime, display, tiled::TiledRuntime};
+use hivm::{Window, bench, buffer::BufferRuntime, display};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -41,9 +41,6 @@ struct Cli {
   /// Write raw host benchmark timing/interaction metrics JSON to this path.
   #[arg(long)]
   bench_raw: Option<PathBuf>,
-  /// Write tiled buffer/pool/operation host stats JSON to this path.
-  #[arg(long)]
-  tiled_stats: Option<PathBuf>,
   /// Number of IVM worker threads (1 = one worker thread, >1 = parallel normalization).
   #[arg(long, default_value_t = 1)]
   workers: usize,
@@ -119,7 +116,6 @@ fn run_headless(
   nets: &vine_util::HashMap<NameId, FlatNet>,
   config: display::DisplayConfig,
   bench_raw: Option<PathBuf>,
-  tiled_stats: Option<PathBuf>,
   compile_ms: Option<f64>,
   process_start: Instant,
   workers: usize,
@@ -127,7 +123,6 @@ fn run_headless(
   let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
   let buffers = BufferRuntime::new();
-  let tiled = TiledRuntime::new();
   let mut heap = Heap::new();
   let mut ivm = IVM::new();
   let mut host = Host::new(&mut ivm);
@@ -137,7 +132,6 @@ fn run_headless(
     display::extrinsics(config),
     bench::extrinsics(recorder.clone()),
     buffers.extrinsics(),
-    tiled.extrinsics(),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
@@ -150,9 +144,6 @@ fn run_headless(
   if let Some(path) = bench_raw {
     let process_wall_ms = process_start.elapsed().as_secs_f64() * 1000.0;
     bench::write_raw_json(&path, &recorder, &stats, compile_ms, normalize_wall_ms, process_wall_ms)?;
-  }
-  if let Some(path) = tiled_stats {
-    tiled.write_stats_json(&path)?;
   }
   Ok(())
 }
@@ -175,7 +166,7 @@ fn main() -> Result<()> {
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone());
 
   if cli.headless {
-    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), cli.tiled_stats.clone(), compile_ms, process_start, workers)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers)?;
     return Ok(());
   }
 
@@ -193,7 +184,6 @@ fn main() -> Result<()> {
   thread::spawn(move || {
     let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
     let buffers = BufferRuntime::new();
-    let tiled = TiledRuntime::new();
     let mut heap = Heap::new();
     let mut ivm = IVM::new();
     let mut host = Host::new(&mut ivm);
@@ -202,7 +192,6 @@ fn main() -> Result<()> {
       platform::all(args, std::io::stdin, std::io::stdout),
       display::extrinsics(config),
       buffers.extrinsics(),
-      tiled.extrinsics(),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);

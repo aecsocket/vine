@@ -220,3 +220,18 @@ details in `slop/TILED.md` and `vine-city/experiments/mesh-tiled/README.md`.
   bitmask vs list binning, fused vs separate fragment ops, alpha sorting,
   sampling/depth order, composite/present, wheel merge vs separate instance,
   name-suffix filtering) in `slop/TILED.md`.
+
+## Linear memory refactor for Vine-native tiling (Dec 2026)
+
+- `BufferRuntime` no longer uses `Arc<Mutex<BufferState>>`.  It owns a fixed
+  slot table; `Buffer` handles are linear ExtVals; hot read/write operations
+  touch only their slot via linear-ownership invariant (no global lock).
+  ExtFn closures borrow `&'ivm BufferRuntime` rather than cloning an Arc.
+- Read-only scene data uses a copyable immutable `Blob` frozen from a
+  consumed linear Buffer into a `OnceLock` slot; `Blob::load_u32` is lock-free
+  and safe for concurrent worker fan-out.  Blobs are pinned to runtime
+  lifetime (no refcount/free/atomics); explicit shared lifetime can layer on
+  top later.
+- This allows disjoint linear tile Buffers to run in parallel across 16 IVM
+  workers without any host Arc/Mutex on the tile hot path.  See
+  `slop/VINE_TILED.md`.
