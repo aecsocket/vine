@@ -228,3 +228,18 @@ Independent Python parser/decoder (`verify.py`) confirms:
 - Treating texture mask names (`crackedglass128a`, `scratcha64`) as texture
   dictionary names; they are masks on `white128a`/`white64a` and are resolved
   via the DFF `TEXTURE` name string.
+
+## 1080p OOM diagnosis and fixes (Dec 2026)
+
+- The 1080p failure was IVM internal heap exhaustion (`allocator.rs` OOM),
+  not host pixel-buffer memory (~16 MB for color+depth). The largest graph
+  contributor is the per-pixel raster loop (depth/atlas/color Buffer ExtFns
+  over all pixels/overdraw), plus the full-frame `flush_color_to_surface`
+  16-pixel `write_span` loop (~130k spans / ~2M loads at 1080p).
+- Fixed `Allocator::fork` off-by-one (`len / (count - index)`); `workers=1`
+  previously received only half the 4 GiB heap.
+- Bumped 64-bit `HEAP_SIZE_BYTES` to 8 GiB (`1 << 33`), automatic fallback.
+- Added 32-row-band + 32-pixel-chunk rendering (`render_view_bands`); at
+  1920x1080 single front view: 43.3 s, heap peak 110 MB, 630.6M interactions
+  (144.5M extrinsic). Skipped the full-frame 16px span flush in the high-res
+  path and exported the linear Buffer PPM directly from Vine.

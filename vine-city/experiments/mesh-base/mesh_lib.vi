@@ -1103,6 +1103,10 @@ fn min_n32(a: N32, b: N32) -> N32 {
   if a < b { a } else { b }
 }
 
+fn max_n32(a: N32, b: N32) -> N32 {
+  if a > b { a } else { b }
+}
+
 fn ceil_pos_f32(x: F32) -> N32 {
   if x <= 0.0 {
     0
@@ -1157,8 +1161,35 @@ pub fn render_view(
   up: Vec3,
   clear: N32,
 ) -> RenderStats {
-  color.fill(0, width * height, clear).or_use(());
-  depth.fill(0, width * height, 0xFFFFFFFF).or_use(());
+  render_view_band(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    &color, &depth, width, height, eye, target, up, clear, 0, height,
+  )
+}
+
+/// Render one horizontal scanline band [band_y0, band_y1) of a view into the
+/// full-size color/depth Buffers. Only the band's rows are cleared/written;
+/// callers can loop bands to bound IVM graph memory at high resolutions.
+pub fn render_view_band(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+  band_y0: N32,
+  band_y1: N32,
+) -> RenderStats {
+  let band_h = if band_y1 > band_y0 { band_y1 - band_y0 } else { 0 };
+  color.fill(band_y0 * width, band_h * width, clear).or_use(());
+  depth.fill(band_y0 * width, band_h * width, 0xFFFFFFFF).or_use(());
   let wf = width as F32;
   let hf = height as F32;
   let view = Mat4::look_at(eye, target, up);
@@ -1289,8 +1320,8 @@ pub fn render_view(
                     let vw_dx = grad_dx(q0.vw, q1.vw, q2.vw, q0.y, q1.y, q2.y, invdet);
                     let vw_dy = grad_dy(q0.vw, q1.vw, q2.vw, q0.x, q1.x, q2.x, invdet);
 
-                    let py0 = ceil_pos_f32(q0.y - 0.5);
-                    let py1 = min_n32(ceil_pos_f32(q2.y - 0.5), height);
+                    let py0 = max_n32(ceil_pos_f32(q0.y - 0.5), band_y0);
+                    let py1 = min_n32(min_n32(ceil_pos_f32(q2.y - 0.5), height), band_y1);
                     let tw = tinfo.width;
                     let th = tinfo.height;
                     let twf = tw as F32;
@@ -1329,6 +1360,8 @@ pub fn render_view(
                           let px = px0;
                           let row_base = py * width;
                           while px < px1 {
+                            let chunk_end = min_n32(px1, ((px >> 5) + 1) << 5);
+                            while px < chunk_end {
                             let zc = z;
                             let zq = if zc < 0.0 { 0 } else { if zc > 1.0 { 0xFFFFFF } else { (zc * 16777215.0) as N32 } };
                             let idx = row_base + px;
@@ -1407,6 +1440,7 @@ pub fn render_view(
                             uw += uw_dx;
                             vw += vw_dx;
                             px += 1;
+                            }
                           }
                         }
                       }
@@ -1426,6 +1460,54 @@ pub fn render_view(
   }
   RenderStats({
     tris_considered, tris_rasterized, rows, pass_opaque, pass_blend,
+  })
+}
+
+/// Render a full view in bounded scanline bands so high-resolution renders do
+/// not exhaust the IVM heap with one giant lazy reduction graph.
+pub fn render_view_bands(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+) -> RenderStats {
+  // 32-row bands (with 32-pixel inner chunks below) = 32x32 tile-sized work
+  // units, bounding the lazy IVM interaction graph per tile.
+  let band_h = 32;
+  let tc = 0;
+  let tr = 0;
+  let rows = 0;
+  let po = 0;
+  let pb = 0;
+  let y0 = 0;
+  while y0 < height {
+    let y1 = min_n32(y0 + band_h, height);
+    let s = render_view_band(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye, target, up, clear, y0, y1,
+    );
+    tc += s.tris_considered;
+    tr += s.tris_rasterized;
+    rows += s.rows;
+    po += s.pass_opaque;
+    pb += s.pass_blend;
+    y0 = y1;
+  }
+  RenderStats({
+    tris_considered: tc,
+    tris_rasterized: tr,
+    rows,
+    pass_opaque: po,
+    pass_blend: pb,
   })
 }
 
@@ -1590,35 +1672,50 @@ pub fn run_mesh_base(&io: &IO) {
   let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
   let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
 
-  let stats_side = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_side, center, v3(0.0, 0.0, 1.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/rear34.ppm", width, height).or_use(());
-  io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
+  let empty_stats = RenderStats({ tris_considered: 0, tris_rasterized: 0, rows: 0, pass_opaque: 0, pass_blend: 0 });
+  let stats_side = empty_stats;
+  let stats_top = empty_stats;
+  let stats_front = empty_stats;
+  let checksum = 0;
+  if width >= 1600 {
+    stats_front = render_view_bands(
+      &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots_1080p/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+    display.release();
+  } else {
+    stats_side = render_view_bands(
+      &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_side, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/rear34.ppm", width, height).or_use(());
+    io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
 
-  let stats_top = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_top, center, v3(0.0, 1.0, 0.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/top.ppm", width, height).or_use(());
-  io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
+    stats_top = render_view_bands(
+      &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_top, center, v3(0.0, 1.0, 0.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/top.ppm", width, height).or_use(());
+    io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
 
-  let stats_front = render_view(
-    &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
-    &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
-  );
-  color.export_ppm("vine-city/experiments/mesh-base/screenshots/front34.ppm", width, height).or_use(());
-  io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+    stats_front = render_view_bands(
+      &clump, &txd_dict.textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
 
-  // Present the front view through the Surface + Display capabilities.
-  let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
-  let flush_status = flush_color_to_surface(&surface, &color, width, height);
-  let checksum = surface.checksum();
-  let present = display.present(&surface);
-  io.println("present: {width}x{height} flush={flush_status} present={present} checksum={checksum}");
-  surface.release();
-  display.release();
+    // Present the front view through the Surface + Display capabilities.
+    let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
+    let flush_status = flush_color_to_surface(&surface, &color, width, height);
+    checksum = surface.checksum();
+    let present = display.present(&surface);
+    io.println("present: {width}x{height} flush={flush_status} present={present} checksum={checksum}");
+    surface.release();
+    display.release();
+  }
 
   // Mesh / texture stats JSON (written with Vine's file API).
   let tex_json = "";

@@ -194,3 +194,28 @@ sampling live in `mesh_lib.vi`. Host Rust only provides the flat linear
   for this 1.9k-triangle car at 320x240 but not a long-term hot-path layout.
 - No `Shared<T>` freeze yet; parsed data uses copyable `struct*`/`Array`
   values and the texture atlas is a single linear `Buffer`.
+
+## 1080p render / tile chunking / IVM fixes (Dec 2026)
+
+- Fixed `Allocator::fork` off-by-one: `len / (count - index)` instead of
+  `len / (count - index + 1)`. With `workers=1` the single worker previously got
+  only half the IVM heap; now it gets the whole heap.
+- Bumped the 64-bit IVM heap target in `ivm/src/runtime/heap.rs` from 4 GiB to
+  8 GiB (`HEAP_SIZE_BYTES`, with automatic fallback if allocation fails).
+- Renderer now processes 32-row bands with 32-pixel inner span chunks
+  (`render_view_bands`, effectively 32x32 tile-sized work units), bounding the
+  lazy interaction graph per tile instead of per frame.
+- For width >= 1600, `run_mesh_base` renders a single 1080p front view and
+  exports `screenshots_1080p/front34.ppm` directly from the Vine Buffer
+  (skipping the three-view pass and the 16-pixel `Surface` present flush, whose
+  ~130k span calls at 1080p would create another huge graph).
+- Verified 1920x1080 render (`front34.ppm`, 6,220,815 B; `front34.png` preview):
+  43.3 s wall (42.8 s normalize), 630,620,884 interactions, 144,487,706
+  extrinsic interactions, IVM heap peak 110,318,832 B. Command:
+
+```sh
+./target/release/hivm vine-city/experiments/mesh-base/main.vi \
+  --lib vine-city/experiments/mesh-base/mesh_lib.vi --lib hivm/hivm \
+  --headless --width 1920 --height 1080 \
+  --bench-raw /tmp/bench_1080.json
+```
