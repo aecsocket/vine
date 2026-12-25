@@ -73,9 +73,15 @@ and topic notes.
       parse+queries/interpolation, MatFX (env/dual/bump/UV), UVAnim,
       UserData, ExtraVertColour, Breakable, geoplg/collision, 2dfx/NodeName,
       AtomicRights/MaterialRights/Mesh/NativeData/WEM/vertex format.
-- [ ] **Capabilities/IO**: Asset/Display/Input split, ring-buffer event API,
-      core ring-buffer implementation, async frame timing/promise test,
-      linear capability lifetime/stale checks; no raw &IO to RW.
+- [x] **Capabilities/IO** (merged `14e59b51`, from `exp/librw-caps`
+      `4b43a3c8`): Asset/Display/Input(Keyboard/Mouse) split, generic
+      Ring<T>, ring-buffer overrun policies, Clock tick/next_frame via
+      split linear Promise resolver/awaiter using unresolved output wires
+      (no IVM changes), linear capability stale/generation checks; kernel
+      takes `&IO` (`vine-city/kernel/kernel.vi`) and passes caps to consumer
+      with no `&IO`. Evidence: `librw-caps/run_tests.sh` all checks pass;
+      11 host tests pass. Open: Asset reads/legacy `present_async` remain
+      sync/old path; optional future split of Clock ticker/frame caps.
 - [ ] **Oracle/parity evidence**: NULL-platform librw dump & automated compare
       on Infernus+wheels and VC corpus; GL3/offscreen render oracle if deps
       available (or documented build recipe); canonical 192x144 scene compare;
