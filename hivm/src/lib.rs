@@ -3,6 +3,7 @@ use derive_more::{Deref, DerefMut};
 use minifb::WindowOptions;
 
 pub mod bench;
+pub mod buffer;
 pub mod display;
 
 #[derive(Debug, Deref, DerefMut)]

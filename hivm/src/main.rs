@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, bench, display};
+use hivm::{Window, bench, buffer::BufferRuntime, display};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -118,6 +118,7 @@ fn run_headless(
 ) -> Result<()> {
   let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
+  let buffers = BufferRuntime::new();
   let mut heap = Heap::new();
   let mut ivm = IVM::new();
   let mut host = Host::new(&mut ivm);
@@ -126,6 +127,7 @@ fn run_headless(
     platform::all(args, std::io::stdin, std::io::stdout),
     display::extrinsics(config),
     bench::extrinsics(recorder.clone()),
+    buffers.extrinsics(),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
@@ -176,6 +178,7 @@ fn main() -> Result<()> {
 
   thread::spawn(move || {
     let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+    let buffers = BufferRuntime::new();
     let mut heap = Heap::new();
     let mut ivm = IVM::new();
     let mut host = Host::new(&mut ivm);
@@ -183,6 +186,7 @@ fn main() -> Result<()> {
       common::all(),
       platform::all(args, std::io::stdin, std::io::stdout),
       display::extrinsics(config),
+      buffers.extrinsics(),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, 1, StdHooks);
