@@ -38,6 +38,7 @@ EXPECTED_LAYOUT = [
 
 UNIT_MARKERS = [
     ("tests_core", "ALL_REVC_CORE_TESTS ok=true"),
+    ("tests_buffer", "ALL_REVC_BUFFER_TESTS ok=true"),
     ("tests_script", "ALL_REVC_SCRIPT_TESTS ok=true"),
     ("tests_vehicle", "ALL_REVC_VEHICLE_TESTS ok=true"),
     ("tests_collision", "ALL_REVC_COLLISION_TESTS ok=true"),

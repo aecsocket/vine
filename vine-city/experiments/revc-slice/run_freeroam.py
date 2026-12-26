@@ -34,6 +34,7 @@ SLICE_LIBS = CORE_LIBS + [
 
 RUNS = [
     ("tests_core", "tests_core.vi", CORE_LIBS),
+    ("tests_buffer", "tests_buffer.vi", CORE_LIBS),
     ("tests_script", "tests_script.vi", CORE_LIBS),
     ("tests_vehicle", "tests_vehicle.vi", CORE_LIBS),
     ("tests_collision", "tests_collision.vi", CORE_LIBS),

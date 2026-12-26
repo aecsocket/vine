@@ -42,6 +42,36 @@ const MAX_WORDS: u32 = 1 << 28;
 const MAX_SLOTS: usize = 4096;
 const MAX_BLOBS: usize = 4096;
 
+/// Flat growable Buffer growth policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthPolicy {
+  /// Double capacity when growing (default amortized O(1)).
+  Double,
+  /// Grow ~1.5x (less slack, more copies).
+  Growth15,
+  /// Grow to exact needed size (no slack, O(n^2) append; tests only).
+  Exact,
+}
+
+impl GrowthPolicy {
+  fn next_capacity(self, current: usize, needed: usize) -> usize {
+    let needed = needed.max(1);
+    match self {
+      GrowthPolicy::Exact => needed,
+      GrowthPolicy::Double => {
+        let mut cap = current.max(4);
+        while cap < needed { cap = cap.saturating_mul(2); }
+        cap
+      }
+      GrowthPolicy::Growth15 => {
+        let mut cap = current.max(4);
+        while cap < needed { cap = cap.saturating_add((cap / 2).max(1)); }
+        cap
+      }
+    }
+  }
+}
+
 /// Opaque mutable linear-memory handle: low 16 bits = slot, high 16 bits = generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferHandle(u32);
@@ -114,6 +144,28 @@ pub struct BufferStats {
   pub exports: u64,
   pub words_read: u64,
   pub words_written: u64,
+  // Cumulative/capacity-accounting counters (diagnostics only).
+  pub alloc_words: u64,
+  pub free_words: u64,
+  pub freeze_words: u64,
+  pub live_blobs: u64,
+  pub blob_words: u64,
+  pub peak_live_words: u64,
+  pub peak_total_words: u64,
+  // Growable flat Buffer diagnostics.
+  pub live_logical_words: u64,
+  pub reallocs: u64,
+  pub realloc_copy_words: u64,
+  pub reserves: u64,
+  pub resizes: u64,
+  pub truncates: u64,
+  pub shrinks: u64,
+  pub appends: u64,
+  pub appended_words: u64,
+  pub appended_bytes: u64,
+  pub extend_buffer_words: u64,
+  pub extend_blob_words: u64,
+  pub bytes_written: u64,
 }
 
 struct SlotData {
@@ -128,17 +180,69 @@ struct BufferSlot {
   data: UnsafeCell<SlotData>,
 }
 
+struct FrozenData {
+  words: Box<[u32]>,
+  byte_len: usize,
+}
+
 struct AllocState {
   free: Vec<u16>,
   next_slot: u16,
   blob_next: u32,
+  alloc_words: u64,
+  free_words: u64,
+  freeze_words: u64,
+  live_words: u64,
+  live_blobs: u64,
+  blob_words: u64,
+  peak_live_words: u64,
+  peak_total_words: u64,
+}
+
+impl AllocState {
+  fn new() -> Self {
+    Self {
+      free: Vec::new(),
+      next_slot: 1,
+      blob_next: 0,
+      alloc_words: 0,
+      free_words: 0,
+      freeze_words: 0,
+      live_words: 0,
+      live_blobs: 0,
+      blob_words: 0,
+      peak_live_words: 0,
+      peak_total_words: 0,
+    }
+  }
+
+  fn note_alloc(&mut self, words: u64) {
+    self.alloc_words += words;
+    self.live_words += words;
+    self.peak_live_words = self.peak_live_words.max(self.live_words);
+    self.peak_total_words = self.peak_total_words.max(self.live_words + self.blob_words);
+  }
+
+  fn note_free(&mut self, words: u64) {
+    self.free_words += words;
+    self.live_words = self.live_words.saturating_sub(words);
+  }
+
+  fn note_freeze(&mut self, words: u64) {
+    self.freeze_words += words;
+    self.live_words = self.live_words.saturating_sub(words);
+    self.blob_words += words;
+    self.live_blobs += 1;
+    self.peak_total_words = self.peak_total_words.max(self.live_words + self.blob_words);
+  }
 }
 
 pub struct BufferRuntime {
   slots: Box<[BufferSlot]>,
-  blobs: Box<[OnceLock<Box<[u32]>>]>,
+  blobs: Box<[OnceLock<FrozenData>]>,
   alloc: Mutex<AllocState>,
   blob_refs: AtomicU32,
+  growth: GrowthPolicy,
 }
 
 // SAFETY: `Buffer` handles are linear at the IVM level (`COPY = false`).
@@ -158,6 +262,10 @@ impl Default for BufferRuntime {
 
 impl BufferRuntime {
   pub fn new() -> Self {
+    Self::with_growth_policy(GrowthPolicy::Double)
+  }
+
+  pub fn with_growth_policy(growth: GrowthPolicy) -> Self {
     let slots = (0..MAX_SLOTS)
       .map(|_| BufferSlot {
         data: UnsafeCell::new(SlotData {
@@ -175,8 +283,9 @@ impl BufferRuntime {
       slots,
       blobs,
       // slot 0 is reserved so a zero handle is always invalid.
-      alloc: Mutex::new(AllocState { free: Vec::new(), next_slot: 1, blob_next: 0 }),
+      alloc: Mutex::new(AllocState::new()),
       blob_refs: AtomicU32::new(0),
+      growth,
     }
   }
 
@@ -212,6 +321,65 @@ impl BufferRuntime {
     Ok(start..end)
   }
 
+  fn check_byte_range(byte_len: usize, offset: u32, len: u32) -> Result<Range<usize>, u32> {
+    let start = offset as usize;
+    let end = start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if end > byte_len { return Err(ERR_BOUNDS); }
+    Ok(start..end)
+  }
+
+  /// Ensure backing capacity for `needed` logical words, growing flat storage
+  /// using the configured GrowthPolicy.  Counts capacity growth in memory stats.
+  fn ensure_capacity(&self, d: &mut SlotData, needed: usize) -> Result<(), u32> {
+    if needed > MAX_WORDS as usize { return Err(ERR_LEN); }
+    let old_cap = d.data.capacity();
+    if needed <= old_cap { return Ok(()); }
+    let target = self.growth.next_capacity(old_cap, needed);
+    if target > MAX_WORDS as usize { return Err(ERR_LEN); }
+    let old_len = d.data.len();
+    let additional = target.saturating_sub(old_len);
+    d.data.try_reserve_exact(additional).map_err(|_| ERR_LEN)?;
+    let new_cap = d.data.capacity();
+    if new_cap > old_cap {
+      d.stats.reallocs += 1;
+      d.stats.realloc_copy_words += old_len as u64;
+      let mut st = self.alloc.lock().unwrap();
+      st.note_alloc((new_cap - old_cap) as u64);
+    }
+    Ok(())
+  }
+
+  fn clear_partial_word_padding(d: &mut SlotData) {
+    let rem = d.byte_len % 4;
+    if rem != 0 && !d.data.is_empty() {
+      let last = d.data.len() - 1;
+      let mask = (1u32 << (rem * 8)) - 1;
+      d.data[last] &= mask;
+    }
+  }
+
+  fn new_buffer_impl(&self, capacity: u32) -> Result<BufferHandle, u32> {
+    if capacity > MAX_WORDS { return Err(ERR_LEN); }
+    let mut data: Vec<u32> = Vec::new();
+    data.try_reserve_exact(capacity as usize).map_err(|_| ERR_LEN)?;
+    let cap = data.capacity() as u64;
+    let mut st = self.alloc.lock().unwrap();
+    let slot = if let Some(slot) = st.free.pop() { slot } else {
+      if st.next_slot as usize >= MAX_SLOTS { return Err(ERR_LEN); }
+      let slot = st.next_slot; st.next_slot += 1; slot
+    };
+    let d = unsafe { &mut *self.slots[slot as usize].data.get() };
+    debug_assert!(!d.active);
+    d.active = true;
+    d.data = data;
+    d.byte_len = 0;
+    d.stats = BufferStats::default();
+    d.stats.ext_calls += 1;
+    d.stats.allocs += 1;
+    st.note_alloc(cap);
+    Ok(BufferHandle::new(slot, d.generation))
+  }
+
   fn alloc_impl(&self, len: u32) -> Result<BufferHandle, u32> {
     if len > MAX_WORDS {
       return Err(ERR_LEN);
@@ -234,10 +402,12 @@ impl BufferRuntime {
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
+    let cap = vec.capacity() as u64;
     d.data = vec;
     d.byte_len = (len as usize).saturating_mul(4);
     d.stats.ext_calls += 1;
     d.stats.allocs += 1;
+    st.note_alloc(cap);
     Ok(BufferHandle::new(slot, d.generation))
   }
 
@@ -266,22 +436,26 @@ impl BufferRuntime {
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
+    let cap = data.capacity() as u64;
     d.data = data;
     d.byte_len = bytes.len();
     d.stats.ext_calls += 1;
     d.stats.allocs += 1;
+    st.note_alloc(cap);
     Ok(BufferHandle::new(slot, d.generation))
   }
 
   fn free_impl(&self, handle: BufferHandle) -> Result<(), u32> {
     let mut st = self.alloc.lock().unwrap();
     let d = unsafe { self.slot_mut(handle)? };
+    let words = d.data.capacity() as u64;
     d.active = false;
     d.data = Vec::new();
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
     d.stats.ext_calls += 1;
     d.stats.frees += 1;
+    st.note_free(words);
     let slot = handle.slot() as u16;
     st.free.push(slot);
     Ok(())
@@ -296,6 +470,8 @@ impl BufferRuntime {
     st.blob_next += 1;
     let d = unsafe { self.slot_mut(handle)? };
     let data = std::mem::take(&mut d.data);
+    let byte_len = d.byte_len;
+    let old_cap = data.capacity() as u64;
     d.active = false;
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
@@ -303,24 +479,277 @@ impl BufferRuntime {
     d.stats.frees += 1;
     st.free.push(handle.slot() as u16);
     let boxed = data.into_boxed_slice();
+    let words = boxed.len() as u64;
+    if old_cap > words { st.note_free(old_cap - words); }
+    st.note_freeze(words);
     self.blobs[blob_slot as usize]
-      .set(boxed)
+      .set(FrozenData { words: boxed, byte_len })
       .map_err(|_| ERR_INVALID)?;
     self.blob_refs.fetch_add(1, Ordering::Relaxed);
     Ok(BlobHandle(blob_slot))
   }
 
-  fn blob_data(&self, handle: BlobHandle) -> Option<&[u32]> {
-    self.blobs.get(handle.0 as usize)?.get().map(|b| &b[..])
+  fn blob_data(&self, handle: BlobHandle) -> Option<&FrozenData> {
+    self.blobs.get(handle.0 as usize)?.get()
   }
 
   fn blob_len_impl(&self, handle: BlobHandle) -> u32 {
-    self.blob_data(handle).map(|d| d.len() as u32).unwrap_or(0)
+    self.blob_data(handle).map(|d| d.words.len() as u32).unwrap_or(0)
   }
 
   fn blob_load_u32_impl(&self, handle: BlobHandle, index: u32) -> Result<u32, u32> {
     let data = self.blob_data(handle).ok_or(ERR_INVALID)?;
-    data.get(index as usize).copied().ok_or(ERR_BOUNDS)
+    data.words.get(index as usize).copied().ok_or(ERR_BOUNDS)
+  }
+
+  fn capacity_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    Ok(d.data.capacity().min(u32::MAX as usize) as u32)
+  }
+
+  fn reserve_impl(&self, handle: BufferHandle, additional: u32) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    let needed = d.data.len().checked_add(additional as usize).ok_or(ERR_LEN)?;
+    if needed > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, needed)?;
+    d.stats.ext_calls += 1;
+    d.stats.reserves += 1;
+    Ok(())
+  }
+
+  fn resize_impl(&self, handle: BufferHandle, len: u32, value: u32) -> Result<(), u32> {
+    if len > MAX_WORDS { return Err(ERR_LEN); }
+    let d = unsafe { self.slot_mut(handle)? };
+    let new_len = len as usize;
+    self.ensure_capacity(d, new_len)?;
+    let old_len = d.data.len();
+    if new_len > old_len {
+      Self::clear_partial_word_padding(d);
+      d.data.resize(new_len, value);
+      d.stats.words_written += (new_len - old_len) as u64;
+    } else if new_len < old_len {
+      d.data.truncate(new_len);
+    }
+    d.byte_len = new_len.saturating_mul(4);
+    d.stats.ext_calls += 1;
+    d.stats.resizes += 1;
+    Ok(())
+  }
+
+  fn truncate_impl(&self, handle: BufferHandle, len: u32) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    let old_len = d.data.len();
+    let new_len = (len as usize).min(old_len);
+    if new_len < old_len { d.data.truncate(new_len); }
+    let old_byte_len = d.byte_len;
+    let new_byte_len = old_byte_len.min(new_len.saturating_mul(4));
+    if new_byte_len < old_byte_len && new_byte_len % 4 != 0 && new_len > 0 {
+      let idx = new_len - 1;
+      let rem = new_byte_len % 4;
+      let mask = (1u32 << (rem * 8)) - 1;
+      d.data[idx] &= mask;
+    }
+    d.byte_len = new_byte_len;
+    d.stats.ext_calls += 1;
+    d.stats.truncates += 1;
+    Ok(())
+  }
+
+  fn shrink_to_fit_impl(&self, handle: BufferHandle) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    let len = d.data.len();
+    let old_cap = d.data.capacity();
+    d.data.shrink_to_fit();
+    let new_cap = d.data.capacity();
+    if new_cap < old_cap {
+      let removed = (old_cap - new_cap) as u64;
+      d.stats.realloc_copy_words += len as u64;
+      let mut st = self.alloc.lock().unwrap();
+      st.note_free(removed);
+    }
+    d.stats.ext_calls += 1;
+    d.stats.shrinks += 1;
+    Ok(())
+  }
+
+  fn append_u32_impl(&self, handle: BufferHandle, value: u32) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    let old_len = d.data.len();
+    let new_len = old_len.checked_add(1).ok_or(ERR_LEN)?;
+    if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, new_len)?;
+    Self::clear_partial_word_padding(d);
+    d.data.push(value);
+    d.byte_len = new_len * 4;
+    d.stats.ext_calls += 1;
+    d.stats.appends += 1;
+    d.stats.appended_words += 1;
+    d.stats.words_written += 1;
+    Ok(())
+  }
+
+  fn append_words_impl(&self, handle: BufferHandle, values: &[u32]) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    let old_len = d.data.len();
+    let add = values.len();
+    let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
+    if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, new_len)?;
+    Self::clear_partial_word_padding(d);
+    d.data.extend_from_slice(values);
+    d.byte_len = new_len * 4;
+    d.stats.ext_calls += 1;
+    d.stats.appends += 1;
+    d.stats.appended_words += add as u64;
+    d.stats.words_written += add as u64;
+    Ok(())
+  }
+
+  fn append_bytes_impl(&self, handle: BufferHandle, bytes: &[u32]) -> Result<(), u32> {
+    for &b in bytes { if b > 0xFF { return Err(ERR_BOUNDS); } }
+    let n = bytes.len();
+    let d = unsafe { self.slot_mut(handle)? };
+    let start = d.byte_len;
+    let end = start.checked_add(n).ok_or(ERR_LEN)?;
+    let needed_words = end.div_ceil(4);
+    if needed_words > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, needed_words)?;
+    if needed_words > d.data.len() { d.data.resize(needed_words, 0); }
+    for (i, &b) in bytes.iter().enumerate() {
+      let pos = start + i;
+      let idx = pos / 4;
+      let shift = (pos % 4) * 8;
+      d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((b & 0xFF) << shift);
+    }
+    d.byte_len = end;
+    d.stats.ext_calls += 1;
+    d.stats.appends += 1;
+    d.stats.appended_bytes += n as u64;
+    Ok(())
+  }
+
+  fn extend_from_buffer_impl(
+    &self,
+    dst: BufferHandle,
+    src: BufferHandle,
+    src_off: u32,
+    src_len: u32,
+  ) -> Result<(), u32> {
+    if dst.slot() == src.slot() { return Err(ERR_INVALID); }
+    let src_ptr: *const SlotData = {
+      let src_data = unsafe { self.slot_shared(src)? };
+      let _ = Self::check_range(&src_data.data, src_off, src_len)?;
+      src_data as *const SlotData
+    };
+    let add = src_len as usize;
+    let d = unsafe { self.slot_mut(dst)? };
+    let old_len = d.data.len();
+    let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
+    if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, new_len)?;
+    Self::clear_partial_word_padding(d);
+    if add > 0 {
+      d.data.resize(new_len, 0);
+      let src_data = unsafe { &(*src_ptr).data };
+      let start = src_off as usize;
+      d.data[old_len..new_len].copy_from_slice(&src_data[start..start + add]);
+    }
+    d.byte_len = new_len * 4;
+    d.stats.ext_calls += 1;
+    d.stats.appends += 1;
+    d.stats.extend_buffer_words += add as u64;
+    d.stats.words_read += add as u64;
+    d.stats.words_written += add as u64;
+    Ok(())
+  }
+
+  fn extend_from_blob_impl(
+    &self,
+    handle: BufferHandle,
+    blob: BlobHandle,
+    src_off: u32,
+    src_len: u32,
+  ) -> Result<(), u32> {
+    let frozen = self.blob_data(blob).ok_or(ERR_INVALID)?;
+    let range = Self::check_range(&frozen.words, src_off, src_len)?;
+    let add = range.len();
+    let d = unsafe { self.slot_mut(handle)? };
+    let old_len = d.data.len();
+    let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
+    if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
+    self.ensure_capacity(d, new_len)?;
+    Self::clear_partial_word_padding(d);
+    if add > 0 {
+      d.data.resize(new_len, 0);
+      d.data[old_len..new_len].copy_from_slice(&frozen.words[range]);
+    }
+    d.byte_len = new_len * 4;
+    d.stats.ext_calls += 1;
+    d.stats.appends += 1;
+    d.stats.extend_blob_words += add as u64;
+    d.stats.words_read += add as u64;
+    d.stats.words_written += add as u64;
+    Ok(())
+  }
+
+  fn read_bytes_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<Vec<u32>, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    let range = Self::check_byte_range(d.byte_len, offset, len)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(range.len()).map_err(|_| ERR_LEN)?;
+    for at in range {
+      out.push((d.data[at / 4] >> ((at % 4) * 8)) & 0xFF);
+    }
+    Ok(out)
+  }
+
+  fn write_bytes_impl(&self, handle: BufferHandle, offset: u32, bytes: Vec<u32>) -> Result<(), u32> {
+    for &b in &bytes { if b > 0xFF { return Err(ERR_BOUNDS); } }
+    let d = unsafe { self.slot_mut(handle)? };
+    let range = Self::check_byte_range(d.byte_len, offset, bytes.len() as u32)?;
+    for (i, b) in bytes.iter().enumerate() {
+      let pos = range.start + i;
+      let idx = pos / 4;
+      let shift = (pos % 4) * 8;
+      d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((b & 0xFF) << shift);
+    }
+    d.stats.ext_calls += 1;
+    d.stats.bytes_written += bytes.len() as u64;
+    Ok(())
+  }
+
+  fn blob_byte_len_impl(&self, handle: BlobHandle) -> Result<u32, u32> {
+    self.blob_data(handle).map(|d| d.byte_len as u32).ok_or(ERR_INVALID)
+  }
+
+  fn blob_load_u8_impl(&self, handle: BlobHandle, offset: u32) -> Result<u32, u32> {
+    let d = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    let off = offset as usize;
+    if off >= d.byte_len { return Err(ERR_BOUNDS); }
+    Ok((d.words[off / 4] >> ((off % 4) * 8)) & 0xFF)
+  }
+
+  fn blob_load_u16_le_impl(&self, handle: BlobHandle, offset: u32) -> Result<u32, u32> {
+    let d = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    let off = offset as usize;
+    if off.checked_add(2).is_none_or(|end| end > d.byte_len) { return Err(ERR_BOUNDS); }
+    let byte = |at: usize| (d.words[at / 4] >> ((at % 4) * 8)) & 0xFF;
+    Ok(byte(off) | (byte(off + 1) << 8))
+  }
+
+  fn blob_load_u32_le_impl(&self, handle: BlobHandle, offset: u32) -> Result<u32, u32> {
+    let d = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    let off = offset as usize;
+    if off.checked_add(4).is_none_or(|end| end > d.byte_len) { return Err(ERR_BOUNDS); }
+    if off % 4 == 0 { return Ok(d.words[off / 4]); }
+    let byte = |at: usize| (d.words[at / 4] >> ((at % 4) * 8)) & 0xFF;
+    Ok(byte(off) | (byte(off + 1) << 8) | (byte(off + 2) << 16) | (byte(off + 3) << 24))
+  }
+
+  fn blob_read_u32s_impl(&self, handle: BlobHandle, offset: u32, len: u32) -> Result<Vec<u32>, u32> {
+    let d = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    let range = Self::check_range(&d.words, offset, len)?;
+    Ok(d.words[range].to_vec())
   }
 
   fn len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
@@ -395,6 +824,48 @@ impl BufferRuntime {
     d.data[range].copy_from_slice(&values);
     d.stats.words_written += len as u64;
     Ok(())
+  }
+
+  fn hash_fnv1a32_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<u32, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    let range = Self::check_range(&d.data, offset, len)?;
+    let mut h: u32 = 0x811C9DC5;
+    for &word in &d.data[range] {
+      for byte in word.to_le_bytes() {
+        h = (h ^ byte as u32).wrapping_mul(0x01000193);
+      }
+    }
+    Ok(h)
+  }
+
+  fn hash_fnv1a64_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<Vec<u32>, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    let range = Self::check_range(&d.data, offset, len)?;
+    let mut h: u64 = 1469598103934665603;
+    for &word in &d.data[range] {
+      for byte in word.to_le_bytes() {
+        h = (h ^ byte as u64).wrapping_mul(1099511628211);
+      }
+    }
+    Ok(vec![h as u32, (h >> 32) as u32])
+  }
+
+  fn find_u8_impl(&self, handle: BufferHandle, offset: u32, len: u32, needle: u32) -> Result<u32, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    let start = offset as usize;
+    let end = start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if end > d.byte_len || needle > 0xFF {
+      return Err(ERR_BOUNDS);
+    }
+    let needle = needle as u8;
+    let data = &d.data;
+    for at in start..end {
+      let byte = ((data[at / 4] >> ((at % 4) * 8)) & 0xFF) as u8;
+      if byte == needle {
+        return Ok(at as u32);
+      }
+    }
+    Ok(offset.checked_add(len).ok_or(ERR_BOUNDS)?)
   }
 
   fn load_u8_impl(&self, handle: BufferHandle, offset: u32) -> Result<u32, u32> {
@@ -475,11 +946,32 @@ impl BufferRuntime {
       total.exports += d.stats.exports;
       total.words_read += d.stats.words_read;
       total.words_written += d.stats.words_written;
+      total.reallocs += d.stats.reallocs;
+      total.realloc_copy_words += d.stats.realloc_copy_words;
+      total.reserves += d.stats.reserves;
+      total.resizes += d.stats.resizes;
+      total.truncates += d.stats.truncates;
+      total.shrinks += d.stats.shrinks;
+      total.appends += d.stats.appends;
+      total.appended_words += d.stats.appended_words;
+      total.appended_bytes += d.stats.appended_bytes;
+      total.extend_buffer_words += d.stats.extend_buffer_words;
+      total.extend_blob_words += d.stats.extend_blob_words;
+      total.bytes_written += d.stats.bytes_written;
       if d.active {
         total.live_buffers += 1;
-        total.live_words += d.data.len() as u64;
+        total.live_words += d.data.capacity() as u64;
+        total.live_logical_words += d.data.len() as u64;
       }
     }
+    let st = self.alloc.lock().unwrap();
+    total.alloc_words = st.alloc_words;
+    total.free_words = st.free_words;
+    total.freeze_words = st.freeze_words;
+    total.live_blobs = st.live_blobs;
+    total.blob_words = st.blob_words;
+    total.peak_live_words = st.peak_live_words;
+    total.peak_total_words = st.peak_total_words;
     total
   }
 
@@ -528,6 +1020,18 @@ impl BufferRuntime {
           (self.copy_impl(handle, dst, src, len).map(|()| Nil), handle)
         },
       ),
+      ExtFn(
+        "hivm:buffer:hash_fnv1a32_words",
+        move |(handle, offset, len): (BufferHandle, u32, u32)| -> (Result<u32, u32>, BufferHandle) {
+          (self.hash_fnv1a32_impl(handle, offset, len), handle)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:hash_fnv1a64_words",
+        move |(handle, offset, len): (BufferHandle, u32, u32)| -> (Result<Vec<u32>, u32>, BufferHandle) {
+          (self.hash_fnv1a64_impl(handle, offset, len), handle)
+        },
+      ),
       ExtFn("hivm:buffer:from_file", move |path: String| -> Result<BufferHandle, u32> {
         let bytes = std::fs::read(&path).map_err(|_| ERR_IO)?;
         self.alloc_bytes_impl(&bytes)
@@ -535,6 +1039,12 @@ impl BufferRuntime {
       ExtFn("hivm:buffer:byte_len", move |handle: BufferHandle| -> (Result<u32, u32>, BufferHandle) {
         (self.byte_len_impl(handle), handle)
       }),
+      ExtFn(
+        "hivm:buffer:find_u8",
+        move |(handle, offset, len, needle): (BufferHandle, u32, u32, u32)| -> (Result<u32, u32>, BufferHandle) {
+          (self.find_u8_impl(handle, offset, len, needle), handle)
+        },
+      ),
       ExtFn(
         "hivm:buffer:load_u8",
         move |(handle, offset): (BufferHandle, u32)| -> (Result<u32, u32>, BufferHandle) {
@@ -559,9 +1069,66 @@ impl BufferRuntime {
           (self.export_ppm_impl(handle, &path, width, height).map(|()| Nil), handle)
         },
       ),
+      ExtFn("hivm:buffer:with_capacity", move |capacity: u32| -> Result<BufferHandle, u32> {
+        self.new_buffer_impl(capacity)
+      }),
+      ExtFn("hivm:buffer:capacity", move |handle: BufferHandle| -> (Result<u32, u32>, BufferHandle) {
+        (self.capacity_impl(handle), handle)
+      }),
+      ExtFn("hivm:buffer:reserve", move |(handle, additional): (BufferHandle, u32)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.reserve_impl(handle, additional).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:resize", move |(handle, len, value): (BufferHandle, u32, u32)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.resize_impl(handle, len, value).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:truncate", move |(handle, len): (BufferHandle, u32)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.truncate_impl(handle, len).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:shrink_to_fit", move |handle: BufferHandle| -> (Result<Nil, u32>, BufferHandle) {
+        (self.shrink_to_fit_impl(handle).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:append_u32", move |(handle, value): (BufferHandle, u32)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.append_u32_impl(handle, value).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:append_words", move |(handle, values): (BufferHandle, Vec<u32>)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.append_words_impl(handle, &values).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:append_bytes", move |(handle, bytes): (BufferHandle, Vec<u32>)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.append_bytes_impl(handle, &bytes).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:extend_from_buffer", move |(dst, src, src_off, src_len): (BufferHandle, BufferHandle, u32, u32)| -> (Result<Nil, u32>, BufferHandle, BufferHandle) {
+        (self.extend_from_buffer_impl(dst, src, src_off, src_len).map(|()| Nil), dst, src)
+      }),
+      ExtFn("hivm:buffer:extend_from_blob", move |(handle, blob, src_off, src_len): (BufferHandle, BlobHandle, u32, u32)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.extend_from_blob_impl(handle, blob, src_off, src_len).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:read_bytes", move |(handle, offset, len): (BufferHandle, u32, u32)| -> (Result<Vec<u32>, u32>, BufferHandle) {
+        (self.read_bytes_impl(handle, offset, len), handle)
+      }),
+      ExtFn("hivm:buffer:write_bytes", move |(handle, offset, bytes): (BufferHandle, u32, Vec<u32>)| -> (Result<Nil, u32>, BufferHandle) {
+        (self.write_bytes_impl(handle, offset, bytes).map(|()| Nil), handle)
+      }),
+      ExtFn("hivm:buffer:freeze_flat", move |handle: BufferHandle| -> Result<BlobHandle, u32> {
+        self.freeze_impl(handle)
+      }),
       // Immutable readonly Blob operations.  `freeze` consumes the linear Buffer.
       ExtFn("hivm:buffer:freeze", move |handle: BufferHandle| -> Result<BlobHandle, u32> {
         self.freeze_impl(handle)
+      }),
+      ExtFn("hivm:buffer:blob_byte_len", move |handle: BlobHandle| -> (Result<u32, u32>, BlobHandle) {
+        (self.blob_byte_len_impl(handle), handle)
+      }),
+      ExtFn("hivm:buffer:blob_load_u8", move |(handle, offset): (BlobHandle, u32)| -> (Result<u32, u32>, BlobHandle) {
+        (self.blob_load_u8_impl(handle, offset), handle)
+      }),
+      ExtFn("hivm:buffer:blob_load_u16_le", move |(handle, offset): (BlobHandle, u32)| -> (Result<u32, u32>, BlobHandle) {
+        (self.blob_load_u16_le_impl(handle, offset), handle)
+      }),
+      ExtFn("hivm:buffer:blob_load_u32_le", move |(handle, offset): (BlobHandle, u32)| -> (Result<u32, u32>, BlobHandle) {
+        (self.blob_load_u32_le_impl(handle, offset), handle)
+      }),
+      ExtFn("hivm:buffer:blob_read_u32s", move |(handle, offset, len): (BlobHandle, u32, u32)| -> (Result<Vec<u32>, u32>, BlobHandle) {
+        (self.blob_read_u32s_impl(handle, offset, len), handle)
       }),
       ExtFn("hivm:buffer:blob_len", move |handle: BlobHandle| -> (u32, BlobHandle) {
         (self.blob_len_impl(handle), handle)
@@ -610,6 +1177,30 @@ mod tests {
   }
 
   #[test]
+  fn linear_scan_and_checksum_helpers() {
+    let rt = BufferRuntime::new();
+    let h = rt.alloc_impl(4).unwrap();
+    rt.store_u32_impl(h, 0, 0x00414243).unwrap(); // bytes C B A 00
+    rt.store_u32_impl(h, 1, 0x0A444546).unwrap(); // bytes F E D \n
+    assert_eq!(rt.find_u8_impl(h, 0, 8, b'A' as u32).unwrap(), 2);
+    assert_eq!(rt.find_u8_impl(h, 3, 5, b'A' as u32).unwrap(), 8);
+    assert_eq!(rt.find_u8_impl(h, 0, 8, 0x0A).unwrap(), 7);
+    assert_eq!(rt.find_u8_impl(h, 0, 17, b'A' as u32).unwrap_err(), ERR_BOUNDS);
+    let mut h32: u32 = 0x811C9DC5;
+    let mut h64: u64 = 1469598103934665603;
+    for w in [0x00414243u32, 0x0A444546u32] {
+      for byte in w.to_le_bytes() {
+        h32 = (h32 ^ byte as u32).wrapping_mul(0x01000193);
+        h64 = (h64 ^ byte as u64).wrapping_mul(1099511628211);
+      }
+    }
+    assert_eq!(rt.hash_fnv1a32_impl(h, 0, 2).unwrap(), h32);
+    let pair = rt.hash_fnv1a64_impl(h, 0, 2).unwrap();
+    assert_eq!(pair, vec![h64 as u32, (h64 >> 32) as u32]);
+    rt.free_impl(h).unwrap();
+  }
+
+  #[test]
   fn freeze_buffer_becomes_immutable_blob() {
     let rt = BufferRuntime::new();
     let h = rt.alloc_impl(4).unwrap();
@@ -621,4 +1212,47 @@ mod tests {
     assert_eq!(rt.load_u32_impl(h, 0).unwrap_err(), ERR_STALE);
     assert_eq!(rt.stats().live_buffers, 0);
   }
+  #[test]
+  fn growable_flat_buffer_append_extend_freeze() {
+    let rt = BufferRuntime::with_growth_policy(GrowthPolicy::Double);
+    let h = rt.new_buffer_impl(0).unwrap();
+    assert_eq!(rt.capacity_impl(h).unwrap(), 0);
+    rt.reserve_impl(h, 100).unwrap();
+    let cap = rt.capacity_impl(h).unwrap();
+    assert!(cap >= 100);
+    for i in 0..100u32 { rt.append_u32_impl(h, i).unwrap(); }
+    assert_eq!(rt.len_impl(h).unwrap(), 100);
+    assert_eq!(rt.load_u32_impl(h, 99).unwrap(), 99);
+    assert_eq!(rt.capacity_impl(h).unwrap(), cap);
+    let h2 = rt.new_buffer_impl(8).unwrap();
+    rt.append_bytes_impl(h2, &[1,2,3]).unwrap();
+    assert_eq!(rt.byte_len_impl(h2).unwrap(), 3);
+    assert_eq!(rt.load_u16_le_impl(h2, 0).unwrap(), 0x0201);
+    rt.append_u32_impl(h2, 0xAABBCCDD).unwrap();
+    assert_eq!(rt.len_impl(h2).unwrap(), 2);
+    assert_eq!(rt.byte_len_impl(h2).unwrap(), 8);
+    assert_eq!(rt.load_u32_impl(h2, 1).unwrap(), 0xAABBCCDD);
+    let src = rt.alloc_impl(3).unwrap();
+    for i in 0..3 { rt.store_u32_impl(src, i, 100 + i).unwrap(); }
+    rt.extend_from_buffer_impl(h2, src, 1, 2).unwrap();
+    assert_eq!(rt.len_impl(h2).unwrap(), 4);
+    assert_eq!(rt.load_u32_impl(h2, 2).unwrap(), 101);
+    assert_eq!(rt.load_u32_impl(h2, 3).unwrap(), 102);
+    let b = rt.freeze_impl(h).unwrap();
+    assert_eq!(rt.blob_len_impl(b), 100);
+    assert_eq!(rt.blob_byte_len_impl(b).unwrap(), 400);
+    let h3 = rt.new_buffer_impl(0).unwrap();
+    rt.extend_from_blob_impl(h3, b, 10, 2).unwrap();
+    assert_eq!(rt.len_impl(h3).unwrap(), 2);
+    assert_eq!(rt.load_u32_impl(h3, 0).unwrap(), 10);
+    rt.truncate_impl(h3, 1).unwrap();
+    assert_eq!(rt.len_impl(h3).unwrap(), 1);
+    rt.resize_impl(h3, 3, 7).unwrap();
+    assert_eq!(rt.load_u32_impl(h3, 2).unwrap(), 7);
+    rt.shrink_to_fit_impl(h3).unwrap();
+    rt.free_impl(src).unwrap();
+    rt.free_impl(h2).unwrap();
+    rt.free_impl(h3).unwrap();
+  }
+
 }

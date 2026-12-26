@@ -130,7 +130,7 @@ fn run_headless(
     common::all(),
     platform::all(args, std::io::stdin, std::io::stdout),
     display::extrinsics(config),
-    bench::extrinsics(recorder.clone()),
+    bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
     caps::extrinsics(),
   );
@@ -144,7 +144,7 @@ fn run_headless(
   }
   if let Some(path) = bench_raw {
     let process_wall_ms = process_start.elapsed().as_secs_f64() * 1000.0;
-    bench::write_raw_json(&path, &recorder, &stats, compile_ms, normalize_wall_ms, process_wall_ms)?;
+    bench::write_raw_json(&path, &recorder, &buffers, &stats, compile_ms, normalize_wall_ms, process_wall_ms)?;
   }
   Ok(())
 }

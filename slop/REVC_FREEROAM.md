@@ -287,3 +287,28 @@ and (2) large white gaps in the pavement.
   ok=true).
 - New screenshots synced to main `slop/screenshots/revc-freeroam/` and V0
   slice/video refreshed in `slop/screenshots/revc-vslice/`.
+
+
+### Memory-architecture integration (BULK + flat Buffer API, no VM paging)
+
+Integrated on `exp/revc-port`:
+- BULK code (`exp/revc-mem-bulk` @ `20d27980`): selective TXD loader +
+  HUD/font decode only 7 used textures, direct linear Buffer DXT/TXD decode,
+  streamed IPL parse + `path`/`2dfx` skip, player/streaming decode off heap.
+- Flat growable Buffer API (from `exp/revc-mem-buffers` @ `55eca0f6`, flat
+  path only): `new/with_capacity/capacity/reserve/resize/truncate/
+  shrink_to_fit/append_u32/append_words/append_bytes/extend_from_buffer/
+  extend_from_blob/read_bytes/write_bytes/freeze/freeze_flat`; Blob
+  `byte_len/load_u8/load_u16_le/load_u32_le/read_u32s`; Double/Growth15/Exact
+  growth policies; capacity accounting. Added `tests_buffer.vi`.
+- Paging/PagePool/ARENA/paged Buffer APIs deliberately NOT integrated for the
+  CPU/VM path (hardware paging belongs to the FPGA memory system). Only flat
+  contiguous `Vec<u32>` + capacity in the VM.
+- Verification: V0 `run.py` 45/45 PASS (slice hash 1848565296/PPMs unchanged);
+  full `run_freeroam.py` **62/62 PASS** (added tests_buffer marker), freeroam
+  scenario 353.56s (timings: core 4.78, buffer 2.10, script 2.31, vehicle
+  5.46, collision 4.80, weapon 2.28, ped 2.49, hud 31.18, camera 2.25,
+  assets 11.22, streaming 135.98; tests_buffer/tests_assets all pass); state
+  hash `249653925`, 4 PPM SHA-256 identical. Memory measurement from BULK
+  branch: heap peak 471.7 MB, startup 193.1 MB, RSS 1.299 GB (flat Buffer
+  capacity accounting may shift tiny peak numbers; parity unchanged).

@@ -55,3 +55,31 @@ linear decoders and re-measure startup peak/churn + freeroam/V0 parity.
 3. **ARENA caps/diagnostics**: keep `--memory-limit`/`HIVM_OOM marker`, trim free pages, expose pool/page/buffer stats; combine with Blob free/cache lifetime.
 4. Reduce remaining memory peaks: `world_opaque` transient +271.9MB/frame (linearize/bulk renderer or combine with RASTER/TILED); compact COL 97MB / IDE 59MB / placements 26.6MB into packed linear Buffer/Blob SoA and stream sectors; shrink steady heap from ~129MB toward <64MB and reduce host program baseline for HIVM.
 5. Only after combined peak/caps under 256/64MiB should we claim FPGA budget fit; current standalone BULK gives 256MiB startup fit but not full-scenario 64MiB.
+
+## Integration decision (CPU/VM path)
+
+Decision: on CPU/VM keep memory flat/simple; **do not integrate paging into
+the VM**. Hardware paging/frames belong to the future HIVM memory system.
+Integrated from experiments into `exp/revc-port`:
+
+- **BULK** (`exp/revc-mem-bulk` @ `20d27980`): selective `load_txd_textures_selected`
+  (case-insensitive names), HUD/font decode only the 7 used textures
+  (`radardisc`, `radar_centre`, `radar_north`, `arrow`, `fist`, `font1`,
+  `font2`), direct linear-Buffer DXT/TXD decode, streamed IPL parsing with
+  `path`/`2dfx` skip, player/streaming decode off interaction-heap trees.
+  Measured before this integration: heap high-water 1.915 GB -> 471.7 MB,
+  startup/init 193.1 MB, RSS 2.782 -> 1.299 GB, state hash/4 PPMs identical.
+- **Flat Buffer API** (from `exp/revc-mem-buffers` @ `55eca0f6`, flat subset
+  only): `Buffer::new/with_capacity/capacity/reserve/resize/truncate/
+  shrink_to_fit/append_u32/append_words/append_bytes/extend_from_buffer/
+  extend_from_blob/read_bytes/write_bytes/freeze/freeze_flat`; Blob
+  `len/byte_len/load_u32/load_u8/load_u16_le/load_u32_le/read_u32s`; growth
+  policy Double (default)/Growth15/Exact; capacity accounting; bulk
+  handle-to-handle copies (~0.005-0.008 ixns/word vs 29M ixns per 1M per-word
+  appends). Added `tests_buffer.vi`.
+- **Not integrated**: PAGES (shared page pool/PagedData/PagedBlob), ARENA
+  paged heap policies, and paged Buffer APIs/PageAllocator. Keep only simple
+  flat Vec<u32> + capacity; `Heap::with_size`/memory limit sufficient on CPU.
+  Bulk decode already uses linear Buffers; remaining memory reductions are
+  compact city/collision/placement storage + frame-render transients, not
+  VM paging.

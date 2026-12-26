@@ -8,7 +8,8 @@ use #root::data::Array;
 use #hivm::buffer::{Buffer, Blob};
 use #librw::base::ID_MATFX;
 use #librw::texture::{
-  parse_txd, parse_texture_native, decode_level, filter_mode, address_u, address_v,
+  parse_txd, parse_texture_native, decode_level, decode_level_rw, filter_mode,
+  address_u, address_v, str_equal_ci,
 };
 use #librw::raster::fnv1a_pixels;
 use #librw::stream::ChunkHdr;
@@ -143,6 +144,8 @@ pub fn decode_core_texture(
     return (tex, meta);
   }
 
+  // Decode all levels directly into one packed RW-order Buffer (no per-level
+  // temporary Buffer / copy pass; D3D8/D3D9 DXT writes banded row lists).
   let data = Buffer::alloc(mut_total).assume();
   let offsets: Array[N32] = Array::empty;
   let widths: Array[N32] = Array::empty;
@@ -160,22 +163,11 @@ pub fn decode_core_texture(
   while li < nlev {
     let lvl = t.levels.get(li).assume();
     let nwords = lvl.width * lvl.height;
-    let tmp = Buffer::alloc(if nwords > 0 { nwords } else { 1 }).assume();
-    let dec = decode_level(&src, &t, li, &tmp);
-    let h32 = fnv1a_pixels(&tmp, 0, nwords);
+    let dec = decode_level_rw(&src, &t, li, &data, mut_cur);
+    let (h32, h64) = hash_level_rw_rows(&data, mut_cur, lvl.width, lvl.height);
     let ak = if dec.ok { dec.alpha_kind } else { 0 };
     if li == 0 { mut_l0_kind = ak; }
     if !dec.ok { mut_all_ok = false; }
-    // Copy converted RW-order words into the packed texture blob.
-    let j = 0;
-    while j < nwords {
-      let w = tmp.load_u32(j).or_use(0);
-      data.store_u32(mut_cur + j, canonical_word_to_rw(w)).or_use(());
-      j += 1;
-    }
-    tmp.free().or_use(());
-    // Hash verified on the converted render words (same RGBA bytes order).
-    let h64 = fnv64_rw_words_at(&data, mut_cur, nwords);
     mut_offsets.push_back(mut_cur);
     mut_widths.push_back(lvl.width);
     mut_heights.push_back(lvl.height);
@@ -211,6 +203,27 @@ pub fn decode_core_texture(
     levels: mut_level_metas,
   });
   (tex, meta)
+}
+
+fn hash_level_rw_rows(
+  &data: &Buffer,
+  offset: N32,
+  width: N32,
+  height: N32,
+) -> (N32, N64) {
+  let n = width * height;
+  let h32 = match data.hash_fnv1a32_words(offset, n) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  };
+  let mut_pair = match data.hash_fnv1a64_words(offset, n) {
+    Ok(l) { l }
+    Err(_) { let empty: List[N32] = []; empty }
+  };
+  let lo = match mut_pair.pop_front() { Some(v) { v } None() { 0 } };
+  let hi = match mut_pair.pop_front() { Some(v) { v } None() { 0 } };
+  let h64 = (lo as N64) | ((hi as N64) << 32);
+  (h32, h64)
 }
 
 fn fnv64_rw_words_at(&words: &Buffer, offset: N32, count: N32) -> N64 {
@@ -251,6 +264,54 @@ pub fn load_txd_textures(&src: &Buffer, len: N32, source: String) -> TextureSet 
     mut_names.push_back(t.name);
     mut_masks.push_back(t.mask);
     mut_metas.push_back(meta);
+    ti += 1;
+  }
+  TextureSet({
+    textures: mut_textures,
+    names: mut_names,
+    masks: mut_masks,
+    metas: mut_metas,
+  })
+}
+
+/// Parse a TXD dictionary and decode only the textures whose names appear in
+/// `wanted` (case-insensitive, like `TexDictionary::find`).  Unused textures
+/// are represented by dictionary metadata only and never allocate or decode a
+/// pixel graph / Blob.  Missing requested names are simply omitted; callers
+/// keep their existing placeholder/fallback policy.
+pub fn load_txd_textures_selected(
+  &src: &Buffer,
+  len: N32,
+  source: String,
+  &wanted: &Array[String],
+) -> TextureSet {
+  let dict = parse_txd(&src, len);
+  let textures: Array[render::Texture] = Array::empty;
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let metas: Array[TextureMeta] = Array::empty;
+  let mut_textures = textures;
+  let mut_names = names;
+  let mut_masks = masks;
+  let mut_metas = metas;
+  let ti = 0;
+  while ti < dict.textures.len() {
+    let t = dict.textures.get(ti).assume();
+    let mut_hit = false;
+    let wi = 0;
+    while wi < wanted.len() and !mut_hit {
+      if str_equal_ci(t.name, wanted.get(wi).assume()) {
+        mut_hit = true;
+      }
+      wi += 1;
+    }
+    if mut_hit {
+      let (rtex, meta) = decode_core_texture(&src, &t, source);
+      mut_textures.push_back(rtex);
+      mut_names.push_back(t.name);
+      mut_masks.push_back(t.mask);
+      mut_metas.push_back(meta);
+    }
     ti += 1;
   }
   TextureSet({

@@ -50,6 +50,10 @@ no shared mutable globals/threads. Experiments load assets through the kernel
 - `tests_assets.vi`: IFP animation parsing (`ped.ifp` `IDLE_stance` /
   `IDLE_armed`), upright skinned player pose height/ground checks, and loose
   `models/generic.txd` override resolving `miamiland176` pavement materials.
+- `tests_buffer.vi`: growable flat `Buffer` / immutable `Blob` primitives:
+  `with_capacity/reserve/resize/truncate/shrink_to_fit`, `append_u32/words/bytes`,
+  `extend_from_buffer/blob`, `read_bytes/write_bytes`, freeze and Blob byte/bulk
+  reads (VM path only; hardware paging is deferred).
 - `tests_streaming.vi`: full-city manifest/IDE/IPL/COL load, sector load/unload
   hysteresis, bounded refcount/LRU cache eviction/compaction, collision
   instance streaming, deterministic repeated focus trajectories.
@@ -64,6 +68,11 @@ no shared mutable globals/threads. Experiments load assets through the kernel
   - builds full-city placement/sector index (9,114 placements, 1,755 nonempty
     sectors) and streams sectors around active entity with `load_radius=55 m`,
     `unload_radius=70 m`, `max_cached_models=64`, `max_cached_txds=40`;
+  - selective HUD/font TXD decode (only the 7 used textures), direct-to-Buffer
+    TXD/IPL/player/streaming decode and flat growable `Buffer`/`Blob`
+    primitives (see `slop/REVC_MEM_BULK.md` / `slop/REVC_MEMORY_ARCH.md`) cut
+    startup heap high-water from 1.915 GB to ~193 MB and full-scenario peak
+    to ~472 MB before the remaining frame transient;
   - scripted deterministic ticks: aim/shoot wall (tick 18 capture), walk/run
     (tick 48), enter Infernus and drive north across sectors while streaming
     old sectors out/new ones in and collision follows (tick 120), brake and
