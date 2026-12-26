@@ -1,0 +1,499 @@
+/// Scene loading: core TXD/Clump -> renderer World/Textures/Geometries.
+///
+/// Applies reVC-style static vehicle preprocessing (hide `_dam`/`_vlo`/`_lo`
+/// atomics, load the wheel &clump, select `wheel_rim_l0`, scale it and attach
+/// its geometry to the wheel dummy frames), and builds structured metadata.
+/// Pure library code: receives caller-owned `&Buffer` asset bytes only.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{V3d, ID_MATFX};
+use #librw::clump::{
+  Clump, Atomic, parse_clump, filter_visible_atomics, add_named_atomic,
+  find_frame, find_frame_atomic_geometry, scale_geometry, compute_bounds,
+  frame_ltm, frame_name,
+};
+use #librw::render;
+use #librw::scene::texture::{
+  TextureSet, TextureMeta, load_txd_textures, merge_texture_sets,
+};
+use #librw::scene::geometry::{
+  GeometryMeta, convert_geometry,
+};
+use #librw::scene::rwparse::{
+  SceneCamera, SceneLight, CameraMeta, LightMeta, matrix_to_m4,
+  parse_rw_cameras, parse_rw_lights, default_test_lights, default_light_metas,
+};
+
+pub struct* SceneConfig(pub {
+  width: N32,
+  height: N32,
+  hide_damaged: Bool,
+  attach_wheels: Bool,
+  wheel_frame: String,
+  wheel_scale: F32,
+  wheel_dummy_names: Array[String],
+  enable_matfx: Bool,
+  use_default_lights: Bool,
+});
+
+pub fn default_scene_config(width: N32, height: N32) -> SceneConfig {
+  let dummies: Array[String] = Array::empty;
+  dummies.push_back("wheel_rf_dummy");
+  dummies.push_back("wheel_rb_dummy");
+  dummies.push_back("wheel_lf_dummy");
+  dummies.push_back("wheel_lb_dummy");
+  SceneConfig({
+    width,
+    height,
+    hide_damaged: true,
+    attach_wheels: true,
+    wheel_frame: "wheel_rim_l0",
+    wheel_scale: 0.74,
+    wheel_dummy_names: dummies,
+    enable_matfx: true,
+    use_default_lights: true,
+  })
+}
+
+pub struct* AtomicMeta(pub {
+  index: N32,
+  frame: N32,
+  frame_name: String,
+  geometry: N32,
+  flags: N32,
+  renderable: Bool,
+  pipeline: N32,
+  is_wheel: Bool,
+  matfx_plugin: Bool,
+  matfx_enabled: Bool,
+});
+
+pub struct* Scene(pub {
+  world: render::World,
+  textures: Array[render::Texture],
+  texture_metas: Array[TextureMeta],
+  geometries: Array[render::Geometry],
+  geometry_metas: Array[GeometryMeta],
+  atomics: Array[render::Atomic],
+  atomic_metas: Array[AtomicMeta],
+  lights: Array[render::Light],
+  light_metas: Array[LightMeta],
+  cameras: Array[render::Camera],
+  camera_metas: Array[CameraMeta],
+  bounds_min: V3d,
+  bounds_max: V3d,
+  bounds_center: V3d,
+  bounds_radius: F32,
+  base_atomic_count: N32,
+  wheel_atomic_count: N32,
+  hidden_atomics: N32,
+  requested_atomics: N32,
+  wheel_geometry_index: I32,
+  default_lights_applied: Bool,
+  unresolved_texture_refs: N32,
+  matfx_materials: N32,
+  matfx_textures_resolved: N32,
+});
+
+fn convert_atomics(
+  &src: &Buffer,
+  &core_clump: &Clump,
+  &ren_geoms: &Array[render::Geometry],
+  &geom_metas: &Array[GeometryMeta],
+  &config: &SceneConfig,
+  base_count: N32,
+  wheel_index: I32,
+) -> (Array[render::Atomic], Array[AtomicMeta]) {
+  let ren_atomics: Array[render::Atomic] = Array::empty;
+  let metas: Array[AtomicMeta] = Array::empty;
+  let mut_atomics = ren_atomics;
+  let mut_metas = metas;
+  let i = 0;
+  while i < core_clump.atomics.len() {
+    let at = core_clump.atomics.get(i).assume();
+    let valid = at.frame < core_clump.frames.len() and at.geometry < ren_geoms.len();
+    if valid {
+      let idx = mut_atomics.len();
+      let ltm = frame_ltm(&core_clump, at.frame as I32);
+      let world = matrix_to_m4(&ltm);
+      let geo = ren_geoms.get(at.geometry).assume();
+      let gmeta = geom_metas.get(at.geometry).assume();
+
+      let mut_has_plugin = false;
+      let mut_enabled = false;
+      let pi = 0;
+      while pi < at.plugins.len() {
+        let pc = at.plugins.get(pi).assume();
+        if pc.id == ID_MATFX {
+          mut_has_plugin = true;
+          mut_enabled = #librw::plugins::matfx::read_matfx_atomic_chunk(
+            &src, pc.payload, pc.payload + pc.length,
+          );
+        }
+        pi += 1;
+      }
+      let use_mfx = config.enable_matfx and mut_enabled
+        and gmeta.matfx_textures_resolved > 0
+        and gmeta.matfx_first_coefficient != 0.0;
+      let mut_pipeline = if use_mfx { render::PIPELINE_MATFX } else { render::PIPELINE_DEFAULT };
+      let mut_mfx = render::MatFX::none();
+      if use_mfx {
+        let base_mfx = render::MatFX::none();
+        mut_mfx = render::MatFX({
+          env_texture: None(),
+          env_color: render::RGBA_WHITE,
+          coefficient: gmeta.matfx_first_coefficient,
+          fb_alpha: gmeta.matfx_first_fb_alpha,
+          apply_light: false,
+          use_mat_color: false,
+          env_matrix: base_mfx.env_matrix,
+        });
+      }
+      let ren_at = render::Atomic({
+        geometry: geo,
+        world,
+        pipeline: mut_pipeline,
+        flags: at.flags,
+        skin: render::Skin::empty(),
+        matfx: mut_mfx,
+      });
+      mut_atomics.push_back(ren_at);
+      let is_wheel = wheel_index >= +0 and at.geometry == (wheel_index as N32) and idx >= base_count;
+      mut_metas.push_back(AtomicMeta({
+        index: idx,
+        frame: at.frame,
+        frame_name: frame_name(&core_clump, at.frame),
+        geometry: at.geometry,
+        flags: at.flags,
+        renderable: (at.flags & 0x04) != 0,
+        pipeline: mut_pipeline,
+        is_wheel,
+        matfx_plugin: mut_has_plugin,
+        matfx_enabled: mut_enabled,
+      }));
+    }
+    i += 1;
+  }
+  (mut_atomics, mut_metas)
+}
+
+fn extract_lights(
+  &scene_lights: &Array[SceneLight],
+  &config: &SceneConfig,
+) -> (Array[render::Light], Array[LightMeta], Bool) {
+  let lights: Array[render::Light] = Array::empty;
+  let metas: Array[LightMeta] = Array::empty;
+  let mut_lights = lights;
+  let mut_metas = metas;
+  let mut_default = false;
+  if scene_lights.len() > 0 {
+    let i = 0;
+    while i < scene_lights.len() {
+      let sl = scene_lights.get(i).assume();
+      mut_lights.push_back(sl.light);
+      mut_metas.push_back(sl.meta);
+      i += 1;
+    }
+  } else {
+    if config.use_default_lights {
+      let dl = default_test_lights();
+      let dm = default_light_metas();
+      let i = 0;
+      while i < dl.len() {
+        mut_lights.push_back(dl.get(i).assume());
+        mut_metas.push_back(dm.get(i).assume());
+        i += 1;
+      }
+      mut_default = true;
+    }
+  }
+  (mut_lights, mut_metas, mut_default)
+}
+
+fn extract_cameras(&scene_cams: &Array[SceneCamera]) -> (Array[render::Camera], Array[CameraMeta]) {
+  let cams: Array[render::Camera] = Array::empty;
+  let metas: Array[CameraMeta] = Array::empty;
+  let mut_cams = cams;
+  let mut_metas = metas;
+  let i = 0;
+  while i < scene_cams.len() {
+    let sc = scene_cams.get(i).assume();
+    mut_cams.push_back(sc.camera);
+    mut_metas.push_back(sc.meta);
+    i += 1;
+  }
+  (mut_cams, mut_metas)
+}
+
+fn sum_geometry_totals(
+  &geom_metas: &Array[GeometryMeta],
+) -> (N32, N32, N32) {
+  let mut_unresolved: N32 = 0;
+  let mut_mfx_mats: N32 = 0;
+  let mut_mfx_res: N32 = 0;
+  let i = 0;
+  while i < geom_metas.len() {
+    let gm = geom_metas.get(i).assume();
+    mut_unresolved += gm.unresolved_texture_refs;
+    mut_mfx_mats += gm.matfx_materials;
+    mut_mfx_res += gm.matfx_textures_resolved;
+    i += 1;
+  }
+  (mut_unresolved, mut_mfx_mats, mut_mfx_res)
+}
+
+fn make_scene(
+  &tex_set: &TextureSet,
+  &ren_geoms: &Array[render::Geometry],
+  &geom_metas: &Array[GeometryMeta],
+  &ren_atomics: &Array[render::Atomic],
+  &atomic_metas: &Array[AtomicMeta],
+  &lights: &Array[render::Light],
+  &light_metas: &Array[LightMeta],
+  &cameras: &Array[render::Camera],
+  &camera_metas: &Array[CameraMeta],
+  bounds_min: V3d,
+  bounds_max: V3d,
+  bounds_center: V3d,
+  bounds_radius: F32,
+  base_atomic_count: N32,
+  wheel_atomic_count: N32,
+  hidden_atomics: N32,
+  requested_atomics: N32,
+  wheel_geometry_index: I32,
+  default_lights_applied: Bool,
+) -> Scene {
+  let (unresolved, mfx_mats, mfx_res) = sum_geometry_totals(&geom_metas);
+  let world = render::World({
+    atomics: ren_atomics,
+    lights,
+  });
+  Scene({
+    world,
+    textures: tex_set.textures,
+    texture_metas: tex_set.metas,
+    geometries: ren_geoms,
+    geometry_metas: geom_metas,
+    atomics: ren_atomics,
+    atomic_metas,
+    lights,
+    light_metas,
+    cameras,
+    camera_metas,
+    bounds_min,
+    bounds_max,
+    bounds_center,
+    bounds_radius,
+    base_atomic_count,
+    wheel_atomic_count,
+    hidden_atomics,
+    requested_atomics,
+    wheel_geometry_index,
+    default_lights_applied,
+    unresolved_texture_refs: unresolved,
+    matfx_materials: mfx_mats,
+    matfx_textures_resolved: mfx_res,
+  })
+}
+
+fn copy_geometries(&src: &Array[#librw::geometry::Geometry]) -> Array[#librw::geometry::Geometry] {
+  let out: Array[#librw::geometry::Geometry] = Array::empty;
+  let i = 0;
+  while i < src.len() {
+    out.push_back(src.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
+fn copy_atomics(&src: &Array[Atomic]) -> Array[Atomic] {
+  let out: Array[Atomic] = Array::empty;
+  let i = 0;
+  while i < src.len() {
+    out.push_back(src.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
+/// Load an arbitrary DFF/TXD pair (already decoded into `tex_set`) into a
+/// renderer scene.  Applies `hide_damaged` filtering if configured.
+pub fn load_clump_scene(
+  &src: &Buffer,
+  len: N32,
+  &tex_set: &TextureSet,
+  &config: &SceneConfig,
+) -> Scene {
+  let core = parse_clump(&src, len, &tex_set.names, &tex_set.masks);
+  let visible: Array[Atomic] = Array::empty;
+  let mut_visible = visible;
+  let mut_hidden: N32 = 0;
+  if config.hide_damaged {
+    let (v, h) = filter_visible_atomics(&core);
+    mut_visible = v;
+    mut_hidden = h;
+  } else {
+    mut_visible = copy_atomics(&core.atomics);
+  }
+  let final_clump = Clump({
+    version: core.version,
+    build: core.build,
+    requested_atomics: core.requested_atomics,
+    num_lights: core.num_lights,
+    num_cameras: core.num_cameras,
+    frames: core.frames,
+    frame_names: core.frame_names,
+    geometries: core.geometries,
+    atomics: mut_visible,
+    num_materials: core.num_materials,
+    light_frames: core.light_frames,
+    camera_frames: core.camera_frames,
+    plugins: core.plugins,
+    skipped_plugin_chunks: core.skipped_plugin_chunks,
+  });
+  let (bmin, bmax, bcenter, bradius) = compute_bounds(&final_clump);
+
+  let ren_geoms: Array[render::Geometry] = Array::empty;
+  let geom_metas: Array[GeometryMeta] = Array::empty;
+  let mut_geoms = ren_geoms;
+  let mut_gmetas = geom_metas;
+  let gi = 0;
+  while gi < final_clump.geometries.len() {
+    let cg = final_clump.geometries.get(gi).assume();
+    let (rg, meta) = convert_geometry(&src, &cg, &tex_set, "clump");
+    mut_geoms.push_back(rg);
+    mut_gmetas.push_back(meta);
+    gi += 1;
+  }
+
+  let base_count = final_clump.atomics.len();
+  let (ren_atomics, atomic_metas) = convert_atomics(
+    &src, &final_clump, &mut_geoms, &mut_gmetas, &config, base_count, -1,
+  );
+
+  let scene_lights = parse_rw_lights(&src, len, &final_clump);
+  let (lights, light_metas, default_applied) = extract_lights(&scene_lights, &config);
+  let scene_cams = parse_rw_cameras(&src, len, &final_clump, config.width, config.height);
+  let (cameras, camera_metas) = extract_cameras(&scene_cams);
+
+  make_scene(
+    &tex_set, &mut_geoms, &mut_gmetas, &ren_atomics, &atomic_metas,
+    &lights, &light_metas, &cameras, &camera_metas,
+    bmin, bmax, bcenter, bradius,
+    base_count, 0, mut_hidden, final_clump.requested_atomics, -1, default_applied,
+  )
+}
+
+/// Load a static vehicle DFF+TXD body plus optional separate wheels
+/// DFF+TXD: reVC-style preprocessing hides `_dam`/`_vlo`/`_lo` body atomics,
+/// scales the configured wheel frame geometry (default `wheel_rim_l0`, 0.74)
+/// and attaches it to the configured dummy frames.
+pub fn load_vehicle_scene(
+  &body_dff: &Buffer,
+  body_dff_len: N32,
+  &body_txd: &Buffer,
+  body_txd_len: N32,
+  &wheels_dff: &Buffer,
+  wheels_dff_len: N32,
+  &wheels_txd: &Buffer,
+  wheels_txd_len: N32,
+  &config: &SceneConfig,
+) -> Scene {
+  let body_ts = load_txd_textures(&body_txd, body_txd_len, "body.txd");
+  let wheels_ts = load_txd_textures(&wheels_txd, wheels_txd_len, "wheels.txd");
+  let tex_set = merge_texture_sets(&body_ts, &wheels_ts);
+
+  let body_clump = parse_clump(&body_dff, body_dff_len, &tex_set.names, &tex_set.masks);
+  let wheels_clump = parse_clump(&wheels_dff, wheels_dff_len, &tex_set.names, &tex_set.masks);
+
+  let visible: Array[Atomic] = Array::empty;
+  let mut_visible = visible;
+  let mut_hidden: N32 = 0;
+  if config.hide_damaged {
+    let (v, h) = filter_visible_atomics(&body_clump);
+    mut_visible = v;
+    mut_hidden = h;
+  } else {
+    mut_visible = copy_atomics(&body_clump.atomics);
+  }
+  let base_count = mut_visible.len();
+
+  let mut_geoms = copy_geometries(&body_clump.geometries);
+  let mut_atomics = mut_visible;
+  let mut_wheel_geo: I32 = -1;
+  if config.attach_wheels {
+    let wfi = find_frame(&wheels_clump, config.wheel_frame);
+    let mut_wgeo: I32 = -1;
+    if wfi >= +0 {
+      mut_wgeo = find_frame_atomic_geometry(&wheels_clump, wfi as N32);
+    }
+    if wfi >= +0 and mut_wgeo >= +0 and (mut_wgeo as N32) < wheels_clump.geometries.len() {
+      let wg = wheels_clump.geometries.get(mut_wgeo as N32).assume();
+      let scaled = scale_geometry(&wg, config.wheel_scale);
+      mut_wheel_geo = mut_geoms.len() as I32;
+      mut_geoms.push_back(scaled);
+      let di = 0;
+      while di < config.wheel_dummy_names.len() {
+        let dn = config.wheel_dummy_names.get(di).assume();
+        mut_atomics = add_named_atomic(&mut_atomics, &body_clump, dn, mut_wheel_geo as N32);
+        di += 1;
+      }
+    }
+  }
+  let wheel_count = mut_atomics.len() - base_count;
+
+  let final_clump = Clump({
+    version: body_clump.version,
+    build: body_clump.build,
+    requested_atomics: body_clump.requested_atomics,
+    num_lights: body_clump.num_lights,
+    num_cameras: body_clump.num_cameras,
+    frames: body_clump.frames,
+    frame_names: body_clump.frame_names,
+    geometries: mut_geoms,
+    atomics: mut_atomics,
+    num_materials: body_clump.num_materials,
+    light_frames: body_clump.light_frames,
+    camera_frames: body_clump.camera_frames,
+    plugins: body_clump.plugins,
+    skipped_plugin_chunks: body_clump.skipped_plugin_chunks,
+  });
+  let (bmin, bmax, bcenter, bradius) = compute_bounds(&final_clump);
+
+  let ren_geoms: Array[render::Geometry] = Array::empty;
+  let geom_metas: Array[GeometryMeta] = Array::empty;
+  let mut_rgeoms = ren_geoms;
+  let mut_gmetas = geom_metas;
+  let gi = 0;
+  while gi < final_clump.geometries.len() {
+    let cg = final_clump.geometries.get(gi).assume();
+    let is_wheel = mut_wheel_geo >= +0 and gi == (mut_wheel_geo as N32);
+    let (rg, meta) = if is_wheel {
+      convert_geometry(&wheels_dff, &cg, &tex_set, "wheels")
+    } else {
+      convert_geometry(&body_dff, &cg, &tex_set, "body")
+    };
+    mut_rgeoms.push_back(rg);
+    mut_gmetas.push_back(meta);
+    gi += 1;
+  }
+
+  let (ren_atomics, atomic_metas) = convert_atomics(
+    &body_dff, &final_clump, &mut_rgeoms, &mut_gmetas, &config,
+    base_count, mut_wheel_geo,
+  );
+  let scene_lights = parse_rw_lights(&body_dff, body_dff_len, &final_clump);
+  let (lights, light_metas, default_applied) = extract_lights(&scene_lights, &config);
+  let scene_cams = parse_rw_cameras(
+    &body_dff, body_dff_len, &final_clump, config.width, config.height,
+  );
+  let (cameras, camera_metas) = extract_cameras(&scene_cams);
+
+  make_scene(
+    &tex_set, &mut_rgeoms, &mut_gmetas, &ren_atomics, &atomic_metas,
+    &lights, &light_metas, &cameras, &camera_metas,
+    bmin, bmax, bcenter, bradius,
+    base_count, wheel_count, mut_hidden, final_clump.requested_atomics,
+    mut_wheel_geo, default_applied,
+  )
+}

@@ -1,0 +1,460 @@
+/// Core geometry/material -> renderer geometry/material/texture conversion.
+///
+/// Preserves geometry flags (lighting/modulate/prelit/normals/texcoords),
+/// material colors in RenderWare byte order, surface properties, resolved
+/// texture indices, per-material MatFX env-map data (including embedded
+/// texture chunks), and BinMesh material batches.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{V3d, V2d, RGBA, ID_MATFX, ID_TEXTURE, ID_TEXTURENATIVE};
+use #librw::stream::{ChunkHdr, read_chunk_header, find_chunk};
+use #librw::geometry::triangles_from_meshes;
+use #librw::material::{parse_texture_ref};
+use #librw::texture::parse_texture_native;
+use #librw::plugins::matfx::{
+  read_matfx_material_chunk, matfx_get_effects, matfx_get_env_texture,
+  matfx_get_env_coefficient, matfx_get_env_fb_alpha,
+};
+use #librw::render;
+use #librw::scene::texture::{
+  TextureSet, decode_core_texture, find_texture_index, canonical_word_to_rw,
+  map_filter, map_address,
+};
+
+pub struct* MaterialMeta(pub {
+  color_raw: N32,
+  color_rw: N32,
+  surface_ambient: F32,
+  surface_specular: F32,
+  surface_diffuse: F32,
+  textured: Bool,
+  texture_name: String,
+  texture_mask: String,
+  texture_index: I32,
+  texture_resolved: Bool,
+  has_matfx: Bool,
+  matfx_effect_type: N32,
+  matfx_coefficient: F32,
+  matfx_fb_alpha: Bool,
+  matfx_texture_name: String,
+  matfx_texture_mask: String,
+  matfx_texture_index: I32,
+  matfx_texture_resolved: Bool,
+  matfx_texture_embedded: Bool,
+});
+
+pub struct* GeometryMeta(pub {
+  source: String,
+  vertices: N32,
+  triangles: N32,
+  materials: N32,
+  geometry_flags: N32,
+  render_flags: N32,
+  uv_sets: N32,
+  has_uvs: Bool,
+  has_normals: Bool,
+  has_prelit: Bool,
+  lighting: Bool,
+  modulate: Bool,
+  morph_targets: N32,
+  used_binmesh: Bool,
+  mesh_header_flags: N32,
+  mesh_count: N32,
+  mesh_indices: N32,
+  mesh_material_indices: Array[N32],
+  mesh_index_counts: Array[N32],
+  material_triangle_counts: Array[N32],
+  triangle_list_count: N32,
+  skipped_triangles: N32,
+  missing_uvs: Bool,
+  missing_normals: Bool,
+  unresolved_texture_refs: N32,
+  matfx_materials: N32,
+  matfx_textures_resolved: N32,
+  matfx_first_coefficient: F32,
+  matfx_first_fb_alpha: Bool,
+  material_metas: Array[MaterialMeta],
+});
+
+struct* ResolvedTex(pub {
+  present: Bool,
+  texture: Option[render::Texture],
+  name: String,
+  mask: String,
+  index: I32,
+  resolved: Bool,
+  embedded: Bool,
+});
+
+fn empty_resolved_tex() -> ResolvedTex {
+  ResolvedTex({
+    present: false, texture: None(), name: "", mask: "",
+    index: -1, resolved: false, embedded: false,
+  })
+}
+
+/// Resolve a MatFX embedded `ID_TEXTURE` (name/mask reference or full native
+/// raster) from its chunk range in the source DFF buffer.
+fn resolve_matfx_texture(
+  &src: &Buffer,
+  start: N32,
+  end: N32,
+  &tex_set: &TextureSet,
+) -> ResolvedTex {
+  if end <= start or end - start < 12 {
+    return empty_resolved_tex();
+  }
+  let hdr = read_chunk_header(&src, start, end);
+  if !hdr.ok {
+    return empty_resolved_tex();
+  }
+  if hdr.typ == ID_TEXTURE {
+    // Prefer an embedded native raster if present.
+    let tn = find_chunk(&src, hdr.payload, hdr.end, ID_TEXTURENATIVE);
+    if tn.ok {
+      let ct = parse_texture_native(&src, tn);
+      let (rt, _m) = decode_core_texture(&src, &ct, "matfx_embedded");
+      return ResolvedTex({
+        present: true, texture: Some(rt), name: ct.name, mask: ct.mask,
+        index: -1, resolved: true, embedded: true,
+      });
+    }
+    let tref = parse_texture_ref(&src, hdr);
+    let idx = find_texture_index(&tex_set, tref.name, tref.mask);
+    let mut_rt: Option[render::Texture] = None();
+    let mut_resolved = false;
+    if idx >= +0 and (idx as N32) < tex_set.textures.len() {
+      let base = tex_set.textures.get(idx as N32).assume();
+      let raw = tref.filter_addressing;
+      let f = map_filter(raw & 0xFF);
+      let au = map_address((raw >> 8) & 0xF);
+      let av = map_address((raw >> 12) & 0xF);
+      mut_rt = Some(base.with_filter_address(f, au, av));
+      mut_resolved = true;
+    }
+    return ResolvedTex({
+      present: true, texture: mut_rt, name: tref.name, mask: tref.mask,
+      index: idx, resolved: mut_resolved, embedded: false,
+    });
+  }
+  if hdr.typ == ID_TEXTURENATIVE {
+    let ct = parse_texture_native(&src, hdr);
+    let (rt, _m) = decode_core_texture(&src, &ct, "matfx_embedded");
+    return ResolvedTex({
+      present: true, texture: Some(rt), name: ct.name, mask: ct.mask,
+      index: -1, resolved: true, embedded: true,
+    });
+  }
+  empty_resolved_tex()
+}
+
+pub fn convert_material(
+  &src: &Buffer,
+  &m: &#librw::material::Material,
+  &tex_set: &TextureSet,
+) -> (render::Material, MaterialMeta) {
+  let color_rw = RGBA::to_stream_word(m.color);
+  let mut_tidx = m.texture_index;
+  if m.textured and (mut_tidx < +0 or (mut_tidx as N32) >= tex_set.textures.len()) {
+    mut_tidx = find_texture_index(&tex_set, m.texture_name, m.texture_mask);
+  }
+  let mut_tex: Option[render::Texture] = None();
+  let mut_tres = false;
+  if m.textured and mut_tidx >= +0 and (mut_tidx as N32) < tex_set.textures.len() {
+    mut_tex = Some(tex_set.textures.get(mut_tidx as N32).assume());
+    mut_tres = true;
+  }
+  let mut_mat = render::Material::new(color_rw, mut_tex)
+    .with_surface(m.surface_props.ambient, m.surface_props.specular, m.surface_props.diffuse);
+
+  let mut_has_mfx = false;
+  let mut_mfx_type: N32 = 0;
+  let mut_mfx_coef: F32 = 0.0;
+  let mut_mfx_fb = false;
+  let mut_mfx_name = "";
+  let mut_mfx_mask = "";
+  let mut_mfx_idx: I32 = -1;
+  let mut_mfx_resolved = false;
+  let mut_mfx_embedded = false;
+
+  let pi = 0;
+  while pi < m.plugins.len() {
+    let pc = m.plugins.get(pi).assume();
+    if pc.id == ID_MATFX {
+      mut_has_mfx = true;
+      let r = read_matfx_material_chunk(&src, pc.payload, pc.payload + pc.length);
+      match r {
+        Err(_) {}
+        Ok(mfx) {
+          mut_mfx_type = matfx_get_effects(&mfx);
+          let tref = matfx_get_env_texture(&mfx);
+          if tref.present {
+            mut_mfx_coef = matfx_get_env_coefficient(&mfx);
+            mut_mfx_fb = matfx_get_env_fb_alpha(&mfx);
+            let rt = resolve_matfx_texture(
+              &src, tref.chunk_start, tref.chunk_end, &tex_set,
+            );
+            mut_mfx_name = rt.name;
+            mut_mfx_mask = rt.mask;
+            mut_mfx_idx = rt.index;
+            mut_mfx_resolved = rt.resolved;
+            mut_mfx_embedded = rt.embedded;
+            match rt.texture {
+              Some(texture) {
+                mut_mat = mut_mat.with_env_texture(Some(texture));
+              }
+              None() {}
+            }
+          }
+        }
+      }
+    }
+    pi += 1;
+  }
+
+  let meta = MaterialMeta({
+    color_raw: m.color_raw,
+    color_rw,
+    surface_ambient: m.surface_props.ambient,
+    surface_specular: m.surface_props.specular,
+    surface_diffuse: m.surface_props.diffuse,
+    textured: m.textured,
+    texture_name: m.texture_name,
+    texture_mask: m.texture_mask,
+    texture_index: mut_tidx,
+    texture_resolved: mut_tres,
+    has_matfx: mut_has_mfx,
+    matfx_effect_type: mut_mfx_type,
+    matfx_coefficient: mut_mfx_coef,
+    matfx_fb_alpha: mut_mfx_fb,
+    matfx_texture_name: mut_mfx_name,
+    matfx_texture_mask: mut_mfx_mask,
+    matfx_texture_index: mut_mfx_idx,
+    matfx_texture_resolved: mut_mfx_resolved,
+    matfx_texture_embedded: mut_mfx_embedded,
+  });
+  (mut_mat, meta)
+}
+
+pub fn default_geometry_meta() -> GeometryMeta {
+  GeometryMeta({
+    source: "", vertices: 0, triangles: 0, materials: 0,
+    geometry_flags: 0, render_flags: 0, uv_sets: 0,
+    has_uvs: false, has_normals: false, has_prelit: false,
+    lighting: false, modulate: false, morph_targets: 0,
+    used_binmesh: false, mesh_header_flags: 0, mesh_count: 0,
+    mesh_indices: 0, mesh_material_indices: Array::empty,
+    mesh_index_counts: Array::empty, material_triangle_counts: Array::empty,
+    triangle_list_count: 0, skipped_triangles: 0,
+    missing_uvs: false, missing_normals: false,
+    unresolved_texture_refs: 0, matfx_materials: 0,
+    matfx_textures_resolved: 0, matfx_first_coefficient: 0.0,
+    matfx_first_fb_alpha: false, material_metas: Array::empty,
+  })
+}
+
+pub fn convert_geometry(
+  &src: &Buffer,
+  &geo: &#librw::geometry::Geometry,
+  &tex_set: &TextureSet,
+  source: String,
+) -> (render::Geometry, GeometryMeta) {
+  let nv = geo.positions.len();
+  let has_n = nv > 0 and geo.normals.len() >= nv;
+  let uv0: Array[V2d] = if geo.tex_coords.len() > 0 {
+    geo.tex_coords.get(0).assume()
+  } else {
+    Array::empty
+  };
+  let uv1: Array[V2d] = if geo.tex_coords.len() > 1 {
+    geo.tex_coords.get(1).assume()
+  } else {
+    Array::empty
+  };
+  let has_uv = nv > 0 and uv0.len() >= nv;
+  let has_uv2 = nv > 0 and uv1.len() >= nv;
+  let has_col = nv > 0 and geo.colors.len() >= nv;
+  let missing_uvs = !has_uv and (((geo.flags & render::GEOM_TEXTURED) != 0) or geo.tex_coords.len() > 0);
+  let missing_normals = !has_n and ((geo.flags & render::GEOM_NORMALS) != 0);
+
+  let verts: Array[render::Vertex] = Array::empty;
+  let mut_verts = verts;
+  let i = 0;
+  while i < nv {
+    let p = geo.positions.get(i).assume();
+    let mut_n = V3d({ x: 0.0, y: 0.0, z: 0.0 });
+    if has_n { mut_n = geo.normals.get(i).assume(); }
+    let mut_c: N32 = render::RGBA_WHITE;
+    if has_col { mut_c = canonical_word_to_rw(geo.colors.get(i).assume()); }
+    let mut_u: F32 = 0.0;
+    let mut_v: F32 = 0.0;
+    if has_uv {
+      let uv = uv0.get(i).assume();
+      mut_u = uv.x;
+      mut_v = uv.y;
+    }
+    let mut_vtx = render::Vertex::new(
+      render::V3::new(p.x, p.y, p.z),
+      render::V3::new(mut_n.x, mut_n.y, mut_n.z),
+      mut_c, mut_u, mut_v,
+    );
+    if has_uv2 {
+      let uv = uv1.get(i).assume();
+      mut_vtx = mut_vtx.with_uv2(uv.x, uv.y);
+    }
+    mut_verts.push_back(mut_vtx);
+    i += 1;
+  }
+
+  let mats: Array[render::Material] = Array::empty;
+  let mat_metas: Array[MaterialMeta] = Array::empty;
+  let mut_mats = mats;
+  let mut_mat_metas = mat_metas;
+  let mut_unresolved = 0;
+  let mut_mfx_mats = 0;
+  let mut_mfx_resolved = 0;
+  let mut_mfx_coef: F32 = 0.0;
+  let mut_mfx_fb = false;
+  let mut_have_mfx = false;
+  let mi = 0;
+  while mi < geo.materials.len() {
+    let cm = geo.materials.get(mi).assume();
+    let (rm, meta) = convert_material(&src, &cm, &tex_set);
+    mut_mats.push_back(rm);
+    if cm.textured and !meta.texture_resolved { mut_unresolved += 1; }
+    if meta.has_matfx {
+      mut_mfx_mats += 1;
+      if meta.matfx_texture_resolved {
+        mut_mfx_resolved += 1;
+        if !mut_have_mfx {
+          mut_have_mfx = true;
+          mut_mfx_coef = meta.matfx_coefficient;
+          mut_mfx_fb = meta.matfx_fb_alpha;
+        }
+      }
+    }
+    mut_mat_metas.push_back(meta);
+    mi += 1;
+  }
+
+  // The geometry triangle list is the authoritative RenderWare winding and
+  // material assignment; BinMesh stores optimized per-material index batches.
+  // Prefer the triangle list for winding-correct rendering and fall back to
+  // BinMesh (strip/list expansion) when no triangle list is present (native
+  // geometry), or when the list carries no material ids while BinMesh has
+  // multiple material batches.
+  let src_tris: Array[#librw::geometry::Triangle] = Array::empty;
+  let mut_src_tris = src_tris;
+  let mut_used_binmesh = false;
+  let have_mesh = geo.mesh_header.present and geo.mesh_header.meshes.len() > 0;
+  let mut_use_mesh = geo.triangles.len() == 0 and have_mesh;
+  if !mut_use_mesh and have_mesh and geo.triangles.len() > 0 and geo.mesh_header.meshes.len() > 1 {
+    // Check whether the triangle list has any non-zero material id.
+    let saw_nonzero = false;
+    let ti0 = 0;
+    while ti0 < geo.triangles.len() and !saw_nonzero {
+      if geo.triangles.get(ti0).assume().mat_id != 0 { saw_nonzero = true; }
+      ti0 += 1;
+    }
+    if !saw_nonzero { mut_use_mesh = true; }
+  }
+  if mut_use_mesh {
+    let expanded = triangles_from_meshes(&geo);
+    if expanded.len() > 0 {
+      mut_src_tris = expanded;
+      mut_used_binmesh = true;
+    }
+  }
+  if !mut_used_binmesh {
+    let ti = 0;
+    while ti < geo.triangles.len() {
+      mut_src_tris.push_back(geo.triangles.get(ti).assume());
+      ti += 1;
+    }
+  }
+
+  let nmats = mut_mats.len();
+  let tri_counts: Array[N32] = Array::empty;
+  let mut_tri_counts = tri_counts;
+  let ci = 0;
+  while ci < nmats {
+    mut_tri_counts.push_back(0);
+    ci += 1;
+  }
+  let tris: Array[render::Tri] = Array::empty;
+  let mut_tris = tris;
+  let mut_skipped = 0;
+  let ti = 0;
+  while ti < mut_src_tris.len() {
+    let t = mut_src_tris.get(ti).assume();
+    if t.v0 < nv and t.v1 < nv and t.v2 < nv {
+      let mut_mat: N32 = 0;
+      if nmats > 0 {
+        if t.mat_id < nmats { mut_mat = t.mat_id; }
+      }
+      mut_tris.push_back(render::Tri::new(t.v0, t.v1, t.v2, mut_mat));
+      if nmats > 0 {
+        mut_tri_counts.at(mut_mat).assume().* = mut_tri_counts.get(mut_mat).assume() + 1;
+      }
+    } else {
+      mut_skipped += 1;
+    }
+    ti += 1;
+  }
+  let mesh_materials: Array[N32] = Array::empty;
+  let mesh_counts: Array[N32] = Array::empty;
+  let mut_mesh_mats = mesh_materials;
+  let mut_mesh_counts = mesh_counts;
+  let mhi = 0;
+  while mhi < geo.mesh_header.meshes.len() {
+    let m = geo.mesh_header.meshes.get(mhi).assume();
+    let mm: N32 = if m.material_index >= +0 { m.material_index as N32 } else { 0 };
+    mut_mesh_mats.push_back(mm);
+    mut_mesh_counts.push_back(m.num_indices);
+    mhi += 1;
+  }
+
+  let has_prelit_flag = (geo.flags & render::GEOM_PRELIT) != 0;
+  let mut_rflags: N32 = render::GEOM_POSITIONS;
+  if has_uv { mut_rflags |= render::GEOM_TEXTURED; }
+  if has_uv2 { mut_rflags |= render::GEOM_TEXTURED2; }
+  if has_n { mut_rflags |= render::GEOM_NORMALS; }
+  if has_col or has_prelit_flag { mut_rflags |= render::GEOM_PRELIT; }
+  if (geo.flags & render::GEOM_LIGHT) != 0 { mut_rflags |= render::GEOM_LIGHT; }
+  if (geo.flags & render::GEOM_MODULATE) != 0 { mut_rflags |= render::GEOM_MODULATE; }
+
+  let rgeo = render::Geometry::new(mut_rflags, mut_verts, mut_tris, mut_mats);
+  let meta = GeometryMeta({
+    source,
+    vertices: nv,
+    triangles: mut_tris.len(),
+    materials: nmats,
+    geometry_flags: geo.flags,
+    render_flags: mut_rflags,
+    uv_sets: geo.tex_coords.len(),
+    has_uvs: has_uv,
+    has_normals: has_n,
+    has_prelit: has_col,
+    lighting: (geo.flags & render::GEOM_LIGHT) != 0,
+    modulate: (geo.flags & render::GEOM_MODULATE) != 0,
+    morph_targets: geo.morph_targets.len(),
+    used_binmesh: mut_used_binmesh,
+    mesh_header_flags: geo.mesh_header.flags,
+    mesh_count: geo.mesh_header.meshes.len(),
+    mesh_indices: geo.mesh_header.total_indices,
+    mesh_material_indices: mut_mesh_mats,
+    mesh_index_counts: mut_mesh_counts,
+    material_triangle_counts: mut_tri_counts,
+    triangle_list_count: geo.triangles.len(),
+    skipped_triangles: mut_skipped,
+    missing_uvs,
+    missing_normals,
+    unresolved_texture_refs: mut_unresolved,
+    matfx_materials: mut_mfx_mats,
+    matfx_textures_resolved: mut_mfx_resolved,
+    matfx_first_coefficient: mut_mfx_coef,
+    matfx_first_fb_alpha: mut_mfx_fb,
+    material_metas: mut_mat_metas,
+  });
+  (rgeo, meta)
+}

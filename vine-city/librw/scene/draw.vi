@@ -1,0 +1,336 @@
+/// Scene camera / device setup / draw / PPM export helpers.
+///
+/// Uses the RenderWare `render::Device` (begin_camera, clear,
+/// draw_world_two_pass or per-atomic draws) over caller-owned linear target
+/// buffers; export goes through generic `Buffer.export_ppm`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::scene::clump::{Scene};
+
+pub struct* RenderOptions(pub {
+  width: N32,
+  height: N32,
+  clear_rgba: N32,
+  clear_mode: N32,
+  cull_mode: N32,
+  depth_func: N32,
+  shade_mode: N32,
+  fog_enable: Bool,
+  alpha_test_enable: Bool,
+  two_pass: Bool,
+});
+
+pub fn default_render_options(width: N32, height: N32, clear_rgba: N32) -> RenderOptions {
+  RenderOptions({
+    width,
+    height,
+    clear_rgba,
+    clear_mode: render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+    cull_mode: render::CULL_BACK,
+    depth_func: render::DEPTH_LESS,
+    shade_mode: render::SHADE_SMOOTH,
+    fog_enable: false,
+    alpha_test_enable: true,
+    two_pass: true,
+  })
+}
+
+/// Convert an `0xRRGGBB` testbench clear color to a RenderWare RGBA word
+/// (R in low byte, then G, B, A).
+pub fn clear_rgba_from_rgb24(rgb: N32) -> N32 {
+  render::rgba((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255)
+}
+
+pub fn configure_scene_device(&dev: &render::Device, &opts: &RenderOptions) {
+  dev.set_render_state(render::RS_CULLMODE, opts.cull_mode);
+  dev.set_render_state(render::RS_DEPTHFUNC, opts.depth_func);
+  dev.set_render_state(render::RS_ZTESTENABLE, 1);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.set_render_state(render::RS_STENCILENABLE, 0);
+  dev.set_render_state(render::RS_ALPHATESTENABLE, if opts.alpha_test_enable { 1 } else { 0 });
+  dev.set_render_state(render::RS_ALPHATESTFUNC, render::ALPHA_GREATEREQUAL);
+  dev.set_render_state(render::RS_ALPHATESTREF, 10);
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  dev.set_render_state(render::RS_FOGENABLE, if opts.fog_enable { 1 } else { 0 });
+  dev.set_render_state(render::RS_SHADEMODE, opts.shade_mode);
+}
+
+/// Canonical OpenGL-style look_at plus focal-length perspective camera.
+pub fn camera_look_at_focal(
+  eye: render::V3,
+  target: render::V3,
+  up: render::V3,
+  focal: F32,
+  near: F32,
+  far: F32,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  let w = if width > 0 { width } else { 1 };
+  let h = if height > 0 { height } else { 1 };
+  let aspect = (w as F32) / (h as F32);
+  let view = render::M4::look_at(eye, target, up);
+  let proj = render::M4::perspective_focal(focal, aspect, near, far);
+  render::Camera::new(view, proj, w, h, near, far, far * 0.5, far)
+}
+
+/// Canonical look_at + vertical FOV camera (delegates to render Camera).
+pub fn camera_look_at_fov(
+  eye: render::V3,
+  target: render::V3,
+  up: render::V3,
+  fov_y_deg: F32,
+  near: F32,
+  far: F32,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  let w = if width > 0 { width } else { 1 };
+  let h = if height > 0 { height } else { 1 };
+  render::Camera::look_at_fov(
+    eye, target, up, fov_y_deg,
+    (w as F32) / (h as F32), near, far, w, h,
+  )
+}
+
+/// Testbench view camera matching librw render_capture views (`front34`,
+/// `rear34`, `top`, `clumpview`) with focal-length perspective projection.
+pub fn camera_for_view(
+  center: render::V3,
+  radius: F32,
+  view_name: String,
+  focal: F32,
+  near: F32,
+  far: F32,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  let mut_up = render::V3::new(0.0, 0.0, 1.0);
+  let mut_dist = radius * 2.15;
+  let mut_dir = render::V3::new(0.75, 1.25, 0.55);
+  let mut_eye = center;
+  if view_name == "clumpview" {
+    mut_eye = render::V3::new(center.x, center.y - radius * 2.5, center.z + radius * 0.7);
+  } else {
+    if view_name == "rear34" {
+      mut_dir = render::V3::new(-0.95, -1.15, 0.48);
+    } else {
+      if view_name == "top" {
+        mut_dir = render::V3::new(0.0001, 0.0, 1.0);
+        mut_up = render::V3::new(0.0, 1.0, 0.0);
+      }
+    }
+    let dir = render::V3::normalize(mut_dir);
+    mut_eye = render::V3::add(center, render::V3::scale(dir, mut_dist));
+  }
+  camera_look_at_focal(mut_eye, center, mut_up, focal, near, far, width, height)
+}
+
+/// Front34 camera from scene bounds (matches corrected Infernus reference).
+pub fn scene_front34_camera(
+  &scene: &Scene,
+  focal: F32,
+  near: F32,
+  far: F32,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  let c = render::V3::new(scene.bounds_center.x, scene.bounds_center.y, scene.bounds_center.z);
+  camera_for_view(c, scene.bounds_radius, "front34", focal, near, far, width, height)
+}
+
+/// First RenderWare camera from the clump if present, else a front34 test
+/// camera computed from the scene bounds.
+pub fn primary_camera(&scene: &Scene, width: N32, height: N32) -> render::Camera {
+  if scene.cameras.len() > 0 {
+    scene.cameras.get(0).assume()
+  } else {
+    scene_front34_camera(&scene, 2.1, 0.5, 200.0, width, height)
+  }
+}
+
+/// Build a world subset from loaded scene atomics (e.g. base-only or
+/// wheels-only renders) sharing the scene lights.
+pub fn build_scene_world(
+  &scene: &Scene,
+  include_base: Bool,
+  include_wheels: Bool,
+) -> render::World {
+  let atomics: Array[render::Atomic] = Array::empty;
+  let mut_atomics = atomics;
+  let i = 0;
+  while i < scene.atomics.len() {
+    let take = if i < scene.atomic_metas.len() {
+      let meta = scene.atomic_metas.get(i).assume();
+      if meta.is_wheel { include_wheels } else { include_base }
+    } else {
+      include_base
+    };
+    if take {
+      mut_atomics.push_back(scene.atomics.get(i).assume());
+    }
+    i += 1;
+  }
+  render::World({ atomics: mut_atomics, lights: scene.lights })
+}
+
+/// Normal->environment-texture matrix for the active camera, matching
+/// librw gl3 `uploadEnvMatrix` with the default camera frame: transform world
+/// normals into the camera frame (left/up/forward axes) then project with
+/// normal2texcoord (u=0.5+0.5*nc.x, v=0.5-0.5*nc.y).
+pub fn matfx_env_matrix_for_camera(&camera: &render::Camera) -> render::M4 {
+  let normal2tex = render::MatFX::none().env_matrix;
+  let dscale = render::M4::scale(-1.0, 1.0, -1.0);
+  let dv = render::M4::mul(dscale, camera.view);
+  let render::M4((c0, c1, c2, c3)) = dv;
+  let rot = render::M4((c0, c1, c2, render::V4::new(0.0, 0.0, 0.0, 1.0)));
+  render::M4::mul(normal2tex, rot)
+}
+
+fn world_for_camera(&world: &render::World, &camera: &render::Camera) -> render::World {
+  let any_mfx = false;
+  let i = 0;
+  while i < world.atomics.len() and !any_mfx {
+    if world.atomics.get(i).assume().pipeline == render::PIPELINE_MATFX {
+      any_mfx = true;
+    }
+    i += 1;
+  }
+  if !any_mfx {
+    return world
+  }
+  let env_matrix = matfx_env_matrix_for_camera(&camera);
+  let atomics: Array[render::Atomic] = Array::empty;
+  let mut_atomics = atomics;
+  i = 0;
+  while i < world.atomics.len() {
+    let a = world.atomics.get(i).assume();
+    if a.pipeline == render::PIPELINE_MATFX {
+      let mfx = render::MatFX({
+        env_texture: a.matfx.env_texture,
+        env_color: a.matfx.env_color,
+        coefficient: a.matfx.coefficient,
+        fb_alpha: a.matfx.fb_alpha,
+        apply_light: a.matfx.apply_light,
+        use_mat_color: a.matfx.use_mat_color,
+        env_matrix,
+      });
+      mut_atomics.push_back(render::Atomic({
+        geometry: a.geometry,
+        world: a.world,
+        pipeline: a.pipeline,
+        flags: a.flags,
+        skin: a.skin,
+        matfx: mfx,
+      }));
+    } else {
+      mut_atomics.push_back(a);
+    }
+    i += 1;
+  }
+  render::World({ atomics: mut_atomics, lights: world.lights })
+}
+
+/// Configure the device, begin camera, clear target, draw world (two-pass or
+/// single all pass), and return the device's render stats.
+pub fn render_world_to_target(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &world: &render::World,
+  camera: render::Camera,
+  &opts: &RenderOptions,
+) -> render::RenderStats {
+  let cam_world = world_for_camera(&world, &camera);
+  configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  dev.begin_camera(camera);
+  dev.clear(&color, &depth, &stencil, opts.clear_rgba, opts.clear_mode);
+  if opts.two_pass {
+    render::draw_world_two_pass(&dev, &color, &depth, &stencil, &cam_world);
+  } else {
+    render::draw_world(&dev, &color, &depth, &stencil, &cam_world, render::PASS_ALL);
+  }
+  dev.stats()
+}
+
+/// Render a world to a new target and export a P6 PPM file.
+pub fn render_world_to_ppm(
+  &world: &render::World,
+  camera: render::Camera,
+  &opts: &RenderOptions,
+  out_path: String,
+) -> render::RenderStats {
+  let w = if opts.width > 0 { opts.width } else { 1 };
+  let h = if opts.height > 0 { opts.height } else { 1 };
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  let stats = render_world_to_target(
+    &dev, &color, &depth, &stencil, &world, camera, &opts,
+  );
+  color.export_ppm(out_path, w, h).or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  stats
+}
+
+/// Render the full scene world to a PPM.
+pub fn render_scene_to_ppm(
+  &scene: &Scene,
+  camera: render::Camera,
+  &opts: &RenderOptions,
+  out_path: String,
+) -> render::RenderStats {
+  render_world_to_ppm(&scene.world, camera, &opts, out_path)
+}
+
+/// Render a selected subset (base and/or wheels) of a loaded vehicle scene.
+pub fn render_scene_subset_to_ppm(
+  &scene: &Scene,
+  include_base: Bool,
+  include_wheels: Bool,
+  camera: render::Camera,
+  &opts: &RenderOptions,
+  out_path: String,
+) -> render::RenderStats {
+  let world = build_scene_world(&scene, include_base, include_wheels);
+  render_world_to_ppm(&world, camera, &opts, out_path)
+}
+
+/// Render each atomic separately through Device atomic draws (same result as
+/// world loop, useful for stats/debugging).
+pub fn render_world_atomics_to_target(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &world: &render::World,
+  camera: render::Camera,
+  &opts: &RenderOptions,
+) -> render::RenderStats {
+  configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  dev.begin_camera(camera);
+  dev.clear(&color, &depth, &stencil, opts.clear_rgba, opts.clear_mode);
+  let lights = render::LightSet::from_lights(&world.lights);
+  let i = 0;
+  while i < world.atomics.len() {
+    let at = world.atomics.get(i).assume();
+    if (at.flags & render::ATOMIC_RENDER) != 0 {
+      if opts.two_pass {
+        render::draw_atomic_pass(&dev, &color, &depth, &stencil, &at, &lights, render::PASS_OPAQUE);
+        render::draw_atomic_pass(&dev, &color, &depth, &stencil, &at, &lights, render::PASS_BLEND);
+      } else {
+        render::draw_atomic_pass(&dev, &color, &depth, &stencil, &at, &lights, render::PASS_ALL);
+      }
+    }
+    i += 1;
+  }
+  dev.stats()
+}
