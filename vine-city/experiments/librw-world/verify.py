@@ -9,6 +9,7 @@ Writes out/verification.json.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import struct
@@ -109,13 +110,14 @@ def check_boundary(r: Results):
     r.check("boundary.no_host_from_file_in_gta_library", not bad_file, f"files={bad_file}")
     r.check("boundary.no_asset_cap_coupling_in_gta_library", not bad_caps, f"files={bad_caps}")
     r.check("boundary.no_shared_mutable_or_threads", not bad_conc, f"files={bad_conc}")
-    r.check("boundary.gta_files_present", len(lib_files) >= 6, f"count={len(lib_files)}")
+    r.check("boundary.gta_files_present", len(lib_files) >= 8, f"count={len(lib_files)}")
 
 
 def check_tests(r: Results):
     path = OUT / "tests.log"
     text = path.read_text() if path.exists() else ""
-    for name in ("img_parse_extract", "ide_parse", "ipl_parse_transform", "dat_parse"):
+    for name in ("img_parse_extract", "ide_parse", "ipl_parse_transform", "dat_parse",
+                 "world_cull_occlusion"):
         r.check(f"unit.{name}", kv_line(text, name + " ").get("ok") == "true",
                 next((l for l in text.splitlines() if l.startswith(name)), ""))
     r.check("unit.all", "ALL_GTA_WORLD_TESTS ok=true" in text)
@@ -208,6 +210,13 @@ def check_parse_vc(r: Results):
         r.check("parse_vc.img_samples_match_python_oracle", False, "missing refs/samples")
 
 
+GOLDEN_SCENE_SHA256 = "b855e2dbb58ac8c6977bf371ca7c4400bbde260833d598f8229fc958e4f12c8e"
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def check_render(r: Results):
     log = (OUT / "render_scene.log").read_text() if (OUT / "render_scene.log").exists() else ""
     sr = kv_line(log, "scene_render ")
@@ -218,53 +227,143 @@ def check_render(r: Results):
         r.check("render.stats_json_present", False)
         return
     stats = json.loads(stats_path.read_text())
-    r.check("render.schema", stats.get("schema") == "librw-world-scene/1"
+    r.check("render.schema", stats.get("schema") == "librw-world-scene/2"
             and stats.get("area") == "littleha")
     parse = stats.get("parse", {})
     r.check("render.parsed_real_data",
-            parse.get("placements") == 666 and parse.get("selected_placements", 0) >= 3
-            and parse.get("ipl_instances") == 666,
+            parse.get("placements") == 666 and parse.get("selected_placements") == 666
+            and parse.get("ipl_instances") == 666 and parse.get("selected_sectors") == 103
+            and parse.get("cull_zones", 0) >= 600 and parse.get("occlusions", 0) >= 300,
             json.dumps(parse))
     asm = stats.get("assemble", {})
-    r.check("render.geometry_and_streaming_stats",
-            asm.get("placements_drawn", 0) >= 3
-            and asm.get("atomics_added", 0) >= 3
-            and asm.get("triangles", 0) > 500
-            and asm.get("models_loaded", 0) >= 2
-            and asm.get("txds_loaded", 0) >= 1
-            and asm.get("img_reads", 0) >= 4
+    r.check("render.large_sector_breadth",
+            asm.get("placements_drawn", 0) >= 20
+            and asm.get("instances_added", 0) >= asm.get("placements_drawn", 0)
+            and asm.get("unique_models_drawn", 0) >= 10
+            and asm.get("unique_geometries_drawn", 0) >= asm.get("unique_models_drawn", 0),
+            json.dumps(asm))
+    r.check("render.geometry_sharing",
+            asm.get("geometry_copies") == 0
+            and asm.get("geometry_copies_avoided") == asm.get("instances_added")
+            and asm.get("instances_added", 0) > asm.get("unique_geometries_drawn", 0),
+            json.dumps({k: asm.get(k) for k in (
+                "instances_added", "unique_models_drawn",
+                "unique_geometries_drawn", "geometry_copies",
+                "geometry_copies_avoided")}))
+    r.check("render.cache_reuse_and_streaming",
+            asm.get("models_loaded", 0) >= asm.get("unique_models_drawn", 0)
+            and asm.get("models_loaded", 0) < asm.get("placements_streamable", 0)
+            and asm.get("models_reused", 0) > 0
+            and asm.get("txds_loaded", 0) >= 10
+            and asm.get("txds_loaded", 0) < asm.get("models_loaded", 0)
+            and asm.get("txds_reused", 0) > 0
+            and asm.get("img_reads", 0) >= 20
             and 0 < asm.get("img_bytes_read", 0) < 20_000_000,
             json.dumps(asm))
+    r.check("render.culling_and_lods",
+            asm.get("lods_skipped", 0) > 0
+            and asm.get("placements_culled_draw_distance", 0) > 0
+            and asm.get("placements_culled_frustum", 0) > 0
+            and asm.get("placements_missing_asset") == 0,
+            json.dumps(asm))
     cache = stats.get("cache", {})
-    r.check("render.cache_counts_shared_txd", cache.get("models") == asm.get("models_loaded")
+    r.check("render.cache_fast_textures",
+            cache.get("models") == asm.get("models_loaded")
             and cache.get("txds") == asm.get("txds_loaded")
-            and asm.get("txds_loaded", 0) <= asm.get("models_loaded", 0),
+            and cache.get("fast_tex_textures", 0) >= 100
+            and cache.get("fallback_tex_textures") == 0
+            and cache.get("fast_tex_pixels", 0) > 100_000
+            and cache.get("img_reads") == asm.get("img_reads")
+            and cache.get("img_bytes_read") == asm.get("img_bytes_read"),
             json.dumps(cache))
     rpt = stats.get("render", {})
     rr = rpt.get("render", {})
     vis = rpt.get("visibility", {})
+    inst = asm.get("instances_added", 0)
     r.check("render.renderer_stats",
-            rr.get("triangles", 0) > 500 and rr.get("pixels_written", 0) > 1000
-            and vis.get("tested", 0) >= asm.get("atomics_added", 0)
-            and vis.get("drawn", 0) > 0,
+            rr.get("triangles", 0) > 1000 and rr.get("pixels_written", 0) > 100_000
+            and vis.get("tested", 0) >= inst and vis.get("drawn", 0) > 0,
             json.dumps(rpt))
+    r.check("render.instance_draw_counts",
+            rpt.get("geometry_copies") == 0
+            and rpt.get("draw_calls") == rpt.get("opaque_draw_calls", 0) + rpt.get("blend_draw_calls", 0)
+            and rpt.get("opaque_draw_calls") == inst
+            and rpt.get("blend_draw_calls", 0) < rpt.get("opaque_draw_calls", 0)
+            and rpt.get("blend_objects_skipped", 0) > 0
+            and vis.get("drawn") == rpt.get("draw_calls"),
+            json.dumps({k: rpt.get(k) for k in (
+                "draw_calls", "opaque_draw_calls", "blend_draw_calls",
+                "blend_objects_skipped", "geometry_copies")}))
+    timing = stats.get("timing", {})
+    r.check("render.timing_stats",
+            timing.get("render_seconds", 0) > 0
+            and timing.get("load_seconds", 0) > 0
+            and timing.get("wall_seconds", 0) >= timing.get("render_seconds", 0)
+            and timing.get("wall_seconds", 0) < 600,
+            json.dumps(timing))
 
     ppm = OUT / "scene_littleha.ppm"
-    r.check("render.ppm_exists", ppm.exists() and ppm.stat().st_size > 320 * 240 * 3)
+    r.check("render.ppm_exists", ppm.exists() and ppm.stat().st_size > 640 * 360 * 3)
     if ppm.exists():
         img = read_ppm(ppm)
         st = pix_stats(img)
-        r.check("render.ppm_320x240", st["width"] == 320 and st["height"] == 240,
+        r.check("render.ppm_640x360", st["width"] == 640 and st["height"] == 360,
                 f"{st['width']}x{st['height']}")
         r.check("render.ppm_nonblank",
-                st["non_background_pixels"] > 2000 and st["unique_colors"] > 100,
+                st["non_background_pixels"] > 50000 and st["unique_colors"] > 1000,
                 json.dumps(st))
         r.check("render.ppm_bbox_sane",
                 st["bbox"][2] > st["bbox"][0] and st["bbox"][3] > st["bbox"][1]
-                and st["bbox"][2] - st["bbox"][0] > 40 and st["bbox"][3] - st["bbox"][1] > 30,
+                and st["bbox"][2] - st["bbox"][0] > 200
+                and st["bbox"][3] - st["bbox"][1] > 150,
                 str(st["bbox"]))
+        sha = sha256_file(ppm)
+        st["sha256"] = sha
+        r.check("render.ppm_deterministic_checksum", sha == GOLDEN_SCENE_SHA256,
+                f"sha256={sha}")
         stats["ppm"] = st
     (OUT / "verification_detailed.json").write_text(json.dumps(stats, indent=2))
+
+
+def check_bench(r: Results):
+    log = (OUT / "bench_world.log").read_text() if (OUT / "bench_world.log").exists() else ""
+    r.check("bench.log_ok", "ALL_BENCH_WORLD ok=true" in log
+            and kv_line(log, "bench_compare ").get("ok") == "true",
+            next((l for l in log.splitlines() if l.startswith("bench_compare")), ""))
+    path = OUT / "bench_stats.json"
+    if not path.exists():
+        r.check("bench.stats_present", False)
+        return
+    st = json.loads(path.read_text())
+    la = st.get("legacy", {}).get("assemble", {})
+    ia = st.get("instanced", {}).get("assemble", {})
+    lr = st.get("legacy", {}).get("render", {})
+    ir = st.get("instanced", {}).get("render", {})
+    r.check("bench.geometry_sharing_counts",
+            la.get("geometry_copies", 0) > 0
+            and ia.get("geometry_copies") == 0
+            and ia.get("geometry_copies_avoided") == ia.get("instances_added")
+            and ia.get("unique_geometries_drawn", 0) <= ia.get("instances_added", 0)
+            and la.get("instances_added") == ia.get("instances_added"),
+            json.dumps({"legacy": la, "instanced": ia}))
+    r.check("bench.equivalent_render_stats",
+            lr.get("render", {}).get("triangles") == ir.get("render", {}).get("triangles")
+            and lr.get("render", {}).get("pixels_written") == ir.get("render", {}).get("pixels_written")
+            and ir.get("draw_calls", 0) > 0 and ir.get("geometry_copies") == 0,
+            json.dumps({"legacy_render": lr.get("render"), "instanced_render": ir.get("render")}))
+    lp = OUT / "bench_legacy.ppm"
+    ip = OUT / "bench_instanced.ppm"
+    ok_ppm = lp.exists() and ip.exists() and lp.stat().st_size > 320 * 240 * 3
+    same = ok_ppm and sha256_file(lp) == sha256_file(ip)
+    r.check("bench.instanced_ppm_identical_to_legacy", ok_ppm and same,
+            f"legacy={sha256_file(lp) if lp.exists() else 'missing'} instanced={sha256_file(ip) if ip.exists() else 'missing'}")
+    timings_path = OUT / "timings.json"
+    if timings_path.exists():
+        timings = json.loads(timings_path.read_text())
+        r.check("bench.timing_present",
+                timings.get("bench_world", {}).get("wall_seconds", 0) > 0
+                and timings.get("render_scene", {}).get("render_seconds", 0) > 0,
+                json.dumps(timings))
 
 
 def main() -> int:
@@ -273,6 +372,7 @@ def main() -> int:
     check_tests(r)
     check_parse_vc(r)
     check_render(r)
+    check_bench(r)
     ok = all(r.checks.values())
     out = {"ok": ok, "passed": sum(r.checks.values()), "total": len(r.checks),
            "checks": r.checks, "details": r.details}

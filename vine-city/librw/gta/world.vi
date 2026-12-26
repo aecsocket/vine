@@ -10,13 +10,14 @@ use #root::data::Array;
 use #librw::render;
 use #librw::scene;
 use #librw::gta::text::ascii_lower;
+use #librw::gta::texture_fast;
 use #librw::gta::img::{
   ByteSource, ImgIndex, ImgEntry, img_find, img_read_entry, ERR_BOUNDS,
 };
 use #librw::gta::ide::{
   IdeDB, IdeModel, ide_find_by_id, ide_find_by_name, ide_model_is_building,
 };
-use #librw::gta::ipl::{IplDB, IplInstance};
+use #librw::gta::ipl::{IplDB, IplInstance, IplCullZone, IplOcclusion};
 use #librw::plugins::math::{
   Vec3, Quat, quat, quat_normalize, mat_from_quat, floor_f32,
 };
@@ -323,11 +324,24 @@ pub struct* TxCacheEntry(pub {
   set: scene::TextureSet,
 });
 
+/// One atomic template in a loaded model.  References its geometry by index
+/// instead of owning/copying `render::Geometry`; world instances draw the
+/// shared geometry with their own placement world matrix.
+pub struct* ModelAtomic(pub {
+  geometry_index: N32,
+  world: render::M4,
+  pipeline: N32,
+  flags: N32,
+  has_blend: Bool,
+  skin: render::Skin,
+  matfx: render::MatFX,
+});
+
 pub struct* LoadedModel(pub {
   name_lower: String,
   txd_lower: String,
   geometries: Array[render::Geometry],
-  atomics: Array[render::Atomic],
+  model_atomics: Array[ModelAtomic],
   bounds_center: render::V3,
   bounds_radius: F32,
   vertices: N32,
@@ -342,12 +356,17 @@ pub struct* WorldCache(pub {
   txds: Array[TxCacheEntry],
   models: Array[LoadedModel],
   warnings: Array[String],
+  use_fast_textures: Bool,
   img_reads: N32,
   img_bytes_read: N32,
   txd_loads: N32,
   model_loads: N32,
   reused_txds: N32,
   reused_models: N32,
+  fast_tex_textures: N32,
+  fast_tex_levels: N32,
+  fast_tex_pixels: N32,
+  fallback_tex_textures: N32,
 });
 
 pub fn cache_new() -> WorldCache {
@@ -355,10 +374,21 @@ pub fn cache_new() -> WorldCache {
     txds: Array::empty,
     models: Array::empty,
     warnings: Array::empty,
+    use_fast_textures: true,
     img_reads: 0, img_bytes_read: 0,
     txd_loads: 0, model_loads: 0,
     reused_txds: 0, reused_models: 0,
+    fast_tex_textures: 0, fast_tex_levels: 0, fast_tex_pixels: 0,
+    fallback_tex_textures: 0,
   })
+}
+
+/// World cache using full-resolution `scene::load_txd_textures` instead of
+/// the default fast quarter-resolution DXT world decoder.
+pub fn cache_new_full_textures() -> WorldCache {
+  let c = cache_new();
+  c.use_fast_textures = false;
+  c
 }
 
 fn cache_find_txd(&cache: &WorldCache, txd_lower: String) -> I32 {
@@ -424,7 +454,17 @@ fn cache_get_txd[S; ByteSource[S]](
   };
   cache.img_reads += 1;
   cache.img_bytes_read += entry.size_bytes;
-  let set = scene::load_txd_textures(&buf, entry.size_bytes, file_name);
+  let set = if cache.use_fast_textures {
+    let res = texture_fast::load_txd_fast(&buf, entry.size_bytes, file_name);
+    let fs = res.1;
+    cache.fast_tex_textures += fs.fast_textures;
+    cache.fast_tex_levels += fs.fast_levels;
+    cache.fast_tex_pixels += fs.fast_pixels;
+    cache.fallback_tex_textures += fs.fallback_textures;
+    res.0
+  } else {
+    scene::load_txd_textures(&buf, entry.size_bytes, file_name)
+  };
   buf.free().or_use(());
   cache.txds.push_back(TxCacheEntry({ txd_lower, set }));
   cache.txd_loads += 1;
@@ -454,21 +494,61 @@ fn sum_geom_meta(
   (verts, tris, mats, unresolved, mfx_mats, mfx_res)
 }
 
-fn copy_geoms(&src: &Array[render::Geometry]) -> Array[render::Geometry] {
-  let out: Array[render::Geometry] = Array::empty;
-  let i = 0;
-  while i < src.len() {
-    out.push_back(src.get(i).assume());
-    i += 1;
+fn geometry_needs_blend(&geo: &render::Geometry) -> Bool {
+  let flags = geo.flags;
+  let has_prelit = (flags & render::GEOM_PRELIT) != 0;
+  if has_prelit {
+    let vi = 0;
+    while vi < geo.vertices.len() {
+      let v = geo.vertices.get(vi).assume();
+      if render::rgba_a(v.color) < 250 { return true; }
+      vi += 1;
+    }
   }
-  out
+  let mi = 0;
+  while mi < geo.materials.len() {
+    let mat = geo.materials.get(mi).assume();
+    if render::rgba_a(mat.color) < 250 { return true; }
+    match mat.texture {
+      Some(t) { if t.alpha_kind == 2 { return true; } }
+      None() {}
+    }
+    mi += 1;
+  }
+  false
 }
 
-fn copy_atomics(&src: &Array[render::Atomic]) -> Array[render::Atomic] {
-  let out: Array[render::Atomic] = Array::empty;
+fn build_model_atomics(
+  &sc: &scene::Scene,
+) -> Array[ModelAtomic] {
+  let out: Array[ModelAtomic] = Array::empty;
   let i = 0;
-  while i < src.len() {
-    out.push_back(src.get(i).assume());
+  while i < sc.atomics.len() {
+    let a = sc.atomics.at(i).assume();
+    let mut_geo: N32 = 0;
+    let mut_world = a.*.world;
+    let mut_pipeline = a.*.pipeline;
+    let mut_flags = a.*.flags;
+    let mut_skin = a.*.skin;
+    let mut_matfx = a.*.matfx;
+    if i < sc.atomic_metas.len() {
+      let am = sc.atomic_metas.get(i).assume();
+      mut_geo = am.geometry;
+    }
+    let mut_has_blend = false;
+    if mut_geo < sc.geometries.len() {
+      let geo = sc.geometries.at(mut_geo).assume();
+      mut_has_blend = geometry_needs_blend(geo);
+    }
+    out.push_back(ModelAtomic({
+      geometry_index: mut_geo,
+      world: mut_world,
+      pipeline: mut_pipeline,
+      flags: mut_flags,
+      has_blend: mut_has_blend,
+      skin: mut_skin,
+      matfx: mut_matfx,
+    }));
     i += 1;
   }
   out
@@ -511,14 +591,14 @@ pub fn cache_load_model[S; ByteSource[S]](
   let sc = scene::load_clump_scene(&dff_buf, entry.size_bytes, &tex_set, &cfg);
   dff_buf.free().or_use(());
   let (verts, tris, mats, unres, mfxm, mfxr) = sum_geom_meta(&sc.geometry_metas);
-  let geoms = copy_geoms(&sc.geometries);
-  let atomics = copy_atomics(&sc.atomics);
+  let model_atomics = build_model_atomics(&sc);
+  let geoms = sc.geometries;
   let bcenter = render::V3::new(sc.bounds_center.x, sc.bounds_center.y, sc.bounds_center.z);
   let lm = LoadedModel({
     name_lower: lower,
     txd_lower: m.txd_lower,
     geometries: geoms,
-    atomics,
+    model_atomics,
     bounds_center: bcenter,
     bounds_radius: sc.bounds_radius,
     vertices: verts, triangles: tris, materials: mats,
@@ -541,10 +621,17 @@ pub struct* AssembleStats(pub {
   placements_considered: N32,
   placements_streamable: N32,
   placements_culled_distance: N32,
+  placements_culled_draw_distance: N32,
+  placements_culled_occlusion: N32,
   placements_culled_frustum: N32,
   placements_missing_asset: N32,
   placements_drawn: N32,
   atomics_added: N32,
+  instances_added: N32,
+  unique_models_drawn: N32,
+  unique_geometries_drawn: N32,
+  geometry_copies: N32,
+  geometry_copies_avoided: N32,
   triangles: N32,
   vertices: N32,
   models_loaded: N32,
@@ -554,7 +641,62 @@ pub struct* AssembleStats(pub {
   img_reads: N32,
   img_bytes_read: N32,
   lods_skipped: N32,
+  lods_preferred_near: N32,
+  non_renderable_skipped: N32,
 });
+
+/// Streaming/culling/LOD options for the world assembler.  `draw_distance_mode`
+/// 0 = legacy `stream_distance + placement.draw_distance`; 1 = strict
+/// `placement.draw_distance * draw_distance_scale` threshold.
+pub struct* StreamOptions(pub {
+  stream_distance: F32,
+  include_lods: Bool,
+  prefer_near_lods: Bool,
+  lod_near_distance: F32,
+  strict_draw_distance: Bool,
+  draw_distance_scale: F32,
+  use_occlusion: Bool,
+});
+
+pub fn default_stream_options(stream_distance: F32) -> StreamOptions {
+  StreamOptions({
+    stream_distance,
+    include_lods: false,
+    prefer_near_lods: true,
+    lod_near_distance: 180.0,
+    strict_draw_distance: false,
+    draw_distance_scale: 1.0,
+    use_occlusion: false,
+  })
+}
+
+fn assemble_stats_new() -> AssembleStats {
+  AssembleStats({
+    sectors_tested: 0, sectors_taken: 0,
+    placements_considered: 0, placements_streamable: 0,
+    placements_culled_distance: 0, placements_culled_draw_distance: 0,
+    placements_culled_occlusion: 0, placements_culled_frustum: 0,
+    placements_missing_asset: 0, placements_drawn: 0,
+    atomics_added: 0, instances_added: 0,
+    unique_models_drawn: 0, unique_geometries_drawn: 0,
+    geometry_copies: 0, geometry_copies_avoided: 0,
+    triangles: 0, vertices: 0,
+    models_loaded: 0, models_reused: 0,
+    txds_loaded: 0, txds_reused: 0,
+    img_reads: 0, img_bytes_read: 0,
+    lods_skipped: 0, lods_preferred_near: 0,
+    non_renderable_skipped: 0,
+  })
+}
+
+fn assemble_stats_finish(&stats: &AssembleStats, &cache: &WorldCache) {
+  stats.models_loaded = cache.model_loads;
+  stats.models_reused = cache.reused_models;
+  stats.txds_loaded = cache.txd_loads;
+  stats.txds_reused = cache.reused_txds;
+  stats.img_reads = cache.img_reads;
+  stats.img_bytes_read = cache.img_bytes_read;
+}
 
 fn column_scale_max(&m: &render::M4) -> F32 {
   let render::M4((c0, c1, c2, _c3)) = m;
@@ -567,6 +709,149 @@ fn column_scale_max(&m: &render::M4) -> F32 {
   mut_s
 }
 
+fn lod_near_name(lower: String) -> String {
+  if lower.len() < 4 { return lower; }
+  let (prefix, rest) = lower.split_at(3);
+  if prefix == "lod" { rest } else { lower }
+}
+
+fn near_lod_counterpart_present(
+  &placements: &Array[Placement],
+  self_instance: N32,
+  near_lower: String,
+  &eye: &render::V3,
+  max_dist: F32,
+) -> Bool {
+  let max2 = max_dist * max_dist;
+  let i = 0;
+  while i < placements.len() {
+    let p2 = placements.get(i).assume();
+    if p2.instance_index != self_instance and !p2.is_lod and p2.model_lower == near_lower {
+      let dx = p2.x - eye.x;
+      let dy = p2.y - eye.y;
+      let dz = p2.z - eye.z;
+      if dx * dx + dy * dy + dz * dz <= max2 { return true; }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// Basic cull-zone attribute lookup (reVC `CCullZones::FindAttributesForCoors`:
+/// boxes are [min,max] in x/y/z; flags/wanted drop OR/max across matching
+/// zones).  In VC these are camera/audio/player attributes, not per-object
+/// culling; the world experiment reports camera flags and uses this as an
+/// explicit zone-membership helper.
+pub fn cull_zone_flags_at(
+  &cull_zones: &Array[IplCullZone],
+  x: F32,
+  y: F32,
+  z: F32,
+) -> (N32, N32) {
+  let flags: N32 = 0;
+  let drop: N32 = 0;
+  let i = 0;
+  while i < cull_zones.len() {
+    let zc = cull_zones.get(i).assume();
+    if x >= zc.minx and x <= zc.maxx and y >= zc.miny and y <= zc.maxy
+      and z >= zc.minz and z <= zc.maxz
+    {
+      flags |= zc.flags;
+      if zc.wanted_drop > drop { drop = zc.wanted_drop; }
+    }
+    i += 1;
+  }
+  (flags, drop)
+}
+
+fn slab_interval(
+  p0: F32, d: F32, lo: F32, hi: F32,
+  tmin: F32, tmax: F32,
+) -> (Bool, F32, F32) {
+  let mut_t0 = tmin;
+  let mut_t1 = tmax;
+  if d > -0.000001 and d < 0.000001 {
+    if p0 < lo or p0 > hi { return (false, mut_t0, mut_t1); }
+    return (true, mut_t0, mut_t1);
+  }
+  let a = (lo - p0) / d;
+  let b = (hi - p0) / d;
+  let tn = if a < b { a } else { b };
+  let tf = if a < b { b } else { a };
+  if tn > mut_t0 { mut_t0 = tn; }
+  if tf < mut_t1 { mut_t1 = tf; }
+  (mut_t0 <= mut_t1, mut_t0, mut_t1)
+}
+
+/// Basic optional occlusion-volume segment test: does the segment from eye to
+/// target intersect a rotated-box occluder (IPL `occl`: x,y,z base, width,
+/// length, height, angle degrees; height extends +z)?  Used as an optional
+/// coarse placement cull; not reVC's screen-space occlusion rasterizer.
+pub fn segment_hits_occluder(
+  &eye: &render::V3,
+  &target: &render::V3,
+  &o: &IplOcclusion,
+) -> Bool {
+  if o.width <= 0.0 or o.length <= 0.0 or o.height <= 0.0 { return false; }
+  let rad = o.angle * 3.141592653589793 / 180.0;
+  let c = render::cos_f32(rad);
+  let s = render::sin_f32(rad);
+  let p0x = eye.x - o.x;
+  let p0y = eye.y - o.y;
+  let p1x = target.x - o.x;
+  let p1y = target.y - o.y;
+  let lx0 = p0x * c + p0y * s;
+  let ly0 = -p0x * s + p0y * c;
+  let lx1 = p1x * c + p1y * s;
+  let ly1 = -p1x * s + p1y * c;
+  let dx = lx1 - lx0;
+  let dy = ly1 - ly0;
+  let dz = target.z - eye.z;
+  let hx = o.width * 0.5;
+  let hy = o.length * 0.5;
+  let zlo = o.z;
+  let zhi = o.z + o.height;
+  // If the eye starts inside the box, don't treat everything as occluded.
+  if lx0 >= -hx and lx0 <= hx and ly0 >= -hy and ly0 <= hy and eye.z >= zlo and eye.z <= zhi {
+    return false;
+  }
+  let mut_ok = true;
+  let mut_tmin: F32 = 0.0;
+  let mut_tmax: F32 = 1.0;
+  let (okx, t0x, t1x) = slab_interval(lx0, dx, -hx, hx, mut_tmin, mut_tmax);
+  if !okx { return false; }
+  mut_tmin = t0x; mut_tmax = t1x;
+  let (oky, t0y, t1y) = slab_interval(ly0, dy, -hy, hy, mut_tmin, mut_tmax);
+  if !oky { return false; }
+  mut_tmin = t0y; mut_tmax = t1y;
+  let (okz, t0z, t1z) = slab_interval(eye.z, dz, zlo, zhi, mut_tmin, mut_tmax);
+  if !okz { return false; }
+  mut_tmin = t0z; mut_tmax = t1z;
+  mut_ok = mut_tmin <= mut_tmax and mut_tmax >= 0.0 and mut_tmin <= 1.0;
+  mut_ok
+}
+
+fn array_has_n32(&arr: &Array[N32], v: N32) -> Bool {
+  let i = 0;
+  while i < arr.len() {
+    if arr.get(i).assume() == v { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn note_unique_n32(&arr: &Array[N32], v: N32) -> N32 {
+  if !array_has_n32(&arr, v) {
+    arr.push_back(v);
+    1
+  } else {
+    0
+  }
+}
+
+/// Legacy assembly into `render::World`: each placement copies/fork-s its
+/// model geometry into an `Atomic` value (kept for parity/benchmark against
+/// the instanced path below).
 pub fn assemble_streamed_world[S; ByteSource[S]](
   &src: &S,
   &index: &ImgIndex,
@@ -580,16 +865,7 @@ pub fn assemble_streamed_world[S; ByteSource[S]](
 ) -> Result[(render::World, AssembleStats), String] {
   let atomics: Array[render::Atomic] = Array::empty;
   let eye = camera.eye();
-  let stats = AssembleStats({
-    sectors_tested: 0, sectors_taken: 0,
-    placements_considered: 0, placements_streamable: 0,
-    placements_culled_distance: 0, placements_culled_frustum: 0,
-    placements_missing_asset: 0, placements_drawn: 0,
-    atomics_added: 0, triangles: 0, vertices: 0,
-    models_loaded: 0, models_reused: 0,
-    txds_loaded: 0, txds_reused: 0,
-    img_reads: 0, img_bytes_read: 0, lods_skipped: 0,
-  });
+  let stats = assemble_stats_new();
   let i = 0;
   while i < grid.buckets.len() {
     let b = grid.buckets.get(i).assume();
@@ -619,22 +895,23 @@ pub fn assemble_streamed_world[S; ByteSource[S]](
                   stats.placements_missing_asset += 1;
                 }
                 Ok(mi) {
-                  let lm = cache.models.get(mi).assume();
-                  let wc3 = #librw::render::M4::mul_vec3(p.transform, lm.bounds_center);
+                  let lm = cache.models.at(mi).assume();
+                  let wc3 = render::M4::mul_vec3(p.transform, lm.*.bounds_center);
                   let scale = column_scale_max(&p.transform);
-                  let wr = lm.bounds_radius * scale;
+                  let wr = lm.*.bounds_radius * scale;
                   let frustum = camera.frustum_test_sphere(wc3, wr);
                   if frustum == 0 {
                     stats.placements_culled_frustum += 1;
                   } else {
                     stats.placements_drawn += 1;
-                    stats.triangles += lm.triangles;
-                    stats.vertices += lm.vertices;
+                    stats.triangles += lm.*.triangles;
+                    stats.vertices += lm.*.vertices;
                     let ai = 0;
-                    while ai < lm.atomics.len() {
-                      let ta = lm.atomics.get(ai).assume();
+                    while ai < lm.*.model_atomics.len() {
+                      let ta = lm.*.model_atomics.get(ai).assume();
+                      let geo = lm.*.geometries.get(ta.geometry_index).assume();
                       let wa = render::Atomic({
-                        geometry: ta.geometry,
+                        geometry: geo,
                         world: render::M4::mul(p.transform, ta.world),
                         pipeline: ta.pipeline,
                         flags: ta.flags,
@@ -643,6 +920,8 @@ pub fn assemble_streamed_world[S; ByteSource[S]](
                       });
                       atomics.push_back(wa);
                       stats.atomics_added += 1;
+                      stats.instances_added += 1;
+                      stats.geometry_copies += 1;
                       ai += 1;
                     }
                   }
@@ -657,13 +936,167 @@ pub fn assemble_streamed_world[S; ByteSource[S]](
     i += 1;
   }
   let lights = scene::default_test_lights();
-  stats.models_loaded = cache.model_loads;
-  stats.models_reused = cache.reused_models;
-  stats.txds_loaded = cache.txd_loads;
-  stats.txds_reused = cache.reused_txds;
-  stats.img_reads = cache.img_reads;
-  stats.img_bytes_read = cache.img_bytes_read;
+  assemble_stats_finish(&stats, &cache);
   Ok((render::World({ atomics, lights }), stats))
+}
+
+// ---------------------------------------------------------------------------
+// Instanced assembly: shared geometry per model, no per-placement geometry
+// copies; instances carry placement world matrix + precomputed bounds.
+// ---------------------------------------------------------------------------
+
+pub struct* WorldInstance(pub {
+  placement_index: N32,
+  model_index: N32,
+  atomic_index: N32,
+  world: render::M4,
+  center: render::V3,
+  radius: F32,
+  draw_distance: F32,
+});
+
+pub struct* WorldInstances(pub {
+  instances: Array[WorldInstance],
+  lights: Array[render::Light],
+});
+
+pub fn assemble_instanced_world[S; ByteSource[S]](
+  &src: &S,
+  &index: &ImgIndex,
+  &ide: &IdeDB,
+  &placements: &Array[Placement],
+  &grid: &SectorGrid,
+  &cache: &WorldCache,
+  &camera: &render::Camera,
+  &opts: &StreamOptions,
+  &occlusions: &Array[IplOcclusion],
+) -> Result[(WorldInstances, AssembleStats), String] {
+  let instances: Array[WorldInstance] = Array::empty;
+  let eye = camera.eye();
+  let stats = assemble_stats_new();
+  let uniq_models: Array[N32] = Array::empty;
+  let uniq_geoms: Array[N32] = Array::empty;
+  let i = 0;
+  while i < grid.buckets.len() {
+    let b = grid.buckets.get(i).assume();
+    stats.sectors_tested += 1;
+    if bucket_near_camera(&b, eye.x, eye.y, opts.stream_distance) {
+      stats.sectors_taken += 1;
+      let j = 0;
+      while j < b.placements.len() {
+        let pi = b.placements.get(j).assume();
+        if pi < placements.len() {
+          let p = placements.get(pi).assume();
+          stats.placements_considered += 1;
+          let mut_skip = false;
+          if p.is_lod {
+            let near_lower = lod_near_name(p.model_lower);
+            if !opts.include_lods {
+              stats.lods_skipped += 1;
+              mut_skip = true;
+            } else {
+              if opts.prefer_near_lods and near_lower != p.model_lower
+                and near_lod_counterpart_present(
+                  &placements, p.instance_index, near_lower, &eye,
+                  opts.lod_near_distance,
+                )
+              {
+                stats.lods_preferred_near += 1;
+                mut_skip = true;
+              }
+            }
+          }
+          if !mut_skip {
+            let dx = p.x - eye.x;
+            let dy = p.y - eye.y;
+            let dz = p.z - eye.z;
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let mut_cull_dist = false;
+            if opts.strict_draw_distance {
+              let dd = if p.draw_distance > 0.0 {
+                p.draw_distance * opts.draw_distance_scale
+              } else { opts.stream_distance };
+              if dist > dd {
+                stats.placements_culled_draw_distance += 1;
+                mut_cull_dist = true;
+              }
+            } else {
+              if dist > opts.stream_distance + p.draw_distance {
+                stats.placements_culled_distance += 1;
+                mut_cull_dist = true;
+              }
+            }
+            if !mut_cull_dist {
+              let mut_occl = false;
+              if opts.use_occlusion {
+                let target = render::V3::new(p.x, p.y, p.z);
+                let oi = 0;
+                while oi < occlusions.len() and !mut_occl {
+                  let oc = occlusions.get(oi).assume();
+                  if segment_hits_occluder(&eye, &target, &oc) { mut_occl = true; }
+                  oi += 1;
+                }
+                if mut_occl {
+                  stats.placements_culled_occlusion += 1;
+                }
+              }
+              if !mut_occl {
+                stats.placements_streamable += 1;
+                match cache_load_model(&src, &index, &ide, p.model_name, &cache) {
+                  Err(_) {
+                    stats.placements_missing_asset += 1;
+                  }
+                  Ok(mi) {
+                    let lm = cache.models.at(mi).assume();
+                    let wc3 = render::M4::mul_vec3(p.transform, lm.*.bounds_center);
+                    let scale = column_scale_max(&p.transform);
+                    let wr = lm.*.bounds_radius * scale;
+                    let frustum = camera.frustum_test_sphere(wc3, wr);
+                    if frustum == 0 {
+                      stats.placements_culled_frustum += 1;
+                    } else {
+                      stats.placements_drawn += 1;
+                      stats.triangles += lm.*.triangles;
+                      stats.vertices += lm.*.vertices;
+                      stats.unique_models_drawn += note_unique_n32(&uniq_models, mi);
+                      let ai = 0;
+                      while ai < lm.*.model_atomics.len() {
+                        let ta = lm.*.model_atomics.get(ai).assume();
+                        if (ta.flags & render::ATOMIC_RENDER) != 0 {
+                          instances.push_back(WorldInstance({
+                            placement_index: pi,
+                            model_index: mi,
+                            atomic_index: ai,
+                            world: render::M4::mul(p.transform, ta.world),
+                            center: wc3,
+                            radius: wr,
+                            draw_distance: p.draw_distance,
+                          }));
+                          stats.atomics_added += 1;
+                          stats.instances_added += 1;
+                          stats.geometry_copies_avoided += 1;
+                          let gkey = mi * 100000 + ta.geometry_index;
+                          stats.unique_geometries_drawn += note_unique_n32(&uniq_geoms, gkey);
+                        } else {
+                          stats.non_renderable_skipped += 1;
+                        }
+                        ai += 1;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        j += 1;
+      }
+    }
+    i += 1;
+  }
+  let lights = scene::default_test_lights();
+  assemble_stats_finish(&stats, &cache);
+  Ok((WorldInstances({ instances, lights }), stats))
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +1114,11 @@ pub struct* WorldRenderReport(pub {
   vis_list_culled: N32,
   vis_lod_switched: N32,
   pixels_written: N32,
+  draw_calls: N32,
+  opaque_draw_calls: N32,
+  blend_draw_calls: N32,
+  blend_objects_skipped: N32,
+  geometry_copies: N32,
 });
 
 fn add_vis(&a: &render::VisibilityStats, &b: &render::VisibilityStats) -> (N32, N32, N32, N32, N32, N32) {
@@ -733,6 +1171,149 @@ pub fn render_world_visible_to_ppm(
     vis_frustum_culled: fc, vis_distance_culled: dc,
     vis_list_culled: lc, vis_lod_switched: ls,
     pixels_written: rs.pixels_written,
+    draw_calls: 0, opaque_draw_calls: 0, blend_draw_calls: 0,
+    blend_objects_skipped: 0, geometry_copies: 0,
+  })
+}
+
+/// Render an instanced world directly from the shared model cache: each
+/// visible placement draws its model geometry by reference with the
+/// placement world matrix via `render::draw_geometry_instance_pass`, with no
+/// per-placement Geometry copy.  Visibility uses precomputed instance bounds
+/// (no per-frame vertex bounds scan), frustum + max-distance culling and
+/// optional near-to-far ordering; opaque + blend passes match the scene/
+/// world render options.  Exports P6 PPM and returns device/visibility stats.
+pub fn render_instances_visible_to_ppm(
+  &cache: &WorldCache,
+  &world: &WorldInstances,
+  &camera: &render::Camera,
+  &opts: &scene::RenderOptions,
+  max_distance: F32,
+  order_by_distance: Bool,
+  out_path: String,
+) -> WorldRenderReport {
+  let w = if opts.width > 0 { opts.width } else { 1 };
+  let h = if opts.height > 0 { opts.height } else { 1 };
+  let color = match #hivm::buffer::Buffer::alloc(w * h) {
+    Ok(b) { b } Err(_) { #hivm::buffer::Buffer::alloc(1).assume() }
+  };
+  let depth = #hivm::buffer::Buffer::alloc(w * h).assume();
+  let stencil = #hivm::buffer::Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  scene::configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  dev.begin_camera(camera);
+  dev.clear(&color, &depth, &stencil, opts.clear_rgba, opts.clear_mode);
+  let lights = render::LightSet::from_lights(&world.lights);
+  let env_matrix = scene::matfx_env_matrix_for_camera(&camera);
+  let eye = camera.eye();
+  let n = world.instances.len();
+  let mut_order: Array[N32] = Array::empty;
+  let i0 = 0;
+  while i0 < n {
+    mut_order.push_back(i0);
+    i0 += 1;
+  }
+  if order_by_distance {
+    let j = 1;
+    while j < n {
+      let cur = mut_order.get(j).assume();
+      let ci = world.instances.get(cur).assume();
+      let dx = ci.center.x - eye.x;
+      let dy = ci.center.y - eye.y;
+      let dz = ci.center.z - eye.z;
+      let cd = dx * dx + dy * dy + dz * dz;
+      let mut_p = j;
+      while mut_p > 0 {
+        let li = mut_order.get(mut_p - 1).assume();
+        let la = world.instances.get(li).assume();
+        let lx = la.center.x - eye.x;
+        let ly = la.center.y - eye.y;
+        let lz = la.center.z - eye.z;
+        let ld = lx * lx + ly * ly + lz * lz;
+        if cd < ld {
+          mut_order.at(mut_p).assume().* = li;
+          mut_order.at(mut_p - 1).assume().* = cur;
+          mut_p -= 1;
+        } else {
+          mut_p = 0;
+        }
+      }
+      j += 1;
+    }
+  }
+  let tested: N32 = 0;
+  let drawn: N32 = 0;
+  let fc: N32 = 0;
+  let dc: N32 = 0;
+  let draw_calls: N32 = 0;
+  let opaque_calls: N32 = 0;
+  let blend_calls: N32 = 0;
+  let blend_skipped: N32 = 0;
+  let pass = 0;
+  while pass < 2 {
+    let pass_filter = if pass == 0 { render::PASS_OPAQUE } else { render::PASS_BLEND };
+    let oi = 0;
+    while oi < n {
+      let idx = mut_order.get(oi).assume();
+      let inst = world.instances.get(idx).assume();
+      tested += 1;
+      let mut_vis = true;
+      if camera.frustum_test_sphere(inst.center, inst.radius) == 0 {
+        fc += 1;
+        mut_vis = false;
+      }
+      let dx = inst.center.x - eye.x;
+      let dy = inst.center.y - eye.y;
+      let dz = inst.center.z - eye.z;
+      let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+      if mut_vis and max_distance > 0.0 and dist > max_distance {
+        dc += 1;
+        mut_vis = false;
+      }
+      if mut_vis {
+        let lm = cache.models.at(inst.model_index).assume();
+        let ma = lm.*.model_atomics.get(inst.atomic_index).assume();
+        let geo = lm.*.geometries.at(ma.geometry_index).assume();
+        if pass == 1 and !ma.has_blend {
+          blend_skipped += 1;
+        } else {
+          if ma.pipeline == render::PIPELINE_MATFX {
+            let mfx = ma.matfx.with_env_matrix(env_matrix);
+            render::draw_geometry_instance_pass(
+              &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+              pass_filter, ma.pipeline, &ma.skin, &mfx,
+            );
+          } else {
+            render::draw_geometry_instance_pass(
+              &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+              pass_filter, ma.pipeline, &ma.skin, &ma.matfx,
+            );
+          }
+          drawn += 1;
+          draw_calls += 1;
+          if pass == 0 { opaque_calls += 1; } else { blend_calls += 1; }
+        }
+      }
+      oi += 1;
+    }
+    pass += 1;
+  }
+  let rs = dev.stats();
+  color.export_ppm(out_path, w, h).or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  WorldRenderReport({
+    width: w, height: h,
+    render: rs,
+    vis_tested: tested, vis_drawn: drawn,
+    vis_frustum_culled: fc, vis_distance_culled: dc,
+    vis_list_culled: 0, vis_lod_switched: 0,
+    pixels_written: rs.pixels_written,
+    draw_calls, opaque_draw_calls: opaque_calls,
+    blend_draw_calls: blend_calls, blend_objects_skipped: blend_skipped,
+    geometry_copies: 0,
   })
 }
 
@@ -742,10 +1323,17 @@ pub fn assemble_stats_json(&stats: &AssembleStats) -> String {
     ++ ",\"placements_considered\":" ++ (stats.placements_considered as String)
     ++ ",\"placements_streamable\":" ++ (stats.placements_streamable as String)
     ++ ",\"placements_culled_distance\":" ++ (stats.placements_culled_distance as String)
+    ++ ",\"placements_culled_draw_distance\":" ++ (stats.placements_culled_draw_distance as String)
+    ++ ",\"placements_culled_occlusion\":" ++ (stats.placements_culled_occlusion as String)
     ++ ",\"placements_culled_frustum\":" ++ (stats.placements_culled_frustum as String)
     ++ ",\"placements_missing_asset\":" ++ (stats.placements_missing_asset as String)
     ++ ",\"placements_drawn\":" ++ (stats.placements_drawn as String)
     ++ ",\"atomics_added\":" ++ (stats.atomics_added as String)
+    ++ ",\"instances_added\":" ++ (stats.instances_added as String)
+    ++ ",\"unique_models_drawn\":" ++ (stats.unique_models_drawn as String)
+    ++ ",\"unique_geometries_drawn\":" ++ (stats.unique_geometries_drawn as String)
+    ++ ",\"geometry_copies\":" ++ (stats.geometry_copies as String)
+    ++ ",\"geometry_copies_avoided\":" ++ (stats.geometry_copies_avoided as String)
     ++ ",\"triangles\":" ++ (stats.triangles as String)
     ++ ",\"vertices\":" ++ (stats.vertices as String)
     ++ ",\"models_loaded\":" ++ (stats.models_loaded as String)
@@ -754,7 +1342,9 @@ pub fn assemble_stats_json(&stats: &AssembleStats) -> String {
     ++ ",\"txds_reused\":" ++ (stats.txds_reused as String)
     ++ ",\"img_reads\":" ++ (stats.img_reads as String)
     ++ ",\"img_bytes_read\":" ++ (stats.img_bytes_read as String)
-    ++ ",\"lods_skipped\":" ++ (stats.lods_skipped as String) ++ "}"
+    ++ ",\"lods_skipped\":" ++ (stats.lods_skipped as String)
+    ++ ",\"lods_preferred_near\":" ++ (stats.lods_preferred_near as String)
+    ++ ",\"non_renderable_skipped\":" ++ (stats.non_renderable_skipped as String) ++ "}"
 }
 
 pub fn world_render_report_json(&r: &WorldRenderReport) -> String {
@@ -772,5 +1362,10 @@ pub fn world_render_report_json(&r: &WorldRenderReport) -> String {
     ++ ",\"frustum_culled\":" ++ (r.vis_frustum_culled as String)
     ++ ",\"distance_culled\":" ++ (r.vis_distance_culled as String)
     ++ ",\"list_culled\":" ++ (r.vis_list_culled as String)
-    ++ ",\"lod_switched\":" ++ (r.vis_lod_switched as String) ++ "}}"
+    ++ ",\"lod_switched\":" ++ (r.vis_lod_switched as String) ++ "},"
+    ++ "\"draw_calls\":" ++ (r.draw_calls as String)
+    ++ ",\"opaque_draw_calls\":" ++ (r.opaque_draw_calls as String)
+    ++ ",\"blend_draw_calls\":" ++ (r.blend_draw_calls as String)
+    ++ ",\"blend_objects_skipped\":" ++ (r.blend_objects_skipped as String)
+    ++ ",\"geometry_copies\":" ++ (r.geometry_copies as String) ++ "}"
 }
