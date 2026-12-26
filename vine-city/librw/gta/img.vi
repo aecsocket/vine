@@ -1,0 +1,287 @@
+/// GTA IMG v1 archive reader over a generic random-access byte provider.
+///
+/// No host paths or `&IO` appear here.  A caller supplies a `ByteSource`
+/// (implemented for in-memory `Buffer` below; experiments can implement it for
+/// the kernel `Asset` capability) so the 313 MiB `gta3.img` can be streamed in
+/// bounded chunks instead of loaded whole.  Only the compact directory
+/// (32-byte entries) is retained; entry data is read on demand.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{ascii_lower, parse_n32};
+
+pub const IMG_SECTOR_BYTES: N32 = 2048;
+pub const IMG_DIR_ENTRY_BYTES: N32 = 32;
+pub const IMG_NAME_BYTES: N32 = 24;
+pub const ERR_BOUNDS: N32 = 200;
+pub const ERR_IO: N32 = 201;
+pub const ERR_ALLOC: N32 = 202;
+
+/// Random-access read-only byte provider.  `read_chunk` returns a fresh
+/// linear `Buffer` with little-endian packed bytes at byte offset 0 (word
+/// rounded; only the low `len` bytes are meaningful).
+pub trait[S] ByteSource {
+  fn .source_len(self: &S) -> N32;
+  fn .read_chunk(self: &S, offset: N32, len: N32) -> Result[Buffer, N32];
+}
+
+/// In-memory source over an existing caller-owned Buffer (no copy of the
+/// whole file is retained beyond the requested chunk).
+pub impl buffer_source: ByteSource[Buffer] {
+  fn source_len(&self: &Buffer) -> N32 {
+    self.byte_len()
+  }
+
+  fn read_chunk(&self: &Buffer, offset: N32, len: N32) -> Result[Buffer, N32] {
+    let total = self.byte_len();
+    if offset < 0 or len < 0 or offset > total or len > total - offset {
+      return Err(ERR_BOUNDS);
+    }
+    let words = (len + 3) / 4;
+    let out = match Buffer::alloc(words) {
+      Ok(b) { b }
+      Err(_) { return Err(ERR_ALLOC); }
+    };
+    let i = 0;
+    while i < len {
+      let byte = match self.load_u8(offset + i) {
+        Ok(v) { v & 0xFF }
+        Err(_) { out.free().or_use(()); return Err(ERR_IO); }
+      };
+      let wi = i / 4;
+      let sh = (i % 4) * 8;
+      let old = out.load_u32(wi).or_use(0);
+      out.store_u32(wi, old | (byte << sh)).or_use(());
+      i += 1;
+    }
+    Ok(out)
+  }
+}
+
+/// Read `len` bytes from any source into a new linear Buffer (chunked at
+/// 64 KiB so a streaming provider never needs to materialize a whole IMG).
+pub fn source_read_all[S; ByteSource[S]](&src: &S, offset: N32, len: N32) -> Result[Buffer, N32] {
+  let total = src.source_len();
+  if offset < 0 or len < 0 or offset > total or len > total - offset {
+    return Err(ERR_BOUNDS);
+  }
+  let words = (len + 3) / 4;
+  let out = match Buffer::alloc(words) {
+    Ok(b) { b }
+    Err(_) { return Err(ERR_ALLOC); }
+  };
+  let chunk_cap: N32 = 65536;
+  let off = 0;
+  while off < len {
+    let remain = len - off;
+    let mut_n = if remain < chunk_cap { remain } else { chunk_cap };
+    // Align chunk to 4 bytes when possible so words land on word boundaries.
+    if remain > chunk_cap and (mut_n % 4) != 0 { mut_n -= mut_n % 4; }
+    let chunk = match src.read_chunk(offset + off, mut_n) {
+      Ok(b) { b }
+      Err(code) { out.free().or_use(()); return Err(code); }
+    };
+    let nwords = (mut_n + 3) / 4;
+    let words_list = match chunk.read_u32s(0, nwords) {
+      Ok(l) { l }
+      Err(_) { chunk.free().or_use(()); out.free().or_use(()); return Err(ERR_IO); }
+    };
+    chunk.free().or_use(());
+    // If off is word-aligned and mut_n word-rounded, write directly; final
+    // partial chunk also starts at a word boundary when previous chunks are
+    // multiples of 4 (we force that above).
+    let dst_word = off / 4;
+    match out.write_u32s(dst_word, words_list) {
+      Ok(()) {}
+      Err(_) { out.free().or_use(()); return Err(ERR_IO); }
+    }
+    off += mut_n;
+  }
+  Ok(out)
+}
+
+pub struct* ImgEntry(pub {
+  name: String,
+  name_lower: String,
+  offset_sectors: N32,
+  size_sectors: N32,
+  offset_bytes: N32,
+  size_bytes: N32,
+});
+
+pub struct* ImgIndex(pub {
+  entries: Array[ImgEntry],
+  by_name: Array[N32],
+  img_size_bytes: N32,
+  max_sector: N32,
+  entry_bytes: N32,
+});
+
+fn name_from_dir(&dir: &Buffer, off: N32) -> String {
+  let chars: List[Char] = [];
+  let i = 0;
+  while i < IMG_NAME_BYTES {
+    let b = match dir.load_u8(off + i) { Ok(v) { v } Err(_) { 0 } };
+    if b == 0 { i = IMG_NAME_BYTES; } else {
+      chars.push_back(b as Char);
+      i += 1;
+    }
+  }
+  chars as String
+}
+
+fn find_in_index(&entries: &Array[ImgEntry], lower: String) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < entries.len() and found < +0 {
+    if entries.get(i).assume().name_lower == lower {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Parse a VC/GTA3 IMG v1 `.dir` buffer into an index.  Validates each
+/// entry's sector range against `img_size_bytes` when non-zero (the `.dir`
+/// itself does not carry the `.img` size).
+pub fn parse_img_dir(
+  &dir: &Buffer,
+  dir_len: N32,
+  img_size_bytes: N32,
+) -> Result[ImgIndex, String] {
+  if dir_len < 0 {
+    return Err("img: negative dir length");
+  }
+  let entries: Array[ImgEntry] = Array::empty;
+  let max_sector = (img_size_bytes + IMG_SECTOR_BYTES - 1) / IMG_SECTOR_BYTES;
+  let count = dir_len / IMG_DIR_ENTRY_BYTES;
+  let i = 0;
+  while i < count {
+    let off = i * IMG_DIR_ENTRY_BYTES;
+    let offset_sectors = match dir.load_u32_le(off) { Ok(v) { v } Err(_) { 0xFFFFFFFF } };
+    let size_sectors = match dir.load_u32_le(off + 4) { Ok(v) { v } Err(_) { 0xFFFFFFFF } };
+    let name = name_from_dir(&dir, off + 8);
+    if name.len() > 0 and offset_sectors != 0xFFFFFFFF and size_sectors != 0xFFFFFFFF {
+      let mut_bad = false;
+      if img_size_bytes > 0 {
+        // size/offset are stored in sectors; reject entries past the file.
+        if offset_sectors > max_sector or size_sectors > max_sector - offset_sectors {
+          mut_bad = true;
+        }
+      }
+      if !mut_bad {
+        entries.push_back(ImgEntry({
+          name,
+          name_lower: ascii_lower(name),
+          offset_sectors,
+          size_sectors,
+          offset_bytes: offset_sectors * IMG_SECTOR_BYTES,
+          size_bytes: size_sectors * IMG_SECTOR_BYTES,
+        }));
+      }
+    }
+    i += 1;
+  }
+  Ok(ImgIndex({
+    entries,
+    by_name: Array::empty,
+    img_size_bytes,
+    max_sector,
+    entry_bytes: count * IMG_DIR_ENTRY_BYTES,
+  }))
+}
+
+/// Convenience: load `.dir` bytes through a provider and parse them.
+pub fn load_img_index[S; ByteSource[S]](
+  &dir_src: &S,
+  img_size_bytes: N32,
+) -> Result[ImgIndex, String] {
+  let len = dir_src.source_len();
+  let dir = match source_read_all(&dir_src, 0, len) {
+    Ok(b) { b }
+    Err(_) { return Err("img: failed to read dir"); }
+  };
+  let result = parse_img_dir(&dir, len, img_size_bytes);
+  dir.free().or_use(());
+  result
+}
+
+/// Validate the index against the `.img` length (also useful when the index
+/// was parsed before opening the image).
+pub fn img_validate(&index: &ImgIndex, img_size_bytes: N32) -> Bool {
+  if img_size_bytes <= 0 { return false; }
+  let limit = (img_size_bytes + IMG_SECTOR_BYTES - 1) / IMG_SECTOR_BYTES;
+  let i = 0;
+  let ok = true;
+  while i < index.entries.len() and ok {
+    let e = index.entries.get(i).assume();
+    if e.offset_sectors > limit or e.size_sectors > limit - e.offset_sectors {
+      ok = false;
+    }
+    i += 1;
+  }
+  ok
+}
+
+pub fn img_find_lower(&index: &ImgIndex, lower: String) -> I32 {
+  find_in_index(&index.entries, lower)
+}
+
+/// Case-insensitive lookup by exact entry name (e.g. `Infernus.DFF`).
+pub fn img_find(&index: &ImgIndex, name: String) -> I32 {
+  find_in_index(&index.entries, ascii_lower(name))
+}
+
+pub fn img_entry(&index: &ImgIndex, idx: N32) -> ImgEntry {
+  index.entries.get(idx).assume()
+}
+
+/// Read one entry's raw bytes into a fresh Buffer (sector-rounded, matching
+/// the archive and the original img_archive.py oracle helper).  Validates
+/// bounds again before calling the provider.
+pub fn img_read_entry[S; ByteSource[S]](
+  &src: &S,
+  &index: &ImgIndex,
+  idx: N32,
+) -> Result[Buffer, N32] {
+  if idx >= index.entries.len() {
+    return Err(ERR_BOUNDS);
+  }
+  let e = index.entries.get(idx).assume();
+  let total = src.source_len();
+  if e.offset_bytes < 0 or e.size_bytes < 0
+    or e.offset_bytes > total or e.size_bytes > total - e.offset_bytes {
+    return Err(ERR_BOUNDS);
+  }
+  source_read_all(&src, e.offset_bytes, e.size_bytes)
+}
+
+/// Lookup + extract by name; returns (entry metadata, bytes).
+pub fn img_extract_named[S; ByteSource[S]](
+  &src: &S,
+  &index: &ImgIndex,
+  name: String,
+) -> Result[(ImgEntry, Buffer), N32] {
+  let idx = img_find(&index, name);
+  if idx < +0 { return Err(ERR_BOUNDS); }
+  match img_read_entry(&src, &index, idx as N32) {
+    Ok(buf) { Ok((index.entries.get(idx as N32).assume(), buf)) }
+    Err(code) { Err(code) }
+  }
+}
+
+pub fn img_count_ext(&index: &ImgIndex, ext: String) -> N32 {
+  let want = "." ++ ascii_lower(ext);
+  let n = 0;
+  let i = 0;
+  while i < index.entries.len() {
+    let nm = index.entries.get(i).assume().name_lower;
+    // suffix check
+    if nm.len() >= want.len() {
+      let (_, suffix) = nm.split_at(nm.len() - want.len());
+      if suffix == want { n += 1; }
+    }
+    i += 1;
+  }
+  n
+}

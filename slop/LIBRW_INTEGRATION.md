@@ -141,3 +141,17 @@ render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).
     `Arc<Mutex>` or thread assumptions.
 - Full mapping, reference comparison, alternatives considered and limitations:
   `slop/LIBRW_ENGINE.md`.
+
+## World wave (`exp/librw-world`)
+
+Implemented `vine-city/librw/gta/{gta,text,img,ide,ipl,dat,world}.vi` and
+`experiments/librw-world/` on base `fd48cb6e` (no other librw modules
+edited).  IMG v1 streaming over generic `ByteSource` provider (external
+Asset adapter), IDE/IPL/DAT parsers, VC sector grid + shared TXD/model cache,
+stream/frustum culling and `draw_world_visible` render path; real littleha
+cluster renders 320×240 PPM and 30/30 verification checks pass.  Details,
+API, alternatives and remaining full-city/streaming/geometry-handle hooks:
+`slop/LIBRW_WORLD.md`.  Needed hooks in existing modules: shared/Blob-backed
+geometry handles for instance assembly (render `Atomic` owns `Geometry`),
+optional `#librw::world` WorldSector integration, and async/bulk provider
+interface; no changes were made to those modules.

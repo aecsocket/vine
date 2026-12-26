@@ -1,0 +1,113 @@
+/// Real VC exterior scene render: littleha IDE/IPL placements (curated
+/// building/road set around a camera), IMG streaming via kernel Asset cap,
+/// shared TXD/model cache, sector grid + frustum/stream culling, rendered
+/// through #librw::scene/render Device with visibility filtering to PPM.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, ipl, world};
+use #librw::gta::img::ByteSource;
+use #librw::gta::ide::IdeDB;
+use #librw::scene;
+use #librw::render;
+
+const OUT: String = "vine-city/experiments/librw-world/out/";
+const W: N32 = 320;
+const H: N32 = 240;
+const STREAM_DISTANCE: F32 = 220.0;
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_text_asset(&a: &Asset) -> (Buffer, N32) {
+  let len = asset_len(&a);
+  let buf = img::source_read_all(&a, 0, len).assume();
+  (buf, len)
+}
+
+fn load_ide_file(&io: &IO, path: String, &db: &IdeDB) -> ide::IdeParseStats {
+  let a = kernel::open_asset(&io, path);
+  let (b, l) = read_text_asset(&a);
+  a.release();
+  let st = ide::parse_ide(&b, l, &db).assume();
+  b.free().or_use(());
+  st
+}
+
+fn load_ipl_file(&io: &IO, path: String, &idb: &ipl::IplDB) -> ipl::IplParseStats {
+  let a = kernel::open_asset(&io, path);
+  let (b, l) = read_text_asset(&a);
+  a.release();
+  let st = ipl::parse_ipl(&b, l, &idb).assume();
+  b.free().or_use(());
+  st
+}
+
+pub fn main(&io: &IO) {
+  let db = ide::ide_db_new();
+  let sd = load_ide_file(&io, "data/default.ide", &db);
+  let sg = load_ide_file(&io, "data/maps/generic.ide", &db);
+  let sh = load_ide_file(&io, "data/maps/littleha/littleha.ide", &db);
+  let idb = ipl::ipl_db_new();
+  let si = load_ipl_file(&io, "data/maps/littleha/littleha.ipl", &idb);
+
+  let pdb = world::placement_db_build(&db, &idb);
+  // Curated exterior cluster around the havanahouse / littleha coast area.
+  let allowed: Array[String] = ["havanahouse02", "havanahouse10", "miamiland176"] as Array;
+  let selected = world::placements_filter_names(&pdb.placements, &allowed);
+  let grid = world::sector_grid_build(&selected);
+
+  let eye = render::V3::new(-1190.0, -560.0, 44.0);
+  let target = render::V3::new(-1105.0, -495.0, 12.0);
+  let up = render::V3::new(0.0, 0.0, 1.0);
+  let cam = scene::camera_look_at_focal(eye, target, up, 1.8, 1.0, 2000.0, W, H);
+
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+
+  let cache = world::cache_new();
+  let res = world::assemble_streamed_world(
+    &img_asset, &idx, &db, &selected, &grid, &cache, &cam,
+    STREAM_DISTANCE, false,
+  ).assume();
+  let rworld = res.0;
+  let astats = res.1;
+  img_asset.release();
+
+  let opts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x8fb6d9));
+  let indices: Array[N32] = Array::empty;
+  let rpt = world::render_world_visible_to_ppm(
+    &rworld, &cam, &opts, indices, STREAM_DISTANCE + 200.0,
+    "{OUT}scene_littleha.ppm",
+  );
+
+  let json = "\{\"schema\":\"librw-world-scene/1\",\"area\":\"littleha\","
+    ++ "\"parse\":\{\"default_models\":" ++ ((sd.objs + sd.tobjs + sd.weapons + sd.clumps + sd.cars + sd.peds) as String)
+    ++ ",\"generic_objs\":" ++ (sg.objs as String)
+    ++ ",\"littleha_objs\":" ++ (sh.objs as String)
+    ++ ",\"ipl_instances\":" ++ (si.instances as String)
+    ++ ",\"placements\":" ++ (pdb.placements.len() as String)
+    ++ ",\"selected_placements\":" ++ (selected.len() as String)
+    ++ ",\"selected_sectors\":" ++ (grid.nonempty_sectors as String)
+    ++ "},\"camera\":\{\"eye\":[" ++ (eye.x as String) ++ "," ++ (eye.y as String) ++ "," ++ (eye.z as String)
+    ++ "],\"target\":[" ++ (target.x as String) ++ "," ++ (target.y as String) ++ "," ++ (target.z as String)
+    ++ "],\"focal\":1.8,\"stream_distance\":" ++ (STREAM_DISTANCE as String)
+    ++ "},\"assemble\":" ++ world::assemble_stats_json(&astats)
+    ++ ",\"render\":" ++ world::world_render_report_json(&rpt)
+    ++ ",\"cache\":\{\"models\":" ++ (world::cache_model_count(&cache) as String)
+    ++ ",\"txds\":" ++ (world::cache_txd_count(&cache) as String) ++ "}}";
+  let file = File::create(&io, "{OUT}scene_stats.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+
+  let ok = rpt.render.pixels_written > 0 and rpt.render.triangles > 0 and astats.atomics_added > 0;
+  io.println("scene_render ok={ok.show()} placed={selected.len()} sectors={grid.nonempty_sectors} drawn_placements={astats.placements_drawn} atomics={astats.atomics_added} triangles={astats.triangles} models={cache.models.len()} txds={cache.txds.len()} img_reads={cache.img_reads} img_bytes={cache.img_bytes_read} render_tris={rpt.render.triangles} pixels={rpt.render.pixels_written} vis_tested={rpt.vis_tested} vis_drawn={rpt.vis_drawn} vis_frustum_culled={rpt.vis_frustum_culled}");
+  io.println("ALL_RENDER_SCENE ok={ok.show()}");
+}
