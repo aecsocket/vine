@@ -6,6 +6,8 @@ pub mod bench;
 pub mod buffer;
 pub mod caps;
 pub mod display;
+#[cfg(feature = "native-render")]
+pub mod native_render;
 
 #[derive(Debug, Deref, DerefMut)]
 pub struct Window {

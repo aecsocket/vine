@@ -1,0 +1,581 @@
+/// Opt-in Vine adapter for the isolated hivm native software rasterizer.
+///
+/// This module lives outside librw/revc and imports the raw ext wrappers from
+/// `#hivm::native_render::Native`.  It implements the same coarse
+/// `RenderBackend` command trait as the pure-Vine backend: no native types
+/// leak into game/scene libraries, and deleting this module + `backend_select`
+/// selection removes the native path without touching the Vine renderer.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::native_render::NativeSession;
+use #librw::render;
+use #librw::render::backend::{
+  RenderBackend, RenderCommand,
+};
+
+pub struct NativeBackend(pub {
+  session: NativeSession,
+  mirror: render::Device,
+  last_lights_valid: Bool,
+  last_lights_hash: N32,
+  last_skin_nonempty: Bool,
+  last_matfx_none: Bool,
+});
+
+fn hash_mix(h: N32, v: N32) -> N32 {
+  (h ^ (v & 0xFFFFFFFF)) * 16777619
+}
+
+fn append_u32(&buf: &Buffer, v: N32) {
+  buf.append_u32(v).or_use(());
+}
+
+fn append_f32(&buf: &Buffer, v: F32) {
+  append_u32(&buf, v.to_bits());
+}
+
+fn append_m4(&buf: &Buffer, &m: &render::M4) {
+  let render::M4((c0, c1, c2, c3)) = m;
+  append_f32(&buf, c0.x); append_f32(&buf, c0.y); append_f32(&buf, c0.z); append_f32(&buf, c0.w);
+  append_f32(&buf, c1.x); append_f32(&buf, c1.y); append_f32(&buf, c1.z); append_f32(&buf, c1.w);
+  append_f32(&buf, c2.x); append_f32(&buf, c2.y); append_f32(&buf, c2.z); append_f32(&buf, c2.w);
+  append_f32(&buf, c3.x); append_f32(&buf, c3.y); append_f32(&buf, c3.z); append_f32(&buf, c3.w);
+}
+
+fn append_zeros(&buf: &Buffer, n: N32) {
+  let i = 0;
+  while i < n {
+    append_u32(&buf, 0);
+    i += 1;
+  }
+}
+
+fn lights_hash(&ls: &render::LightSet) -> N32 {
+  let h: N32 = 2166136261;
+  h = hash_mix(h, 0x4C474854);
+  h = hash_mix(h, ls.ambient.x.to_bits());
+  h = hash_mix(h, ls.ambient.y.to_bits());
+  h = hash_mix(h, ls.ambient.z.to_bits());
+  h = hash_mix(h, ls.lights.len());
+  let i = 0;
+  while i < ls.lights.len() {
+    let l = ls.lights.get(i).assume();
+    h = hash_mix(h, l.kind);
+    h = hash_mix(h, l.position.x.to_bits());
+    h = hash_mix(h, l.position.y.to_bits());
+    h = hash_mix(h, l.position.z.to_bits());
+    h = hash_mix(h, l.direction.x.to_bits());
+    h = hash_mix(h, l.direction.y.to_bits());
+    h = hash_mix(h, l.direction.z.to_bits());
+    h = hash_mix(h, l.color.x.to_bits());
+    h = hash_mix(h, l.color.y.to_bits());
+    h = hash_mix(h, l.color.z.to_bits());
+    h = hash_mix(h, l.radius.to_bits());
+    h = hash_mix(h, l.minus_cos_angle.to_bits());
+    i += 1;
+  }
+  h
+}
+
+pub mod NativeBackend {
+  use #hivm::buffer::Buffer;
+  use #hivm::native_render::NativeSession;
+  use #librw::render;
+  use #librw::render::backend::{
+    RenderBackend, RenderCommand,
+  };
+
+  pub fn new(width: N32, height: N32) -> NativeBackend {
+    let session = NativeSession::create(width, height).assume();
+    NativeBackend({
+      session,
+      mirror: render::Device::new(width, height),
+      last_lights_valid: false,
+      last_lights_hash: 0,
+      last_skin_nonempty: false,
+      last_matfx_none: true,
+    })
+  }
+
+  pub fn .destroy(self: NativeBackend) -> N32 {
+    let NativeBackend({
+      session,
+      mirror: _mirror,
+      last_lights_valid: _llv,
+      last_lights_hash: _llh,
+      last_skin_nonempty: _lsn,
+      last_matfx_none: _lmn,
+    }) = self;
+    session.destroy()
+  }
+
+  pub fn .ensure_texture(&self: &NativeBackend, &tex: &render::Texture) -> N32 {
+    let key = tex.resource_key;
+    if self.session.tex_lookup(key) != 0 {
+      return key;
+    }
+    let _ = self.session.tex_upload_pixels(&tex.data, key);
+    let _ = self.session.tex_meta(
+      key, tex.width, tex.height, tex.levels,
+      if tex.has_alpha { 1 } else { 0 }, tex.alpha_kind, tex.filter,
+      tex.address_u, tex.address_v, tex.kind, tex.depth,
+      tex.border_color, tex.anisotropy,
+    );
+    let n = tex.offsets.len();
+    let i = 0;
+    while i < n {
+      let off = tex.offsets.get(i).or_use(0);
+      let w = tex.widths.get(i).or_use(tex.width);
+      let h = tex.heights.get(i).or_use(tex.height);
+      let _ = self.session.tex_level(key, i, off, w, h);
+      i += 1;
+    }
+    key
+  }
+
+  pub fn .ensure_texture_opt(&self: &NativeBackend, &opt: &Option[render::Texture]) -> N32 {
+    match opt {
+      Some(t) { self.ensure_texture(&t) }
+      None() { 0 }
+    }
+  }
+
+  fn .pack_matfx(&self: &NativeBackend, &buf: &Buffer, &mfx: &render::MatFX) {
+    let env_id = self.ensure_texture_opt(&mfx.env_texture);
+    let dual_id = self.ensure_texture_opt(&mfx.dual_texture);
+    append_u32(&buf, env_id);
+    append_u32(&buf, mfx.env_color);
+    append_f32(&buf, mfx.coefficient);
+    append_u32(&buf, if mfx.fb_alpha { 1 } else { 0 });
+    append_u32(&buf, if mfx.apply_light { 1 } else { 0 });
+    append_u32(&buf, if mfx.use_mat_color { 1 } else { 0 });
+    append_m4(&buf, &mfx.env_matrix);
+    append_u32(&buf, dual_id);
+    append_u32(&buf, mfx.dual_src_blend);
+    append_u32(&buf, mfx.dual_dst_blend);
+    append_u32(&buf, if mfx.uv_transform { 1 } else { 0 });
+    append_m4(&buf, &mfx.uv_base);
+    append_m4(&buf, &mfx.uv_dual);
+  }
+
+  pub fn .ensure_mesh(&self: &NativeBackend, &geo: &render::Geometry) -> N32 {
+    let key = geo.id;
+    if self.session.mesh_lookup(key) != 0 {
+      return key;
+    }
+    let nv = geo.vertices.len();
+    let nt = geo.triangles.len();
+    let nm = geo.materials.len();
+    let total = 4 + nv * 13 + nt * 4 + nm * 68;
+    let buf = Buffer::with_capacity(total).assume();
+    append_u32(&buf, geo.flags);
+    append_u32(&buf, nv);
+    append_u32(&buf, nt);
+    append_u32(&buf, nm);
+    let i = 0;
+    while i < nv {
+      let v = geo.vertices.get(i).assume();
+      append_f32(&buf, v.pos.x); append_f32(&buf, v.pos.y); append_f32(&buf, v.pos.z);
+      append_f32(&buf, v.normal.x); append_f32(&buf, v.normal.y); append_f32(&buf, v.normal.z);
+      append_u32(&buf, v.color);
+      append_f32(&buf, v.u); append_f32(&buf, v.v);
+      append_f32(&buf, v.u2); append_f32(&buf, v.v2);
+      append_u32(&buf, v.skin_weights);
+      append_u32(&buf, v.skin_indices);
+      i += 1;
+    }
+    i = 0;
+    while i < nt {
+      let t = geo.triangles.get(i).assume();
+      append_u32(&buf, t.a); append_u32(&buf, t.b);
+      append_u32(&buf, t.c); append_u32(&buf, t.mat);
+      i += 1;
+    }
+    i = 0;
+    while i < nm {
+      let m = geo.materials.get(i).assume();
+      append_u32(&buf, m.color);
+      append_f32(&buf, m.ambient);
+      append_f32(&buf, m.specular);
+      append_f32(&buf, m.diffuse);
+      append_u32(&buf, 0);
+      let tid = self.ensure_texture_opt(&m.texture);
+      append_u32(&buf, tid);
+      let eid = self.ensure_texture_opt(&m.env_texture);
+      append_u32(&buf, eid);
+      match m.pipeline {
+        Some(pid) {
+          append_u32(&buf, 1);
+          append_u32(&buf, self.mirror.pipeline_kind(pid));
+        }
+        None() {
+          append_u32(&buf, 0);
+          append_u32(&buf, 0);
+        }
+      }
+      match m.matfx {
+        Some(fx) {
+          append_u32(&buf, 1);
+          self.pack_matfx(&buf, &fx);
+        }
+        None() {
+          append_u32(&buf, 0);
+          append_zeros(&buf, 58);
+        }
+      }
+      i += 1;
+    }
+    let _ = self.session.mesh_upload(&buf, key);
+    buf.free().or_use(());
+    key
+  }
+
+  pub fn .sync_lights(&self: &NativeBackend, &lights: &render::LightSet) {
+    let h = lights_hash(&lights);
+    if self.last_lights_valid and self.last_lights_hash == h {
+      return;
+    }
+    let n = lights.lights.len();
+    let buf = Buffer::with_capacity(4 + n * 12).assume();
+    append_f32(&buf, lights.ambient.x);
+    append_f32(&buf, lights.ambient.y);
+    append_f32(&buf, lights.ambient.z);
+    append_u32(&buf, n);
+    let i = 0;
+    while i < n {
+      let l = lights.lights.get(i).assume();
+      append_u32(&buf, l.kind);
+      append_f32(&buf, l.position.x); append_f32(&buf, l.position.y); append_f32(&buf, l.position.z);
+      append_f32(&buf, l.direction.x); append_f32(&buf, l.direction.y); append_f32(&buf, l.direction.z);
+      append_f32(&buf, l.color.x); append_f32(&buf, l.color.y); append_f32(&buf, l.color.z);
+      append_f32(&buf, l.radius);
+      append_f32(&buf, l.minus_cos_angle);
+      i += 1;
+    }
+    let _ = self.session.set_lights(&buf);
+    buf.free().or_use(());
+    self.last_lights_hash = h;
+    self.last_lights_valid = true;
+  }
+
+  pub fn .sync_skin(&self: &NativeBackend, &skin: &render::Skin) {
+    let nb = skin.bones.len();
+    if nb == 0 {
+      if self.last_skin_nonempty {
+        let _ = self.session.clear_skin();
+        self.last_skin_nonempty = false;
+      }
+      return;
+    }
+    let buf = Buffer::with_capacity(1 + nb * 16).assume();
+    append_u32(&buf, nb);
+    let i = 0;
+    while i < nb {
+      let b = skin.bones.get(i).assume();
+      append_m4(&buf, &b);
+      i += 1;
+    }
+    let _ = self.session.set_skin(&buf);
+    buf.free().or_use(());
+    self.last_skin_nonempty = true;
+  }
+
+  pub fn .sync_matfx(&self: &NativeBackend, &mfx: &render::MatFX) {
+    let active = match mfx.env_texture {
+      Some(_) { true }
+      None() {
+        match mfx.dual_texture {
+          Some(_) { true }
+          None() { mfx.uv_transform }
+        }
+      }
+    };
+    if !active {
+      if !self.last_matfx_none {
+        let _ = self.session.clear_matfx();
+        self.last_matfx_none = true;
+      }
+      return;
+    }
+    let buf = Buffer::with_capacity(58).assume();
+    self.pack_matfx(&buf, &mfx);
+    let _ = self.session.set_matfx(&buf);
+    buf.free().or_use(());
+    self.last_matfx_none = false;
+  }
+
+  fn .draw_geometry_impl(
+    &self: &NativeBackend,
+    &geometry: &render::Geometry,
+    world: render::M4,
+    &lights: &render::LightSet,
+    pass_filter: N32,
+    pipeline_id: N32,
+    &skin: &render::Skin,
+    &matfx: &render::MatFX,
+  ) -> N32 {
+    let mesh_key = self.ensure_mesh(&geometry);
+    self.sync_lights(&lights);
+    self.sync_skin(&skin);
+    self.sync_matfx(&matfx);
+    let kind = self.mirror.pipeline_kind(pipeline_id);
+    let render::M4((c0, c1, c2, c3)) = world;
+    let _ = self.session.draw_mesh(
+      mesh_key, pass_filter, kind,
+      c0.x, c0.y, c0.z, c0.w,
+      c1.x, c1.y, c1.z, c1.w,
+      c2.x, c2.y, c2.z, c2.w,
+      c3.x, c3.y, c3.z, c3.w,
+    );
+    0
+  }
+
+  fn .begin_camera_internal(&self: &NativeBackend, cam: render::Camera) {
+    self.mirror.begin_camera(cam);
+    let render::M4((r0, r1, r2, r3)) = cam.view;
+    let _ = self.session.begin_camera_view(
+      r0.x, r0.y, r0.z, r0.w,
+      r1.x, r1.y, r1.z, r1.w,
+      r2.x, r2.y, r2.z, r2.w,
+      r3.x, r3.y, r3.z, r3.w,
+    );
+    let render::M4((p0, p1, p2, p3)) = cam.proj;
+    let _ = self.session.begin_camera_proj(
+      p0.x, p0.y, p0.z, p0.w,
+      p1.x, p1.y, p1.z, p1.w,
+      p2.x, p2.y, p2.z, p2.w,
+      p3.x, p3.y, p3.z, p3.w,
+    );
+    let _ = self.session.begin_camera_window(
+      cam.viewport_x, cam.viewport_y, cam.viewport_w, cam.viewport_h,
+      cam.scissor_x, cam.scissor_y, cam.scissor_w, cam.scissor_h,
+      cam.fog_start, cam.fog_end,
+    );
+  }
+
+  fn .raw_if(&self: &NativeBackend, field: N32, old: N32, new: N32) {
+    if old != new {
+      let _ = self.session.set_raw_field(field, new);
+    }
+  }
+
+  fn .sync_state_raw(&self: &NativeBackend, &old: &render::RenderState, &new: &render::RenderState) {
+    let old_tex = match old.texture {
+      Some(t) { t.resource_key }
+      None() { 0 }
+    };
+    let new_tex = match new.texture {
+      Some(t) { self.ensure_texture(&t) }
+      None() { 0 }
+    };
+    self.raw_if(0, if old.texture_alpha { 1 } else { 0 }, if new.texture_alpha { 1 } else { 0 });
+    self.raw_if(1, old.texture_address_u, new.texture_address_u);
+    self.raw_if(2, old.texture_address_v, new.texture_address_v);
+    self.raw_if(3, old.texture_filter, new.texture_filter);
+    self.raw_if(4, if old.vertex_alpha { 1 } else { 0 }, if new.vertex_alpha { 1 } else { 0 });
+    self.raw_if(5, if old.blend_enable { 1 } else { 0 }, if new.blend_enable { 1 } else { 0 });
+    self.raw_if(6, old.src_blend, new.src_blend);
+    self.raw_if(7, old.dest_blend, new.dest_blend);
+    self.raw_if(8, if old.ztest_enable { 1 } else { 0 }, if new.ztest_enable { 1 } else { 0 });
+    self.raw_if(9, old.depth_func, new.depth_func);
+    self.raw_if(10, if old.zwrite_enable { 1 } else { 0 }, if new.zwrite_enable { 1 } else { 0 });
+    self.raw_if(11, old.z_bias.to_bits(), new.z_bias.to_bits());
+    self.raw_if(12, if old.fog_enable { 1 } else { 0 }, if new.fog_enable { 1 } else { 0 });
+    self.raw_if(13, old.fog_color, new.fog_color);
+    self.raw_if(14, old.fog_density.to_bits(), new.fog_density.to_bits());
+    self.raw_if(15, old.fog_start.to_bits(), new.fog_start.to_bits());
+    self.raw_if(16, old.fog_end.to_bits(), new.fog_end.to_bits());
+    self.raw_if(17, old.fog_mode, new.fog_mode);
+    self.raw_if(18, old.cull_mode, new.cull_mode);
+    self.raw_if(19, if old.stencil_enable { 1 } else { 0 }, if new.stencil_enable { 1 } else { 0 });
+    self.raw_if(20, old.stencil_fail, new.stencil_fail);
+    self.raw_if(21, old.stencil_zfail, new.stencil_zfail);
+    self.raw_if(22, old.stencil_pass, new.stencil_pass);
+    self.raw_if(23, old.stencil_func, new.stencil_func);
+    self.raw_if(24, old.stencil_ref, new.stencil_ref);
+    self.raw_if(25, old.stencil_mask, new.stencil_mask);
+    self.raw_if(26, old.stencil_write_mask, new.stencil_write_mask);
+    self.raw_if(27, if old.alpha_test_enable { 1 } else { 0 }, if new.alpha_test_enable { 1 } else { 0 });
+    self.raw_if(28, old.alpha_test_func, new.alpha_test_func);
+    self.raw_if(29, old.alpha_test_ref, new.alpha_test_ref);
+    self.raw_if(30, if old.gs_alpha { 1 } else { 0 }, if new.gs_alpha { 1 } else { 0 });
+    self.raw_if(31, old.gs_alpha_ref, new.gs_alpha_ref);
+    self.raw_if(32, old.shade_mode, new.shade_mode);
+    self.raw_if(33, if old.specular_enable { 1 } else { 0 }, if new.specular_enable { 1 } else { 0 });
+    self.raw_if(34, old.specular_power.to_bits(), new.specular_power.to_bits());
+    self.raw_if(35, old_tex, new_tex);
+  }
+
+  pub impl : RenderBackend[NativeBackend] {
+    fn backend_execute(
+      &self: &NativeBackend,
+      &color: &Buffer,
+      &depth: &Buffer,
+      &stencil: &Buffer,
+      cmd: RenderCommand,
+    ) -> N32 {
+      match cmd {
+        RenderCommand::BeginCamera(cam) {
+          self.begin_camera_internal(cam); 0
+        }
+        RenderCommand::EndCamera() {
+          self.mirror.end_camera();
+          let _ = self.session.end_camera();
+          0
+        }
+        RenderCommand::SetViewport(x, y, w, h) {
+          self.mirror.set_viewport(x, y, w, h);
+          let _ = self.session.set_viewport(x, y, w, h);
+          0
+        }
+        RenderCommand::SetScissor(x, y, w, h) {
+          self.mirror.set_scissor(x, y, w, h);
+          let _ = self.session.set_scissor(x, y, w, h);
+          0
+        }
+        RenderCommand::Clear(rgba, mode) {
+          let _ = self.session.clear(rgba, mode);
+          0
+        }
+        RenderCommand::DrawGeometryInstance(c) {
+          self.draw_geometry_impl(
+            &c.geometry, c.world, &c.lights, c.pass_filter, c.pipeline,
+            &c.skin, &c.matfx,
+          )
+        }
+        RenderCommand::DrawAtomic(c) {
+          let skin = render::Skin::empty();
+          self.draw_geometry_impl(
+            &c.atomic.geometry, c.atomic.world, &c.lights, c.pass_filter,
+            c.atomic.pipeline, &c.atomic.skin, &c.atomic.matfx,
+          )
+        }
+        RenderCommand::DrawGeometry(c) {
+          let skin = render::Skin::empty();
+          let matfx = render::MatFX::none();
+          self.draw_geometry_impl(
+            &c.geometry, c.world, &c.lights, c.pass_filter,
+            render::PIPELINE_DEFAULT, &skin, &matfx,
+          )
+        }
+        RenderCommand::DrawScreenTriangle(c) {
+          let _ = self.session.draw_screen_triangle(
+            c.a.x, c.a.y, c.a.z, c.a.color, c.a.u, c.a.v, c.a.fog,
+            c.b.x, c.b.y, c.b.z, c.b.color, c.b.u, c.b.v, c.b.fog,
+            c.c.x, c.c.y, c.c.z, c.c.color, c.c.u, c.c.v, c.c.fog,
+          );
+          0
+        }
+      }
+    }
+
+    fn backend_set_render_state(&self: &NativeBackend, state: N32, value: N32) -> N32 {
+      let status = self.mirror.set_render_state(state, value);
+      let _ = self.session.set_state(state, value);
+      status
+    }
+
+    fn backend_set_render_state_f32(&self: &NativeBackend, state: N32, value: F32) -> N32 {
+      let status = self.mirror.set_render_state_f32(state, value);
+      let _ = self.session.set_state(state, value.to_bits());
+      status
+    }
+
+    fn backend_get_render_state(&self: &NativeBackend, state: N32) -> N32 {
+      self.mirror.get_render_state(state)
+    }
+
+    fn backend_bind_texture(&self: &NativeBackend, tex: Option[render::Texture]) {
+      self.mirror.bind_texture(tex);
+      let key = match self.mirror.state.texture {
+        Some(t) { self.ensure_texture(&t) }
+        None() { 0 }
+      };
+      let _ = self.session.bind_texture(key);
+    }
+
+    fn backend_state(&self: &NativeBackend) -> render::RenderState {
+      self.mirror.state
+    }
+
+    fn backend_save_state(&self: &NativeBackend) -> render::RenderState {
+      self.mirror.state
+    }
+
+    fn backend_restore_state(&self: &NativeBackend, state: render::RenderState) {
+      let old = self.mirror.state;
+      self.mirror.state = state;
+      self.sync_state_raw(&old, &state);
+    }
+
+  
+    fn backend_fog_visibility(&self: &NativeBackend, w: F32) -> F32 {
+      render::fog_visibility(&self.mirror.state, w)
+    }
+
+    fn backend_camera(&self: &NativeBackend) -> render::Camera {
+      self.mirror.camera
+    }
+
+    fn backend_vp_x(&self: &NativeBackend) -> N32 { self.mirror.vp_x }
+    fn backend_vp_y(&self: &NativeBackend) -> N32 { self.mirror.vp_y }
+    fn backend_vp_w(&self: &NativeBackend) -> N32 { self.mirror.vp_w }
+    fn backend_vp_h(&self: &NativeBackend) -> N32 { self.mirror.vp_h }
+
+    fn backend_pipeline_kind(&self: &NativeBackend, id: N32) -> N32 {
+      self.mirror.pipeline_kind(id)
+    }
+
+    fn backend_set_rgba_target(&self: &NativeBackend, enabled: Bool) {
+      self.mirror.set_rgba_target(enabled);
+      let _ = self.session.set_rgba_target(if enabled { 1 } else { 0 });
+    }
+
+    fn backend_is_rgba_target(&self: &NativeBackend) -> Bool {
+      self.mirror.is_rgba_target()
+    }
+
+    fn backend_reset_stats(&self: &NativeBackend) {
+      self.mirror.reset_stats();
+      let _ = self.session.reset_stats();
+    }
+
+    fn backend_stats(&self: &NativeBackend) -> render::RenderStats {
+      let words = self.session.stats();
+      let g = fn* (i: N32) -> N32 { words.get(i).or_use(0) };
+      render::RenderStats({
+        triangles: g(0),
+        triangles_clipped: g(1),
+        triangles_culled: g(2),
+        triangles_rejected: g(3),
+        fragments: g(4),
+        fragments_passed: g(5),
+        fragments_depth_failed: g(6),
+        fragments_alpha_failed: g(7),
+        fragments_stencil_failed: g(8),
+        pixels_written: g(9),
+        blend_fragments: g(10),
+      })
+    }
+
+    fn backend_flush_targets(
+      &self: &NativeBackend,
+      &color: &Buffer,
+      &depth: &Buffer,
+      &stencil: &Buffer,
+    ) -> N32 {
+      let _ = self.session.readback_color(&color);
+      let _ = self.session.readback_depth(&depth);
+      let _ = self.session.readback_stencil(&stencil);
+      0
+    }
+
+    fn backend_destroy(self: NativeBackend) -> N32 {
+      self.destroy()
+    }
+  }
+}
+
+pub fn native_new(width: N32, height: N32) -> NativeBackend {
+  NativeBackend::new(width, height)
+}

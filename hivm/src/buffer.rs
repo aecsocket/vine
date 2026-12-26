@@ -502,6 +502,35 @@ impl BufferRuntime {
     data.words.get(index as usize).copied().ok_or(ERR_BOUNDS)
   }
 
+  fn blob_id_impl(&self, handle: BlobHandle) -> Result<u32, u32> {
+    self.blob_data(handle).ok_or(ERR_INVALID)?;
+    Ok(handle.0 + 1)
+  }
+
+  /// Copy the immutable blob words (used by isolated native-backend uploads).
+  pub(crate) fn blob_words_clone(&self, handle: BlobHandle) -> Result<Vec<u32>, u32> {
+    let data = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    Ok(data.words.to_vec())
+  }
+
+  /// Copy a live linear Buffer's words (used by isolated native-backend uploads).
+  pub(crate) fn buffer_words_clone(&self, handle: BufferHandle) -> Result<Vec<u32>, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    Ok(d.data.clone())
+  }
+
+  /// Overwrite a live linear Buffer's words from native output.
+  pub(crate) fn buffer_words_write(&self, handle: BufferHandle, src: &[u32]) -> Result<(), u32> {
+    let d = unsafe { self.slot_mut(handle)? };
+    if src.len() != d.data.len() {
+      return Err(ERR_LEN);
+    }
+    d.data.copy_from_slice(src);
+    d.stats.ext_calls += 1;
+    d.stats.words_written += src.len() as u64;
+    Ok(())
+  }
+
   fn capacity_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     Ok(d.data.capacity().min(u32::MAX as usize) as u32)
@@ -1139,6 +1168,9 @@ impl BufferRuntime {
           (self.blob_load_u32_impl(handle, index), handle)
         },
       ),
+      ExtFn("hivm:buffer:blob_id", move |handle: BlobHandle| -> (Result<u32, u32>, BlobHandle) {
+        (self.blob_id_impl(handle), handle)
+      }),
     )
   }
 }

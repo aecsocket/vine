@@ -126,6 +126,17 @@ fn run_headless(
   let mut heap = Heap::new();
   let mut ivm = IVM::new();
   let mut host = Host::new(&mut ivm);
+  #[cfg(feature = "native-render")]
+  let extrinsics = (
+    common::all(),
+    platform::all(args, std::io::stdin, std::io::stdout),
+    display::extrinsics(config),
+    bench::extrinsics(recorder.clone(), &buffers),
+    buffers.extrinsics(),
+    caps::extrinsics(),
+    hivm::native_render::extrinsics(&buffers),
+  );
+  #[cfg(not(feature = "native-render"))]
   let extrinsics = (
     common::all(),
     platform::all(args, std::io::stdin, std::io::stdout),
@@ -188,6 +199,16 @@ fn main() -> Result<()> {
     let mut heap = Heap::new();
     let mut ivm = IVM::new();
     let mut host = Host::new(&mut ivm);
+    #[cfg(feature = "native-render")]
+    let extrinsics = (
+      common::all(),
+      platform::all(args, std::io::stdin, std::io::stdout),
+      display::extrinsics(config),
+      buffers.extrinsics(),
+      caps::extrinsics(),
+      hivm::native_render::extrinsics(&buffers),
+    );
+    #[cfg(not(feature = "native-render"))]
     let extrinsics = (
       common::all(),
       platform::all(args, std::io::stdin, std::io::stdout),

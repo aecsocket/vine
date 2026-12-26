@@ -467,6 +467,23 @@ impl_variadic!(4 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_);
 impl_variadic!(5 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_);
 impl_variadic!(6 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_);
 impl_variadic!(7 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_);
+impl_variadic!(8 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_);
+impl_variadic!(9 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_);
+impl_variadic!(10 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_);
+impl_variadic!(11 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_);
+impl_variadic!(12 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_);
+impl_variadic!(13 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_);
+impl_variadic!(14 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_);
+impl_variadic!(15 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_);
+impl_variadic!(16 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_);
+impl_variadic!(17 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_);
+impl_variadic!(18 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_);
+impl_variadic!(19 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_);
+impl_variadic!(20 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_ t t_ T T_);
+impl_variadic!(21 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_ t t_ T T_ u u_ U U_);
+impl_variadic!(22 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_ t t_ T T_ u u_ U U_ v v_ V V_);
+impl_variadic!(23 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_ t t_ T T_ u u_ U U_ v v_ V V_ w w_ W W_);
+impl_variadic!(24 a a_ A A_ b b_ B B_ c c_ C C_ d d_ D D_ e e_ E E_ f f_ F F_ g g_ G G_ h h_ H H_ i i_ I I_ j j_ J J_ k k_ K K_ l l_ L L_ m m_ M M_ n n_ N N_ o o_ O O_ p p_ P P_ q q_ Q Q_ r r_ R R_ s s_ S S_ t t_ T T_ u u_ U U_ v v_ V V_ w w_ W W_ x x_ X X_);
 
 fn cast_array<T, const N: usize, const M: usize>(arr: [T; N]) -> [T; M] {
   assert_eq!(N, M);

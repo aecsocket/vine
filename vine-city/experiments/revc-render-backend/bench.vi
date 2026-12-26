@@ -1,0 +1,364 @@
+/// Backend-swap benchmark/parity harness.
+///
+/// Loads one representative real Littleha scene (streamed instanced world +
+/// real Infernus car + real skinned/posed player + real HUD/fonts) and renders
+/// identical command streams through both the pure-Vine software backend and
+/// the opt-in hivm native software backend into separate linear target
+/// Buffers.  Emits PPM frames and bench-wire frame timings; the Python runner
+/// computes pixel diffs and speedups.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, ipl, world};
+use #librw::gta::img::ByteSource;
+use #librw::gta::ide::IdeDB;
+use #librw::scene;
+use #librw::render;
+use #librw::render::backend::{
+  RenderBackend, VineSoftwareBackend, emit_begin_camera, emit_clear,
+  emit_draw_geometry_instance, emit_draw_atomic,
+};
+use #revc::renderer::hud::{HudState, hud_draw};
+use #native_backend::NativeBackend;
+
+const OUT: String = "vine-city/experiments/revc-render-backend/out/";
+const W: N32 = 320;
+const H: N32 = 180;
+const STREAM_DISTANCE: F32 = 60.0;
+const DRAW_DISTANCE_SCALE: F32 = 0.35;
+const PLAYER_MODEL_LIFT: F32 = 1.014735;
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+fn read_asset(&io: &IO, path: String) -> (Buffer, N32) {
+  let a = kernel::open_asset(&io, path);
+  let l = asset_len(&a);
+  let b = img::source_read_all(&a, 0, l).assume();
+  a.release();
+  (b, l)
+}
+fn load_ide_file(&io: &IO, path: String, &db: &IdeDB) -> N32 {
+  let a = kernel::open_asset(&io, path);
+  let l = asset_len(&a);
+  let b = img::source_read_all(&a, 0, l).assume();
+  a.release();
+  let st = ide::parse_ide(&b, l, &db).assume();
+  b.free().or_use(());
+  st.objs
+}
+fn load_ipl_file(&io: &IO, path: String, &db: &ipl::IplDB) -> N32 {
+  let a = kernel::open_asset(&io, path);
+  let l = asset_len(&a);
+  let b = img::source_read_all(&a, 0, l).assume();
+  a.release();
+  let st = ipl::parse_ipl(&b, l, &db).assume();
+  b.free().or_use(());
+  st.instances
+}
+fn render_v3(v: #revc::math::Vec3) -> render::V3 { render::V3::new(v.x, v.y, v.z) }
+fn mats_from_revc(&m: &#revc::math::Mat4) -> render::M4 {
+  let r = m.right; let f = m.forward; let u = m.up; let p = m.pos;
+  render::M4((
+    render::V4::new(r.x, r.y, r.z, 0.0),
+    render::V4::new(f.x, f.y, f.z, 0.0),
+    render::V4::new(u.x, u.y, u.z, 0.0),
+    render::V4::new(p.x, p.y, p.z, 1.0),
+  ))
+}
+fn transform_scene_world(&sc: &scene::Scene, xf: render::M4) -> render::World {
+  let atomics: Array[render::Atomic] = Array::empty;
+  let i = 0;
+  while i < sc.atomics.len() {
+    let a = sc.atomics.get(i).assume();
+    atomics.push_back(render::Atomic({
+      geometry: a.geometry,
+      world: render::M4::mul(xf, a.world),
+      pipeline: a.pipeline, flags: a.flags, skin: a.skin, matfx: a.matfx,
+    }));
+    i += 1;
+  }
+  render::World({ atomics, lights: sc.lights })
+}
+fn pl_matrix(pos: #revc::math::Vec3, heading: F32) -> render::M4 {
+  let p = #revc::math::vec3(pos.x, pos.y, pos.z + PLAYER_MODEL_LIFT);
+  mats_from_revc(&#revc::math::mat4_from_pos_rot_z(p, heading))
+}
+
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+fn dep_zero(v: N32) -> N32 {
+  if v == 0xFFFFFFFF { 0 } else { v / (v + 1) }
+}
+
+fn draw_scene[B; RenderBackend[B]](
+  &dev: &B,
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &car_world: &render::World,
+  &player_world: &render::World,
+  &cam: &render::Camera,
+  &opts: &scene::RenderOptions,
+  &hud_assets: &#revc::renderer::hud::HudAssets,
+  &hud_state: &HudState,
+  &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  zero: N32,
+) -> render::RenderStats {
+  scene::configure_scene_backend(&dev, &opts);
+  dev.backend_reset_stats();
+  let _ = emit_begin_camera(&dev, &color, &depth, &stencil, cam);
+  let _ = emit_clear(&dev, &color, &depth, &stencil, opts.clear_rgba ^ zero, opts.clear_mode);
+  let lights = render::LightSet::from_lights(&iworld.lights);
+  let env_matrix = scene::matfx_env_matrix_for_camera(&cam);
+  let pass = 0;
+  while pass < 2 {
+    let pass_filter = if pass == 0 { render::PASS_OPAQUE } else { render::PASS_BLEND };
+    let i = 0;
+    while i < iworld.instances.len() {
+      let inst = iworld.instances.get(i).assume();
+      if cam.frustum_test_sphere(inst.center, inst.radius) != 0 {
+        let lm = cache.models.at(inst.model_index).assume();
+        let ma = lm.*.model_atomics.get(inst.atomic_index).assume();
+        let geo = lm.*.geometries.at(ma.geometry_index).assume();
+        if (ma.flags & render::ATOMIC_RENDER) != 0 {
+          if pass == 0 or ma.has_blend {
+            if ma.pipeline == render::PIPELINE_MATFX {
+              let mfx = ma.matfx.with_env_matrix(env_matrix);
+              let _ = emit_draw_geometry_instance(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &mfx,
+              );
+            } else {
+              let _ = emit_draw_geometry_instance(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &ma.matfx,
+              );
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+    pass += 1;
+  }
+  let car_lights = render::LightSet::from_lights(&car_world.lights);
+  let ci = 0;
+  while ci < car_world.atomics.len() {
+    let a = car_world.atomics.get(ci).assume();
+    let use_a = if a.pipeline == render::PIPELINE_MATFX {
+      render::Atomic({
+        geometry: a.geometry, world: a.world, pipeline: a.pipeline,
+        flags: a.flags, skin: a.skin, matfx: a.matfx.with_env_matrix(env_matrix),
+      })
+    } else { a };
+    if (use_a.flags & render::ATOMIC_RENDER) != 0 {
+      let _p0 = emit_draw_atomic(&dev, &color, &depth, &stencil, &use_a, &car_lights, render::PASS_OPAQUE);
+      let _p1 = emit_draw_atomic(&dev, &color, &depth, &stencil, &use_a, &car_lights, render::PASS_BLEND);
+    }
+    ci += 1;
+  }
+  let pl_lights = render::LightSet::from_lights(&player_world.lights);
+  let pi = 0;
+  while pi < player_world.atomics.len() {
+    let a = player_world.atomics.get(pi).assume();
+    if (a.flags & render::ATOMIC_RENDER) != 0 {
+      let _p0 = emit_draw_atomic(&dev, &color, &depth, &stencil, &a, &pl_lights, render::PASS_OPAQUE);
+      let _p1 = emit_draw_atomic(&dev, &color, &depth, &stencil, &a, &pl_lights, render::PASS_BLEND);
+    }
+    pi += 1;
+  }
+  let _ = hud_draw(&dev, &color, &depth, &stencil, &hud_assets, &hud_state, W, H);
+  let _ = dev.backend_flush_targets(&color, &depth, &stencil);
+  dev.backend_stats()
+}
+
+fn render_group[B; RenderBackend[B]](
+  &io: &IO,
+  &dev: &B,
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &car_world: &render::World,
+  &player_world: &render::World,
+  &cam: &render::Camera,
+  &opts: &scene::RenderOptions,
+  &hud_assets: &#revc::renderer::hud::HudAssets,
+  &hud_state: &HudState,
+  &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  prefix: String,
+  marker_id: N32,
+  count: N32,
+  dep_in: N32,
+) -> N32 {
+  let gate = bench_begin_dep(marker_id, dep_in);
+  let zero = dep_zero(gate);
+  let f = 0;
+  let mut_tris = 0;
+  let mut_px = 0;
+  while f < count {
+    let z = if f == 0 { zero } else { 0 };
+    let rs = draw_scene(
+      &dev, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+      &hud_assets, &hud_state, &color, &depth, &stencil, z,
+    );
+    if f == 0 {
+      mut_tris = rs.triangles;
+      mut_px = rs.pixels_written;
+    }
+    f += 1;
+  }
+  let sync = color.load_u32(0).or_use(0) ^ color.load_u32(W * H - 1).or_use(0);
+  let mut_dep = bench_end(marker_id, sync);
+  if prefix.len() > 0 {
+    let path = OUT ++ prefix ++ ".ppm";
+    color.export_ppm(path, W, H).or_use(());
+    io.println("bench_group backend={prefix} frames={count} tris={mut_tris} px={mut_px}");
+    mut_dep = mut_dep ^ color.load_u32(0).or_use(0);
+  }
+  mut_dep
+}
+
+pub fn main(&io: &IO) {
+  let db = ide::ide_db_new();
+  let _ = load_ide_file(&io, "data/default.ide", &db);
+  let _ = load_ide_file(&io, "data/maps/generic.ide", &db);
+  let _ = load_ide_file(&io, "data/maps/littleha/littleha.ide", &db);
+  let idb = ipl::ipl_db_new();
+  let _ = load_ipl_file(&io, "data/maps/littleha/littleha.ipl", &idb);
+  let _ = load_ipl_file(&io, "data/maps/cull.ipl", &idb);
+  let _ = load_ipl_file(&io, "data/occlu.ipl", &idb);
+  let pdb = world::placement_db_build(&db, &idb);
+  let grid = world::sector_grid_build(&pdb.placements);
+
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+
+  // HUD/fonts
+  let (hud_buf, hud_len) = read_asset(&io, "models/hud.txd");
+  let (fonts_buf, fonts_len) = read_asset(&io, "models/fonts.txd");
+  let hud_assets = #revc::renderer::hud::hud_assets_load_from_buffers(&hud_buf, hud_len, &fonts_buf, fonts_len);
+  let hud_state = HudState({
+    health: 87.0, armor: 62.0, money: +12345, hours: 12, minutes: 34,
+    weapon_type: 17, ammo_clip: 12, ammo_reserve: 120, wanted: 3,
+    radar_x: 0.35, radar_y: 0.25, radar_heading: 0.6, aiming: true,
+    show_radar: true, show_blip: true, show_hud: true,
+  });
+
+  // Player scene + skinned IFP pose
+  let (pl_dff_e, pl_dff) = img::img_extract_named(&img_asset, &idx, "player.dff").assume();
+  let (pl_txd_e, pl_txd) = img::img_extract_named(&img_asset, &idx, "player.txd").assume();
+  let pl_cfg = scene::default_scene_config(W, H);
+  pl_cfg.attach_wheels = false;
+  pl_cfg.hide_damaged = false;
+  let pl_ts = scene::load_txd_textures(&pl_txd, pl_txd_e.size_bytes, "player.txd");
+  let player_scene = scene::load_clump_scene(&pl_dff, pl_dff_e.size_bytes, &pl_ts, &pl_cfg);
+  let (ifp_buf, ifp_len) = read_asset(&io, "anim/ped.ifp");
+  let ifp_idle = #librw::animation::ifp::ifp_find_animation(&ifp_buf, ifp_len, "IDLE_stance").assume();
+  ifp_buf.free().or_use(());
+  if player_scene.rigs.len() > 0 {
+    let rig = player_scene.rigs.get(0).assume();
+    let pose = #librw::scene::rig_pose_from_ifp(&rig, &ifp_idle, 0.0);
+    let _ = #librw::scene::scene_set_rig_animation(&player_scene, 0, pose);
+  }
+
+  // Car scene
+  let (body_dff_e, body_dff) = img::img_extract_named(&img_asset, &idx, "Infernus.DFF").assume();
+  let (body_txd_e, body_txd) = img::img_extract_named(&img_asset, &idx, "infernus.txd").assume();
+  let (wheels_dff, wd_len) = read_asset(&io, "models/generic/wheels.DFF");
+  let (wheels_txd, wt_len) = read_asset(&io, "models/generic/wheels.TXD");
+  let car_cfg = scene::default_scene_config(W, H);
+  let car_scene = scene::load_vehicle_scene(
+    &body_dff, body_dff_e.size_bytes, &body_txd, body_txd_e.size_bytes,
+    &wheels_dff, wd_len, &wheels_txd, wt_len, &car_cfg,
+  );
+
+  // Littleha instanced world
+  let cache = world::cache_new();
+  let (generic_buf, generic_len) = read_asset(&io, "models/generic.txd");
+  let _ = world::cache_register_txd(&cache, "generic", &generic_buf, generic_len, "generic.txd");
+  generic_buf.free().or_use(());
+  let car_pos = #revc::math::vec3(-1080.0, -540.0, 11.5);
+  let cam = scene::camera_look_at_focal(
+    render::V3::new(-1079.0, -549.0, 15.2),
+    render::V3::new(-1079.0, -538.0, 12.4),
+    render::V3::new(0.0, 0.0, 1.0), 1.55, 0.5, 600.0, W, H,
+  );
+  let sopts = world::default_stream_options(STREAM_DISTANCE);
+  sopts.strict_draw_distance = true;
+  sopts.draw_distance_scale = DRAW_DISTANCE_SCALE;
+  sopts.include_lods = false;
+  sopts.prefer_near_lods = true;
+  sopts.lod_near_distance = 180.0;
+  sopts.use_occlusion = false;
+  let res = world::assemble_instanced_world(
+    &img_asset, &idx, &db, &pdb.placements, &grid, &cache, &cam, &sopts, &idb.occlusions,
+  ).assume();
+  let iworld = res.0;
+  let astats = res.1;
+  let car_xf = mats_from_revc(&#revc::math::mat4_from_pos_rot_z(car_pos, 0.0));
+  let car_world = transform_scene_world(&car_scene, car_xf);
+  let player_xf = pl_matrix(#revc::math::vec3(-1076.8, -544.5, 11.5), 0.6);
+  let player_world = transform_scene_world(&player_scene, player_xf);
+  let opts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x9FC5E8));
+  io.println("bench_scene placements={pdb.placements.len()} drawn={astats.placements_drawn} instances={astats.instances_added} models={cache.model_loads} txds={cache.txd_loads} car_atomics={car_world.atomics.len()} player_atomics={player_world.atomics.len()}");
+
+  // All frames share one linear target set and a chained bench-wire
+  // dependency so the interaction net cannot reorder/overlap frame work;
+  // warm-up markers (1..5) are ignored when computing steady timings.
+  let color = Buffer::alloc(W * H).assume();
+  let depth = Buffer::alloc(W * H).assume();
+  let stencil = Buffer::alloc(W * H).assume();
+  let mut_dep: N32 = 1;
+
+  let vine = VineSoftwareBackend::new(W, H);
+  mut_dep = render_group(
+    &io, &vine, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+    &hud_assets, &hud_state, &color, &depth, &stencil, "", 1, 3, mut_dep,
+  );
+  // Timed Vine steady-state group: 5 frames under marker 10.
+  mut_dep = render_group(
+    &io, &vine, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+    &hud_assets, &hud_state, &color, &depth, &stencil, "vine", 10, 5, mut_dep,
+  );
+
+  let warm_native = NativeBackend::new(W, H);
+  mut_dep = render_group(
+    &io, &warm_native, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+    &hud_assets, &hud_state, &color, &depth, &stencil, "", 2, 2, mut_dep,
+  );
+  let _ = warm_native.backend_destroy();
+
+  // Fresh native session: marker 20 = upload/setup frame; marker 21 = 10
+  // steady-state frames (all frames still render the full command stream).
+  let native = NativeBackend::new(W, H);
+  mut_dep = render_group(
+    &io, &native, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+    &hud_assets, &hud_state, &color, &depth, &stencil, "", 20, 1, mut_dep,
+  );
+  mut_dep = render_group(
+    &io, &native, &cache, &iworld, &car_world, &player_world, &cam, &opts,
+    &hud_assets, &hud_state, &color, &depth, &stencil, "native", 21, 10, mut_dep,
+  );
+  let _ = mut_dep;
+
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  let _ = vine.backend_destroy();
+  let _ = native.backend_destroy();
+  io.println("BENCH_DONE ok=true");
+
+  body_dff.free().or_use(()); body_txd.free().or_use(());
+  wheels_dff.free().or_use(()); wheels_txd.free().or_use(());
+  pl_dff.free().or_use(()); pl_txd.free().or_use(());
+  hud_buf.free().or_use(()); fonts_buf.free().or_use(());
+  img_asset.release();
+}

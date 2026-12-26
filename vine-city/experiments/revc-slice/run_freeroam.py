@@ -30,6 +30,7 @@ CORE_LIBS = [
 SLICE_LIBS = CORE_LIBS + [
     "--lib", "vine-city/kernel",
     "--lib", "provider=vine-city/experiments/librw-world/asset_source.vi",
+    "--lib", "backend_select=vine-city/experiments/revc-render-backend/select_vine.vi",
 ]
 
 RUNS = [
