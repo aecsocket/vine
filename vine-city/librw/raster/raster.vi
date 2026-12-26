@@ -1,2 +1,582 @@
-/// librw raster module — stub created for subsystem owners.
-pub const module_name: String = "raster";
+/// RenderWare Raster format metadata + texture/raster pixel decoding to
+/// canonical RGBA8888 (`0xAARRGGBB`) words in a linear host Buffer.
+///
+/// Covers DXT1/2/3/4/5 compression, all common D3D8/D3D9 uncompressed raster
+/// formats, PAL4/PAL8 palettes and all mip levels.  Decoders are pure Vine;
+/// host `Buffer` is only used as generic linear pixel storage (per-texel
+/// `store_u32`).
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  RASTER_C1555, RASTER_C565, RASTER_C4444, RASTER_LUM8, RASTER_C8888, RASTER_C888,
+  RASTER_C555, RASTER_PAL4, RASTER_PAL8, RASTER_MIPMAP, RASTER_AUTOMIPMAP,
+  PLATFORM_D3D8, PLATFORM_D3D9, PLATFORM_GL3,
+};
+use #librw::stream::u8_at;
+
+pub const D3DFMT_UNKNOWN: N32 = 0;
+pub const D3DFMT_R8G8B8: N32 = 20;
+pub const D3DFMT_A8R8G8B8: N32 = 21;
+pub const D3DFMT_X8R8G8B8: N32 = 22;
+pub const D3DFMT_R5G6B5: N32 = 23;
+pub const D3DFMT_X1R5G5B5: N32 = 24;
+pub const D3DFMT_A1R5G5B5: N32 = 25;
+pub const D3DFMT_A4R4G4B4: N32 = 26;
+pub const D3DFMT_R3G3B2: N32 = 27;
+pub const D3DFMT_A8: N32 = 28;
+pub const D3DFMT_A8R3G3B2: N32 = 29;
+pub const D3DFMT_X4R4G4B4: N32 = 30;
+pub const D3DFMT_A2B10G10R10: N32 = 31;
+pub const D3DFMT_A8B8G8R8: N32 = 32;
+pub const D3DFMT_X8B8G8R8: N32 = 33;
+pub const D3DFMT_A2R10G10B10: N32 = 35;
+pub const D3DFMT_L8: N32 = 50;
+pub const D3DFMT_A8L8: N32 = 51;
+pub const D3DFMT_A4L4: N32 = 52;
+pub const D3DFMT_DXT1: N32 = 0x31545844;
+pub const D3DFMT_DXT2: N32 = 0x32545844;
+pub const D3DFMT_DXT3: N32 = 0x33545844;
+pub const D3DFMT_DXT4: N32 = 0x34545844;
+pub const D3DFMT_DXT5: N32 = 0x35545844;
+
+pub struct* DecodedLevel(pub {
+  ok: Bool,
+  width: N32,
+  height: N32,
+  alpha_kind: N32,
+  bytes_written: N32,
+});
+
+pub fn format_has_alpha(format: N32) -> Bool {
+  let f = format & 0xF00;
+  f == RASTER_C8888 or f == RASTER_C1555 or f == RASTER_C4444
+}
+
+pub fn calculate_num_levels(width: N32, height: N32) -> N32 {
+  let size = if width >= height { width } else { height };
+  let n = 0;
+  let mut_s = size;
+  while mut_s != 0 {
+    mut_s /= 2;
+    n += 1;
+  }
+  n
+}
+
+pub fn level_width(width: N32, level: N32) -> N32 {
+  let w = width >> level;
+  if w == 0 { 1 } else { w }
+}
+
+pub fn level_height(height: N32, level: N32) -> N32 {
+  let h = height >> level;
+  if h == 0 { 1 } else { h }
+}
+
+pub fn level_size(width: N32, height: N32, compression: N32) -> N32 {
+  if compression == 1 or compression == 2 {
+    ((width + 3) / 4) * ((height + 3) / 4) * 8
+  } else {
+    if compression == 3 or compression == 4 or compression == 5 {
+      ((width + 3) / 4) * ((height + 3) / 4) * 16
+    } else {
+      0
+    }
+  }
+}
+
+fn pack_rgb(r: N32, g: N32, b: N32) -> N32 {
+  ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+fn pack_argb(a: N32, r: N32, g: N32, b: N32) -> N32 {
+  ((a & 0xFF) << 24) | pack_rgb(r, g, b)
+}
+
+fn rgb565(c: N32) -> N32 {
+  // librw image.cpp decompressDXT expansion (v*255/(31|63)), not bit replication.
+  let r5 = (c >> 11) & 31;
+  let g6 = (c >> 5) & 63;
+  let b5 = c & 31;
+  let r = r5 * 255 / 31;
+  let g = g6 * 255 / 63;
+  let b = b5 * 255 / 31;
+  pack_rgb(r, g, b)
+}
+
+fn blend_rgb(a: N32, b: N32, wa: N32, wb: N32, wd: N32) -> N32 {
+  let r = (((a >> 16) & 0xFF) * wa + ((b >> 16) & 0xFF) * wb) / wd;
+  let g = (((a >> 8) & 0xFF) * wa + ((b >> 8) & 0xFF) * wb) / wd;
+  let bl = ((a & 0xFF) * wa + (b & 0xFF) * wb) / wd;
+  pack_rgb(r, g, bl)
+}
+
+fn pick_pal(p0: N32, p1: N32, p2: N32, p3: N32, ci: N32) -> N32 {
+  when {
+    ci == 0 { p0 }
+    ci == 1 { p1 }
+    ci == 2 { p2 }
+    _ { p3 }
+  }
+}
+
+/// Decode DXT1/2/3/4/5 blocks.  DXT1 1-bit alpha / DXT2/3 explicit 4-bit alpha
+/// / DXT4/5 interpolated alpha; color block always 4-colour except DXT1
+/// c0<=c1 cutout mode.
+pub fn decode_dxt(
+  &src: &Buffer,
+  &out: &Buffer,
+  width: N32,
+  height: N32,
+  compression: N32,
+  data_off: N32,
+) -> Bool {
+  let explicit3 = compression == 2 or compression == 3;
+  let interp5 = compression == 4 or compression == 5;
+  let block_size = if explicit3 or interp5 { 16 } else { 8 };
+  let blocks_x = (width + 3) / 4;
+  let mut_by = 0;
+  while mut_by < height {
+    let mut_bx = 0;
+    while mut_bx < width {
+      let block_index = (mut_by / 4) * blocks_x + (mut_bx / 4);
+      let off = data_off + block_index * block_size;
+      let mut_color_off = off;
+      let mut_a_lo = 0;
+      let mut_a_hi = 0;
+      let mut_a0 = 0;
+      let mut_a1 = 0;
+      let mut_bits_lo = 0;
+      let mut_bits_hi = 0;
+      if explicit3 {
+        mut_a_lo = u8_at(&src, off) | (u8_at(&src, off + 1) << 8) |
+          (u8_at(&src, off + 2) << 16) | (u8_at(&src, off + 3) << 24);
+        mut_a_hi = u8_at(&src, off + 4) | (u8_at(&src, off + 5) << 8) |
+          (u8_at(&src, off + 6) << 16) | (u8_at(&src, off + 7) << 24);
+        mut_color_off = off + 8;
+      }
+      if interp5 {
+        mut_a0 = u8_at(&src, off);
+        mut_a1 = u8_at(&src, off + 1);
+        mut_bits_lo = u8_at(&src, off + 2) | (u8_at(&src, off + 3) << 8) |
+          (u8_at(&src, off + 4) << 16);
+        mut_bits_hi = u8_at(&src, off + 5) | (u8_at(&src, off + 6) << 8) |
+          (u8_at(&src, off + 7) << 16);
+        mut_color_off = off + 8;
+      }
+      let c0 = u8_at(&src, mut_color_off) | (u8_at(&src, mut_color_off + 1) << 8);
+      let c1 = u8_at(&src, mut_color_off + 2) | (u8_at(&src, mut_color_off + 3) << 8);
+      let idx = u8_at(&src, mut_color_off + 4) |
+        (u8_at(&src, mut_color_off + 5) << 8) |
+        (u8_at(&src, mut_color_off + 6) << 16) |
+        (u8_at(&src, mut_color_off + 7) << 24);
+      let p0 = rgb565(c0);
+      let p1 = rgb565(c1);
+      let mut_p2 = 0;
+      let mut_p3 = 0;
+      let mut_cutout4 = false;
+      if !explicit3 and !interp5 and c0 <= c1 {
+        mut_p2 = blend_rgb(p0, p1, 1, 1, 2);
+        mut_p3 = 0;
+        mut_cutout4 = true;
+      } else {
+        mut_p2 = blend_rgb(p0, p1, 2, 1, 3);
+        mut_p3 = blend_rgb(p0, p1, 1, 2, 3);
+      }
+      let mut_ap0 = 255;
+      let mut_ap1 = 255;
+      let mut_ap2 = 255;
+      let mut_ap3 = 255;
+      let mut_ap4 = 255;
+      let mut_ap5 = 255;
+      let mut_ap6 = 255;
+      let mut_ap7 = 255;
+      if interp5 {
+        mut_ap0 = mut_a0;
+        mut_ap1 = mut_a1;
+        if mut_a0 > mut_a1 {
+          mut_ap2 = (6 * mut_a0 + 1 * mut_a1) / 7;
+          mut_ap3 = (5 * mut_a0 + 2 * mut_a1) / 7;
+          mut_ap4 = (4 * mut_a0 + 3 * mut_a1) / 7;
+          mut_ap5 = (3 * mut_a0 + 4 * mut_a1) / 7;
+          mut_ap6 = (2 * mut_a0 + 5 * mut_a1) / 7;
+          mut_ap7 = (1 * mut_a0 + 6 * mut_a1) / 7;
+        } else {
+          mut_ap2 = (4 * mut_a0 + 1 * mut_a1) / 5;
+          mut_ap3 = (3 * mut_a0 + 2 * mut_a1) / 5;
+          mut_ap4 = (2 * mut_a0 + 3 * mut_a1) / 5;
+          mut_ap5 = (1 * mut_a0 + 4 * mut_a1) / 5;
+          mut_ap6 = 0;
+          mut_ap7 = 255;
+        }
+      }
+      let mut_py = 0;
+      while mut_py < 4 {
+        let y = mut_by + mut_py;
+        if y < height {
+          let mut_px = 0;
+          while mut_px < 4 {
+            let x = mut_bx + mut_px;
+            if x < width {
+              let n = mut_py * 4 + mut_px;
+              let ci = (idx >> (n * 2)) & 3;
+              let mut_alpha = 255;
+              let mut_col = p0;
+              if !explicit3 and !interp5 {
+                mut_col = pick_pal(p0, p1, mut_p2, mut_p3, ci);
+                if mut_cutout4 and ci == 3 { mut_alpha = 0; }
+              } else {
+                mut_col = pick_pal(p0, p1, mut_p2, mut_p3, ci);
+                if explicit3 {
+                  let nib = if n < 8 {
+                    (mut_a_lo >> (n * 4)) & 15
+                  } else {
+                    (mut_a_hi >> ((n - 8) * 4)) & 15
+                  };
+                  mut_alpha = (nib << 4) | nib;
+                } else {
+                  let ai = if n < 8 {
+                    (mut_bits_lo >> (n * 3)) & 7
+                  } else {
+                    (mut_bits_hi >> ((n - 8) * 3)) & 7
+                  };
+                  mut_alpha = when {
+                    ai == 0 { mut_ap0 }
+                    ai == 1 { mut_ap1 }
+                    ai == 2 { mut_ap2 }
+                    ai == 3 { mut_ap3 }
+                    ai == 4 { mut_ap4 }
+                    ai == 5 { mut_ap5 }
+                    ai == 6 { mut_ap6 }
+                    _ { mut_ap7 }
+                  };
+                }
+              }
+              let word = (mut_alpha << 24) | mut_col;
+              out.store_u32(y * width + x, word).or_use(());
+            }
+            mut_px += 1;
+          }
+        }
+        mut_py += 1;
+      }
+      mut_bx += 4;
+    }
+    mut_by += 4;
+  }
+  true
+}
+
+fn u16_at_src(&src: &Buffer, off: N32) -> N32 {
+  u8_at(&src, off) | (u8_at(&src, off + 1) << 8)
+}
+
+fn palette_entry(&palette: &Array[N32], idx: N32) -> N32 {
+  if idx < palette.len() {
+    palette.get(idx).assume()
+  } else {
+    0xFF000000
+  }
+}
+
+/// Decode an uncompressed level using RenderWare raster format bits (D3D8 /
+/// GL3 / platform-independent formats).
+pub fn decode_uncompressed_rw(
+  &src: &Buffer,
+  &out: &Buffer,
+  width: N32,
+  height: N32,
+  rw_format: N32,
+  data_off: N32,
+  &palette: &Array[N32],
+) -> Bool {
+  let fmt = rw_format & 0xF00;
+  let n = width * height;
+  let has_alpha = format_has_alpha(rw_format);
+  let mut_i = 0;
+  while mut_i < n {
+    let mut_word = 0xFF00FF00;
+    if (rw_format & RASTER_PAL4) != 0 {
+      let byte_i = data_off + (mut_i / 2);
+      let byte = u8_at(&src, byte_i);
+      let idx = if (mut_i % 2) == 0 { byte & 0xF } else { (byte >> 4) & 0xF };
+      mut_word = palette_entry(&palette, idx);
+    } else {
+      if (rw_format & RASTER_PAL8) != 0 {
+        let idx = u8_at(&src, data_off + mut_i);
+        mut_word = palette_entry(&palette, idx);
+      } else {
+        when {
+          fmt == RASTER_C8888 {
+            let off = data_off + mut_i * 4;
+            let b0 = u8_at(&src, off);
+            let g0 = u8_at(&src, off + 1);
+            let r0 = u8_at(&src, off + 2);
+            let a0 = if has_alpha { u8_at(&src, off + 3) } else { 255 };
+            mut_word = pack_argb(a0, r0, g0, b0);
+          }
+          fmt == RASTER_C888 {
+            let off = data_off + mut_i * 3;
+            let b0 = u8_at(&src, off);
+            let g0 = u8_at(&src, off + 1);
+            let r0 = u8_at(&src, off + 2);
+            mut_word = pack_argb(255, r0, g0, b0);
+          }
+          fmt == RASTER_C565 {
+            mut_word = pack_argb(255, rgb565(u16_at_src(&src, data_off + mut_i * 2)) >> 16,
+              (rgb565(u16_at_src(&src, data_off + mut_i * 2)) >> 8) & 0xFF,
+              rgb565(u16_at_src(&src, data_off + mut_i * 2)) & 0xFF);
+          }
+          fmt == RASTER_C1555 {
+            let c = u16_at_src(&src, data_off + mut_i * 2);
+            let a = if (c & 0x8000) != 0 { 255 } else { 0 };
+            let r = ((c >> 10) & 31) * 255 / 31;
+            let g = ((c >> 5) & 31) * 255 / 31;
+            let b = (c & 31) * 255 / 31;
+            mut_word = pack_argb(a, r, g, b);
+          }
+          fmt == RASTER_C4444 {
+            let c = u16_at_src(&src, data_off + mut_i * 2);
+            let a = ((c >> 12) & 15) * 17;
+            let r = ((c >> 8) & 15) * 17;
+            let g = ((c >> 4) & 15) * 17;
+            let b = (c & 15) * 17;
+            mut_word = pack_argb(a, r, g, b);
+          }
+          fmt == RASTER_C555 {
+            let c = u16_at_src(&src, data_off + mut_i * 2);
+            let r = ((c >> 10) & 31) * 255 / 31;
+            let g = ((c >> 5) & 31) * 255 / 31;
+            let b = (c & 31) * 255 / 31;
+            mut_word = pack_argb(255, r, g, b);
+          }
+          fmt == RASTER_LUM8 {
+            let l = u8_at(&src, data_off + mut_i);
+            mut_word = pack_argb(255, l, l, l);
+          }
+          _ {
+            mut_word = 0xFFFF00FF;
+          }
+        }
+      }
+    }
+    out.store_u32(mut_i, mut_word).or_use(());
+    mut_i += 1;
+  }
+  true
+}
+
+/// Decode an uncompressed D3D9 texture level by D3DFORMAT code.
+pub fn decode_uncompressed_d3d9(
+  &src: &Buffer,
+  &out: &Buffer,
+  width: N32,
+  height: N32,
+  d3dformat: N32,
+  data_off: N32,
+  &palette: &Array[N32],
+) -> Bool {
+  let n = width * height;
+  let mut_i = 0;
+  while mut_i < n {
+    let mut_word = 0xFFFF00FF;
+    when {
+      d3dformat == D3DFMT_A8R8G8B8 {
+        let off = data_off + mut_i * 4;
+        mut_word = pack_argb(u8_at(&src, off + 3), u8_at(&src, off + 2), u8_at(&src, off + 1), u8_at(&src, off));
+      }
+      d3dformat == D3DFMT_X8R8G8B8 {
+        let off = data_off + mut_i * 4;
+        mut_word = pack_argb(255, u8_at(&src, off + 2), u8_at(&src, off + 1), u8_at(&src, off));
+      }
+      d3dformat == D3DFMT_A8B8G8R8 {
+        let off = data_off + mut_i * 4;
+        mut_word = pack_argb(u8_at(&src, off + 3), u8_at(&src, off), u8_at(&src, off + 1), u8_at(&src, off + 2));
+      }
+      d3dformat == D3DFMT_X8B8G8R8 {
+        let off = data_off + mut_i * 4;
+        mut_word = pack_argb(255, u8_at(&src, off), u8_at(&src, off + 1), u8_at(&src, off + 2));
+      }
+      d3dformat == D3DFMT_R8G8B8 {
+        let off = data_off + mut_i * 3;
+        mut_word = pack_argb(255, u8_at(&src, off), u8_at(&src, off + 1), u8_at(&src, off + 2));
+      }
+      d3dformat == D3DFMT_A8R3G3B2 {
+        let c = u16_at_src(&src, data_off + mut_i * 2);
+        let a = ((c >> 8) & 0xFF);
+        let r = ((c >> 5) & 7) * 255 / 7;
+        let g = ((c >> 2) & 7) * 255 / 7;
+        let b = (c & 3) * 255 / 3;
+        mut_word = pack_argb(a, r, g, b);
+      }
+      d3dformat == D3DFMT_R3G3B2 {
+        let c = u8_at(&src, data_off + mut_i);
+        let r = ((c >> 5) & 7) * 255 / 7;
+        let g = ((c >> 2) & 7) * 255 / 7;
+        let b = (c & 3) * 255 / 3;
+        mut_word = pack_argb(255, r, g, b);
+      }
+      d3dformat == D3DFMT_A2B10G10R10 {
+        let c = u8_at(&src, data_off + mut_i * 4) |
+          (u8_at(&src, data_off + mut_i * 4 + 1) << 8) |
+          (u8_at(&src, data_off + mut_i * 4 + 2) << 16) |
+          (u8_at(&src, data_off + mut_i * 4 + 3) << 24);
+        let r = (c & 0x3FF) * 255 / 1023;
+        let g = ((c >> 10) & 0x3FF) * 255 / 1023;
+        let b = ((c >> 20) & 0x3FF) * 255 / 1023;
+        let a = ((c >> 30) & 3) * 85;
+        mut_word = pack_argb(a, r, g, b);
+      }
+      d3dformat == D3DFMT_A2R10G10B10 {
+        let c = u8_at(&src, data_off + mut_i * 4) |
+          (u8_at(&src, data_off + mut_i * 4 + 1) << 8) |
+          (u8_at(&src, data_off + mut_i * 4 + 2) << 16) |
+          (u8_at(&src, data_off + mut_i * 4 + 3) << 24);
+        let b = (c & 0x3FF) * 255 / 1023;
+        let g = ((c >> 10) & 0x3FF) * 255 / 1023;
+        let r = ((c >> 20) & 0x3FF) * 255 / 1023;
+        let a = ((c >> 30) & 3) * 85;
+        mut_word = pack_argb(a, r, g, b);
+      }
+      d3dformat == D3DFMT_R5G6B5 {
+        mut_word = pack_argb(255, rgb565(u16_at_src(&src, data_off + mut_i * 2)) >> 16,
+          (rgb565(u16_at_src(&src, data_off + mut_i * 2)) >> 8) & 0xFF,
+          rgb565(u16_at_src(&src, data_off + mut_i * 2)) & 0xFF);
+      }
+      d3dformat == D3DFMT_A1R5G5B5 {
+        let c = u16_at_src(&src, data_off + mut_i * 2);
+        let a = if (c & 0x8000) != 0 { 255 } else { 0 };
+        let r = ((c >> 10) & 31) * 255 / 31;
+        let g = ((c >> 5) & 31) * 255 / 31;
+        let b = (c & 31) * 255 / 31;
+        mut_word = pack_argb(a, r, g, b);
+      }
+      d3dformat == D3DFMT_X1R5G5B5 {
+        let c = u16_at_src(&src, data_off + mut_i * 2);
+        let r = ((c >> 10) & 31) * 255 / 31;
+        let g = ((c >> 5) & 31) * 255 / 31;
+        let b = (c & 31) * 255 / 31;
+        mut_word = pack_argb(255, r, g, b);
+      }
+      d3dformat == D3DFMT_A4R4G4B4 {
+        let c = u16_at_src(&src, data_off + mut_i * 2);
+        let a = ((c >> 12) & 15) * 17;
+        let r = ((c >> 8) & 15) * 17;
+        let g = ((c >> 4) & 15) * 17;
+        let b = (c & 15) * 17;
+        mut_word = pack_argb(a, r, g, b);
+      }
+      d3dformat == D3DFMT_X4R4G4B4 {
+        let c = u16_at_src(&src, data_off + mut_i * 2);
+        let r = ((c >> 8) & 15) * 17;
+        let g = ((c >> 4) & 15) * 17;
+        let b = (c & 15) * 17;
+        mut_word = pack_argb(255, r, g, b);
+      }
+      d3dformat == D3DFMT_A8 {
+        let a = u8_at(&src, data_off + mut_i);
+        mut_word = pack_argb(a, 255, 255, 255);
+      }
+      d3dformat == D3DFMT_L8 {
+        let l = u8_at(&src, data_off + mut_i);
+        mut_word = pack_argb(255, l, l, l);
+      }
+      d3dformat == D3DFMT_A8L8 {
+        let l = u8_at(&src, data_off + mut_i * 2);
+        let a = u8_at(&src, data_off + mut_i * 2 + 1);
+        mut_word = pack_argb(a, l, l, l);
+      }
+      d3dformat == D3DFMT_A4L4 {
+        let c = u8_at(&src, data_off + mut_i);
+        let l = (c & 15) * 17;
+        let a = ((c >> 4) & 15) * 17;
+        mut_word = pack_argb(a, l, l, l);
+      }
+      d3dformat == 41 {
+        let idx = u8_at(&src, data_off + mut_i);
+        mut_word = palette_entry(&palette, idx);
+      }
+      _ {
+        mut_word = 0xFFFF00FF;
+      }
+    }
+    out.store_u32(mut_i, mut_word).or_use(());
+    mut_i += 1;
+  }
+  true
+}
+
+/// Decode a level into `out` (width*height canonical RGBA words).  Chooses DXT
+/// vs D3D9 format vs RW format based on texture metadata.
+pub fn decode_level(
+  &src: &Buffer,
+  &out: &Buffer,
+  width: N32,
+  height: N32,
+  platform: N32,
+  rw_format: N32,
+  d3dformat: N32,
+  compression: N32,
+  data_off: N32,
+  &palette: &Array[N32],
+) -> Bool {
+  if compression == 1 or compression == 2 or compression == 3 or compression == 4 or compression == 5 {
+    decode_dxt(&src, &out, width, height, compression, data_off)
+  } else {
+    if platform == PLATFORM_D3D9 and d3dformat != D3DFMT_UNKNOWN and (d3dformat & 0xFFFF0000) == 0 {
+      decode_uncompressed_d3d9(&src, &out, width, height, d3dformat, data_off, &palette)
+    } else {
+      decode_uncompressed_rw(&src, &out, width, height, rw_format, data_off, &palette)
+    }
+  }
+}
+
+/// Classify alpha usage in decoded pixels: 0 opaque, 1 cutout (0/255),
+/// 2 smooth alpha (matches existing mesh_lib classification).
+pub fn classify_alpha(&out: &Buffer, width: N32, height: N32) -> N32 {
+  let n = width * height;
+  let mut_saw_zero = false;
+  let mut_saw_smooth = false;
+  let mut_i = 0;
+  while mut_i < n {
+    let w = out.load_u32(mut_i).or_use(0xFFFFFFFF);
+    let a = (w >> 24) & 0xFF;
+    if a == 0 {
+      mut_saw_zero = true;
+    } else {
+      if a < 255 { mut_saw_smooth = true; }
+    }
+    mut_i += 1;
+  }
+  if mut_saw_smooth { 2 } else { if mut_saw_zero { 1 } else { 0 } }
+}
+
+/// FNV-1a over `count` decoded pixel words at `offset` (verification helper).
+pub fn fnv1a_pixels(&words: &Buffer, offset: N32, count: N32) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let mut_h = h;
+  let i = 0;
+  while i < count {
+    let w = words.load_u32(offset + i).or_use(0);
+    mut_h = (mut_h ^ (w & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+    i += 1;
+  }
+  mut_h
+}
+
+pub fn fnv1a_pixels_list(&words: &Array[N32]) -> N32 {
+  let mut_h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < words.len() {
+    let w = words.get(i).assume();
+    mut_h = (mut_h ^ (w & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+    mut_h = (mut_h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+    i += 1;
+  }
+  mut_h
+}

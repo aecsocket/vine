@@ -1,2 +1,494 @@
-/// librw texture module — stub created for subsystem owners.
-pub const module_name: String = "texture";
+/// RenderWare Texture / TexDictionary stream layer.
+///
+/// Ports `TexDictionary::streamRead`, `Texture::streamReadNative` and the D3D8
+/// / D3D9 / GL3 native raster headers.  Stores complete mip chains (level
+/// offset/size/width/height), filter/addressing, palette and plugin chunks.
+/// Pixel decode is delegated to `#librw::raster` into a caller-owned Buffer.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  PluginChunk, RGBA, ADDRESS_WRAP, ADDRESS_MIRROR, ADDRESS_CLAMP, ADDRESS_BORDER,
+  FILTER_NEAREST, FILTER_LINEAR, FILTER_MIPNEAREST, FILTER_MIPLINEAR,
+  FILTER_LINEARMIPNEAREST, FILTER_LINEARMIPLINEAR,
+  PLATFORM_D3D8, PLATFORM_D3D9, PLATFORM_GL3,
+  ID_TEXDICTIONARY, ID_TEXTURENATIVE, ID_STRUCT, ID_EXTENSION,
+  RASTER_PAL4, RASTER_PAL8, RASTER_C8888, RASTER_C888, RASTER_C565,
+  RASTER_C1555, RASTER_C4444, RASTER_C555, RASTER_LUM8,
+  RASTER_MIPMAP, RASTER_AUTOMIPMAP, RASTER_TYPE_DONTALLOCATE,
+  RW_DEFAULT_VERSION, RW_DEFAULT_BUILD,
+};
+use #librw::stream::{
+  ChunkHdr, u8_at, u16_at, u32_at, i32_at, find_chunk, find_struct, cstr_at,
+  fixed_string_at, plugin_chunks,
+};
+use #librw::raster::{
+  DecodedLevel, decode_level as raster_decode_level, classify_alpha,
+  format_has_alpha, level_width, level_height, level_size, calculate_num_levels,
+  D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5,
+};
+
+pub struct* TextureLevel(pub {
+  index: N32,
+  width: N32,
+  height: N32,
+  offset: N32,
+  size: N32,
+  in_bounds: Bool,
+});
+
+pub struct* Texture(pub {
+  platform: N32,
+  filter_addressing: N32,
+  name: String,
+  mask: String,
+  format: N32,
+  d3d_format: N32,
+  flags: N32,
+  has_alpha: Bool,
+  width: N32,
+  height: N32,
+  depth: N32,
+  num_levels: N32,
+  tex_type: N32,
+  compression: N32,
+  palette: Array[N32],
+  palette_count: N32,
+  levels: Array[TextureLevel],
+  plugins: Array[PluginChunk],
+});
+
+pub struct* TexDictionary(pub {
+  version: N32,
+  build: N32,
+  num_textures: N32,
+  device: N32,
+  textures: Array[Texture],
+  plugins: Array[PluginChunk],
+});
+
+pub fn empty_texture() -> Texture {
+  Texture({
+    platform: PLATFORM_D3D8,
+    filter_addressing: 0x1106,
+    name: "",
+    mask: "",
+    format: 0,
+    d3d_format: 0,
+    flags: 0,
+    has_alpha: false,
+    width: 0,
+    height: 0,
+    depth: 0,
+    num_levels: 0,
+    tex_type: 0,
+    compression: 0,
+    palette: Array::empty,
+    palette_count: 0,
+    levels: Array::empty,
+    plugins: Array::empty,
+  })
+}
+
+pub fn empty_txd() -> TexDictionary {
+  TexDictionary({
+    version: RW_DEFAULT_VERSION,
+    build: RW_DEFAULT_BUILD,
+    num_textures: 0,
+    device: 0,
+    textures: Array::empty,
+    plugins: Array::empty,
+  })
+}
+
+fn read_palette(
+  &b: &Buffer,
+  start: N32,
+  &format: &N32,
+  has_alpha: Bool,
+  &end: &N32,
+) -> (Array[N32], N32, N32) {
+  let count = if (format & RASTER_PAL4) != 0 { 32 }
+    else { if (format & RASTER_PAL8) != 0 { 256 } else { 0 } };
+  let out: Array[N32] = Array::empty;
+  let mut_out = out;
+  let mut_p = start;
+  let i = 0;
+  while i < count and mut_p + 4 <= end {
+    let raw = u32_at(&b, mut_p);
+    let c = RGBA::from_stream_word(raw);
+    let a = if has_alpha { c.alpha } else { 255 };
+    let canon = RGBA({
+      red: c.red, green: c.green, blue: c.blue, alpha: a,
+    });
+    mut_out.push_back(RGBA::to_u32(canon));
+    mut_p += 4;
+    i += 1;
+  }
+  (mut_out, count, mut_p)
+}
+
+fn parse_levels(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  width: N32,
+  height: N32,
+  num_levels: N32,
+) -> Array[TextureLevel] {
+  let out: Array[TextureLevel] = Array::empty;
+  let mut_p = start;
+  let i = 0;
+  let mut_n = num_levels;
+  // Guard against absurd numLevels byte values.
+  if mut_n > 32 { mut_n = 32; }
+  while i < mut_n {
+    if mut_p + 4 > end {
+      i = mut_n;
+    } else {
+      let size = u32_at(&b, mut_p);
+      let off = mut_p + 4;
+      let ok = off <= end and size <= end - off;
+      out.push_back(TextureLevel({
+        index: i,
+        width: level_width(width, i),
+        height: level_height(height, i),
+        offset: off,
+        size,
+        in_bounds: ok,
+      }));
+      mut_p = off + size;
+      if ok and mut_p > end {
+        // size overflow guard
+        mut_p = end;
+      }
+      i += 1;
+    }
+  }
+  out
+}
+
+/// Parse a TEXTURENATIVE chunk (Texture::streamReadNative + platform readers).
+pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
+  let ns = find_struct(&b, tn.payload, tn.end);
+  if !ns.ok or ns.length < 4 {
+    return empty_texture();
+  }
+  let p = ns.payload;
+  let platform = u32_at(&b, p);
+  let mut_out = empty_texture();
+
+  if platform == PLATFORM_D3D8 {
+    if ns.length < 88 { return mut_out; }
+    let filter = u32_at(&b, p + 4);
+    let name = fixed_string_at(&b, p + 8, 32);
+    let mask = fixed_string_at(&b, p + 40, 32);
+    let format = u32_at(&b, p + 72);
+    let has_alpha_i = i32_at(&b, p + 76);
+    let width = u16_at(&b, p + 80);
+    let height = u16_at(&b, p + 82);
+    let depth = u8_at(&b, p + 84);
+    let num_levels = u8_at(&b, p + 85);
+    let tex_type = u8_at(&b, p + 86);
+    let compression = u8_at(&b, p + 87);
+    let has_alpha = has_alpha_i != +0;
+    let (palette, pal_count, pal_after) =
+      read_palette(&b, p + 88, &format, has_alpha, &ns.end);
+    let levels = parse_levels(&b, pal_after, ns.end, width, height, num_levels);
+    let (_, plugs) = plugin_chunks(&b, ns.end, tn.end);
+    Texture({
+      platform,
+      filter_addressing: filter,
+      name,
+      mask,
+      format,
+      d3d_format: 0,
+      flags: 0,
+      has_alpha,
+      width,
+      height,
+      depth,
+      num_levels,
+      tex_type,
+      compression,
+      palette,
+      palette_count: pal_count,
+      levels,
+      plugins: plugs,
+    })
+  } else {
+    if platform == PLATFORM_D3D9 {
+      if ns.length < 88 { return mut_out; }
+      let filter = u32_at(&b, p + 4);
+      let name = fixed_string_at(&b, p + 8, 32);
+      let mask = fixed_string_at(&b, p + 40, 32);
+      let format = u32_at(&b, p + 72);
+      let d3dformat = u32_at(&b, p + 76);
+      let width = u16_at(&b, p + 80);
+      let height = u16_at(&b, p + 82);
+      let depth = u8_at(&b, p + 84);
+      let num_levels = u8_at(&b, p + 85);
+      let tex_type = u8_at(&b, p + 86);
+      let flags = u8_at(&b, p + 87);
+      let has_alpha = (flags & 1) != 0;
+      let compressed = (flags & 8) != 0 or
+        d3dformat == D3DFMT_DXT1 or d3dformat == D3DFMT_DXT2 or
+        d3dformat == D3DFMT_DXT3 or d3dformat == D3DFMT_DXT4 or
+        d3dformat == D3DFMT_DXT5;
+      let compression = if compressed {
+        when {
+          d3dformat == D3DFMT_DXT1 { 1 }
+          d3dformat == D3DFMT_DXT2 { 2 }
+          d3dformat == D3DFMT_DXT3 { 3 }
+          d3dformat == D3DFMT_DXT4 { 4 }
+          d3dformat == D3DFMT_DXT5 { 5 }
+          _ { 1 }
+        }
+      } else { 0 };
+      let (palette, pal_count, pal_after) =
+        read_palette(&b, p + 88, &format, has_alpha, &ns.end);
+      let levels = parse_levels(&b, pal_after, ns.end, width, height, num_levels);
+      let (_, plugs) = plugin_chunks(&b, ns.end, tn.end);
+      Texture({
+        platform,
+        filter_addressing: filter,
+        name,
+        mask,
+        format,
+        d3d_format: d3dformat,
+        flags,
+        has_alpha,
+        width,
+        height,
+        depth,
+        num_levels,
+        tex_type,
+        compression,
+        palette,
+        palette_count: pal_count,
+        levels,
+        plugins: plugs,
+      })
+    } else {
+      if platform == PLATFORM_GL3 {
+        if ns.length < 104 { return mut_out; }
+        let filter = u32_at(&b, p + 4);
+        let name = fixed_string_at(&b, p + 8, 32);
+        let mask = fixed_string_at(&b, p + 40, 32);
+        let format = u32_at(&b, p + 72);
+        let width = u32_at(&b, p + 76);
+        let height = u32_at(&b, p + 80);
+        let depth = u32_at(&b, p + 84);
+        let num_levels = u32_at(&b, p + 88);
+        let subplatform = u32_at(&b, p + 92);
+        let flags = u32_at(&b, p + 96);
+        let compression = u32_at(&b, p + 100);
+        let has_alpha = (flags & 1) != 0;
+        let levels = parse_levels(&b, p + 104, ns.end, width, height, num_levels);
+        let (_, plugs) = plugin_chunks(&b, ns.end, tn.end);
+        Texture({
+          platform,
+          filter_addressing: filter,
+          name,
+          mask,
+          format,
+          d3d_format: subplatform,
+          flags,
+          has_alpha,
+          width,
+          height,
+          depth,
+          num_levels,
+          tex_type: 0,
+          compression,
+          palette: Array::empty,
+          palette_count: 0,
+          levels,
+          plugins: plugs,
+        })
+      } else {
+        // Unsupported platform (PS2/Xbox): keep header metadata and plugins.
+        let (_, plugs) = plugin_chunks(&b, ns.end, tn.end);
+        let t = empty_texture();
+        Texture({
+          platform,
+          filter_addressing: t.filter_addressing,
+          name: t.name,
+          mask: t.mask,
+          format: t.format,
+          d3d_format: t.d3d_format,
+          flags: t.flags,
+          has_alpha: t.has_alpha,
+          width: t.width,
+          height: t.height,
+          depth: t.depth,
+          num_levels: t.num_levels,
+          tex_type: t.tex_type,
+          compression: t.compression,
+          palette: t.palette,
+          palette_count: t.palette_count,
+          levels: t.levels,
+          plugins: plugs,
+        })
+      }
+    }
+  }
+}
+
+/// Parse a TXD stream (TexDictionary::streamRead).
+pub fn parse_txd(&b: &Buffer, len: N32) -> TexDictionary {
+  let td = find_chunk(&b, 0, len, ID_TEXDICTIONARY);
+  if !td.ok {
+    return empty_txd();
+  }
+  let st = find_struct(&b, td.payload, td.end);
+  if !st.ok or st.length < 4 {
+    return TexDictionary({
+      version: td.version, build: td.build, num_textures: 0, device: 0,
+      textures: Array::empty, plugins: Array::empty,
+    });
+  }
+  let num_tex = u16_at(&b, st.payload);
+  let device = u16_at(&b, st.payload + 2);
+  let textures: Array[Texture] = Array::empty;
+  let mut_tex = textures;
+  let mut_cur = st.end;
+  let i = 0;
+  while i < num_tex {
+    let tn = find_chunk(&b, mut_cur, td.end, ID_TEXTURENATIVE);
+    if !tn.ok {
+      i = num_tex;
+    } else {
+      mut_tex.push_back(parse_texture_native(&b, tn));
+      mut_cur = tn.end;
+      i += 1;
+    }
+  }
+  let (_, plugs) = plugin_chunks(&b, mut_cur, td.end);
+  TexDictionary({
+    version: td.version,
+    build: td.build,
+    num_textures: num_tex,
+    device,
+    textures: mut_tex,
+    plugins: plugs,
+  })
+}
+
+pub fn texture_names(&dict: &TexDictionary) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let i = 0;
+  while i < dict.textures.len() {
+    out.push_back(dict.textures.get(i).assume().name);
+    i += 1;
+  }
+  out
+}
+
+pub fn texture_masks(&dict: &TexDictionary) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let i = 0;
+  while i < dict.textures.len() {
+    out.push_back(dict.textures.get(i).assume().mask);
+    i += 1;
+  }
+  out
+}
+
+fn ascii_lower(c: Char) -> Char {
+  if 'A' <= c and c <= 'Z' { (c as N32 + 32) as Char } else { c }
+}
+
+fn lower_string(s: String) -> String {
+  let out = [];
+  for c in s {
+    out.push_back(ascii_lower(c));
+  }
+  out as String
+}
+
+pub fn str_equal_ci(a: String, b: String) -> Bool {
+  if a.len() != b.len() { return false; }
+  lower_string(a) == lower_string(b)
+}
+
+/// Find texture by name (case-insensitive, like TexDictionary::find).
+pub fn find_texture(&dict: &TexDictionary, name: String) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < dict.textures.len() and found < +0 {
+    let t = dict.textures.get(i).assume();
+    if str_equal_ci(t.name, name) {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+pub fn texture_format_rw(&tex: &Texture) -> N32 { tex.format }
+pub fn filter_mode(&tex: &Texture) -> N32 { tex.filter_addressing & 0xFF }
+pub fn address_u(&tex: &Texture) -> N32 { (tex.filter_addressing >> 8) & 0xF }
+pub fn address_v(&tex: &Texture) -> N32 { (tex.filter_addressing >> 12) & 0xF }
+pub fn has_mipmap(&tex: &Texture) -> Bool { (tex.format & RASTER_MIPMAP) != 0 }
+
+pub fn filter_name(f: N32) -> String {
+  when {
+    f == FILTER_NEAREST { "nearest" }
+    f == FILTER_LINEAR { "linear" }
+    f == FILTER_MIPNEAREST { "mipnearest" }
+    f == FILTER_MIPLINEAR { "miplinear" }
+    f == FILTER_LINEARMIPNEAREST { "linearmipnearest" }
+    f == FILTER_LINEARMIPLINEAR { "linearmiplinear" }
+    _ { "unknown" }
+  }
+}
+
+pub fn addressing_name(a: N32) -> String {
+  when {
+    a == ADDRESS_WRAP { "wrap" }
+    a == ADDRESS_MIRROR { "mirror" }
+    a == ADDRESS_CLAMP { "clamp" }
+    a == ADDRESS_BORDER { "border" }
+    _ { "unknown" }
+  }
+}
+
+/// Decode one mip level into `out` (level.width*level.height words).
+pub fn decode_level(
+  &src: &Buffer,
+  &tex: &Texture,
+  level: N32,
+  &out: &Buffer,
+) -> DecodedLevel {
+  if level >= tex.levels.len() {
+    return DecodedLevel({ ok: false, width: 0, height: 0, alpha_kind: 0, bytes_written: 0 });
+  }
+  let lvl = tex.levels.get(level).assume();
+  let ok = raster_decode_level(
+    &src, &out, lvl.width, lvl.height, tex.platform, tex.format,
+    tex.d3d_format, tex.compression, lvl.offset, &tex.palette,
+  );
+  let ak = if ok { classify_alpha(&out, lvl.width, lvl.height) } else { 0 };
+  DecodedLevel({
+    ok,
+    width: lvl.width,
+    height: lvl.height,
+    alpha_kind: ak,
+    bytes_written: if ok { lvl.width * lvl.height * 4 } else { 0 },
+  })
+}
+
+/// Convenience: decode level 0 with optional metadata fallback.
+pub fn decode_level0(&src: &Buffer, &tex: &Texture, &out: &Buffer) -> DecodedLevel {
+  decode_level(&src, &tex, 0, &out)
+}
+
+pub fn total_level_bytes(&tex: &Texture) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < tex.levels.len() {
+    total += tex.levels.get(i).assume().size;
+    i += 1;
+  }
+  total
+}

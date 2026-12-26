@@ -1,5 +1,540 @@
-use #librw::base::module_name;
+/// Vine librw core/data port loader test.
+///
+/// Loads real GTA Vice City Infernus + generic wheels DFF/TXD through the
+/// Vine RenderWare library (`vine-city/librw`), performs the reVC-style
+/// static vehicle preprocessing, decodes every texture mip level into canonical
+/// RGBA words and prints/records counts, bounds, material/texture metadata and
+/// pixel hashes.  Also decodes and self-roundtrips image codecs (BMP/TGA) and
+/// runs plugin/stream hook checks.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V3d, RGBA, Matrix, PluginChunk, PluginList, ID_NODENAME, ID_MESH,
+  ID_EXTENSION, RASTER_MIPMAP, RASTER_C8888,
+};
+use #librw::stream::{
+  ChunkHdr, read_chunk_header, find_chunk, plugin_chunks, find_plugin_chunk,
+  write_chunk_header_at, read_plugin_extension, in_bounds, u32_at, set_u32_at,
+  begin_chunk, end_chunk, begin_plugin_chunk, end_plugin_chunk, write_cstr_at, cstr_at,
+};
+use #librw::clump::{
+  Clump, Frame, Atomic, parse_clump, empty_clump, frame_name, find_frame,
+  frame_ltm, find_frame_atomic_geometry, filter_visible_atomics,
+  add_named_atomic, compute_bounds, scale_geometry, frame_local_matrix,
+};
+use #librw::geometry::{
+  Geometry, Triangle, MorphTarget, MeshHeader, tex_coord_set,
+  calculate_bounding_sphere, triangles_from_meshes,
+};
+use #librw::material::{Material, find_texture_index_by_name};
+use #librw::texture::{
+  Texture, TexDictionary, TextureLevel, parse_txd, decode_level,
+  texture_names, texture_masks, find_texture, filter_name, addressing_name,
+  has_mipmap, total_level_bytes, filter_mode, address_u, address_v,
+};
+use #librw::raster::{
+  DecodedLevel, fnv1a_pixels, fnv1a_pixels_list, classify_alpha, format_has_alpha,
+};
+use #librw::image::{
+  Image, empty_image, decode_bmp, decode_tga, decode_png, decode_image,
+  encode_tga, encode_bmp, encode_png, image_pack,
+};
+
+struct* TexDecodeInfo(pub {
+  name: String,
+  mask: String,
+  source: String,
+  platform: N32,
+  filter_addressing: N32,
+  level0_size: N32,
+  width: N32,
+  height: N32,
+  format: N32,
+  compression: N32,
+  levels: N32,
+  level0_hash: N32,
+  alpha_kind: N32,
+  mip_chain_hash: N32,
+  all_levels_ok: Bool,
+  level_hashes: Array[N32],
+});
+
+fn pack_bytes_to_buffer(&bytes: &List[N32], &count: &N32) -> Buffer {
+  let words: List[N32] = [];
+  let mut_word = 0;
+  let bi = 0;
+  let idx = 0;
+  for byte in bytes.fork() {
+    if idx < count {
+      mut_word |= (byte & 0xFF) << (bi * 8);
+      bi += 1;
+      if bi == 4 {
+        words.push_back(mut_word);
+        mut_word = 0;
+        bi = 0;
+      }
+    }
+    idx += 1;
+  }
+  if bi > 0 { words.push_back(mut_word); }
+  let buf = Buffer::alloc((count + 3) / 4).assume();
+  buf.write_u32s(0, words).or_use(());
+  buf
+}
+
+fn bytes_list_hash(&bytes: &List[N32]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  for b in bytes.fork() {
+    h = (h ^ (b & 0xFF)) * 0x01000193;
+  }
+  h
+}
+
+fn list_len(&list: &List[N32]) -> N32 {
+  let n = 0;
+  for _ in list.fork() { n += 1; }
+  n
+}
+
+fn codec_tests(&io: &IO) {
+  // Decode VC asset BMP (models/generic/player.bmp) if available.
+  let bmp_path = "vine-city/references/gtavc/models/generic/player.bmp";
+  match Buffer::from_file(bmp_path) {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let img = decode_bmp(&buf, len);
+      io.println("codec bmp player.bmp ok={img.ok} {img.width}x{img.height} depth={img.depth} indexed={img.indexed} palette={img.palette.len()} hash={Image::hash(&img)} fnv={Image::hash(&img).to_hex()}");
+      // Roundtrip TGA encode -> buffer -> decode.
+      let tga = encode_tga(&img);
+      let tga_len = list_len(&tga);
+      let tga_buf = pack_bytes_to_buffer(&tga, &tga_len);
+      let img2 = decode_tga(&tga_buf, tga_len);
+      io.println("codec tga roundtrip ok={img2.ok} {img2.width}x{img2.height} hash_match={Image::hash(&img2) == Image::hash(&img)}");
+      // Roundtrip BMP encode -> buffer -> decode (24-bit, preserves RGB).
+      let bmp2 = encode_bmp(&img);
+      let bmp2_len = list_len(&bmp2);
+      let bmp2_buf = pack_bytes_to_buffer(&bmp2, &bmp2_len);
+      let img3 = decode_bmp(&bmp2_buf, bmp2_len);
+      let img_nomask = Image::with_alpha_removed(&img);
+      io.println("codec bmp roundtrip ok={img3.ok} {img3.width}x{img3.height} hash_match={Image::hash(&img3) == Image::hash(&img_nomask)}");
+      tga_buf.free().or_use(());
+      bmp2_buf.free().or_use(());
+      buf.free().or_use(());
+    }
+    Err(_) { io.println("codec bmp player.bmp missing"); }
+  }
+  // Optional generated PNG/TGA fixtures written by run.py under /tmp.
+  match Buffer::from_file("/tmp/opencode/librw-fixtures/test.png") {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let img = decode_png(&buf, len);
+      io.println("codec png fixture ok={img.ok} {img.width}x{img.height} depth={img.depth} indexed={img.indexed} hash={Image::hash(&img).to_hex()} hash_dec={Image::hash(&img)}");
+      buf.free().or_use(());
+    }
+    Err(_) { io.println("codec png fixture missing (run script generates it)"); }
+  }
+  match Buffer::from_file("/tmp/opencode/librw-fixtures/test.tga") {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let img = decode_tga(&buf, len);
+      io.println("codec tga fixture ok={img.ok} {img.width}x{img.height} depth={img.depth} indexed={img.indexed} hash={Image::hash(&img).to_hex()} hash_dec={Image::hash(&img)}");
+      buf.free().or_use(());
+    }
+    Err(_) { io.println("codec tga fixture missing (run script generates it)"); }
+  }
+  fixture_suite(&io);
+  txd_fixture_test(&io, "synth_d3d8.txd");
+  txd_fixture_test(&io, "synth_d3d9.txd");
+  // Stream writer roundtrip: build a synthetic chunk header in a scratch Buffer.
+  let scratch = Buffer::alloc(8).assume();
+  let next = write_chunk_header_at(&scratch, 0, 0x16, 0, 0x34003, 0xFFFF);
+  let hdr = read_chunk_header(&scratch, 0, 12);
+  io.println("stream chunk roundtrip next={next} ok={hdr.ok} typ={hdr.typ.to_hex()} len={hdr.length} version={hdr.version.to_hex()} build={hdr.build.to_hex()}");
+  scratch.free().or_use(());
+  // Synthetic extension/plugin chunk + plugin hook callback test.
+  let sb = Buffer::alloc(16).assume();
+  let ext_payload = begin_chunk(&sb, 0, ID_EXTENSION, 0, 0);
+  let plug_payload = begin_plugin_chunk(&sb, ext_payload, ID_NODENAME, 4);
+  let cstr_end = write_cstr_at(&sb, plug_payload, "abc");
+  end_plugin_chunk(&sb, ext_payload, cstr_end);
+  end_chunk(&sb, 0, cstr_end);
+  let pc_opt = find_plugin_chunk(&sb, 0, cstr_end, ID_NODENAME);
+  let hook_count = 0;
+  let hook_seen = read_plugin_extension(&sb, 0, cstr_end, fn* (pc: PluginChunk) {
+    if pc.id == ID_NODENAME { hook_count += 1; }
+  });
+  let pname = if pc_opt is Some(pc) { cstr_at(&sb, pc.payload, pc.length) } else { "" };
+  io.println("plugin hook test found={hook_seen} count={hook_count} name={pname} len={if pc_opt is Some(pc) { pc.length } else { 0 }}");
+  sb.free().or_use(());
+}
+
+fn fixture_test(&io: &IO, name: String) {
+  let path = "/tmp/opencode/librw-fixtures/" ++ name;
+  match Buffer::from_file(path) {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let img = decode_image(&buf, len, "");
+      io.println("codec fixture {name} ok={img.ok} {img.width}x{img.height} depth={img.depth} indexed={img.indexed} hash={Image::hash(&img).to_hex()} hash_dec={Image::hash(&img)}");
+      if img.ok and (name == "test.png" or name == "rgba.png") {
+        let png = encode_png(&img);
+        let pn = list_len(&png);
+        let pbuf = pack_bytes_to_buffer(&png, &pn);
+        let img2 = decode_png(&pbuf, pn);
+        io.println("codec png roundtrip {name} ok={img2.ok} hash_match={Image::hash(&img2) == Image::hash(&img)}");
+        if name == "test.png" {
+          let encf = File::create(&io, "/tmp/opencode/librw-fixtures/encoded_from_vine.png").assume();
+          encf.write_bytes(&io, png.fork()).or_use(());
+          encf.close(&io);
+        }
+        pbuf.free().or_use(());
+      }
+      buf.free().or_use(());
+    }
+    Err(_) {}
+  }
+}
+
+fn txd_fixture_test(&io: &IO, name: String) {
+  let path = "/tmp/opencode/librw-fixtures/" ++ name;
+  match Buffer::from_file(path) {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let dict = parse_txd(&buf, len);
+      let ti = 0;
+      while ti < dict.textures.len() {
+        let t = dict.textures.get(ti).assume();
+        let scratch = Buffer::alloc(t.width * t.height + 1).assume();
+        let hashes: Array[N32] = Array::empty;
+        let mut_hashes = hashes;
+        let chain: N32 = 0;
+        let mut_chain = chain;
+        let l0: N32 = 0;
+        let mut_l0 = l0;
+        let ak: N32 = 0;
+        let mut_ak = ak;
+        let all_ok = true;
+        let mut_ok = all_ok;
+        let li = 0;
+        while li < t.levels.len() {
+          let dl = decode_level(&buf, &t, li, &scratch);
+          if dl.ok {
+            let h = fnv1a_pixels(&scratch, 0, dl.width * dl.height);
+            mut_hashes.push_back(h);
+            mut_chain = (mut_chain * 0x01000193) ^ h;
+            if li == 0 { mut_l0 = h; mut_ak = dl.alpha_kind; }
+          } else {
+            mut_ok = false;
+            mut_hashes.push_back(0);
+          }
+          li += 1;
+        }
+        let hlist = "";
+        let hi = 0;
+        while hi < mut_hashes.len() {
+          if hi > 0 { hlist ++= ","; }
+          hlist ++= (mut_hashes.get(hi).assume() as String);
+          hi += 1;
+        }
+        io.println("txdfix {name} {t.name} platform={t.platform} {t.width}x{t.height} depth={t.depth} fmt={t.format.to_hex()} comp={t.compression} levels={t.levels.len()} l0={mut_l0} chain={mut_chain} alpha={mut_ak} all_ok={mut_ok} hashes={hlist}");
+        scratch.free().or_use(());
+        ti += 1;
+      }
+      buf.free().or_use(());
+    }
+    Err(_) {}
+  }
+}
+
+fn fixture_suite(&io: &IO) {
+  fixture_test(&io, "test.png");
+  fixture_test(&io, "test.tga");
+  fixture_test(&io, "rgba.png");
+  fixture_test(&io, "rgb.png");
+  fixture_test(&io, "pal.png");
+  fixture_test(&io, "gray.png");
+  fixture_test(&io, "graya.png");
+  fixture_test(&io, "bw1.png");
+  fixture_test(&io, "gray16.png");
+  fixture_test(&io, "rgba16.png");
+  fixture_test(&io, "rgb_trns.png");
+  fixture_test(&io, "tga24.tga");
+  fixture_test(&io, "tga32.tga");
+  fixture_test(&io, "tga_rle.tga");
+  fixture_test(&io, "tga_pal.tga");
+  fixture_test(&io, "bmp24.bmp");
+  fixture_test(&io, "bmp32.bmp");
+  fixture_test(&io, "bmp8.bmp");
+  fixture_test(&io, "bmp16.bmp");
+  fixture_test(&io, "bmp16_565.bmp");
+  fixture_test(&io, "pal4_trns.png");
+}
+
+fn load_and_report(&io: &IO) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wheels_dff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wheels_txd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let wdff = Buffer::from_file(wheels_dff_path).assume();
+  let wtxd = Buffer::from_file(wheels_txd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let wdff_len = wdff.byte_len();
+  let wtxd_len = wtxd.byte_len();
+
+  let txd_dict = parse_txd(&txd, txd_len);
+  let wheels_txd = parse_txd(&wtxd, wtxd_len);
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let mut_names = names;
+  let mut_masks = masks;
+  let ti = 0;
+  while ti < txd_dict.textures.len() {
+    let t = txd_dict.textures.get(ti).assume();
+    mut_names.push_back(t.name);
+    mut_masks.push_back(t.mask);
+    ti += 1;
+  }
+  let tiw = 0;
+  while tiw < wheels_txd.textures.len() {
+    let t = wheels_txd.textures.get(tiw).assume();
+    mut_names.push_back(t.name);
+    mut_masks.push_back(t.mask);
+    tiw += 1;
+  }
+  let clump0 = parse_clump(&dff, dff_len, &mut_names, &mut_masks);
+  let wclump = parse_clump(&wdff, wdff_len, &mut_names, &mut_masks);
+
+  io.println("txd: {txd_dict.textures.len()} + {wheels_txd.textures.len()} wheel textures = {mut_names.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  io.println("dff: raw atomics={clump0.atomics.len()} frames={clump0.frames.len()} geometries={clump0.geometries.len()} materials={clump0.num_materials} lights={clump0.num_lights} cameras={clump0.num_cameras} version={clump0.version.to_hex()} build={clump0.build.to_hex()}");
+
+  // Static vehicle preprocessing (reVC-style): filter damaged/VLO atomics,
+  // scale wheel_rim_l0 geometry 0.74 and attach to four wheel dummy frames.
+  let (visible, hidden) = filter_visible_atomics(&clump0);
+  let geoms: Array[Geometry] = Array::empty;
+  let mut_geoms = geoms;
+  let gi = 0;
+  while gi < clump0.geometries.len() {
+    mut_geoms.push_back(clump0.geometries.get(gi).assume());
+    gi += 1;
+  }
+  let wheel_geo_index: N32 = 0;
+  let wfi = find_frame(&wclump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wclump, wfi as N32);
+  let mut_atomics = visible;
+  let mut_hidden = hidden;
+  if wfi >= +0 and wgeo >= +0 {
+    let wg = wclump.geometries.get(wgeo as N32).assume();
+    let scaled = scale_geometry(&wg, 0.74);
+    wheel_geo_index = mut_geoms.len();
+    mut_geoms.push_back(scaled);
+    mut_atomics = add_named_atomic(&mut_atomics, &clump0, "wheel_rf_dummy", wheel_geo_index);
+    mut_atomics = add_named_atomic(&mut_atomics, &clump0, "wheel_rb_dummy", wheel_geo_index);
+    mut_atomics = add_named_atomic(&mut_atomics, &clump0, "wheel_lf_dummy", wheel_geo_index);
+    mut_atomics = add_named_atomic(&mut_atomics, &clump0, "wheel_lb_dummy", wheel_geo_index);
+  }
+  let clump = Clump({
+    version: clump0.version,
+    build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights,
+    num_cameras: clump0.num_cameras,
+    frames: clump0.frames,
+    frame_names: clump0.frame_names,
+    geometries: mut_geoms,
+    atomics: mut_atomics,
+    num_materials: clump0.num_materials,
+    light_frames: clump0.light_frames,
+    camera_frames: clump0.camera_frames,
+    plugins: clump0.plugins,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  // Plugin/chunk hook summary on the final preprocessed clump.
+  let total_geo_plugins = 0;
+  let binmesh = 0;
+  let gi0 = 0;
+  while gi0 < clump.geometries.len() {
+    let g = clump.geometries.get(gi0).assume();
+    total_geo_plugins += g.plugins.len();
+    if g.mesh_header.present { binmesh += 1; }
+    gi0 += 1;
+  }
+  let frame_named = 0;
+  let fi0 = 0;
+  while fi0 < clump.frames.len() {
+    if frame_name(&clump, fi0 as N32) != "" { frame_named += 1; }
+    fi0 += 1;
+  }
+  io.println("plugins: frame NodeName={frame_named}/{clump.frames.len()} geometry plugin chunks={total_geo_plugins} BinMesh headers={binmesh}");
+  let pl = PluginList::geometry_default();
+  io.println("plugin registry: geometry_default size={pl.size} mesh_offset={PluginList::get_offset(pl, ID_MESH)} native_offset={PluginList::get_offset(pl, 0x510)}");
+
+  let (bmin, bmax, bcenter, bradius) = compute_bounds(&clump);
+  let total_verts: N32 = 0;
+  let total_tris: N32 = 0;
+  let total_tex_mats: N32 = 0;
+  let total_morph: N32 = 0;
+  let total_uv_sets: N32 = 0;
+  let total_prelit: N32 = 0;
+  let gcount = 0;
+  while gcount < clump.geometries.len() {
+    let g = clump.geometries.get(gcount).assume();
+    total_verts += g.positions.len();
+    total_tris += g.triangles.len();
+    total_morph += g.morph_targets.len();
+    total_uv_sets += g.tex_coords.len();
+    if g.has_prelit { total_prelit += g.colors.len(); }
+    let mi = 0;
+    while mi < g.materials.len() {
+      let m = g.materials.get(mi).assume();
+      if m.textured { total_tex_mats += 1; }
+      mi += 1;
+    }
+    gcount += 1;
+  }
+  io.println("preprocessed: atomics={clump.atomics.len()} (hidden={mut_hidden} of requested={clump.requested_atomics}) frames={clump.frames.len()} geometries={clump.geometries.len()} wheel_geo={wheel_geo_index} materials={clump.num_materials} vertices={total_verts} triangles={total_tris} morph_targets={total_morph} uv_sets={total_uv_sets} prelit={total_prelit} textured_mats={total_tex_mats}");
+  io.println("bounds: min=({bmin.x},{bmin.y},{bmin.z}) max=({bmax.x},{bmax.y},{bmax.z}) center=({bcenter.x},{bcenter.y},{bcenter.z}) radius={bradius}");
+
+  // Material metadata sample / totals and texture reference resolution.
+  let unmatched_mats = 0;
+  let textured_refs: Array[String] = Array::empty;
+  let mut_refs = textured_refs;
+  let gg = 0;
+  while gg < clump.geometries.len() {
+    let g = clump.geometries.get(gg).assume();
+    let mi = 0;
+    while mi < g.materials.len() {
+      let m = g.materials.get(mi).assume();
+      if m.textured {
+        mut_refs.push_back(m.texture_name);
+        if m.texture_index < +0 { unmatched_mats += 1; }
+      }
+      mi += 1;
+    }
+    gg += 1;
+  }
+  io.println("materials: textured_refs={mut_refs.len()} unmatched_texture_refs={unmatched_mats}");
+
+  // Decode all mip levels of all textures; record hashes and metadata.
+  let max_px: N32 = 1;
+  let ti2 = 0;
+  while ti2 < mut_names.len() {
+    let t = if ti2 < txd_dict.textures.len() {
+      txd_dict.textures.get(ti2).assume()
+    } else {
+      wheels_txd.textures.get(ti2 - txd_dict.textures.len()).assume()
+    };
+    if t.width * t.height > max_px { max_px = t.width * t.height; }
+    ti2 += 1;
+  }
+  let scratch = Buffer::alloc(max_px).assume();
+  let infos: Array[TexDecodeInfo] = Array::empty;
+  let mut_infos = infos;
+  let txi = 0;
+  while txi < mut_names.len() {
+    let is_infernus = txi < txd_dict.textures.len();
+    let t = if is_infernus { txd_dict.textures.get(txi).assume() }
+      else { wheels_txd.textures.get(txi - txd_dict.textures.len()).assume() };
+    let src = if is_infernus { &txd } else { &wtxd };
+    let mut_l0_hash: N32 = 0;
+    let mut_ak: N32 = 0;
+    let mut_chain: N32 = 0;
+    let mut_all_ok = true;
+    let mut_levels_ok: N32 = 0;
+    let level_hashes: Array[N32] = Array::empty;
+    let mut_lhashes = level_hashes;
+    let li = 0;
+    while li < t.levels.len() {
+      let lvl = t.levels.get(li).assume();
+      let dl = decode_level(src, &t, li, &scratch);
+      if dl.ok and dl.width == lvl.width and dl.height == lvl.height {
+        mut_levels_ok += 1;
+        let h = fnv1a_pixels(&scratch, 0, lvl.width * lvl.height);
+        mut_lhashes.push_back(h);
+        mut_chain = (mut_chain * 0x01000193) ^ h;
+        if li == 0 {
+          mut_l0_hash = h;
+          mut_ak = dl.alpha_kind;
+        }
+      } else {
+        mut_all_ok = false;
+        mut_lhashes.push_back(0);
+      }
+      li += 1;
+    }
+    let level0_size = if t.levels.len() > 0 { t.levels.get(0).assume().size } else { 0 };
+    let src_name = if is_infernus { "infernus" } else { "wheels" };
+    let info = TexDecodeInfo({
+      name: t.name,
+      mask: t.mask,
+      source: src_name,
+      platform: t.platform,
+      filter_addressing: t.filter_addressing,
+      level0_size,
+      width: t.width,
+      height: t.height,
+      format: t.format,
+      compression: t.compression,
+      levels: t.levels.len(),
+      level0_hash: mut_l0_hash,
+      alpha_kind: mut_ak,
+      mip_chain_hash: mut_chain,
+      all_levels_ok: mut_all_ok and mut_levels_ok == t.levels.len(),
+      level_hashes: mut_lhashes,
+    });
+    mut_infos.push_back(info);
+    io.println("tex[{txi}] {t.name} mask=\"{t.mask}\" {t.width}x{t.height} fmt={t.format.to_hex()} comp={t.compression} levels={t.levels.len()} filter={filter_name(filter_mode(&t))} addr={addressing_name(address_u(&t))}/{addressing_name(address_v(&t))} l0_hash={mut_l0_hash.to_hex()} ({mut_l0_hash}) alpha={mut_ak} mip_chain={mut_chain.to_hex()} all_levels_ok={mut_all_ok and mut_levels_ok == t.levels.len()}");
+    txi += 1;
+  }
+  scratch.free().or_use(());
+
+  // Write JSON report with material metadata sample, texture info and hashes.
+  let tex_json = "";
+  let tj = 0;
+  while tj < mut_infos.len() {
+    let inf = mut_infos.get(tj).assume();
+    if tj > 0 { tex_json ++= ","; }
+    let lh_json = "";
+    let lhi = 0;
+    while lhi < inf.level_hashes.len() {
+      if lhi > 0 { lh_json ++= ","; }
+      lh_json ++= (inf.level_hashes.get(lhi).assume() as String);
+      lhi += 1;
+    }
+    tex_json ++= "\{\"name\":\"" ++ inf.name ++ "\",\"mask\":\"" ++ inf.mask ++ "\",\"source\":\"" ++ inf.source ++ "\",\"platform\":" ++ (inf.platform as String) ++ ",\"filter_addressing\":" ++ (inf.filter_addressing as String) ++ ",\"level0_size\":" ++ (inf.level0_size as String) ++ ",\"width\":" ++ (inf.width as String) ++ ",\"height\":" ++ (inf.height as String) ++ ",\"format\":" ++ (inf.format as String) ++ ",\"compression\":" ++ (inf.compression as String) ++ ",\"levels\":" ++ (inf.levels as String) ++ ",\"level0_hash\":" ++ (inf.level0_hash as String) ++ ",\"alpha_kind\":" ++ (inf.alpha_kind as String) ++ ",\"mip_chain_hash\":" ++ (inf.mip_chain_hash as String) ++ ",\"all_levels_ok\":" ++ (inf.all_levels_ok as String) ++ ",\"level_hashes\":[" ++ lh_json ++ "]}";
+    tj += 1;
+  }
+  let geo_json = "";
+  let gj = 0;
+  while gj < clump.geometries.len() {
+    let g = clump.geometries.get(gj).assume();
+    if gj > 0 { geo_json ++= ","; }
+    let mats_json = "";
+    let mi = 0;
+    while mi < g.materials.len() {
+      let m = g.materials.get(mi).assume();
+      if mi > 0 { mats_json ++= ","; }
+      mats_json ++= "\{\"color_raw\":" ++ (m.color_raw as String) ++ ",\"color_rgba\":" ++ (RGBA::to_u32(m.color) as String) ++ ",\"textured\":" ++ (m.textured as String) ++ ",\"texture\":\"" ++ m.texture_name ++ "\",\"mask\":\"" ++ m.texture_mask ++ "\",\"tex_index\":" ++ (m.texture_index as String) ++ ",\"surface\":[" ++ (m.surface_props.ambient as String) ++ "," ++ (m.surface_props.specular as String) ++ "," ++ (m.surface_props.diffuse as String) ++ "]}";
+      mi += 1;
+    }
+    geo_json ++= "\{\"vertices\":" ++ (g.positions.len() as String) ++ ",\"triangles\":" ++ (g.triangles.len() as String) ++ ",\"normals\":" ++ (g.normals.len() as String) ++ ",\"uv_sets\":" ++ (g.tex_coords.len() as String) ++ ",\"morph_targets\":" ++ (g.morph_targets.len() as String) ++ ",\"prelit\":" ++ (g.has_prelit as String) ++ ",\"bound_radius\":" ++ (g.bound_radius as String) ++ ",\"flags\":" ++ (g.flags as String) ++ ",\"flags_raw\":" ++ (g.flags_raw as String) ++ ",\"native\":" ++ (g.native as String) ++ ",\"has_binmesh\":" ++ (g.mesh_header.present as String) ++ ",\"mesh_flags\":" ++ (g.mesh_header.flags as String) ++ ",\"mesh_count\":" ++ (g.mesh_header.meshes.len() as String) ++ ",\"mesh_indices\":" ++ (g.mesh_header.total_indices as String) ++ ",\"plugins\":" ++ (g.plugins.len() as String) ++ ",\"materials\":[" ++ mats_json ++ "]}";
+    gj += 1;
+  }
+  let json = "\{\"dff\":\{\"version\":" ++ (clump.version as String) ++ ",\"build\":" ++ (clump.build as String) ++ ",\"frames\":" ++ (clump.frames.len() as String) ++ ",\"geometries\":" ++ (clump.geometries.len() as String) ++ ",\"atomics\":" ++ (clump.atomics.len() as String) ++ ",\"requested_atomics\":" ++ (clump.requested_atomics as String) ++ ",\"hidden_atomics\":" ++ (mut_hidden as String) ++ ",\"materials\":" ++ (clump.num_materials as String) ++ ",\"vertices\":" ++ (total_verts as String) ++ ",\"triangles\":" ++ (total_tris as String) ++ ",\"morph_targets\":" ++ (total_morph as String) ++ ",\"bounds\":\{\"min\":[" ++ (bmin.x as String) ++ "," ++ (bmin.y as String) ++ "," ++ (bmin.z as String) ++ "],\"max\":[" ++ (bmax.x as String) ++ "," ++ (bmax.y as String) ++ "," ++ (bmax.z as String) ++ "],\"radius\":" ++ (bradius as String) ++ "}},\"geometry_stats\":[" ++ geo_json ++ "],\"textures\":[" ++ tex_json ++ "],\"frame_names_first\":\"" ++ frame_name(&clump, 0) ++ "\",\"frame_named\":" ++ (frame_named as String) ++ ",\"geo_plugin_chunks\":" ++ (total_geo_plugins as String) ++ ",\"binmesh_headers\":" ++ (binmesh as String) ++ "}";
+  let file = File::create(&io, "vine-city/experiments/librw-port/result.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+
+  // Free host buffers.
+  dff.free().or_use(());
+  txd.free().or_use(());
+  wdff.free().or_use(());
+  wtxd.free().or_use(());
+}
 
 pub fn main(&io: &IO) {
-  io.println("librw port skeleton: {module_name}");
+  codec_tests(&io);
+  load_and_report(&io);
 }

@@ -1,2 +1,449 @@
-/// librw geometry module — stub created for subsystem owners.
-pub const module_name: String = "geometry";
+/// RenderWare Geometry / MorphTarget / MeshHeader stream layer.
+///
+/// Ports `Geometry::streamRead`, `Geometry::create`, `MorphTarget` fields and
+/// `geoplg.cpp` BinMesh (`ID_MESH`) plugin parsing.  Supports all core DFF
+/// geometry fields: flags, prelit vertex colours, multiple texcoord sets,
+/// 16-bit triangle list, morph targets (bounding sphere + vertex/normal sets)
+/// and material lists.  Extension plugin chunks are exposed to downstream
+/// plugins through `plugins` and the stream helpers in `stream`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V2d, V3d, RGBA, SurfaceProperties, PluginChunk, Sphere,
+  ID_GEOMETRY, ID_STRUCT, ID_MATLIST, ID_EXTENSION, ID_MESH,
+  GEO_TRISTRIP, GEO_POSITIONS, GEO_TEXTURED, GEO_PRELIT, GEO_NORMALS,
+  GEO_LIGHT, GEO_MODULATE, GEO_TEXTURED2, GEO_NATIVE,
+  RW_DEFAULT_VERSION, RW_DEFAULT_BUILD,
+};
+use #librw::stream::{
+  ChunkHdr, u8_at, u16_at, u32_at, i32_at, f32_at, find_chunk, plugin_chunks,
+  plugin_chunk_from_hdr,
+};
+use #librw::material::{
+  Material, TextureRef, parse_matlist, default_surface_props, empty_material,
+  find_texture_index_by_name,
+};
+
+pub struct* MorphTarget(pub {
+  bounding_center: V3d,
+  bounding_radius: F32,
+  has_vertices: Bool,
+  has_normals: Bool,
+  vertices: Array[V3d],
+  normals: Array[V3d],
+});
+
+pub struct* Triangle(pub {
+  v0: N32,
+  v1: N32,
+  v2: N32,
+  mat_id: N32,
+});
+
+pub struct* Mesh(pub {
+  num_indices: N32,
+  material_index: I32,
+  indices: Array[N32],
+});
+
+pub struct* MeshHeader(pub {
+  present: Bool,
+  flags: N32,
+  num_meshes: N32,
+  serial_num: N32,
+  total_indices: N32,
+  meshes: Array[Mesh],
+});
+
+pub fn empty_mesh_header() -> MeshHeader {
+  MeshHeader({
+    present: false,
+    flags: 0,
+    num_meshes: 0,
+    serial_num: 0,
+    total_indices: 0,
+    meshes: Array::empty,
+  })
+}
+
+pub struct* Geometry(pub {
+  version: N32,
+  build: N32,
+  flags_raw: N32,
+  flags: N32,
+  num_triangles: N32,
+  num_vertices: N32,
+  num_morph_targets: N32,
+  num_tex_coord_sets: N32,
+  has_prelit: Bool,
+  native: Bool,
+
+  // Convenience views of morph target 0 (librw geo->morphTargets[0]).
+  positions: Array[V3d],
+  normals: Array[V3d],
+  tex_coords: Array[Array[V2d]],
+  colors: Array[N32], // canonical 0xAARRGGBB
+  triangles: Array[Triangle],
+  materials: Array[Material],
+  morph_targets: Array[MorphTarget],
+
+  bound_center: V3d,
+  bound_radius: F32,
+  legacy_surface_props: SurfaceProperties,
+
+  mesh_header: MeshHeader,
+  plugins: Array[PluginChunk],
+  skipped_plugins: N32,
+});
+
+pub fn empty_geometry() -> Geometry {
+  Geometry({
+    version: RW_DEFAULT_VERSION,
+    build: RW_DEFAULT_BUILD,
+    flags_raw: 0,
+    flags: 0,
+    num_triangles: 0,
+    num_vertices: 0,
+    num_morph_targets: 0,
+    num_tex_coord_sets: 0,
+    has_prelit: false,
+    native: false,
+    positions: Array::empty,
+    normals: Array::empty,
+    tex_coords: Array::empty,
+    colors: Array::empty,
+    triangles: Array::empty,
+    materials: Array::empty,
+    morph_targets: Array::empty,
+    bound_center: V3d({ x: 0.0, y: 0.0, z: 0.0 }),
+    bound_radius: 0.0,
+    legacy_surface_props: default_surface_props(),
+    mesh_header: empty_mesh_header(),
+    plugins: Array::empty,
+    skipped_plugins: 0,
+  })
+}
+
+/// Parse BinMesh PLG (`ID_MESH`) plugin chunk (geoplg.cpp readMesh).
+pub fn parse_bin_mesh(&b: &Buffer, chunk: PluginChunk, native: Bool) -> MeshHeader {
+  if chunk.length < 12 {
+    return empty_mesh_header();
+  }
+  let p = chunk.payload;
+  let flags = u32_at(&b, p);
+  let num_meshes = u32_at(&b, p + 4);
+  let total_indices = u32_at(&b, p + 8);
+  let header_stream = 12;
+  let mesh_stream = 8;
+  let has_data = chunk.length > header_stream + num_meshes * mesh_stream;
+  let meshes: Array[Mesh] = Array::empty;
+  let mut_q = p + 12;
+  let i = 0;
+  while i < num_meshes and mut_q + 8 <= chunk.end {
+    let num_indices = u32_at(&b, mut_q);
+    let mat_index = i32_at(&b, mut_q + 4) as I32;
+    mut_q += 8;
+    let indices: Array[N32] = Array::empty;
+    if !native {
+      // Platform-independent bin mesh stores 32-bit indices in the stream.
+      let j = 0;
+      let count = num_indices;
+      while j < count and mut_q + 4 <= chunk.end {
+        indices.push_back(u32_at(&b, mut_q));
+        mut_q += 4;
+        j += 1;
+      }
+    } else {
+      if has_data {
+        // War Drum native geometry stores 16-bit indices after mesh headers.
+        let j = 0;
+        while j < num_indices and mut_q + 2 <= chunk.end {
+          indices.push_back(u16_at(&b, mut_q));
+          mut_q += 2;
+          j += 1;
+        }
+      }
+    }
+    meshes.push_back(Mesh({ num_indices, material_index: mat_index, indices }));
+    i += 1;
+  }
+  MeshHeader({
+    present: true,
+    flags,
+    num_meshes,
+    serial_num: 0,
+    total_indices,
+    meshes,
+  })
+}
+
+/// Parse an ID_GEOMETRY chunk header (Geometry::streamRead).
+pub fn parse_geometry(
+  &b: &Buffer,
+  g: ChunkHdr,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> Geometry {
+  let st = find_chunk(&b, g.payload, g.end, ID_STRUCT);
+  if !st.ok or st.length < 16 {
+    return empty_geometry();
+  }
+  let raw_flags = u32_at(&b, st.payload);
+  let num_tris = u32_at(&b, st.payload + 4);
+  let num_verts = u32_at(&b, st.payload + 8);
+  let num_morph = u32_at(&b, st.payload + 12);
+  let flags = raw_flags & 0xFF00FFFF;
+  let mut_tex_sets = (raw_flags >> 16) & 0xFF;
+  if mut_tex_sets == 0 {
+    mut_tex_sets = if (flags & GEO_TEXTURED) != 0 { 1 }
+      else { if (flags & GEO_TEXTURED2) != 0 { 2 } else { 0 } };
+  }
+  let native = (flags & GEO_NATIVE) != 0;
+  let has_prelit = (flags & GEO_PRELIT) != 0;
+
+  let mut_q = st.payload + 16;
+  let legacy = if st.version < 0x34000 {
+    let sp = SurfaceProperties({
+      ambient: f32_at(&b, mut_q),
+      specular: f32_at(&b, mut_q + 4),
+      diffuse: f32_at(&b, mut_q + 8),
+    });
+    mut_q += 12;
+    sp
+  } else { default_surface_props() };
+
+  let colors: Array[N32] = Array::empty;
+  let tex_coords: Array[Array[V2d]] = Array::empty;
+  let triangles: Array[Triangle] = Array::empty;
+  let mut_colors = colors;
+  let mut_tex_coords = tex_coords;
+  let mut_triangles = triangles;
+
+  if !native {
+    if has_prelit {
+      let i = 0;
+      while i < num_verts and mut_q + 4 <= g.end {
+        let raw = u32_at(&b, mut_q);
+        let c = RGBA::from_stream_word(raw);
+        mut_colors.push_back(RGBA::to_u32(c));
+        mut_q += 4;
+        i += 1;
+      }
+    }
+    let s = 0;
+    while s < mut_tex_sets {
+      let set: Array[V2d] = Array::empty;
+      let i = 0;
+      while i < num_verts and mut_q + 8 <= g.end {
+        set.push_back(V2d({ x: f32_at(&b, mut_q), y: f32_at(&b, mut_q + 4) }));
+        mut_q += 8;
+        i += 1;
+      }
+      mut_tex_coords.push_back(set);
+      s += 1;
+    }
+    let i = 0;
+    while i < num_tris and mut_q + 8 <= g.end {
+      let t0 = u32_at(&b, mut_q);
+      let t1 = u32_at(&b, mut_q + 4);
+      mut_triangles.push_back(Triangle({
+        v0: (t0 >> 16) & 0xFFFF,
+        v1: t0 & 0xFFFF,
+        v2: (t1 >> 16) & 0xFFFF,
+        mat_id: t1 & 0xFFFF,
+      }));
+      mut_q += 8;
+      i += 1;
+    }
+  }
+
+  let morph_targets: Array[MorphTarget] = Array::empty;
+  let mut_morphs = morph_targets;
+  let mut_positions: Array[V3d] = Array::empty;
+  let mut_normals: Array[V3d] = Array::empty;
+  let mut_center = V3d({ x: 0.0, y: 0.0, z: 0.0 });
+  let mut_radius = 0.0;
+  let mi = 0;
+  while mi < num_morph {
+    let cx = f32_at(&b, mut_q);
+    let cy = f32_at(&b, mut_q + 4);
+    let cz = f32_at(&b, mut_q + 8);
+    let cr = f32_at(&b, mut_q + 12);
+    let hv = i32_at(&b, mut_q + 16);
+    let hn = i32_at(&b, mut_q + 20);
+    mut_q += 24;
+    let verts: Array[V3d] = Array::empty;
+    let norms: Array[V3d] = Array::empty;
+    let mut_verts = verts;
+    let mut_norm = norms;
+    if hv != +0 {
+      let i = 0;
+      while i < num_verts and mut_q + 12 <= g.end {
+        let v = V3d({ x: f32_at(&b, mut_q), y: f32_at(&b, mut_q + 4), z: f32_at(&b, mut_q + 8) });
+        mut_verts.push_back(v);
+        if mi == 0 { mut_positions.push_back(v); }
+        mut_q += 12;
+        i += 1;
+      }
+    }
+    if hn != +0 {
+      let i = 0;
+      while i < num_verts and mut_q + 12 <= g.end {
+        let v = V3d({ x: f32_at(&b, mut_q), y: f32_at(&b, mut_q + 4), z: f32_at(&b, mut_q + 8) });
+        mut_norm.push_back(v);
+        if mi == 0 { mut_normals.push_back(v); }
+        mut_q += 12;
+        i += 1;
+      }
+    }
+    if mi == 0 {
+      mut_center = V3d({ x: cx, y: cy, z: cz });
+      mut_radius = cr;
+    }
+    mut_morphs.push_back(MorphTarget({
+      bounding_center: V3d({ x: cx, y: cy, z: cz }),
+      bounding_radius: cr,
+      has_vertices: hv != +0,
+      has_normals: hn != +0,
+      vertices: mut_verts,
+      normals: mut_norm,
+    }));
+    mi += 1;
+  }
+
+  // MATLIST child (normally directly after morph data).
+  let ml = find_chunk(&b, mut_q, g.end, ID_MATLIST);
+  let materials = if ml.ok {
+    parse_matlist(&b, ml, &tex_names, &tex_masks)
+  } else {
+    Array::empty
+  };
+  let mut_plugin_start = if ml.ok { ml.end } else { mut_q };
+
+  // Extension / plugin chunks after matlist.
+  let (found_ext, pchunks) = plugin_chunks(&b, mut_plugin_start, g.end);
+  let mut_meshes_hdr = empty_mesh_header();
+  let mut_skipped: N32 = 0;
+  let pi = 0;
+  while pi < pchunks.len() {
+    let pc = pchunks.get(pi).assume();
+    if pc.id == ID_MESH {
+      mut_meshes_hdr = parse_bin_mesh(&b, pc, native);
+    }
+    pi += 1;
+  }
+  if !found_ext { mut_skipped = 0; }
+
+  Geometry({
+    version: st.version,
+    build: st.build,
+    flags_raw: raw_flags,
+    flags,
+    num_triangles: num_tris,
+    num_vertices: num_verts,
+    num_morph_targets: num_morph,
+    num_tex_coord_sets: mut_tex_sets,
+    has_prelit,
+    native,
+    positions: mut_positions,
+    normals: mut_normals,
+    tex_coords: mut_tex_coords,
+    colors: mut_colors,
+    triangles: mut_triangles,
+    materials,
+    morph_targets: mut_morphs,
+    bound_center: mut_center,
+    bound_radius: mut_radius,
+    legacy_surface_props: legacy,
+    mesh_header: mut_meshes_hdr,
+    plugins: pchunks,
+    skipped_plugins: mut_skipped,
+  })
+}
+
+/// Parse an ID_GEOMETRY chunk at a stream offset [start,end).
+pub fn parse_geometry_at(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> Geometry {
+  let g = find_chunk(&b, start, end, ID_GEOMETRY);
+  if g.ok {
+    parse_geometry(&b, g, &tex_names, &tex_masks)
+  } else {
+    empty_geometry()
+  }
+}
+
+/// Convert material list to canonical material array (helper for geometry API).
+pub fn material_count(&geo: &Geometry) -> N32 { geo.materials.len() }
+
+/// Calculate bounding sphere from target-0 positions (Geometry::calculateBoundingSphere).
+pub fn calculate_bounding_sphere(&geo: &Geometry) -> Sphere {
+  Sphere::from_points(&geo.positions)
+}
+
+pub fn has_colored_material(&geo: &Geometry) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < geo.materials.len() and !found {
+    let m = geo.materials.get(i).assume();
+    if m.color.red != 255 or m.color.green != 255 or
+       m.color.blue != 255 or m.color.alpha != 255 {
+      found = true;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Return texcoord set `idx` (empty array if out of range).
+pub fn tex_coord_set(&geo: &Geometry, idx: N32) -> Array[V2d] {
+  if idx < geo.tex_coords.len() { geo.tex_coords.get(idx).assume() }
+  else { Array::empty }
+}
+
+/// Expand mesh-header index lists back into Triangle records (for primitives
+/// with BinMesh but no triangle list, or verification of triangle order).
+pub fn triangles_from_meshes(&geo: &Geometry) -> Array[Triangle] {
+  let out: Array[Triangle] = Array::empty;
+  if !geo.mesh_header.present {
+    return out;
+  }
+  let mi = 0;
+  while mi < geo.mesh_header.meshes.len() {
+    let m = geo.mesh_header.meshes.get(mi).assume();
+    let matid = if m.material_index >= +0 { m.material_index as N32 } else { 0 };
+    if geo.mesh_header.flags == 1 {
+      let j = 0;
+      while j + 2 < m.indices.len() {
+        let i0 = m.indices.get(j).assume();
+        let i1 = m.indices.get(j + 1).assume();
+        let i2 = m.indices.get(j + 2).assume();
+        if i0 != i1 and i0 != i2 and i1 != i2 {
+          if (j % 2) == 0 {
+            out.push_back(Triangle({ v0: i0, v1: i1, v2: i2, mat_id: matid }));
+          } else {
+            out.push_back(Triangle({ v0: i1, v1: i0, v2: i2, mat_id: matid }));
+          }
+        }
+        j += 1;
+      }
+    } else {
+      let j = 0;
+      while j + 2 < m.indices.len() {
+        out.push_back(Triangle({
+          v0: m.indices.get(j).assume(),
+          v1: m.indices.get(j + 1).assume(),
+          v2: m.indices.get(j + 2).assume(),
+          mat_id: matid,
+        }));
+        j += 3;
+      }
+    }
+    mi += 1;
+  }
+  out
+}
