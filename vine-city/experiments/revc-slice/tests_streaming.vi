@@ -1,0 +1,862 @@
+/// reVC world streaming tests (full-city data + deterministic synthetic
+/// streaming with residency eviction/compaction, hysteresis and collision).
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_streaming.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib vine-city/kernel \
+///     --lib provider=vine-city/experiments/librw-world/asset_source.vi --headless
+///
+/// Full VC manifest parsing (31 IDE / 36 IPL including 25k-line paths.ipl)
+/// runs once; streaming movement then uses the already-parsed IDE/COL data
+/// with synthetic placements of tiny real VC models (generic.ide/generic.col)
+/// so repeated movement/eviction steps stay fast and deterministic.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, ipl, dat, world};
+use #librw::gta::img::{ByteSource, ImgIndex};
+use #librw::gta::ide::IdeDB;
+use #librw::gta::text::ascii_lower;
+use #librw::scene;
+use #librw::render;
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_db_add_col_file,
+  collision_db_find, collision_db_count, collision_world_new,
+  collision_world_add_box, collision_world_ground_z, collision_world_line,
+  collision_world_instance_count,
+};
+use #revc::math::vec3;
+use #revc::core::streaming::{
+  StreamingConfig, StreamingStats, CityStreamer,
+  streaming_new, streaming_update, streaming_config_default,
+  streaming_config_new, streaming_stats_json, streaming_stats_dump,
+  streaming_active_sector_count, streaming_active_placement_count,
+  streaming_reset,
+};
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_text_asset(&a: &Asset) -> (Buffer, N32) {
+  let len = asset_len(&a);
+  let buf = img::source_read_all(&a, 0, len).assume();
+  (buf, len)
+}
+
+fn show_opt_z(v: Option[F32]) -> String {
+  match v {
+    Some(z) { "Some({z})" }
+    None() { "None" }
+  }
+}
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("STREAMING {name} ok=true"); true }
+  else { io.println("STREAMING {name} ok=false"); false }
+}
+
+// ---------------------------------------------------------------------------
+// Asset path resolution (asset root is case-sensitive; four VC map files have
+// mixed-case names on disk: airportN/*, oceandn/oceandN.*, haitiN/*, CLUB.*)
+// ---------------------------------------------------------------------------
+
+fn asset_path_candidates(raw: String) -> Array[String] {
+  let low = ascii_lower(raw);
+  let out: Array[String] = Array::empty;
+  out.push_back(low);
+  if low.ends_with(&"oceandn/oceandn.ide") { out.push_back("data/maps/oceandn/oceandN.ide"); }
+  if low.ends_with(&"oceandn/oceandn.ipl") { out.push_back("data/maps/oceandn/oceandN.ipl"); }
+  if low.ends_with(&"oceandn/oceandn.col") { out.push_back("data/maps/oceandn/oceandN.col"); }
+  if low.ends_with(&"airportn/airportn.ide") { out.push_back("data/maps/airportN/airportN.ide"); }
+  if low.ends_with(&"airportn/airportn.ipl") { out.push_back("data/maps/airportN/airportN.ipl"); }
+  if low.ends_with(&"airportn/airportn.col") { out.push_back("data/maps/airportN/airportN.col"); }
+  if low.ends_with(&"haitin/haitin.ide") { out.push_back("data/maps/haitiN/haitiN.ide"); }
+  if low.ends_with(&"haitin/haitin.ipl") { out.push_back("data/maps/haitiN/haitin.ipl"); }
+  if low.ends_with(&"haitin/haitin.col") { out.push_back("data/maps/haitiN/haitin.col"); }
+  if low.ends_with(&"club/club.ipl") { out.push_back("data/maps/club/CLUB.ipl"); }
+  if low.ends_with(&"club/club.col") { out.push_back("data/maps/club/CLUB.col"); }
+  out
+}
+
+fn load_ide_asset(&io: &IO, raw: String, &db: &IdeDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let r = ide::parse_ide(&b, l, &db);
+        b.free().or_use(());
+        match r { Ok(_) { ok = true; } Err(_) { } }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn load_ipl_asset(&io: &IO, raw: String, &db: &ipl::IplDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let r = ipl::parse_ipl(&b, l, &db);
+        b.free().or_use(());
+        match r { Ok(_) { ok = true; } Err(_) { } }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn load_col_asset(&io: &IO, raw: String, &db: &CollisionDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let added = collision_db_add_col_file(&db, &b, l);
+        b.free().or_use(());
+        if added > 0 { ok = true; }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn col_path_from_ide(raw: String) -> String {
+  let low = ascii_lower(raw);
+  let (prefix, _suffix) = low.split_at(low.len() - 3);
+  prefix ++ "COL"
+}
+
+pub struct* FullCity(pub {
+  ide: IdeDB,
+  ipl: ipl::IplDB,
+  pdb: world::PlacementDB,
+  grid: world::SectorGrid,
+  col_db: CollisionDB,
+  directives: N32,
+  ides: N32,
+  ipls: N32,
+  ide_files_loaded: N32,
+  ipl_files_loaded: N32,
+  col_files_loaded: N32,
+  default_ide_loaded: Bool,
+});
+
+fn load_full_city(&io: &IO) -> FullCity {
+  let ma = kernel::open_asset(&io, "data/gta_vc.dat");
+  let (mb, ml) = read_text_asset(&ma);
+  ma.release();
+  let manifest = dat::parse_dat(&mb, ml);
+  mb.free().or_use(());
+
+  let db = ide::ide_db_new();
+  let idb = ipl::ipl_db_new();
+  let cdb = collision_db_new();
+  let def_ok = load_ide_asset(&io, "data/default.ide", &db);
+  let ide_ok = 0;
+  let ipl_ok = 0;
+  let col_ok = 0;
+  let i = 0;
+  while i < manifest.directives.len() {
+    let d = manifest.directives.get(i).assume();
+    when {
+      d.kind == dat::DAT_IDE {
+        if load_ide_asset(&io, d.arg, &db) {
+          ide_ok += 1;
+          if load_col_asset(&io, col_path_from_ide(d.arg), &cdb) {
+            col_ok += 1;
+          }
+        }
+      }
+      d.kind == dat::DAT_IPL {
+        if load_ipl_asset(&io, d.arg, &idb) { ipl_ok += 1; }
+      }
+      d.kind == dat::DAT_COLFILE {
+        if load_col_asset(&io, d.arg, &cdb) { col_ok += 1; }
+      }
+      _ { }
+    }
+    i += 1;
+  }
+  // Shared prop/vehicle/weapon collision files alongside the per-area map cols.
+  if load_col_asset(&io, "MODELS/COLL/VEHICLES.COL", &cdb) { col_ok += 1; }
+  if load_col_asset(&io, "MODELS/COLL/WEAPONS.COL", &cdb) { col_ok += 1; }
+
+  let pdb = world::placement_db_build(&db, &idb);
+  let grid = world::sector_grid_build(&pdb.placements);
+  FullCity({
+    ide: db,
+    ipl: idb,
+    pdb,
+    grid,
+    col_db: cdb,
+    directives: manifest.directives.len(),
+    ides: manifest.stats.ides,
+    ipls: manifest.stats.ipls,
+    ide_files_loaded: ide_ok,
+    ipl_files_loaded: ipl_ok,
+    col_files_loaded: col_ok,
+    default_ide_loaded: def_ok,
+  })
+}
+
+fn test_full_city(&io: &IO, &city: &FullCity) -> Bool {
+  let ok = true;
+  let n_ide = ide::ide_model_count(&city.ide);
+  let n_ipl_inst = city.ipl.instances.len();
+  let n_place = city.pdb.placements.len();
+  let n_col = collision_db_count(&city.col_db);
+  let n_unique_names = city.col_db.by_name.len();
+  io.println("STREAMING city.manifest directives={city.directives} ides={city.ides} ipls={city.ipls}");
+  io.println("STREAMING city.loaded default_ide={city.default_ide_loaded} ide_files={city.ide_files_loaded} ipl_files={city.ipl_files_loaded} col_files={city.col_files_loaded}");
+  io.println("STREAMING city.counts ide_models={n_ide} ipl_instances={n_ipl_inst} placements={n_place} sectors_nonempty={city.grid.nonempty_sectors} max_per_sector={city.grid.max_per_sector} skipped_missing={city.pdb.skipped_missing_model} skipped_nonbuilding={city.pdb.skipped_non_building} skipped_oob={city.pdb.skipped_out_of_grid} skipped_noname={city.pdb.skipped_missing_name}");
+  io.println("STREAMING city.ipl_aux zones={city.ipl.stats.zones} cull_zones={city.ipl.stats.cull_zones} occlusions={city.ipl.stats.occlusions} pickups={city.ipl.stats.pickups} skipped_lines={city.ipl.stats.skipped_lines}");
+  io.println("STREAMING city.col models={n_col} unique_names={n_unique_names} duplicates={n_col - n_unique_names}");
+
+  ok = check(&io, "city.manifest_counts",
+    city.directives == 71 and city.ides == 31 and city.ipls == 36
+    and city.default_ide_loaded) and ok;
+  ok = check(&io, "city.all_ide_ipl_files_loaded",
+    city.ide_files_loaded == 31 and city.ipl_files_loaded == 36) and ok;
+  ok = check(&io, "city.all_map_col_files_loaded",
+    city.col_files_loaded == 33) and ok;
+  ok = check(&io, "city.ide_ipl_placement_counts",
+    n_ide == 4418 and n_ipl_inst == 9114 and n_place == 9114
+    and city.pdb.skipped_missing_model == 0
+    and city.pdb.skipped_non_building == 0
+    and city.pdb.skipped_out_of_grid == 0) and ok;
+  ok = check(&io, "city.sector_grid_populated",
+    city.grid.nonempty_sectors == 1755 and city.grid.max_per_sector == 118) and ok;
+  ok = check(&io, "city.collision_db_all_areas_no_duplicates",
+    n_col == 4245 and n_unique_names == 4245
+    and collision_db_find(&city.col_db, "bar_gatebar01") >= +0
+    and collision_db_find(&city.col_db, "miamiland176") >= +0
+    and collision_db_find(&city.col_db, "lh_buildingg1") >= +0
+    and collision_db_find(&city.col_db, "does_not_exist") == -1) and ok;
+
+  // Every placement has a resolved model name and lies inside the 80x80 grid.
+  let all_ok = true;
+  let i = 0;
+  while i < n_place {
+    let p = city.pdb.placements.get(i).assume();
+    if p.model_name.len() == 0 or p.sector_id < +0
+      or p.x < -2400.0 or p.x > 1600.0 or p.y < -2000.0 or p.y > 2000.0
+    {
+      all_ok = false;
+    }
+    i += 1;
+  }
+  ok = check(&io, "city.placements_names_coords_in_grid", all_ok) and ok;
+
+  // Known Littleha placements from the real full-city parse.
+  let found_bld = false;
+  let found_land = false;
+  let x_bld = 0.0; let y_bld = 0.0;
+  let x_land = 0.0; let y_land = 0.0;
+  let j = 0;
+  while j < n_place {
+    let p = city.pdb.placements.get(j).assume();
+    if p.model_name == "lh_buildingg1"
+      and approx(p.x, -1038.192627, 0.01) and approx(p.y, -534.0570679, 0.01)
+    {
+      found_bld = true;
+      x_bld = p.x; y_bld = p.y;
+    }
+    if p.model_name == "miamiland176"
+      and approx(p.x, -1080.180664, 0.01) and approx(p.y, -553.0914307, 0.01)
+    {
+      found_land = true;
+      x_land = p.x; y_land = p.y;
+    }
+    j += 1;
+  }
+  io.println("STREAMING city.littleha_samples lh_buildingg1=({x_bld},{y_bld}) miamiland176=({x_land},{y_land})");
+  ok = check(&io, "city.littleha_known_model_coords", found_bld and found_land) and ok;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic placement fixtures over parsed real IDE + generic.col
+// ---------------------------------------------------------------------------
+
+fn make_place(
+  i: N32,
+  name: String,
+  x: F32, y: F32, z: F32,
+  draw_distance: F32,
+  is_lod: Bool,
+  &idb: &IdeDB,
+) -> world::Placement {
+  let lower = ascii_lower(name);
+  let mut_id: N32 = 0;
+  let mut_txd = "";
+  match ide::ide_find_by_name(&idb, name) {
+    Some(m) { mut_id = m.id; mut_txd = m.txd_lower; }
+    None() { }
+  }
+  let (gx, gy, sid) = world::sector_coords_for_pos(x, y);
+  world::Placement({
+    instance_index: i,
+    model_id: mut_id,
+    model_name: name,
+    model_lower: lower,
+    txd_lower: mut_txd,
+    x, y, z,
+    sx: 1.0, sy: 1.0, sz: 1.0,
+    transform: render::M4((
+      render::V4::new(1.0, 0.0, 0.0, 0.0),
+      render::V4::new(0.0, 1.0, 0.0, 0.0),
+      render::V4::new(0.0, 0.0, 1.0, 0.0),
+      render::V4::new(x, y, z, 1.0),
+    )),
+    draw_distance,
+    is_lod,
+    sector_id: sid,
+    gx, gy,
+  })
+}
+
+fn synth_model_name(k: N32) -> String {
+  let names = [
+    "bar_gatebar01", "trafficcone", "miamibin", "smashbar", "od_copwindows",
+    "briefcase", "fish1single", "craigpackage", "fish2single", "fish3s",
+  ];
+  names.get(k % 10).assume()
+}
+
+fn build_synth_a(&idb: &IdeDB) -> Array[world::Placement] {
+  let out: Array[world::Placement] = Array::empty;
+  let k = 0;
+  while k < 8 {
+    let x = -1080.0 + 50.0 * (k as F32);
+    out.push_back(make_place(k * 3, "bar_gatebar01", x, -540.0, 5.0, 120.0, false, &idb));
+    if k == 0 {
+      // Missing model asset placement in the same sector (visual/collision
+      // both missing; must be recorded gracefully).
+      out.push_back(make_place(k * 3 + 1, "no_such_model_xyz", -1085.0, -540.0, 5.0, 100.0, false, &idb));
+      // LOD placement skipped by default config include_lods=false.
+      out.push_back(make_place(k * 3 + 2, "lod_no_such_model", -1085.0, -535.0, 5.0, 100.0, true, &idb));
+    }
+    k += 1;
+  }
+  out
+}
+
+fn build_synth_b(&idb: &IdeDB) -> Array[world::Placement] {
+  let out: Array[world::Placement] = Array::empty;
+  let k = 0;
+  while k < 12 {
+    let x = -1080.0 + 50.0 * (k as F32);
+    let name = synth_model_name(k);
+    // Two placements per sector sharing one model -> refcount 2 per sector.
+    out.push_back(make_place(k * 2, name, x, -540.0, 5.0, 120.0, false, &idb));
+    out.push_back(make_place(k * 2 + 1, name, x, -530.0, 5.0, 120.0, false, &idb));
+    k += 1;
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Invariants / snapshot helpers
+// ---------------------------------------------------------------------------
+
+fn sector_is_active(&st: &CityStreamer, sector_id: N32) -> Bool {
+  let i = 0;
+  while i < st.active_sectors.len() {
+    if st.active_sectors.get(i).assume().sector_id == sector_id {
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+fn placement_is_active(&st: &CityStreamer, placement_index: N32) -> Bool {
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    let pi = 0;
+    while pi < sec.placements.len() {
+      if sec.placements.get(pi).assume().placement_index == placement_index {
+        return true;
+      }
+      pi += 1;
+    }
+    si += 1;
+  }
+  false
+}
+
+fn validate_state(
+  &st: &CityStreamer,
+  &placements: &Array[world::Placement],
+  &col_world: &CollisionWorld,
+) -> Bool {
+  let ok = true;
+  if st.resident_models.len() != st.cache.models.len() { ok = false; }
+  if st.stats.sectors_active != st.active_sectors.len() { ok = false; }
+  if st.stats.instances_active != st.world.instances.len() { ok = false; }
+  if st.stats.cache_models != st.cache.models.len() { ok = false; }
+  if st.stats.cache_txds != st.cache.txds.len() { ok = false; }
+  if st.stats.budget_overflows != 0 { ok = false; }
+  if st.config.max_cached_models > 0
+    and st.cache.models.len() > st.config.max_cached_models { ok = false; }
+  if st.config.max_cached_txds > 0
+    and st.cache.txds.len() > st.config.max_cached_txds { ok = false; }
+
+  // Parallel residency invariant.
+  let r = 0;
+  while r < st.resident_models.len() {
+    let rm = st.resident_models.get(r).assume();
+    if rm.cache_index != r { ok = false; }
+    if r < st.cache.models.len() {
+      let lm = st.cache.models.get(r).assume();
+      if rm.name_lower != lm.name_lower or rm.txd_lower != lm.txd_lower { ok = false; }
+    }
+    r += 1;
+  }
+
+  // Active sector uniqueness, placement refs and collision id totals.
+  let pl_sum: N32 = 0;
+  let col_sum: N32 = 0;
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    let sj = si + 1;
+    while sj < st.active_sectors.len() {
+      if st.active_sectors.get(sj).assume().sector_id == sec.sector_id { ok = false; }
+      sj += 1;
+    }
+    if sec.placement_indices.len() != sec.placements.len() { ok = false; }
+    let pj = 0;
+    let sec_pl_cols: N32 = 0;
+    while pj < sec.placements.len() {
+      let ap = sec.placements.get(pj).assume();
+      pl_sum += 1;
+      if pj < sec.placement_indices.len()
+        and sec.placement_indices.get(pj).assume() != ap.placement_index { ok = false; }
+      if ap.placement_index >= placements.len() { ok = false; } else {
+        let p = placements.get(ap.placement_index).assume();
+        if p.sector_id != (sec.sector_id as I32) { ok = false; }
+        if p.model_lower != ap.model_lower { ok = false; }
+      }
+      if ap.visual_loaded {
+        if ap.model_index < +0 or (ap.model_index as N32) >= st.cache.models.len() {
+          ok = false;
+        } else {
+          let lm = st.cache.models.get(ap.model_index as N32).assume();
+          if lm.name_lower != ap.model_lower { ok = false; }
+          if lm.geometries.len() == 0 { ok = false; }
+        }
+      } else {
+        if ap.model_index != -1 { ok = false; }
+      }
+      sec_pl_cols += ap.collision_ids.len();
+      pj += 1;
+    }
+    if sec_pl_cols != sec.collision_ids.len() { ok = false; }
+    col_sum += sec.collision_ids.len();
+    si += 1;
+  }
+  if st.stats.placements_active != pl_sum { ok = false; }
+  if st.stats.collision_instances_active != col_sum { ok = false; }
+  if collision_world_instance_count(&col_world) != col_sum { ok = false; }
+
+  // Every instance belongs to an active placement and resolves through the
+  // (possibly compacted) cache model/atomic/geometry indices.
+  let wi = 0;
+  while wi < st.world.instances.len() {
+    let inst = st.world.instances.get(wi).assume();
+    if inst.placement_index >= placements.len() { ok = false; } else {
+      let p = placements.get(inst.placement_index).assume();
+      if p.sector_id < +0 or !sector_is_active(&st, p.sector_id as N32) { ok = false; }
+      if !placement_is_active(&st, inst.placement_index) { ok = false; }
+    }
+    if inst.model_index >= st.cache.models.len() { ok = false; } else {
+      let lm = st.cache.models.get(inst.model_index).assume();
+      if inst.atomic_index >= lm.model_atomics.len() { ok = false; } else {
+        let ta = lm.model_atomics.get(inst.atomic_index).assume();
+        if ta.geometry_index >= lm.geometries.len() { ok = false; } else {
+          let geo = lm.geometries.get(ta.geometry_index).assume();
+          if geo.vertices.len() == 0 or geo.triangles.len() == 0 { ok = false; }
+        }
+      }
+    }
+    // No duplicate (placement, atomic) instance.
+    let wj = wi + 1;
+    while wj < st.world.instances.len() {
+      let inst2 = st.world.instances.get(wj).assume();
+      if inst2.placement_index == inst.placement_index
+        and inst2.atomic_index == inst.atomic_index { ok = false; }
+      wj += 1;
+    }
+    wi += 1;
+  }
+  ok
+}
+
+fn snapshot_streamer(
+  &st: &CityStreamer,
+  &placements: &Array[world::Placement],
+  &col_world: &CollisionWorld,
+) -> String {
+  let out = streaming_stats_json(&st.stats);
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    out = out ++ "|S:" ++ (sec.sector_id as String)
+      ++ ":" ++ (sec.placements.len() as String)
+      ++ ":" ++ (sec.collision_ids.len() as String);
+    let pj = 0;
+    while pj < sec.placements.len() {
+      let ap = sec.placements.get(pj).assume();
+      out = out ++ ",P:" ++ (ap.placement_index as String)
+        ++ ":" ++ ap.model_lower
+        ++ ":" ++ (if ap.visual_loaded { "1" } else { "0" })
+        ++ ":" ++ (ap.model_index as String)
+        ++ ":" ++ (ap.collision_ids.len() as String);
+      pj += 1;
+    }
+    si += 1;
+  }
+  let wi = 0;
+  while wi < st.world.instances.len() {
+    let inst = st.world.instances.get(wi).assume();
+    out = out ++ "|I:" ++ (inst.placement_index as String)
+      ++ ":" ++ (inst.model_index as String)
+      ++ ":" ++ (inst.atomic_index as String);
+    if inst.model_index < st.cache.models.len() {
+      out = out ++ ":" ++ st.cache.models.get(inst.model_index).assume().name_lower;
+    }
+    wi += 1;
+  }
+  let mi = 0;
+  out = out ++ "|M:";
+  while mi < st.cache.models.len() {
+    out = out ++ st.cache.models.get(mi).assume().name_lower ++ ",";
+    mi += 1;
+  }
+  mi = 0;
+  out = out ++ "|T:";
+  while mi < st.cache.txds.len() {
+    out = out ++ st.cache.txds.get(mi).assume().txd_lower ++ ",";
+    mi += 1;
+  }
+  out = out ++ "|C:" ++ (collision_world_instance_count(&col_world) as String);
+  // Reference placements to keep signature symmetry with snapshot use.
+  out = out ++ "|N:" ++ (placements.len() as String);
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Phase A: hysteresis, load/unload, collision streaming, missing asset, LOD,
+// boxes unaffected, reset
+// ---------------------------------------------------------------------------
+
+fn query_ground(&db: &CollisionDB, &w: &CollisionWorld, x: F32, y: F32) -> Option[F32] {
+  collision_world_ground_z(&db, &w, x, y, 20.0, 30.0)
+}
+
+fn phase_a_tests(
+  &io: &IO,
+  &city: &FullCity,
+  &img_asset: &Asset,
+  &idx: &ImgIndex,
+) -> Bool {
+  let ok = true;
+  let pls = build_synth_a(&city.ide);
+  let grid = world::sector_grid_build(&pls);
+  let cw = collision_world_new();
+  // Box fixture far away from the synthetic map placements.
+  let _ = collision_world_add_box(&cw, vec3(0.0, 0.0, 0.0), vec3(2.0, 2.0, 3.0), 42);
+  let cfg = streaming_config_new(35.0, 75.0, 6, 4);
+  let st = streaming_new(cfg);
+  let start_x = -1080.0;
+  let y = -540.0;
+
+  // Initial update at the Littleha spawn coordinate.
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, start_x, y, 20.0);
+  let s0 = st.stats;
+  io.println("STREAMING a.initial {streaming_stats_dump(&s0)}");
+  ok = check(&io, "a.initial_loaded",
+    streaming_active_sector_count(&st) == 1
+    and streaming_active_placement_count(&st) == 2
+    and s0.sectors_loaded == 1 and s0.sectors_unloaded == 0
+    and s0.instances_active >= 1 and s0.collision_instances_active == 1
+    and s0.models_loaded == 1 and s0.txds_loaded == 1
+    and s0.img_reads == 2 and s0.img_bytes > 0
+    and s0.placements_missing_asset == 1
+    and s0.placements_missing_collision == 1
+    and s0.lods_skipped == 1
+    and s0.last_focus_sector == +2346
+    and s0.updates == 1) and ok;
+  ok = check(&io, "a.initial_validate", validate_state(&st, &pls, &cw)) and ok;
+
+  // Map ground/line at start hits through streamed collision; box works.
+  let g_start = query_ground(&city.col_db, &cw, start_x, y);
+  let mut_g_start_ok = false;
+  match g_start { Some(z) { mut_g_start_ok = approx(z, 6.0, 0.1); } None() { } }
+  let l_start = collision_world_line(&city.col_db, &cw, vec3(start_x, y, 20.0), vec3(start_x, y, -5.0));
+  io.println("STREAMING a.initial_col gz={show_opt_z(g_start)} line_hit={l_start.hit} line_model={l_start.model}");
+  ok = check(&io, "a.initial_map_collision_hits",
+    mut_g_start_ok and l_start.hit and l_start.model >= +0
+    and approx(l_start.distance, 14.0, 0.2)) and ok;
+  let g_box = collision_world_ground_z(&city.col_db, &cw, 1.0, 1.0, 5.0, 5.0);
+  let mut_box_ok = false;
+  match g_box { Some(z) { mut_box_ok = approx(z, 3.0, 0.001); } None() { } }
+  ok = check(&io, "a.initial_box_ground", mut_box_ok) and ok;
+
+  // Small movement inside hysteresis dead zone does not thrash sectors.
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, start_x + 5.0, y, 20.0);
+  let s_small = st.stats;
+  ok = check(&io, "a.hysteresis_small_move_stable",
+    s_small.sectors_loaded == 1 and s_small.sectors_unloaded == 0
+    and s_small.sectors_active == 1
+    and s_small.placements_active == 2
+    and s_small.collision_instances_active == 1
+    and s_small.instances_active == s0.instances_active
+    and s_small.updates == 2
+    and validate_state(&st, &pls, &cw)) and ok;
+
+  // Move one sector east: old stays within unload radius, new loads.
+  let x1 = start_x + 50.0;
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, x1, y, 20.0);
+  let s1 = st.stats;
+  io.println("STREAMING a.step1 {streaming_stats_dump(&s1)}");
+  let g1 = query_ground(&city.col_db, &cw, x1, y);
+  let mut_g1_ok = false;
+  match g1 { Some(z) { mut_g1_ok = approx(z, 6.0, 0.1); } None() { } }
+  ok = check(&io, "a.move1_hysteresis_keeps_old_loads_new",
+    s1.sectors_loaded == 2 and s1.sectors_unloaded == 0
+    and s1.sectors_active == 2 and s1.collision_instances_active == 2
+    and s1.placements_active == 3
+    and sector_is_active(&st, 2346) and sector_is_active(&st, 2347)
+    and mut_g1_ok and validate_state(&st, &pls, &cw)) and ok;
+
+  // Move another sector: old (2346) is beyond unload radius and unloads.
+  let x2 = start_x + 100.0;
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, x2, y, 20.0);
+  let s2 = st.stats;
+  io.println("STREAMING a.step2 {streaming_stats_dump(&s2)}");
+  let g_old = query_ground(&city.col_db, &cw, start_x, y);
+  let l_old = collision_world_line(&city.col_db, &cw, vec3(start_x, y, 20.0), vec3(start_x, y, -5.0));
+  let mut_old_miss = true;
+  match g_old { Some(_) { mut_old_miss = false; } None() { } }
+  let g2 = query_ground(&city.col_db, &cw, x2, y);
+  let mut_g2_ok = false;
+  match g2 { Some(z) { mut_g2_ok = approx(z, 6.0, 0.1); } None() { } }
+  let l2 = collision_world_line(&city.col_db, &cw, vec3(x2, y, 20.0), vec3(x2, y, -5.0));
+  ok = check(&io, "a.move2_old_sector_unloads_collision",
+    s2.sectors_loaded == 3 and s2.sectors_unloaded == 1
+    and s2.sectors_active == 2 and s2.collision_instances_active == 2
+    and sector_is_active(&st, 2347) and sector_is_active(&st, 2348)
+    and !sector_is_active(&st, 2346)
+    and mut_old_miss and !l_old.hit
+    and mut_g2_ok and l2.hit and l2.model >= +0
+    and validate_state(&st, &pls, &cw)) and ok;
+
+  // Boxes remain untouched when map collision is removed/added.
+  let g_box2 = collision_world_ground_z(&city.col_db, &cw, 1.0, 1.0, 5.0, 5.0);
+  let mut_box2_ok = false;
+  match g_box2 { Some(z) { mut_box2_ok = approx(z, 3.0, 0.001); } None() { } }
+  let l_box = collision_world_line(&city.col_db, &cw, vec3(1.0, 1.0, 5.0), vec3(1.0, 1.0, -1.0));
+  ok = check(&io, "a.boxes_unaffected",
+    mut_box2_ok and l_box.hit and l_box.surface == 42 and approx(l_box.distance, 2.0, 0.001)) and ok;
+
+  // Move back to start: sector reloads, cached model reused, no duplicates.
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, start_x, y, 20.0);
+  let sb = st.stats;
+  io.println("STREAMING a.back {streaming_stats_dump(&sb)}");
+  let g_back = query_ground(&city.col_db, &cw, start_x, y);
+  let mut_g_back_ok = false;
+  match g_back { Some(z) { mut_g_back_ok = approx(z, 6.0, 0.1); } None() { } }
+  ok = check(&io, "a.move_back_reload_reuses_model",
+    sb.sectors_loaded == 4 and sb.sectors_unloaded >= 1
+    and sb.sectors_active == 2
+    and sector_is_active(&st, 2346)
+    and sb.models_reused > 0 and mut_g_back_ok
+    and validate_state(&st, &pls, &cw)) and ok;
+
+  // Reset/shutdown removes only streamed collision instances, preserving boxes.
+  streaming_reset(&st, &cw);
+  let s_reset = st.stats;
+  let g_box3 = collision_world_ground_z(&city.col_db, &cw, 1.0, 1.0, 5.0, 5.0);
+  let mut_box3_ok = false;
+  match g_box3 { Some(z) { mut_box3_ok = approx(z, 3.0, 0.001); } None() { } }
+  ok = check(&io, "a.reset_removes_streamed_keeps_boxes",
+    st.active_sectors.len() == 0 and st.world.instances.len() == 0
+    and st.cache.models.len() == 0 and st.cache.txds.len() == 0
+    and collision_world_instance_count(&cw) == 0
+    and s_reset.sectors_active == 0 and s_reset.collision_instances_active == 0
+    and mut_box3_ok) and ok;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Phase B: movement across 12 sectors with eviction/compaction, cache index
+// validity, move back reuse, and fresh-run determinism.
+// ---------------------------------------------------------------------------
+
+fn run_phase_b(
+  &io: &IO,
+  &city: &FullCity,
+  &img_asset: &Asset,
+  &idx: &ImgIndex,
+  &pls: &Array[world::Placement],
+  &grid: &world::SectorGrid,
+  label: String,
+  verbose: Bool,
+) -> (Bool, String) {
+  let ok = true;
+  let cw = collision_world_new();
+  let _ = collision_world_add_box(&cw, vec3(0.0, 0.0, 0.0), vec3(2.0, 2.0, 3.0), 42);
+  let cfg = streaming_config_new(35.0, 75.0, 5, 3);
+  let st = streaming_new(cfg);
+  let snaps = "";
+
+  let k = 0;
+  while k < 12 {
+    let x = -1080.0 + 50.0 * (k as F32);
+    streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, x, -540.0, 20.0);
+    let s = st.stats;
+    if verbose and (k == 0 or k == 1 or k == 5 or k == 11) {
+      io.println("STREAMING {label}.step{k} {streaming_stats_dump(&s)}");
+    }
+    let valid = validate_state(&st, &pls, &cw);
+    if !valid {
+      io.println("STREAMING {label}.step{k} validate FAILED");
+      ok = false;
+    }
+    if s.cache_models > 5 or s.cache_txds > 3 or s.budget_overflows != 0 {
+      if verbose { io.println("STREAMING {label}.step{k} budget FAILED cache_models={s.cache_models} cache_txds={s.cache_txds}"); }
+      ok = false;
+    }
+    if s.sectors_active == 0 or s.instances_active == 0 or s.collision_instances_active == 0 {
+      if verbose { io.println("STREAMING {label}.step{k} empty active state"); }
+      ok = false;
+    }
+    if s.sectors_loaded < k + 1 {
+      if verbose { io.println("STREAMING {label}.step{k} new sector not loaded"); }
+      ok = false;
+    }
+    snaps = snaps ++ "[" ++ (k as String) ++ "]" ++ snapshot_streamer(&st, &pls, &cw);
+    k += 1;
+  }
+  let s_end = st.stats;
+  if verbose {
+    io.println("STREAMING {label}.end {streaming_stats_dump(&s_end)}");
+  }
+  // Budget/eviction proof across movement.
+  if s_end.models_evicted <= 0 or s_end.txds_evicted <= 0 {
+    if verbose { io.println("STREAMING {label} eviction missing models_evicted={s_end.models_evicted} txds_evicted={s_end.txds_evicted}"); }
+    ok = false;
+  }
+  if s_end.models_loaded <= 5 or s_end.txds_loaded <= 3 {
+    if verbose { io.println("STREAMING {label} insufficient load counts"); }
+    ok = false;
+  }
+  if s_end.sectors_loaded < 12 or s_end.sectors_unloaded < 10 {
+    if verbose { io.println("STREAMING {label} sector churn low loaded={s_end.sectors_loaded} unloaded={s_end.sectors_unloaded}"); }
+    ok = false;
+  }
+
+  // Move back to the start position in one jump: old far sectors unload,
+  // start sector reloads; bar_gatebar01 is still cached from step 10 -> reuse.
+  streaming_update(&st, &img_asset, &idx, &city.ide, &pls, &grid, &city.col_db, &cw, -1080.0, -540.0, 20.0);
+  let s_back = st.stats;
+  if verbose {
+    io.println("STREAMING {label}.back {streaming_stats_dump(&s_back)}");
+  }
+  let g_back = query_ground(&city.col_db, &cw, -1080.0, -540.0);
+  let mut_g_back_ok = false;
+  match g_back { Some(z) { mut_g_back_ok = approx(z, 6.0, 0.1); } None() { } }
+  let l_back = collision_world_line(&city.col_db, &cw, vec3(-1080.0, -540.0, 20.0), vec3(-1080.0, -540.0, -5.0));
+  if !(sector_is_active(&st, 2346) and mut_g_back_ok and l_back.hit
+    and s_back.models_reused > 0
+    and validate_state(&st, &pls, &cw))
+  {
+    if verbose { io.println("STREAMING {label} move-back failed reuse={s_back.models_reused} active={sector_is_active(&st, 2346)}"); }
+    ok = false;
+  }
+  snaps = snaps ++ "[back]" ++ snapshot_streamer(&st, &pls, &cw);
+
+  // Box remains after entire churn.
+  let g_box = collision_world_ground_z(&city.col_db, &cw, 1.0, 1.0, 5.0, 5.0);
+  let mut_box_ok = false;
+  match g_box { Some(z) { mut_box_ok = approx(z, 3.0, 0.001); } None() { } }
+  if !mut_box_ok { ok = false; }
+  (ok, snaps)
+}
+
+fn phase_b_tests(
+  &io: &IO,
+  &city: &FullCity,
+  &img_asset: &Asset,
+  &idx: &ImgIndex,
+) -> Bool {
+  let ok = true;
+  let pls = build_synth_b(&city.ide);
+  let grid = world::sector_grid_build(&pls);
+  let res1 = run_phase_b(&io, &city, &img_asset, &idx, &pls, &grid, "b.run1", true);
+  ok = check(&io, "b.movement_eviction_remap_valid", res1.0) and ok;
+  let res2 = run_phase_b(&io, &city, &img_asset, &idx, &pls, &grid, "b.run2", false);
+  ok = check(&io, "b.movement_eviction_remap_valid_second", res2.0) and ok;
+  let same = res1.1 == res2.1;
+  io.println("STREAMING b.determinism snap1_len={res1.1.len()} snap2_len={res2.1.len()} equal={same}");
+  ok = check(&io, "b.deterministic_snapshot_fresh_run", same) and ok;
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let mut_ok = true;
+
+  // Config defaults / constructor sanity.
+  let d = streaming_config_default();
+  let c2 = streaming_config_new(40.0, 20.0, 10, 4);
+  mut_ok = check(&io, "config.defaults",
+    d.load_radius == 100.0 and d.unload_radius == 140.0
+    and d.max_cached_models == 120 and d.max_cached_txds == 60
+    and d.include_lods == false and d.use_collision == true
+    and c2.unload_radius == 40.0) and mut_ok;
+
+  let city = load_full_city(&io);
+  if !test_full_city(&io, &city) { mut_ok = false; }
+
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+
+  if !phase_a_tests(&io, &city, &img_asset, &idx) { mut_ok = false; }
+  if !phase_b_tests(&io, &city, &img_asset, &idx) { mut_ok = false; }
+
+  img_asset.release();
+  io.println("ALL_REVC_STREAMING_TESTS ok={mut_ok}");
+}

@@ -12,10 +12,10 @@
 use #root::data::Array;
 use #hivm::buffer::Buffer;
 use #revc::math::{Vec3, vec3, HALF_PI};
-use #revc::pad::{
+use #revc::core::pad::{
   ControllerState, controller_state_new, Pad, pad_new, pad_set_new_state,
 };
-use #revc::vehicle::{
+use #revc::vehicles::vehicle::{
   Gear, Transmission, HandlingData, HandlingDB, Vehicle,
   handling_db_parse, handling_db_count, handling_db_get, handling_db_find,
   handling_db_find_name, handling_db_find_by_name,
@@ -24,7 +24,15 @@ use #revc::vehicle::{
   transmission_calculate_drive_acceleration,
   vehicle_new, vehicle_forward, vehicle_matrix, vehicle_update_slice,
   vehicle_update_slice_pad,
+  vehicle_update_physics, vehicle_update_physics_inputs,
+  vehicle_enter, vehicle_exit, vehicle_reset, vehicle_upright,
+  vehicle_is_upright, vehicle_forward_speed, vehicle_lateral_speed,
+  vehicle_vertical_speed, vehicle_yaw_rate, surface_adhesion_limit,
   HANDLING_INFERNUS, HANDLING_CHEETAH, HANDLING_ADMIRAL,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_world_new,
+  collision_world_add_box,
 };
 
 fn approx(a: F32, b: F32, eps: F32) -> Bool {
@@ -661,6 +669,496 @@ fn vehicle_infernus_tests(&io: &IO, &h: &HandlingData) -> Bool {
 }
 
 // ---------------------------------------------------------------------------
+// Free-roam 3D rigid-body vehicle physics (vehicle_update_physics*)
+// Synthetic ground/wall boxes only: no real map collision dependency.
+// ---------------------------------------------------------------------------
+
+fn vehicle_finite(&v: &Vehicle) -> Bool {
+  let m = v.matrix;
+  finite(v.pos.x) and finite(v.pos.y) and finite(v.pos.z)
+    and finite(v.velocity.x) and finite(v.velocity.y) and finite(v.velocity.z)
+    and finite(v.angular_velocity.x) and finite(v.angular_velocity.y)
+    and finite(v.angular_velocity.z)
+    and finite(v.heading) and finite(v.pitch) and finite(v.roll)
+    and finite(v.speed) and finite(v.steering) and finite(v.steer_angle)
+    and finite(v.gas_pedal) and finite(v.brake_pedal) and finite(v.handbrake)
+    and finite(v.health)
+    and finite(m.right.x) and finite(m.right.y) and finite(m.right.z)
+    and finite(m.forward.x) and finite(m.forward.y) and finite(m.forward.z)
+    and finite(m.up.x) and finite(m.up.y) and finite(m.up.z)
+    and finite(m.pos.x) and finite(m.pos.y) and finite(m.pos.z)
+}
+
+fn make_ground_world() -> CollisionWorld {
+  let w = collision_world_new();
+  collision_world_add_box(
+    &w, vec3(-100.0, -100.0, -5.0), vec3(100.0, 100.0, 0.0), 0,
+  );
+  w
+}
+
+fn make_settled_infernus(
+  &h: &HandlingData,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  step: F32,
+) -> Vehicle {
+  let v = vehicle_new(+11, vec3(0.0, 0.0, 1.0), 0.0);
+  let i = 0;
+  while i < 180 {
+    vehicle_update_physics_inputs(&v, &h, 0.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  v
+}
+
+fn physics_tests(&io: &IO, &hdb: &HandlingDB) -> Bool {
+  match handling_db_find(&hdb, HANDLING_INFERNUS) {
+    Some(h) {
+      let db = collision_db_new();
+      let ok = true;
+      ok = physics_ground_tests(&io, &h, &db) and ok;
+      ok = physics_drive_tests(&io, &h, &db) and ok;
+      ok = physics_collision_tests(&io, &h, &db) and ok;
+      ok
+    }
+    None() { check(&io, "physics.infernus_found", false) }
+  }
+}
+
+fn physics_ground_tests(&io: &IO, &h: &HandlingData, &db: &CollisionDB) -> Bool {
+  let ok = true;
+  let step: F32 = 50.0 / 30.0;
+
+  // SurfaceTable adhesive limits (rubber wheelbase vs surface groups).
+  ok = check(&io, "physics.surface_adhesion_table",
+    approx(surface_adhesion_limit(0), 4.5, 0.0001)      // default road
+    and approx(surface_adhesion_limit(1), 4.5, 0.0001)  // tarmac road
+    and approx(surface_adhesion_limit(2), 3.2, 0.0001)  // grass loose
+    and approx(surface_adhesion_limit(18), 2.0, 0.0001) // sand
+    and approx(surface_adhesion_limit(19), 2.4, 0.0001) // water wet
+    and approx(surface_adhesion_limit(4), 3.6, 0.0001)  // mud hard
+    and approx(surface_adhesion_limit(23), 6.0, 0.0001) // rubber
+  ) and ok;
+
+  // Gravity + 4-wheel suspension settle from z = 1.
+  let w = make_ground_world();
+  let v = vehicle_new(+11, vec3(0.0, 0.0, 1.0), 0.0);
+  let i = 0;
+  while i < 180 {
+    vehicle_update_physics_inputs(&v, &h, 0.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.settle pos=({v.pos.x},{v.pos.y},{v.pos.z}) vel=({v.velocity.x},{v.velocity.y},{v.velocity.z}) contacts={v.wheel_contact_count} comp={v.wheel_fl_compression},{v.wheel_fr_compression},{v.wheel_rl_compression},{v.wheel_rr_compression} on_ground={v.on_ground}");
+  let rest_comp = 1.0 / (4.0 * h.suspension_force_level);
+  ok = check(&io, "physics.gravity_settles_to_static_compression",
+    v.on_ground and v.wheel_contact_count == 4
+    and v.wheel_fl_contact and v.wheel_fr_contact
+    and v.wheel_rl_contact and v.wheel_rr_contact
+    and approx(v.pos.x, 0.0, 0.001) and approx(v.pos.y, 0.0, 0.001)
+    and approx(v.pos.z, 0.4756666, 0.01)
+    and v.pos.z > 0.4 and v.pos.z < 0.55
+    and approx(v.wheel_fl_compression, rest_comp, 0.005)
+    and approx(v.wheel_fr_compression, rest_comp, 0.005)
+    and approx(v.wheel_rl_compression, rest_comp, 0.005)
+    and approx(v.wheel_rr_compression, rest_comp, 0.005)
+    and abs_f32_test(v.velocity.z) < 0.001
+    and abs_f32_test(v.speed) < 0.001
+    and vehicle_is_upright(&v)
+    and vehicle_finite(&v)) and ok;
+  ok = check(&io, "physics.no_sink_wheels_on_ground",
+    v.pos.z > h.dimension.z * 0.28 * 0.9
+    and v.wheel_contact_count == 4
+    and v.roll == 0.0 and v.pitch == 0.0) and ok;
+
+  // Resting stability over another 60 ticks.
+  let px = v.pos.x;
+  let py = v.pos.y;
+  let pz = v.pos.z;
+  i = 0;
+  while i < 60 {
+    vehicle_update_physics_inputs(&v, &h, 0.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.resting drift=({v.pos.x-px},{v.pos.y-py},{v.pos.z-pz}) vz={v.velocity.z}");
+  ok = check(&io, "physics.resting_stable_no_jitter",
+    abs_f32_test(v.pos.x - px) < 0.0001
+    and abs_f32_test(v.pos.y - py) < 0.0001
+    and abs_f32_test(v.pos.z - pz) < 0.0001
+    and abs_f32_test(v.velocity.z) < 0.0001
+    and v.wheel_contact_count == 4) and ok;
+
+  // Free fall from z = 5.
+  let vf = vehicle_new(+11, vec3(0.0, 0.0, 5.0), 0.0);
+  let min_z: F32 = 5.0;
+  let max_z: F32 = 5.0;
+  let air_seen = false;
+  i = 0;
+  while i < 180 {
+    vehicle_update_physics_inputs(&vf, &h, 0.0, 0.0, 0.0, 0.0, &db, &w, step);
+    if vf.pos.z < min_z { min_z = vf.pos.z; }
+    if vf.pos.z > max_z { max_z = vf.pos.z; }
+    if i == 5 and !vf.on_ground and vf.velocity.z < 0.0 { air_seen = true; }
+    i += 1;
+  }
+  io.println("VEHICLE physics.fall min_z={min_z} max_z={max_z} final_z={vf.pos.z} vz={vf.velocity.z} contacts={vf.wheel_contact_count} air_seen={air_seen}");
+  ok = check(&io, "physics.freefall_lands_no_sink",
+    air_seen
+    and vf.on_ground and vf.wheel_contact_count == 4
+    and approx(vf.pos.z, 0.4756666, 0.01)
+    and abs_f32_test(vf.velocity.z) < 0.001
+    and min_z > 0.05 and max_z <= 5.001
+    and vehicle_finite(&vf)) and ok;
+
+  // Stepped ground under the left wheels -> roll + all wheels stay in contact.
+  let ws = collision_world_new();
+  collision_world_add_box(
+    &ws, vec3(-100.0, -100.0, -5.0), vec3(100.0, 100.0, 0.0), 0,
+  );
+  collision_world_add_box(
+    &ws, vec3(-100.0, -100.0, 0.0), vec3(0.0, 100.0, 0.2), 0,
+  );
+  let vs = vehicle_new(+11, vec3(-0.1, 0.0, 1.0), 0.0);
+  i = 0;
+  while i < 240 {
+    vehicle_update_physics_inputs(&vs, &h, 0.0, 0.0, 0.0, 0.0, &db, &ws, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.slope pos=({vs.pos.x},{vs.pos.y},{vs.pos.z}) roll={vs.roll} pitch={vs.pitch} contacts={vs.wheel_contact_count} comp={vs.wheel_fl_compression},{vs.wheel_fr_compression},{vs.wheel_rl_compression},{vs.wheel_rr_compression}");
+  ok = check(&io, "physics.slope_rolls_and_keeps_contact",
+    vs.on_ground and vs.wheel_contact_count == 4
+    and vs.roll > 0.05 and vs.roll < 0.3
+    and abs_f32_test(vs.pitch) < 0.05
+    and vs.pos.z > 0.5 and vs.pos.z < 0.7
+    and vehicle_finite(&vs)) and ok;
+  let slope_heading = vs.heading;
+  let slope_x = vs.pos.x;
+  let slope_z = vs.pos.z;
+  vehicle_upright(&vs);
+  io.println("VEHICLE physics.upright roll={vs.roll} pitch={vs.pitch} upright={vehicle_is_upright(&vs)}");
+  ok = check(&io, "physics.upright_helper",
+    vehicle_is_upright(&vs)
+    and abs_f32_test(vs.roll) < 0.0001
+    and abs_f32_test(vs.pitch) < 0.0001
+    and approx(vs.heading, slope_heading, 0.0001)
+    and approx(vs.pos.x, slope_x, 0.0001)
+    and approx(vs.pos.z, slope_z, 0.0001)) and ok;
+  ok
+}
+
+fn physics_drive_tests(&io: &IO, &h: &HandlingData, &db: &CollisionDB) -> Bool {
+  let ok = true;
+  let step: F32 = 50.0 / 30.0;
+  let w = make_ground_world();
+
+  // 60 ticks full throttle: +Y motion, positive speed, gear shifts.
+  let va = make_settled_infernus(&h, &db, &w, step);
+  let start_gear = va.gear;
+  let i = 0;
+  while i < 60 {
+    vehicle_update_physics_inputs(&va, &h, 1.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.accel60 pos=({va.pos.x},{va.pos.y},{va.pos.z}) speed={va.speed} gear={start_gear}->{va.gear} vel=({va.velocity.x},{va.velocity.y},{va.velocity.z}) contacts={va.wheel_contact_count}");
+  ok = check(&io, "physics.accelerate60_forward_and_gear_shift",
+    va.pos.y > 5.0 and abs_f32_test(va.pos.x) < 0.1
+    and va.speed > 0.2 and va.velocity.y > 0.2
+    and start_gear == 1 and va.gear >= 2 and va.gear <= 5
+    and va.on_ground and va.wheel_contact_count == 4
+    and approx(va.pos.z, 0.4756666, 0.05)
+    and approx(vehicle_forward_speed(&va), va.speed, 0.0001)
+    and vehicle_finite(&va)) and ok;
+
+  // Steering +0.5 left 30 ticks -> positive heading, curved -X/+Y path.
+  let vst = make_settled_infernus(&h, &db, &w, step);
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vst, &h, 1.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  let y_before_turn = vst.pos.y;
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vst, &h, 1.0, 0.0, 0.0, 0.5, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.steer_left pos=({vst.pos.x},{vst.pos.y},{vst.pos.z}) heading={vst.heading} speed={vst.speed} steer_angle={vst.steer_angle} yaw_rate={vehicle_yaw_rate(&vst)}");
+  ok = check(&io, "physics.steering_left_turns_curved_path",
+    vst.heading > 0.2
+    and vst.pos.x < -0.5
+    and vst.pos.y > y_before_turn
+    and vst.steering > 0.0 and vst.steer_angle > 0.05
+    and vst.speed > 0.05
+    and vehicle_yaw_rate(&vst) > 0.005
+    and vst.on_ground and vst.wheel_contact_count == 4
+    and vehicle_finite(&vst)) and ok;
+
+  // Mirrored right steer.
+  let vrt = make_settled_infernus(&h, &db, &w, step);
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vrt, &h, 1.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vrt, &h, 1.0, 0.0, 0.0, -0.5, &db, &w, step);
+    i += 1;
+  }
+  ok = check(&io, "physics.steering_right_mirrored",
+    vrt.heading < -0.2 and vrt.pos.x > 0.5
+    and vrt.steer_angle < -0.05
+    and vehicle_finite(&vrt)) and ok;
+
+  // Service brake slows the car (all wheels brake).
+  let vb = make_settled_infernus(&h, &db, &w, step);
+  i = 0;
+  while i < 60 {
+    vehicle_update_physics_inputs(&vb, &h, 1.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  let before_brake = vb.speed;
+  let brake_y0 = vb.pos.y;
+  i = 0;
+  while i < 10 {
+    vehicle_update_physics_inputs(&vb, &h, 0.0, 1.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.brake10 before={before_brake} after={vb.speed} pos=({vb.pos.x},{vb.pos.y},{vb.pos.z}) gas={vb.gas_pedal} brake={vb.brake_pedal} gear={vb.gear}");
+  ok = check(&io, "physics.service_brake_slows",
+    before_brake > 0.4
+    and vb.speed < before_brake - 0.05
+    and vb.speed >= -0.01
+    and vb.pos.y > brake_y0
+    and approx(vb.gas_pedal, 0.0, 0.0001)
+    and approx(vb.brake_pedal, 1.0, 0.0001)
+    and vb.on_ground and vehicle_finite(&vb)) and ok;
+
+  // Handbrake locks/skids rear wheels, slows and slides with steering.
+  let vh = make_settled_infernus(&h, &db, &w, step);
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vh, &h, 1.0, 0.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  i = 0;
+  while i < 20 {
+    vehicle_update_physics_inputs(&vh, &h, 1.0, 0.0, 0.0, 0.5, &db, &w, step);
+    i += 1;
+  }
+  let before_hand = vh.speed;
+  let hand_heading0 = vh.heading;
+  i = 0;
+  while i < 10 {
+    vehicle_update_physics_inputs(&vh, &h, 0.0, 0.0, 1.0, 0.5, &db, &w, step);
+    i += 1;
+  }
+  let hand_lat = vehicle_lateral_speed(&vh);
+  io.println("VEHICLE physics.handbrake10 before={before_hand} after={vh.speed} lat={hand_lat} heading={vh.heading} skid=({vh.wheel_fl_skid},{vh.wheel_fr_skid},{vh.wheel_rl_skid},{vh.wheel_rr_skid}) hb={vh.handbrake_on}");
+  ok = check(&io, "physics.handbrake_slows_and_slides",
+    vh.speed < before_hand - 0.02
+    and vh.speed > -0.01
+    and vh.handbrake_on and approx(vh.handbrake, 1.0, 0.0001)
+    and vh.wheel_rl_skid and vh.wheel_rr_skid
+    and abs_f32_test(hand_lat) > 0.001
+    and abs_f32_test(vh.heading - hand_heading0) > 0.02
+    and vh.on_ground and vehicle_finite(&vh)) and ok;
+
+  // Brake held at rest selects reverse gear 0.
+  let vrev = make_settled_infernus(&h, &db, &w, step);
+  i = 0;
+  while i < 60 {
+    vehicle_update_physics_inputs(&vrev, &h, 0.0, 1.0, 0.0, 0.0, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.reverse60 pos=({vrev.pos.x},{vrev.pos.y},{vrev.pos.z}) speed={vrev.speed} gear={vrev.gear} gas={vrev.gas_pedal} vel=({vrev.velocity.x},{vrev.velocity.y},{vrev.velocity.z})");
+  ok = check(&io, "physics.brake_at_rest_selects_reverse",
+    vrev.gear == 0
+    and vrev.speed < -0.1 and vrev.velocity.y < -0.1
+    and vrev.pos.y < -5.0
+    and vrev.gas_pedal < -0.5
+    and vrev.on_ground and vehicle_finite(&vrev)) and ok;
+
+  // Pad-driven wrapper + occupancy hooks + horn.
+  let vp = make_settled_infernus(&h, &db, &w, step);
+  let pad = pad_new();
+  let cs = controller_state_new();
+  cs.cross = +255;
+  cs.left_shock = +255;
+  pad_set_new_state(&pad, cs);
+  let occ_x0 = vp.pos.x;
+  let occ_y0 = vp.pos.y;
+  vehicle_exit(&vp);
+  i = 0;
+  while i < 20 {
+    vehicle_update_physics(&vp, &h, &pad, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.pad_unoccupied speed={vp.speed} occupied={vp.occupied} horn={vp.horn} pos=({vp.pos.x},{vp.pos.y},{vp.pos.z})");
+  ok = check(&io, "physics.unoccupied_ignores_drive_pad",
+    !vp.occupied and abs_f32_test(vp.speed) < 0.001
+    and abs_f32_test(vp.pos.x - occ_x0) < 0.001
+    and approx(vp.pos.y, occ_y0, 0.001)
+    and vp.horn) and ok;
+  vehicle_enter(&vp);
+  i = 0;
+  while i < 60 {
+    vehicle_update_physics(&vp, &h, &pad, &db, &w, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.pad_occupied speed={vp.speed} occupied={vp.occupied} horn={vp.horn} pos=({vp.pos.x},{vp.pos.y},{vp.pos.z}) gear={vp.gear}");
+  ok = check(&io, "physics.pad_wrapper_drives_occupied_car",
+    vp.occupied and vp.speed > 0.2 and vp.pos.y > 5.0
+    and vp.gear >= 2 and vp.horn
+    and vehicle_is_upright(&vp) and vehicle_finite(&vp)) and ok;
+
+  // Reset helper preserves health/occupancy and clears kinematics.
+  let vr = make_settled_infernus(&h, &db, &w, step);
+  vr.health = 250.0;
+  let target_pos = vec3(1.0, 2.5, 1.0);
+  vehicle_reset(&vr, target_pos, 0.75);
+  io.println("VEHICLE physics.reset pos=({vr.pos.x},{vr.pos.y},{vr.pos.z}) heading={vr.heading} speed={vr.speed} gear={vr.gear} health={vr.health} vel=({vr.velocity.x},{vr.velocity.y},{vr.velocity.z})");
+  ok = check(&io, "physics.reset_helper",
+    vec_near(vr.pos, 1.0, 2.5, 1.0, 0.0001)
+    and approx(vr.heading, 0.75, 0.0001)
+    and approx(vr.pitch, 0.0, 0.0001) and approx(vr.roll, 0.0, 0.0001)
+    and abs_f32_test(vr.speed) < 0.0001
+    and vr.gear == 1 and vr.steering == 0.0 and vr.steer_angle == 0.0
+    and abs_f32_test(vr.velocity.x) < 0.0001
+    and abs_f32_test(vr.velocity.y) < 0.0001
+    and abs_f32_test(vr.velocity.z) < 0.0001
+    and abs_f32_test(vr.angular_velocity.x) < 0.0001
+    and abs_f32_test(vr.angular_velocity.y) < 0.0001
+    and abs_f32_test(vr.angular_velocity.z) < 0.0001
+    and vr.wheel_contact_count == 0 and !vr.on_ground
+    and approx(vr.health, 250.0, 0.0001)
+    and vr.occupied and vehicle_is_upright(&vr)) and ok;
+  ok
+}
+
+fn physics_collision_tests(&io: &IO, &h: &HandlingData, &db: &CollisionDB) -> Bool {
+  let ok = true;
+  let step: F32 = 50.0 / 30.0;
+
+  // Wall at y = 5..6, z = 0..3.  Front bumper must stop at the wall.
+  let ww = make_ground_world();
+  collision_world_add_box(
+    &ww, vec3(-10.0, 5.0, 0.0), vec3(10.0, 6.0, 3.0), 1,
+  );
+  let vw = make_settled_infernus(&h, &db, &ww, step);
+  let i = 0;
+  while i < 80 {
+    vehicle_update_physics_inputs(&vw, &h, 1.0, 0.0, 0.0, 0.0, &db, &ww, step);
+    i += 1;
+  }
+  let half_len = h.dimension.y * 0.5;
+  let front_bumper = vw.pos.y + half_len;
+  io.println("VEHICLE physics.wall pos=({vw.pos.x},{vw.pos.y},{vw.pos.z}) front={front_bumper} vel=({vw.velocity.x},{vw.velocity.y},{vw.velocity.z}) speed={vw.speed} health={vw.health} yaw={vw.heading}");
+  ok = check(&io, "physics.wall_stops_without_tunneling",
+    front_bumper <= 5.05 and front_bumper >= 4.7
+    and vw.pos.y > 2.5 and vw.pos.y < 3.1
+    and abs_f32_test(vw.pos.x) < 0.1
+    and abs_f32_test(vw.velocity.y) < 0.05
+    and abs_f32_test(vw.heading) < 0.05
+    and vw.health < 1000.0 and vw.health > 0.0
+    and vw.on_ground and vw.wheel_contact_count == 4
+    and vehicle_is_upright(&vw) and vehicle_finite(&vw)) and ok;
+
+  // Resting against wall under continued throttle: stable, no extra damage.
+  let rest_y = vw.pos.y;
+  let rest_x = vw.pos.x;
+  let rest_z = vw.pos.z;
+  let rest_health = vw.health;
+  i = 0;
+  while i < 30 {
+    vehicle_update_physics_inputs(&vw, &h, 1.0, 0.0, 0.0, 0.0, &db, &ww, step);
+    i += 1;
+  }
+  io.println("VEHICLE physics.wall_rest pos=({vw.pos.x},{vw.pos.y},{vw.pos.z}) d=({vw.pos.x-rest_x},{vw.pos.y-rest_y},{vw.pos.z-rest_z}) vel=({vw.velocity.x},{vw.velocity.y},{vw.velocity.z}) health={vw.health}");
+  ok = check(&io, "physics.wall_rest_stable_no_jitter",
+    abs_f32_test(vw.pos.x - rest_x) < 0.01
+    and abs_f32_test(vw.pos.y - rest_y) < 0.01
+    and abs_f32_test(vw.pos.z - rest_z) < 0.01
+    and abs_f32_test(vw.health - rest_health) < 0.01
+    and abs_f32_test(vw.velocity.y) < 0.05
+    and vw.pos.y + half_len <= 5.05
+    and vehicle_finite(&vw)) and ok;
+
+  // Deterministic repeat of a mixed sequence with ground contact.
+  let wg = make_ground_world();
+  let vy1 = make_settled_infernus(&h, &db, &wg, step);
+  let vy2 = make_settled_infernus(&h, &db, &wg, step);
+  let k = 0;
+  while k < 120 {
+    let gas: F32 = if k < 70 { 1.0 } else { if k >= 90 and k < 100 { 0.0 } else { 1.0 } };
+    let brake: F32 = if k >= 100 and k < 110 { 1.0 } else { 0.0 };
+    let hand: F32 = if k >= 70 and k < 80 { 1.0 } else { 0.0 };
+    let steer: F32 = if k < 20 { 0.0 }
+      else { if k < 50 { 1.0 }
+      else { if k < 70 { -1.0 } else { 0.3 } } };
+    vehicle_update_physics_inputs(&vy1, &h, gas, brake, hand, steer, &db, &wg, step);
+    vehicle_update_physics_inputs(&vy2, &h, gas, brake, hand, steer, &db, &wg, step);
+    k += 1;
+  }
+  let exact_repeat = vy1.pos.x == vy2.pos.x and vy1.pos.y == vy2.pos.y
+    and vy1.pos.z == vy2.pos.z
+    and vy1.velocity.x == vy2.velocity.x
+    and vy1.velocity.y == vy2.velocity.y
+    and vy1.velocity.z == vy2.velocity.z
+    and vy1.angular_velocity.x == vy2.angular_velocity.x
+    and vy1.angular_velocity.y == vy2.angular_velocity.y
+    and vy1.angular_velocity.z == vy2.angular_velocity.z
+    and vy1.heading == vy2.heading and vy1.speed == vy2.speed
+    and vy1.steering == vy2.steering
+    and vy1.wheel_fl_compression == vy2.wheel_fl_compression;
+  io.println("VEHICLE physics.determinism p1=({vy1.pos.x},{vy1.pos.y},{vy1.pos.z}) p2=({vy2.pos.x},{vy2.pos.y},{vy2.pos.z}) speed={vy1.speed} exact={exact_repeat}");
+  ok = check(&io, "physics.deterministic_repeat",
+    exact_repeat
+    and approx(vy1.pos.x, vy2.pos.x, 0.0000001)
+    and approx(vy1.pos.y, vy2.pos.y, 0.0000001)
+    and approx(vy1.pos.z, vy2.pos.z, 0.0000001)
+    and approx(vy1.velocity.x, vy2.velocity.x, 0.0000001)
+    and approx(vy1.velocity.y, vy2.velocity.y, 0.0000001)
+    and approx(vy1.velocity.z, vy2.velocity.z, 0.0000001)
+    and approx(vy1.angular_velocity.x, vy2.angular_velocity.x, 0.0000001)
+    and approx(vy1.angular_velocity.y, vy2.angular_velocity.y, 0.0000001)
+    and approx(vy1.angular_velocity.z, vy2.angular_velocity.z, 0.0000001)
+    and approx(vy1.heading, vy2.heading, 0.0000001)
+    and approx(vy1.speed, vy2.speed, 0.0000001)
+    and vy1.gear == vy2.gear
+    and approx(vy1.steering, vy2.steering, 0.0000001)
+    and approx(vy1.wheel_fl_compression, vy2.wheel_fl_compression, 0.0000001)
+    and vy1.wheel_contact_count == vy2.wheel_contact_count) and ok;
+
+  // State invariants: finite, orthonormal matrix, forward matches matrix.
+  let m = vehicle_matrix(&vy1);
+  let fw = vehicle_forward(&vy1);
+  let r = m.right;
+  let f = m.forward;
+  let u = m.up;
+  let dot_rf = r.x * f.x + r.y * f.y + r.z * f.z;
+  let dot_ru = r.x * u.x + r.y * u.y + r.z * u.z;
+  let dot_fu = f.x * u.x + f.y * u.y + f.z * u.z;
+  let len_r = r.x * r.x + r.y * r.y + r.z * r.z;
+  let len_f = f.x * f.x + f.y * f.y + f.z * f.z;
+  let len_u = u.x * u.x + u.y * u.y + u.z * u.z;
+  io.println("VEHICLE physics.invariants pos=({vy1.pos.x},{vy1.pos.y},{vy1.pos.z}) speed={vy1.speed} health={vy1.health} contacts={vy1.wheel_contact_count}");
+  ok = check(&io, "physics.state_invariants_no_nan",
+    vehicle_finite(&vy1)
+    and vec_near(fw, f.x, f.y, f.z, 0.0001)
+    and vec_near(m.pos, vy1.pos.x, vy1.pos.y, vy1.pos.z, 0.0001)
+    and approx(len_r, 1.0, 0.001) and approx(len_f, 1.0, 0.001)
+    and approx(len_u, 1.0, 0.001)
+    and approx(dot_rf, 0.0, 0.001)
+    and approx(dot_ru, 0.0, 0.001)
+    and approx(dot_fu, 0.0, 0.001)
+    and vy1.health > 0.0 and vy1.health <= 1000.0) and ok;
+  ok
+}
+
+fn abs_f32_test(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+// ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
@@ -678,6 +1176,7 @@ pub fn main(&io: &IO) {
       if !handling_tests(&io, &db) { all_ok = false; }
       if !transmission_tests(&io, &db) { all_ok = false; }
       if !vehicle_tests(&io, &db) { all_ok = false; }
+      if !physics_tests(&io, &db) { all_ok = false; }
       buf.free().or_use(());
     }
   }

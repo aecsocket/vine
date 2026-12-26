@@ -1,75 +1,127 @@
-# revc-slice — reVC V0 vertical slice (Littleha drive)
+# revc-slice — reVC V0 slice + free-roam vertical slice
 
-Goal: a deterministic headless Vine reVC slice using real Vice City data and
-reusing `#librw` for rendering. Audio is out of scope for V0. See
-`slop/REVC_VERTICAL_SLICE.md` for the goal, acceptance checks, alternatives
-and limitations; `slop/REVC_PORT_INDEX.md` has the full reVC source index and
-effort estimate.
+Goal: deterministic headless Vine reVC experiments using real Vice City assets
+and reusing `#librw` for rendering. Audio is out of scope.
+
+- V0 vertical slice: static/kinematic Littleha Infernus drive + low-res
+  driving video. Notes: `slop/REVC_VERTICAL_SLICE.md`.
+- Free-roam vertical slice: real collision, 3D vehicle physics/contact, on-foot
+  walk/run/aim/jump/shoot, HUD, free-roam camera, full-city world streaming,
+  plus reVC-aligned library layout. Notes: `slop/REVC_FREEROAM*.md`,
+  `slop/REVC_STRUCTURE.md`.
+
+## Library layout (`vine-city/revc/`, mirrors reVC `src/`)
+
+Pure library code: no `&IO`, no host file paths, no kernel/capability coupling,
+no shared mutable globals/threads. Experiments load assets through the kernel
+`Asset` capability or `Buffer::from_file` and pass values.
+
+- `revc.vi` — root module declaring reVC areas.
+- `math/` — `vector.vi` (`CVector` + trig), `matrix.vi` (`CMatrix`),
+  `placeable.vi` (`CPlaceable`), umbrella `math.vi` re-exporting the public API.
+- `core/` — `timer.vi` (`CTimer`), `clock.vi` (`CClock`), `pad.vi`
+  (`CPad`/`CControllerState`), `pools.vi` (`CPool`), `world.vi` (sector grid),
+  `camera.vi` (free-roam chase/aim/vehicle camera with collision pull-in),
+  `streaming.vi` (full-city sector residency/cache/collision streaming).
+- `control/` — `script.vi` (real `main.scm` parser + SCM VM subset).
+- `vehicles/` — `vehicle.vi` (`handling.cfg` parser, transmission, rigid-body
+  3D physics, wheel contact/suspension, traction/brakes/handbrake, wall
+  collision, plus the legacy kinematic V0 slice API).
+- `collision/` — `collision.vi` (COL parser incl. tolerant damaged streams,
+  model/world queries: ground height, raycast, sphere/capsule push, synthetic
+  boxes, streamed placed COL instances by stable id).
+- `peds/` — `ped.vi` (on-foot locomotion, jump/gravity/ground/wall collision,
+  crouch/aim/actions, vehicle enter/exit, melee/shoot events).
+- `weapons/` — `weapon.vi` (`weapon.dat` parser, 37 weapon types/slots/flags,
+  inventory/ammo/reload/switch, deterministic hitscan/spread/melee fire).
+- `renderer/` — `hud.vi` (real `hud.txd`/`fonts.txd` glyphs: health/armor/
+  money/clock/ammo/wanted/crosshair/radar disc+arrow+north/blip).
 
 ## What runs
 
-- `vine-city/revc/` library (no `&IO`, no host file reads, no shared mutable
-  state/threads):
-  - `math.vi`: reVC `CVector`/`CMatrix`/`CPlaceable` subset.
-  - `timer.vi`: `CTimer` FIX_BUGS deterministic timer.
-  - `clock.vi`: `CClock` update/set/query/store.
-  - `pad.vi`: `CPad`/`CControllerState` control subset.
-  - `pool.vi`: `CPool` 7-bit-id handle semantics.
-  - `world.vi`: 80x80 sector grid/add/remove/update/radius queries.
-  - `script.vi`: real `main.scm` header/object/mission table parser +
-    SCM VM core (`WAIT`, `GOTO`, vars/arithmetic/comparisons, `GOSUB`,
-    `RETURN`, `START_NEW_SCRIPT`, `TERMINATE`, `ANDOR`, `IF`, `SCRIPT_NAME`).
-  - `vehicle.vi`: `handling.cfg` parser + `ConvertDataToGameUnits`,
-    `cTransmission` gear ratios/gear select/drive acceleration, and a
-    documented kinematic vehicle step driven by `CPad`.
-- `tests_core.vi`, `tests_script.vi`, `tests_vehicle.vi`: unit/oracle tests.
-- `slice.vi`: real `main.scm` + `handling.cfg` + Littleha IDE/IPL/IMG world +
-  Infernus DFF/TXD from `gta3.img` + `models/generic/wheels.DFF`; runs 120
-  deterministic fixed ticks with scripted pad inputs (accelerate, steer,
-  brake), updates timer/clock/clock/script/world/vehicle, renders start/mid/
-  end frames through `#librw` to `out/slice_tick_{000,060,120}.ppm`, writes
-  `out/slice_stats.json` and a state signature.
-- `run.py` runs all suites + slice and calls `verify.py`.
-- `verify.py` independently checks library boundary, unit logs, real
-  main.scm/handling.cfg oracle values, timeline state, nonblank/distinct PPM
-  frames, and deterministic state hash.
-- `video.vi` + `run_video.py`: short driving clip capture. Renders 26 PPM
-  frames at **240×135** (ticks 0..75, step 3; stream 60 m / draw scale 0.35,
-  per-frame frustum culling, fresh target/Device per frame), then encodes:
-  - `out/infernus_drive.mp4` — 480×270 (2× nearest), 24 fps motion-interpolated
-    H.264, ~3.46 s (83 frames), CRF 18 yuv420p, ~349 KB
-  - `out/infernus_drive.gif` — 480×270 looping GIF, 26 source frames, ~1.25 MB
-  - `out/infernus_drive_contact_sheet.png` — 5-point contact sheet
-  - `out/video_stats.json`, `out/video_report.json`, `out/video.log`
-  Re-run/re-encode: `python3 vine-city/experiments/revc-slice/run_video.py`
-  (full render ~199 s; `--reuse-frames` rebuilds video from existing frames).
+- `tests_core.vi`, `tests_script.vi`, `tests_vehicle.vi`: V0 unit/oracle
+  suites (plus extended vehicle physics checks).
+- `tests_collision.vi`: synthetic boxes + real COL parsing/hits/capsule +
+  Littleha world + streaming instance add/remove tests.
+- `tests_weapon.vi`, `tests_ped.vi`: weapon DB/fire/inventory and on-foot
+  movement/action tests.
+- `tests_hud.vi`, `tests_camera.vi`: HUD render tests across resolutions and
+  camera mode/collision/determinism tests.
+- `tests_streaming.vi`: full-city manifest/IDE/IPL/COL load, sector load/unload
+  hysteresis, bounded refcount/LRU cache eviction/compaction, collision
+  instance streaming, deterministic repeated focus trajectories.
+- `slice.vi` + `run.py`/`verify.py`: V0 static/kinematic Littleha drive slice.
+- `video.vi` + `run_video.py`: V0 Infernus driving video capture
+  (`out/infernus_drive.{mp4,gif}`, contact sheet; low-res 240×135 source).
+- `freeroam.vi` + `run_freeroam.py`/`verify_freeroam.py`: integrated free-roam
+  scenario on the full VC city:
+  - loads `data/gta_vc.dat` (31 IDE/36 IPL), all 33 generic/area/vehicle/
+    weapon COL files, real HUD/fonts, handling/weapon data, player/Infernus DFF
+    + TXD from `gta3.img`;
+  - builds full-city placement/sector index (9,114 placements, 1,755 nonempty
+    sectors) and streams sectors around active entity with `load_radius=55 m`,
+    `unload_radius=70 m`, `max_cached_models=64`, `max_cached_txds=40`;
+  - scripted deterministic ticks: aim/shoot wall (tick 18 capture), walk/run
+    (tick 48), enter Infernus and drive north across sectors while streaming
+    old sectors out/new ones in and collision follows (tick 120), brake and
+    exit (tick 215) with HUD + free-roam camera on every rendered frame;
+  - writes `out/freeroam_shoot/run/drive/exit.ppm` (+ `.png`/contact sheet if
+    ImageMagick exists), `out/freeroam_stats.json` with full city/streaming/
+    gameplay/frame evidence and deterministic `state_hash`.
 
 ## Run
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
+# V0 slice + unit suites + verification
 python3 vine-city/experiments/revc-slice/run.py
+# Free-roam all suites + integrated full-city streaming scenario + verify
+python3 vine-city/experiments/revc-slice/run_freeroam.py
+# Optional V0 driving clip re-encode/render
+python3 vine-city/experiments/revc-slice/run_video.py [--reuse-frames]
+```
+
+Unit tests can also be run directly with:
+
+```sh
+./target/release/hivm vine-city/experiments/revc-slice/tests_core.vi \
+  --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+# asset/world scenarios additionally pass:
+#   --lib vine-city/kernel \
+#   --lib provider=vine-city/experiments/librw-world/asset_source.vi
 ```
 
 ## Evidence
 
-See `out/` (logs, `slice_stats.json`, `slice_tick_*.ppm`, verification,
-media hashes) and `slop/REVC_VERTICAL_SLICE.md`.
+See `out/`: logs, `slice_stats.json`, `freeroam_stats.json`,
+`freeroam_verification.json`, PPM/PNG frames, contact sheets and media hashes.
+Notes in the main workspace `slop/REVC_VERTICAL_SLICE.md`,
+`slop/REVC_FREEROAM*.md`, `slop/REVC_STRUCTURE.md`.
 
-## Limits (V0)
+## Limits
 
-- Script VM supports the core command subset above; real `main.scm` startup
-  smoke executes through `SCRIPT_NAME` and stops at the first unsupported
-  command (`362` DO_FADE in the snapshot at this commit).
-- Vehicle update is a deterministic kinematic slice after the faithful
-  handling/transmission core, not full reVC suspension/wheel/collision physics.
-- World is the Littleha cluster, not full-city streaming; static exterior only.
-- No audio, peds/AI, weapons, HUD/frontend, save/load, weather/timecycle/water,
-  or collision queries in V0.
-- Frames use the software `#librw` rasterizer in a headless script (PPM
-  export); performance is prototype-level, not 30 fps gameplay. The video
-  uses source 240×135 with fewer streamed/drawn placements (10 drawn/12
-  instances, ~3.4–4.0k triangles) because 480×270/full-scene frames took ~25 s
-  each and a 320×180 shared-target attempt OOMed; 26 frames at 240×135 took
-  ~196 s total on host. The clip covers acceleration + slight left steering
-  (ticks 0..75), contains no audio, and ends before the braking/reverse part.
+- Script VM supports the core command subset; real `main.scm` startup smoke
+  stops at the first unsupported command (362 `DO_FADE`).
+- Audio, save/load, full mission script, AI/traffic/ped population, weather/
+  timecycle, water/boats/aircraft, full RenderWare rendering features remain
+  out of scope for this pass.
+- Collision: broadphase is a linear instance scan (~17.5 ms/query with 666
+  instances in the headless interpreter); `peds.col` has 4 corrupted entries
+  (26 of 30 salvaged); no dynamic entity-vs-entity collision; capsule
+  approximation for non-uniform scale.
+- Vehicle physics: simplified per-wheel ray ground sampling (no surface type
+  from collision yet), estimated wheel positions/radius from handling dims,
+  no wheel spin visuals/buoyancy/detailed damage; legacy kinematic slice API
+  retained for V0 compatibility.
+- Player/weapons: subset of on-foot actions (walk/run/sprint/crouch/jump/aim/
+  shoot/melee/reload/switch/enter/exit); no ragdoll/swimming/special fire
+  modes; simplified ped animation/state.
+- HUD: real glyphs/disc/arrow/north/blip assets but radar uses fallback
+  disc/grid instead of real `gta3.img` radar map tiles; no full Radar.cpp tile
+  streaming.
+- Streaming: full-city parse and synchronous sector loads are slow in the
+  headless Vine interpreter (large building DFF/TXD decodes); no async
+  prefetch/per-frame load budget; budgets are soft when active sectors alone
+  exceed them; only static map placements are streamed, not dynamic entities.
+- Rendering is the software prototype `#librw` rasterizer in a headless
+  script (PPM export), not 30 fps gameplay.

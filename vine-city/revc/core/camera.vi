@@ -1,0 +1,649 @@
+/// reVC free-roam camera state and update (pure library, no globals/IO).
+///
+/// Reference sources (read-only):
+///  - `core/Cam.cpp` / `core/Camera.h`:
+///      * `CCam::Process_FollowPed` / `Process_FollowPedWithMouse` orbit chase
+///        and right-stick look code (`fBaseDist`, `fAngleDist`, `fTranslateCamUp`,
+///        `fStickSens`, `DefaultFOV`, pitch clamp DEGTORAD(45)/DEGTORAD(-89.5)).
+///      * `CCam::Process_BehindCar` / `Process_FollowCar_SA` /
+///        `Cam_On_A_String_Unobscured` vehicle chase geometry.
+///      * `CCamera::AvoidTheGeometry` line-of-sight camera clipping.
+///  - `core/Pad.cpp` / `Pad.h`: right-stick LookAround / GetCarGun axes.
+///  - `collision/...`: collision line test via `collision_world_line`.
+///
+/// This is a compact orbit-chase subset rather than a full CCam/Camera port:
+/// global static state (`TheCamera`, `CCam` statics, `CTimer`) is replaced by
+/// explicit `FreeCamera` state and a caller-provided `time_step`.
+///
+/// Angle conventions:
+///  - `heading`/`yaw` use reVC's `CVector::Heading` convention: heading 0 faces
+///    +Y, `forward = (-sin(h), cos(h), 0)`, `right = (cos(h), sin(h), 0)`.
+///  - `pitch` is the look-direction elevation in radians; positive looks up,
+///    negative looks down.  Orbit eye positions sit above the anchor for
+///    negative pitch (`eye = anchor + right*shoulder - look_dir*distance`).
+///  - Right stick +X orbits/turns the view right (decreases yaw); +Y looks
+///    down (decreases pitch), matching the controller Y-down convention used
+///    by `Pad` (`GetAccelerate = -2*RightStickY` in mode 3).
+///
+/// All vectors returned are `#revc::math::Vec3`; the renderer bridge is left
+/// to the experiment (`camera_look_at_focal(eye, target, up, focal, ...)`).
+
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_dot,
+  sin_f32, cos_f32, atan2_f32, PI, TWO_PI,
+};
+use #revc::core::pad::{
+  Pad, controller_state_right_stick_x, controller_state_right_stick_y,
+  pad_are_player_controls_disabled,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_line,
+};
+
+// ---------------------------------------------------------------------------
+// Public constants (mode, geometry, sensitivity, limits)
+// ---------------------------------------------------------------------------
+
+pub const CAM_MODE_ON_FOOT: N32 = 0;
+pub const CAM_MODE_AIM: N32 = 1;
+pub const CAM_MODE_VEHICLE: N32 = 2;
+pub const CAM_MODE_FIXED: N32 = 3;
+
+/// Sentinel for `CameraTarget.mode`: keep the camera's current mode.
+pub const CAM_MODE_KEEP: N32 = 255;
+
+// Aliases kept descriptive for integration code.
+pub const CAM_MODE_ON_FOOT_CHASE: N32 = CAM_MODE_ON_FOOT;
+pub const CAM_MODE_ON_FOOT_AIM: N32 = CAM_MODE_AIM;
+pub const CAM_MODE_VEHICLE_CHASE: N32 = CAM_MODE_VEHICLE;
+
+/// Base focal matching the existing revc-slice chase camera.
+pub const CAM_BASE_FOCAL: F32 = 1.7;
+
+/// On-foot chase: 4.5m horizontal behind, 1.5m above, chest target 1.2m.
+pub const CAM_ON_FOOT_HORIZ_DIST: F32 = 4.5;
+pub const CAM_ON_FOOT_HEIGHT: F32 = 1.5;
+pub const CAM_ON_FOOT_TARGET_HEIGHT: F32 = 1.2;
+pub const CAM_ON_FOOT_FOCAL: F32 = 1.7;
+
+/// On-foot aim: 2.2m behind, 0.5m above, 0.5m right shoulder, zoomed focal.
+pub const CAM_AIM_HORIZ_DIST: F32 = 2.2;
+pub const CAM_AIM_HEIGHT: F32 = 0.5;
+pub const CAM_AIM_TARGET_HEIGHT: F32 = 1.35;
+pub const CAM_AIM_SHOULDER: F32 = 0.5;
+pub const CAM_AIM_FOCAL: F32 = 2.4;
+pub const CAM_AIM_LOOK_DIST: F32 = 20.0;
+
+/// Vehicle chase: 7.5m behind, 3.5m above a 1.0m vehicle target point.
+pub const CAM_VEHICLE_HORIZ_DIST: F32 = 7.5;
+pub const CAM_VEHICLE_HEIGHT: F32 = 3.5;
+pub const CAM_VEHICLE_TARGET_HEIGHT: F32 = 1.0;
+pub const CAM_VEHICLE_FOCAL: F32 = 1.7;
+/// Forward speed below this (m/s, negative) triggers the reverse/rear view.
+pub const CAM_VEHICLE_REVERSE_SPEED: F32 = -0.5;
+
+/// Look limits and rates (radians, per second where applicable).
+pub const CAM_PITCH_MIN: F32 = -1.10; // look down ~63 deg
+pub const CAM_PITCH_MAX: F32 = 0.55;  // look up ~31.5 deg
+pub const CAM_STICK_DEADZONE: F32 = 0.12;
+pub const CAM_LOOK_YAW_RATE: F32 = 2.6;
+pub const CAM_LOOK_PITCH_RATE: F32 = 1.6;
+
+/// Smoothing rates (1/s for exponential damping `1 - exp(-rate*dt)`).
+pub const CAM_POS_DAMP: F32 = 18.0;
+pub const CAM_HEADING_DAMP: F32 = 7.0;
+pub const CAM_YAW_DAMP: F32 = 11.0;
+pub const CAM_FOCAL_DAMP: F32 = 12.0;
+
+/// Camera collision spare distance kept from a wall/obstacle surface.
+pub const CAM_COLLISION_MARGIN: F32 = 0.15;
+
+/// Maximum time_step accepted per update (keeps explicit stepping stable).
+pub const CAM_MAX_TIME_STEP: F32 = 0.25;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// Target description consumed by `free_camera_update`.
+/// `mode == CAM_MODE_KEEP` preserves the camera's current mode; otherwise the
+/// camera switches to `mode` (same semantics as `free_camera_set_mode`).
+/// `speed` is signed forward speed (m/s) used for vehicle reverse view.
+pub struct* CameraTarget(pub {
+  pos: Vec3,
+  heading: F32,
+  speed: F32,
+  mode: N32,
+});
+
+pub fn camera_target_new(pos: Vec3, heading: F32) -> CameraTarget {
+  CameraTarget({ pos, heading, speed: 0.0, mode: CAM_MODE_KEEP })
+}
+
+pub fn camera_target_with_mode(
+  pos: Vec3,
+  heading: F32,
+  speed: F32,
+  mode: N32,
+) -> CameraTarget {
+  CameraTarget({ pos, heading, speed, mode })
+}
+
+pub fn camera_target_vehicle(pos: Vec3, heading: F32, speed: F32) -> CameraTarget {
+  CameraTarget({ pos, heading, speed, mode: CAM_MODE_VEHICLE })
+}
+
+pub fn camera_target_on_foot(pos: Vec3, heading: F32) -> CameraTarget {
+  CameraTarget({ pos, heading, speed: 0.0, mode: CAM_MODE_ON_FOOT })
+}
+
+pub struct* FreeCamera(pub {
+  mode: N32,
+  // Camera view heading (radians; 0 looks toward +Y).
+  yaw: F32,
+  // Camera look-direction elevation (radians; positive looks up).
+  pitch: F32,
+  // Spherical orbit radius from anchor to desired eye (metres).
+  distance: F32,
+  // Current vertical eye offset above the anchor (metres, updated per frame).
+  height: F32,
+  // Sideways right-shoulder offset from the anchor (metres).
+  shoulder_offset: F32,
+  // Final (collision-clamped) eye position.
+  eye: Vec3,
+  // Look target: anchor for chase modes, 20m ahead along aim ray for AIM.
+  target: Vec3,
+  // Effective perspective focal length (librw `camera_look_at_focal`).
+  focal: F32,
+  // `focal / CAM_BASE_FOCAL` (1.0 on foot/vehicle, ~1.41 aimed).
+  zoom: F32,
+  // Exponentially smoothed target position (anchor base before height).
+  smooth_pos: Vec3,
+  // Exponentially smoothed target heading (vehicle/on-foot follow).
+  smooth_heading: F32,
+  // Manual right-stick orbit yaw offset relative to target heading.
+  look_yaw: F32,
+  // Manual right-stick pitch offset relative to mode default pitch.
+  look_pitch: F32,
+  // Deadzone-shaped right-stick accumulator for this frame.
+  look_input_x: F32,
+  look_input_y: F32,
+  // True when the target->eye segment was clipped by collision.
+  collision_hit: Bool,
+  // Segment distance from anchor to collision hit (0 when no hit).
+  collision_distance: F32,
+  // False until the first update after new/reset/mode-switch (snap frame).
+  initialized: Bool,
+});
+
+// ---------------------------------------------------------------------------
+// Mode geometry helpers
+// ---------------------------------------------------------------------------
+
+fn mode_horiz_dist(mode: N32) -> F32 {
+  if mode == CAM_MODE_AIM {
+    CAM_AIM_HORIZ_DIST
+  } else {
+    if mode == CAM_MODE_VEHICLE {
+      CAM_VEHICLE_HORIZ_DIST
+    } else {
+      CAM_ON_FOOT_HORIZ_DIST
+    }
+  }
+}
+
+fn mode_vert_height(mode: N32) -> F32 {
+  if mode == CAM_MODE_AIM {
+    CAM_AIM_HEIGHT
+  } else {
+    if mode == CAM_MODE_VEHICLE {
+      CAM_VEHICLE_HEIGHT
+    } else {
+      CAM_ON_FOOT_HEIGHT
+    }
+  }
+}
+
+fn mode_anchor_height(mode: N32) -> F32 {
+  if mode == CAM_MODE_AIM {
+    CAM_AIM_TARGET_HEIGHT
+  } else {
+    if mode == CAM_MODE_VEHICLE {
+      CAM_VEHICLE_TARGET_HEIGHT
+    } else {
+      CAM_ON_FOOT_TARGET_HEIGHT
+    }
+  }
+}
+
+fn mode_shoulder(mode: N32) -> F32 {
+  if mode == CAM_MODE_AIM { CAM_AIM_SHOULDER } else { 0.0 }
+}
+
+fn mode_focal(mode: N32) -> F32 {
+  if mode == CAM_MODE_AIM {
+    CAM_AIM_FOCAL
+  } else {
+    if mode == CAM_MODE_VEHICLE {
+      CAM_VEHICLE_FOCAL
+    } else {
+      CAM_ON_FOOT_FOCAL
+    }
+  }
+}
+
+/// Orbit radius `sqrt(horiz^2 + height^2)`.
+fn mode_distance(mode: N32) -> F32 {
+  let h = mode_horiz_dist(mode);
+  let v = mode_vert_height(mode);
+  (h * h + v * v).sqrt()
+}
+
+/// Default pitch whose look ray goes `height` down over `horiz` horizontal:
+/// `pitch = -atan2(height, horiz)`.
+fn mode_base_pitch(mode: N32) -> F32 {
+  -atan2_f32(mode_vert_height(mode), mode_horiz_dist(mode))
+}
+
+fn mode_pos_damp(mode: N32) -> F32 {
+  if mode == CAM_MODE_VEHICLE { 14.0 } else { CAM_POS_DAMP }
+}
+
+fn mode_heading_damp(mode: N32) -> F32 {
+  if mode == CAM_MODE_VEHICLE {
+    4.5
+  } else {
+    if mode == CAM_MODE_AIM { 12.0 } else { CAM_HEADING_DAMP }
+  }
+}
+
+fn mode_yaw_damp(mode: N32) -> F32 {
+  if mode == CAM_MODE_VEHICLE {
+    6.5
+  } else {
+    if mode == CAM_MODE_AIM { 14.0 } else { CAM_YAW_DAMP }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local math helpers
+// ---------------------------------------------------------------------------
+
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+fn wrap_angle(a: F32) -> F32 {
+  let x = a;
+  let guard = 0;
+  while x >= PI and guard < 1000 {
+    x -= TWO_PI;
+    guard += 1;
+  }
+  while x < -PI and guard < 1000 {
+    x += TWO_PI;
+    guard += 1;
+  }
+  x
+}
+
+fn angle_diff(from: F32, to: F32) -> F32 {
+  wrap_angle(to - from)
+}
+
+fn angle_lerp(from: F32, to: F32, t: F32) -> F32 {
+  wrap_angle(from + angle_diff(from, to) * t)
+}
+
+fn vec3_lerp(a: Vec3, b: Vec3, t: F32) -> Vec3 {
+  vec3(
+    a.x + (b.x - a.x) * t,
+    a.y + (b.y - a.y) * t,
+    a.z + (b.z - a.z) * t,
+  )
+}
+
+/// Exponential smoothing factor `1 - exp(-rate*dt)`; 0 for non-positive dt.
+fn damp_factor(rate: F32, dt: F32) -> F32 {
+  if dt <= 0.0 {
+    0.0
+  } else {
+    1.0 - (-rate * dt).exp()
+  }
+}
+
+/// Radial deadzone remapping [deadzone, 1] -> [0, 1] with sign preserved.
+fn stick_deadzone(v: F32) -> F32 {
+  let av = abs_f32(v);
+  if av <= CAM_STICK_DEADZONE {
+    0.0
+  } else {
+    let mag = clamp_f32((av - CAM_STICK_DEADZONE) / (1.0 - CAM_STICK_DEADZONE), 0.0, 1.0);
+    if v < 0.0 { -mag } else { mag }
+  }
+}
+
+fn look_dir_from_yaw_pitch(yaw: F32, pitch: F32) -> Vec3 {
+  let cy = cos_f32(yaw);
+  let sy = sin_f32(yaw);
+  let cp = cos_f32(pitch);
+  let sp = sin_f32(pitch);
+  vec3(-sy * cp, cy * cp, sp)
+}
+
+fn forward_from_yaw(yaw: F32) -> Vec3 {
+  vec3(-sin_f32(yaw), cos_f32(yaw), 0.0)
+}
+
+fn right_from_yaw(yaw: F32) -> Vec3 {
+  vec3(cos_f32(yaw), sin_f32(yaw), 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Construction / lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn free_camera_new() -> FreeCamera {
+  let c = FreeCamera({
+    mode: CAM_MODE_ON_FOOT,
+    yaw: 0.0,
+    pitch: mode_base_pitch(CAM_MODE_ON_FOOT),
+    distance: mode_distance(CAM_MODE_ON_FOOT),
+    height: CAM_ON_FOOT_HEIGHT,
+    shoulder_offset: 0.0,
+    eye: vec3(0.0, 0.0, 0.0),
+    target: vec3(0.0, 0.0, 0.0),
+    focal: CAM_ON_FOOT_FOCAL,
+    zoom: 1.0,
+    smooth_pos: vec3(0.0, 0.0, 0.0),
+    smooth_heading: 0.0,
+    look_yaw: 0.0,
+    look_pitch: 0.0,
+    look_input_x: 0.0,
+    look_input_y: 0.0,
+    collision_hit: false,
+    collision_distance: 0.0,
+    initialized: false,
+  });
+  c
+}
+
+/// Reset all state to a fresh on-foot chase camera (first update snaps).
+pub fn free_camera_reset(&c: &FreeCamera) {
+  c.mode = CAM_MODE_ON_FOOT;
+  c.yaw = 0.0;
+  c.pitch = mode_base_pitch(CAM_MODE_ON_FOOT);
+  c.distance = mode_distance(CAM_MODE_ON_FOOT);
+  c.height = CAM_ON_FOOT_HEIGHT;
+  c.shoulder_offset = 0.0;
+  c.eye = vec3(0.0, 0.0, 0.0);
+  c.target = vec3(0.0, 0.0, 0.0);
+  c.focal = CAM_ON_FOOT_FOCAL;
+  c.zoom = 1.0;
+  c.smooth_pos = vec3(0.0, 0.0, 0.0);
+  c.smooth_heading = 0.0;
+  c.look_yaw = 0.0;
+  c.look_pitch = 0.0;
+  c.look_input_x = 0.0;
+  c.look_input_y = 0.0;
+  c.collision_hit = false;
+  c.collision_distance = 0.0;
+  c.initialized = false;
+}
+
+/// Switch camera mode and apply that mode's geometry defaults.  Calling with
+/// the current mode is a no-op (so per-frame integration calls do not erase
+/// accumulated look input).  The first update after a switch snaps position
+/// and yaw; focal/zoom smoothly transitions toward the mode focal.
+pub fn free_camera_set_mode(&c: &FreeCamera, mode: N32) {
+  if mode > CAM_MODE_FIXED or mode == c.mode {
+    return;
+  }
+  c.mode = mode;
+  c.distance = mode_distance(mode);
+  c.height = mode_vert_height(mode);
+  c.shoulder_offset = mode_shoulder(mode);
+  c.pitch = mode_base_pitch(mode);
+  c.look_yaw = 0.0;
+  c.look_pitch = 0.0;
+  c.look_input_x = 0.0;
+  c.look_input_y = 0.0;
+  c.collision_hit = false;
+  c.collision_distance = 0.0;
+  c.initialized = false;
+}
+
+/// Apply mode transition if target.mode is explicit (not CAM_MODE_KEEP).
+fn apply_target_mode(&c: &FreeCamera, &target: &CameraTarget) {
+  if target.mode <= CAM_MODE_FIXED and target.mode != c.mode {
+    free_camera_set_mode(&c, target.mode);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Generalized deterministic camera update.
+///
+/// - `target`: position, heading, signed forward speed, optional mode.
+/// - `pad`: right stick X/Y look input (ignored if player controls disabled).
+/// - `db`/`w`: collision world for the target->eye line clamp.  An empty world
+///   (no boxes/placements) never reports a hit.
+/// - `time_step`: explicit seconds (e.g. `timer_get_time_step_seconds()`);
+///   <=0 is treated as 0 (state still recomputed with snapped init if needed),
+///   values > CAM_MAX_TIME_STEP are clamped to CAM_MAX_TIME_STEP.
+pub fn free_camera_update(
+  &c: &FreeCamera,
+  &target: &CameraTarget,
+  &pad: &Pad,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+) {
+  apply_target_mode(&c, &target);
+
+  let dt = if time_step <= 0.0 {
+    0.0
+  } else {
+    if time_step > CAM_MAX_TIME_STEP { CAM_MAX_TIME_STEP } else { time_step }
+  };
+
+  // Base heading including vehicle reverse view (camera swings in front to
+  // look back along the reverse travel direction).
+  let base_heading = target.heading;
+  if c.mode == CAM_MODE_VEHICLE and target.speed < CAM_VEHICLE_REVERSE_SPEED {
+    base_heading = wrap_angle(target.heading + PI);
+  } else {
+    if c.mode == CAM_MODE_FIXED {
+      base_heading = 0.0;
+    }
+  }
+
+  if !c.initialized {
+    c.smooth_pos = target.pos;
+    c.smooth_heading = wrap_angle(base_heading);
+    c.look_yaw = 0.0;
+    c.look_pitch = 0.0;
+    c.yaw = wrap_angle(base_heading);
+    c.pitch = mode_base_pitch(c.mode);
+    c.height = mode_vert_height(c.mode);
+    c.distance = mode_distance(c.mode);
+    c.shoulder_offset = mode_shoulder(c.mode);
+    c.initialized = true;
+  }
+
+  // Smooth target position and heading.
+  let pos_k = damp_factor(mode_pos_damp(c.mode), dt);
+  c.smooth_pos = vec3_lerp(c.smooth_pos, target.pos, pos_k);
+
+  let heading_k = damp_factor(mode_heading_damp(c.mode), dt);
+  c.smooth_heading = angle_lerp(c.smooth_heading, base_heading, heading_k);
+
+  // Read right stick (deadzone + disable gate).
+  let rx = 0.0;
+  let ry = 0.0;
+  if !pad_are_player_controls_disabled(&pad) {
+    rx = stick_deadzone(controller_state_right_stick_x(&pad.new_state));
+    ry = stick_deadzone(controller_state_right_stick_y(&pad.new_state));
+  }
+  c.look_input_x = rx;
+  c.look_input_y = ry;
+
+  // Right stick X orbits right (yaw decreases), Y looks down (pitch decreases).
+  c.look_yaw = wrap_angle(c.look_yaw - rx * CAM_LOOK_YAW_RATE * dt);
+  let base_pitch = mode_base_pitch(c.mode);
+  c.look_pitch = c.look_pitch - ry * CAM_LOOK_PITCH_RATE * dt;
+  c.pitch = clamp_f32(base_pitch + c.look_pitch, CAM_PITCH_MIN, CAM_PITCH_MAX);
+  c.look_pitch = c.pitch - base_pitch;
+
+  // Damped yaw toward smoothed target heading + manual orbit offset.
+  let desired_yaw = wrap_angle(c.smooth_heading + c.look_yaw);
+  let yaw_k = damp_factor(mode_yaw_damp(c.mode), dt);
+  c.yaw = angle_lerp(c.yaw, desired_yaw, yaw_k);
+
+  // Smooth zoom/focal toward mode focal.
+  let focal_k = damp_factor(CAM_FOCAL_DAMP, dt);
+  let tf = mode_focal(c.mode);
+  c.focal = c.focal + (tf - c.focal) * focal_k;
+  c.zoom = c.focal / CAM_BASE_FOCAL;
+
+  // Anchor point and orbit eye.
+  let anchor = vec3(
+    c.smooth_pos.x,
+    c.smooth_pos.y,
+    c.smooth_pos.z + mode_anchor_height(c.mode),
+  );
+  let look = look_dir_from_yaw_pitch(c.yaw, c.pitch);
+  let right = right_from_yaw(c.yaw);
+  let desired_eye = vec3(
+    anchor.x + right.x * c.shoulder_offset - look.x * c.distance,
+    anchor.y + right.y * c.shoulder_offset - look.y * c.distance,
+    anchor.z + right.z * c.shoulder_offset - look.z * c.distance,
+  );
+
+  // Collision: cast from anchor toward desired eye.  Pull the eye back toward
+  // the anchor so it stays at least CAM_COLLISION_MARGIN in front of the hit.
+  c.collision_hit = false;
+  c.collision_distance = 0.0;
+  let mut_eye = desired_eye;
+  let seg = vec3_sub(desired_eye, anchor);
+  let seg_len = vec3_length(seg);
+  if seg_len > 0.00001 {
+    let hit = collision_world_line(&db, &w, anchor, desired_eye);
+    if hit.hit and hit.distance < seg_len {
+      let dir = vec3_scale(seg, 1.0 / seg_len);
+      let safe_dist = if hit.distance > CAM_COLLISION_MARGIN {
+        hit.distance - CAM_COLLISION_MARGIN
+      } else {
+        0.0
+      };
+      mut_eye = vec3_add(anchor, vec3_scale(dir, safe_dist));
+      c.collision_hit = true;
+      c.collision_distance = hit.distance;
+    }
+  }
+
+  c.eye = mut_eye;
+  c.height = c.eye.z - anchor.z;
+
+  if c.mode == CAM_MODE_AIM {
+    // Aim looks along the intended camera yaw/pitch; keep that ray direction
+    // even if collision pulled the eye closer to the shoulder/anchor.
+    c.target = vec3_add(c.eye, vec3_scale(look, CAM_AIM_LOOK_DIST));
+  } else {
+    c.target = anchor;
+  }
+}
+
+/// Convenience wrapper for on-foot input.  Preserves CAM_MODE_AIM if the
+/// camera was switched to aim; otherwise selects CAM_MODE_ON_FOOT.
+pub fn free_camera_set_on_foot_input(
+  &c: &FreeCamera,
+  target_pos: Vec3,
+  target_heading: F32,
+  &pad: &Pad,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+) {
+  if c.mode != CAM_MODE_ON_FOOT and c.mode != CAM_MODE_AIM {
+    free_camera_set_mode(&c, CAM_MODE_ON_FOOT);
+  }
+  let target = camera_target_new(target_pos, target_heading);
+  free_camera_update(&c, &target, &pad, &db, &w, time_step);
+}
+
+/// Convenience wrapper for vehicle chase input; selects CAM_MODE_VEHICLE.
+pub fn free_camera_set_vehicle_input(
+  &c: &FreeCamera,
+  target_pos: Vec3,
+  target_heading: F32,
+  forward_speed: F32,
+  &pad: &Pad,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+) {
+  if c.mode != CAM_MODE_VEHICLE {
+    free_camera_set_mode(&c, CAM_MODE_VEHICLE);
+  }
+  let target = camera_target_vehicle(target_pos, target_heading, forward_speed);
+  free_camera_update(&c, &target, &pad, &db, &w, time_step);
+}
+
+// ---------------------------------------------------------------------------
+// Accessors (renderer bridge + player/weapon integration)
+// ---------------------------------------------------------------------------
+
+pub fn free_camera_mode(&c: &FreeCamera) -> N32 { c.mode }
+pub fn free_camera_eye(&c: &FreeCamera) -> Vec3 { c.eye }
+pub fn free_camera_target(&c: &FreeCamera) -> Vec3 { c.target }
+pub fn free_camera_focal(&c: &FreeCamera) -> F32 { c.focal }
+pub fn free_camera_zoom(&c: &FreeCamera) -> F32 { c.zoom }
+pub fn free_camera_yaw(&c: &FreeCamera) -> F32 { c.yaw }
+pub fn free_camera_pitch(&c: &FreeCamera) -> F32 { c.pitch }
+pub fn free_camera_distance(&c: &FreeCamera) -> F32 { c.distance }
+pub fn free_camera_height(&c: &FreeCamera) -> F32 { c.height }
+pub fn free_camera_shoulder_offset(&c: &FreeCamera) -> F32 { c.shoulder_offset }
+pub fn free_camera_smooth_pos(&c: &FreeCamera) -> Vec3 { c.smooth_pos }
+pub fn free_camera_smooth_heading(&c: &FreeCamera) -> F32 { c.smooth_heading }
+pub fn free_camera_collision_hit(&c: &FreeCamera) -> Bool { c.collision_hit }
+pub fn free_camera_collision_distance(&c: &FreeCamera) -> F32 { c.collision_distance }
+
+/// Horizontal view heading (radians) for camera-relative movement/aim.
+pub fn free_camera_view_heading(&c: &FreeCamera) -> F32 { c.yaw }
+
+/// Aim/shoot heading matches the camera view heading in all modes.
+pub fn free_camera_aim_heading(&c: &FreeCamera) -> F32 { c.yaw }
+
+/// Normalized look direction from eye to target (falls back to the yaw/pitch
+/// look vector when collision collapsed eye onto target).
+pub fn free_camera_look_dir(&c: &FreeCamera) -> Vec3 {
+  let d = vec3_sub(c.target, c.eye);
+  let len = vec3_length(d);
+  if len > 0.00001 {
+    vec3(d.x / len, d.y / len, d.z / len)
+  } else {
+    look_dir_from_yaw_pitch(c.yaw, c.pitch)
+  }
+}
+
+/// Horizontal forward unit vector of the camera view heading.
+pub fn free_camera_forward(&c: &FreeCamera) -> Vec3 {
+  forward_from_yaw(c.yaw)
+}
+
+/// Horizontal right unit vector of the camera view heading.
+pub fn free_camera_right(&c: &FreeCamera) -> Vec3 {
+  right_from_yaw(c.yaw)
+}
+
+/// True when the renderer eye/target look vector is finite/non-degenerate.
+pub fn free_camera_look_dot(&c: &FreeCamera) -> F32 {
+  let d = vec3_sub(c.target, c.eye);
+  let len = vec3_length(d);
+  if len > 0.00001 { vec3_dot(d, look_dir_from_yaw_pitch(c.yaw, c.pitch)) / len } else { 1.0 }
+}

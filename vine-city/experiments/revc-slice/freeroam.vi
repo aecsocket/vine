@@ -1,0 +1,981 @@
+/// Free-roam vertical-slice experiment: real Littleha world + collision,
+/// on-foot player/shooting, Infernus vehicle physics/contact, free-roam camera
+/// and HUD rendered through #librw. Audio is out of scope for this pass.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, ipl, dat, world};
+use #librw::gta::img::{ByteSource, ImgIndex};
+use #librw::gta::ide::IdeDB;
+use #librw::gta::text::ascii_lower;
+use #librw::scene;
+use #librw::render;
+use #revc;
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_db_add_col_file,
+  collision_db_find, collision_db_count, collision_world_new,
+  collision_world_add_box, collision_world_ground_z, collision_world_instance_count,
+};
+use #revc::core::streaming::{
+  StreamingConfig, StreamingStats, CityStreamer,
+  streaming_new, streaming_update, streaming_config_new, streaming_config_default,
+  streaming_stats_dump, streaming_stats_json, streaming_active_sector_count,
+  streaming_active_placement_count,
+};
+
+const OUT: String = "vine-city/experiments/revc-slice/out/";
+const W: N32 = 320;
+const H: N32 = 180;
+const STREAM_DISTANCE: F32 = 60.0;
+const DRAW_DISTANCE_SCALE: F32 = 0.35;
+const TICK_DELTA_MS: F32 = 33.333333;
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_text_asset(&a: &Asset) -> (Buffer, N32) {
+  let len = asset_len(&a);
+  let buf = img::source_read_all(&a, 0, len).assume();
+  (buf, len)
+}
+
+fn asset_path_candidates(raw: String) -> Array[String] {
+  let low = ascii_lower(raw);
+  let out: Array[String] = Array::empty;
+  out.push_back(low);
+  if low.ends_with(&"oceandn/oceandn.ide") { out.push_back("data/maps/oceandn/oceandN.ide"); }
+  if low.ends_with(&"oceandn/oceandn.ipl") { out.push_back("data/maps/oceandn/oceandN.ipl"); }
+  if low.ends_with(&"oceandn/oceandn.col") { out.push_back("data/maps/oceandn/oceandN.col"); }
+  if low.ends_with(&"airportn/airportn.ide") { out.push_back("data/maps/airportN/airportN.ide"); }
+  if low.ends_with(&"airportn/airportn.ipl") { out.push_back("data/maps/airportN/airportN.ipl"); }
+  if low.ends_with(&"airportn/airportn.col") { out.push_back("data/maps/airportN/airportN.col"); }
+  if low.ends_with(&"haitin/haitin.ide") { out.push_back("data/maps/haitiN/haitiN.ide"); }
+  if low.ends_with(&"haitin/haitin.ipl") { out.push_back("data/maps/haitiN/haitin.ipl"); }
+  if low.ends_with(&"haitin/haitin.col") { out.push_back("data/maps/haitiN/haitin.col"); }
+  if low.ends_with(&"club/club.ipl") { out.push_back("data/maps/club/CLUB.ipl"); }
+  if low.ends_with(&"club/club.col") { out.push_back("data/maps/club/CLUB.col"); }
+  out
+}
+
+fn load_ide_asset(&io: &IO, raw: String, &db: &IdeDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let r = ide::parse_ide(&b, l, &db);
+        b.free().or_use(());
+        match r { Ok(_) { ok = true; } Err(_) { } }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn load_ipl_asset(&io: &IO, raw: String, &db: &ipl::IplDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let r = ipl::parse_ipl(&b, l, &db);
+        b.free().or_use(());
+        match r { Ok(_) { ok = true; } Err(_) { } }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn load_col_asset(&io: &IO, raw: String, &db: &CollisionDB) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    match kernel::try_open_asset(&io, cands.get(i).assume()) {
+      Ok(a) {
+        let (b, l) = read_text_asset(&a);
+        a.release();
+        let added = collision_db_add_col_file(&db, &b, l);
+        b.free().or_use(());
+        if added > 0 { ok = true; }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn col_path_from_ide(raw: String) -> String {
+  let low = ascii_lower(raw);
+  let (prefix, _suffix) = low.split_at(low.len() - 3);
+  prefix ++ "COL"
+}
+
+struct* CityData(pub {
+  ide: IdeDB,
+  ipl: ipl::IplDB,
+  pdb: world::PlacementDB,
+  grid: world::SectorGrid,
+  col_db: CollisionDB,
+  directives: N32,
+  ides: N32,
+  ipls: N32,
+  ide_files_loaded: N32,
+  ipl_files_loaded: N32,
+  col_files_loaded: N32,
+  default_ide_loaded: Bool,
+});
+
+fn load_city(&io: &IO) -> CityData {
+  let ma = kernel::open_asset(&io, "data/gta_vc.dat");
+  let (mb, ml) = read_text_asset(&ma);
+  ma.release();
+  let manifest = dat::parse_dat(&mb, ml);
+  mb.free().or_use(());
+
+  let db = ide::ide_db_new();
+  let idb = ipl::ipl_db_new();
+  let cdb = collision_db_new();
+  let def_ok = load_ide_asset(&io, "data/default.ide", &db);
+  let ide_ok = 0;
+  let ipl_ok = 0;
+  let col_ok = 0;
+  let i = 0;
+  while i < manifest.directives.len() {
+    let d = manifest.directives.get(i).assume();
+    when {
+      d.kind == dat::DAT_IDE {
+        if load_ide_asset(&io, d.arg, &db) {
+          ide_ok += 1;
+          if load_col_asset(&io, col_path_from_ide(d.arg), &cdb) {
+            col_ok += 1;
+          }
+        }
+      }
+      d.kind == dat::DAT_IPL {
+        if load_ipl_asset(&io, d.arg, &idb) { ipl_ok += 1; }
+      }
+      d.kind == dat::DAT_COLFILE {
+        if load_col_asset(&io, d.arg, &cdb) { col_ok += 1; }
+      }
+      _ { }
+    }
+    i += 1;
+  }
+  if load_col_asset(&io, "MODELS/COLL/VEHICLES.COL", &cdb) { col_ok += 1; }
+  if load_col_asset(&io, "MODELS/COLL/WEAPONS.COL", &cdb) { col_ok += 1; }
+
+  let pdb = world::placement_db_build(&db, &idb);
+  let grid = world::sector_grid_build(&pdb.placements);
+  CityData({
+    ide: db,
+    ipl: idb,
+    pdb,
+    grid,
+    col_db: cdb,
+    directives: manifest.directives.len(),
+    ides: manifest.stats.ides,
+    ipls: manifest.stats.ipls,
+    ide_files_loaded: ide_ok,
+    ipl_files_loaded: ipl_ok,
+    col_files_loaded: col_ok,
+    default_ide_loaded: def_ok,
+  })
+}
+
+fn render_v3(v: #revc::math::Vec3) -> render::V3 {
+  render::V3::new(v.x, v.y, v.z)
+}
+
+fn mats_from_revc(&m: &#revc::math::Mat4) -> render::M4 {
+  let r = m.right;
+  let f = m.forward;
+  let u = m.up;
+  let p = m.pos;
+  render::M4((
+    render::V4::new(r.x, r.y, r.z, 0.0),
+    render::V4::new(f.x, f.y, f.z, 0.0),
+    render::V4::new(u.x, u.y, u.z, 0.0),
+    render::V4::new(p.x, p.y, p.z, 1.0),
+  ))
+}
+
+fn revc_mat_from_render(&m: &render::M4) -> #revc::math::Mat4 {
+  let render::M4((c0, c1, c2, c3)) = m;
+  #revc::math::Mat4({
+    right: #revc::math::vec3(c0.x, c0.y, c0.z),
+    forward: #revc::math::vec3(c1.x, c1.y, c1.z),
+    up: #revc::math::vec3(c2.x, c2.y, c2.z),
+    pos: #revc::math::vec3(c3.x, c3.y, c3.z),
+  })
+}
+
+fn transform_scene_world(&sc: &scene::Scene, xf: render::M4) -> render::World {
+  let atomics: Array[render::Atomic] = Array::empty;
+  let i = 0;
+  while i < sc.atomics.len() {
+    let a = sc.atomics.get(i).assume();
+    atomics.push_back(render::Atomic({
+      geometry: a.geometry,
+      world: render::M4::mul(xf, a.world),
+      pipeline: a.pipeline,
+      flags: a.flags,
+      skin: a.skin,
+      matfx: a.matfx,
+    }));
+    i += 1;
+  }
+  render::World({ atomics, lights: sc.lights })
+}
+
+fn make_hud_state(
+  &pl: &#revc::peds::ped::PlayerPed,
+  &clk: &#revc::core::clock::Clock,
+  radar_heading: F32,
+  wanted: N32,
+  aiming: Bool,
+) -> #revc::renderer::hud::HudState {
+  let clip = if pl.weapon.clip_ammo > +0 { pl.weapon.clip_ammo as N32 } else { 0 };
+  let reserve = if pl.weapon.reserve_ammo > +0 { pl.weapon.reserve_ammo as N32 } else { 0 };
+  #revc::renderer::hud::HudState({
+    health: pl.health,
+    armor: pl.armor,
+    money: +12345,
+    hours: #revc::core::clock::clock_get_hours(&clk),
+    minutes: #revc::core::clock::clock_get_minutes(&clk),
+    weapon_type: pl.weapon.weapon_type,
+    ammo_clip: clip,
+    ammo_reserve: reserve,
+    wanted,
+    radar_x: 8.0,
+    radar_y: 5.0,
+    radar_heading,
+    aiming,
+    show_radar: true,
+    show_blip: true,
+    show_hud: true,
+  })
+}
+
+fn pl_matrix(pos: #revc::math::Vec3, heading: F32) -> render::M4 {
+  let m = #revc::math::mat4_from_pos_rot_z(pos, heading);
+  mats_from_revc(&m)
+}
+
+fn free_roam_frame(
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &player_scene: &scene::Scene,
+  &car_scene: &scene::Scene,
+  &pl: &#revc::peds::ped::PlayerPed,
+  &car: &#revc::vehicles::vehicle::Vehicle,
+  &cam: &#revc::core::camera::FreeCamera,
+  &clk: &#revc::core::clock::Clock,
+  &hud_assets: &#revc::renderer::hud::HudAssets,
+  &opts: &scene::RenderOptions,
+  show_player: Bool,
+  show_car: Bool,
+  aiming: Bool,
+  radar_heading: F32,
+  out_path: String,
+) -> (N32, N32, N32) {
+  let hs = make_hud_state(&pl, &clk, radar_heading, 0, aiming);
+  let pl_xf = pl_matrix(pl.pos, pl.heading);
+  let car_xf = mats_from_revc(&#revc::vehicles::vehicle::vehicle_matrix(&car));
+  let cam_r = free_cam_render(&cam);
+  render_world_dynamic_to_ppm(
+    &cache, &iworld, &player_scene, &car_scene, pl_xf, car_xf,
+    &cam_r, &opts, &hud_assets, &hs, show_player, show_car, out_path,
+  )
+}
+
+fn free_cam_render(cam: &#revc::core::camera::FreeCamera) -> render::Camera {
+  let eye = #revc::core::camera::free_camera_eye(cam);
+  let target = #revc::core::camera::free_camera_target(cam);
+  let focal = #revc::core::camera::free_camera_focal(cam);
+  scene::camera_look_at_focal(
+    render::V3::new(eye.x, eye.y, eye.z),
+    render::V3::new(target.x, target.y, target.z),
+    render::V3::new(0.0, 0.0, 1.0), focal, 0.5, 1000.0, W, H,
+  )
+}
+
+fn render_world_dynamic_to_ppm(
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &player_scene: &scene::Scene,
+  &car_scene: &scene::Scene,
+  player_xf: render::M4,
+  car_xf: render::M4,
+  &cam: &render::Camera,
+  &opts: &scene::RenderOptions,
+  &hud_assets: &#revc::renderer::hud::HudAssets,
+  &hud_state: &#revc::renderer::hud::HudState,
+  show_player: Bool,
+  show_car: Bool,
+  out_path: String,
+) -> (N32, N32, N32) {
+  let color = Buffer::alloc(W * H).assume();
+  let depth = Buffer::alloc(W * H).assume();
+  let stencil = Buffer::alloc(W * H).assume();
+  let dev = render::Device::new(W, H);
+  scene::configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  dev.begin_camera(cam);
+  dev.clear(&color, &depth, &stencil, opts.clear_rgba, opts.clear_mode);
+  let lights = render::LightSet::from_lights(&iworld.lights);
+  let env_matrix = scene::matfx_env_matrix_for_camera(&cam);
+  let mut_vis: N32 = 0;
+  let pass = 0;
+  while pass < 2 {
+    let pass_filter = if pass == 0 { render::PASS_OPAQUE } else { render::PASS_BLEND };
+    let i = 0;
+    while i < iworld.instances.len() {
+      let inst = iworld.instances.get(i).assume();
+      if cam.frustum_test_sphere(inst.center, inst.radius) != 0 {
+        let lm = cache.models.at(inst.model_index).assume();
+        let ma = lm.*.model_atomics.get(inst.atomic_index).assume();
+        let geo = lm.*.geometries.at(ma.geometry_index).assume();
+        if (ma.flags & render::ATOMIC_RENDER) != 0 {
+          if pass == 0 or ma.has_blend {
+            if ma.pipeline == render::PIPELINE_MATFX {
+              let mfx = ma.matfx.with_env_matrix(env_matrix);
+              render::draw_geometry_instance_pass(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &mfx,
+              );
+            } else {
+              render::draw_geometry_instance_pass(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &ma.matfx,
+              );
+            }
+            if pass == 0 { mut_vis += 1; }
+          }
+        }
+      }
+      i += 1;
+    }
+    pass += 1;
+  }
+  if show_player {
+    let pw = transform_scene_world(&player_scene, player_xf);
+    let plights = render::LightSet::from_lights(&pw.lights);
+    let pi = 0;
+    while pi < pw.atomics.len() {
+      let a = pw.atomics.get(pi).assume();
+      if (a.flags & render::ATOMIC_RENDER) != 0 {
+        let _p0 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &a, &plights, render::PASS_OPAQUE);
+        let _p1 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &a, &plights, render::PASS_BLEND);
+      }
+      pi += 1;
+    }
+  }
+  if show_car {
+    let cw = transform_scene_world(&car_scene, car_xf);
+    let clights = render::LightSet::from_lights(&cw.lights);
+    let ci = 0;
+    while ci < cw.atomics.len() {
+      let a = cw.atomics.get(ci).assume();
+      let use_a = if a.pipeline == render::PIPELINE_MATFX {
+        render::Atomic({
+          geometry: a.geometry, world: a.world, pipeline: a.pipeline,
+          flags: a.flags, skin: a.skin, matfx: a.matfx.with_env_matrix(env_matrix),
+        })
+      } else { a };
+      if (use_a.flags & render::ATOMIC_RENDER) != 0 {
+        let _p0 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &use_a, &clights, render::PASS_OPAQUE);
+        let _p1 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &use_a, &clights, render::PASS_BLEND);
+      }
+      ci += 1;
+    }
+  }
+  let _ = #revc::renderer::hud::hud_draw(
+    &dev, &color, &depth, &stencil, &hud_assets, &hud_state, W, H,
+  );
+  let rs = dev.stats();
+  color.export_ppm(out_path, W, H).or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  (rs.pixels_written, rs.triangles, mut_vis)
+}
+
+fn f3v(v: render::V3) -> String {
+  "[" ++ (v.x as String) ++ "," ++ (v.y as String) ++ "," ++ (v.z as String) ++ "]"
+}
+
+fn f3r(v: #revc::math::Vec3) -> String {
+  f3v(render::V3::new(v.x, v.y, v.z))
+}
+
+fn make_ped_input(tick: N32) -> #revc::peds::ped::PedInput {
+  let inp = #revc::peds::ped::ped_input_default();
+  if tick <= 25 {
+    inp.aim = true;
+    if tick >= 2 and tick <= 24 { inp.fire = true; }
+  } else {
+    if tick <= 40 {
+      inp.move_y = 1.0;
+      inp.run = false;
+    } else {
+      if tick <= 55 {
+        inp.move_y = 1.0;
+        inp.run = true;
+      }
+    }
+  }
+  inp
+}
+
+fn make_pad_input(tick: N32) -> #revc::core::pad::ControllerState {
+  let st = #revc::core::pad::controller_state_new();
+  if tick >= 57 and tick <= 136 {
+    st.cross = +255;
+  } else {
+    if tick > 136 and tick <= 210 {
+      st.square = +255;
+    }
+  }
+  st
+}
+
+fn timeline_entry(
+  tick: N32,
+  time_ms: N32,
+  clock_seconds: N32,
+  pos: render::V3,
+  heading: F32,
+  speed: F32,
+  gear: N32,
+  health: F32,
+  armor: F32,
+  weapon_type: N32,
+  ammo_clip: I32,
+  ammo_reserve: I32,
+  fired: N32,
+  hits: N32,
+  pixels: N32,
+  triangles: N32,
+  stream_sectors: N32,
+  stream_placements: N32,
+  stream_col_active: N32,
+  stream_cache_models: N32,
+  &cam: &#revc::core::camera::FreeCamera,
+) -> String {
+  let eye = #revc::core::camera::free_camera_eye(&cam);
+  let target = #revc::core::camera::free_camera_target(&cam);
+  "\{\"tick\":" ++ (tick as String)
+    ++ ",\"time_ms\":" ++ (time_ms as String)
+    ++ ",\"clock_seconds\":" ++ (clock_seconds as String)
+    ++ ",\"pos\":" ++ f3v(pos)
+    ++ ",\"heading\":" ++ (heading as String)
+    ++ ",\"speed\":" ++ (speed as String)
+    ++ ",\"gear\":" ++ (gear as String)
+    ++ ",\"health\":" ++ (health as String)
+    ++ ",\"armor\":" ++ (armor as String)
+    ++ ",\"weapon_type\":" ++ (weapon_type as String)
+    ++ ",\"ammo_clip\":" ++ (ammo_clip as String)
+    ++ ",\"ammo_reserve\":" ++ (ammo_reserve as String)
+    ++ ",\"shots_fired\":" ++ (fired as String)
+    ++ ",\"shots_hit\":" ++ (hits as String)
+    ++ ",\"pixels\":" ++ (pixels as String)
+    ++ ",\"triangles\":" ++ (triangles as String)
+    ++ ",\"stream_sectors\":" ++ (stream_sectors as String)
+    ++ ",\"stream_placements\":" ++ (stream_placements as String)
+    ++ ",\"stream_col_active\":" ++ (stream_col_active as String)
+    ++ ",\"stream_cache_models\":" ++ (stream_cache_models as String)
+    ++ ",\"eye\":" ++ f3r(eye)
+    ++ ",\"target\":" ++ f3r(target)
+    ++ "}"
+}
+
+fn frame_entry(
+  tick: N32,
+  file: String,
+  pixels: N32,
+  triangles: N32,
+  pos: render::V3,
+  heading: F32,
+  speed: F32,
+  gear: N32,
+) -> String {
+  "\{\"tick\":" ++ (tick as String)
+    ++ ",\"file\":\"" ++ file ++ "\""
+    ++ ",\"pixels\":" ++ (pixels as String)
+    ++ ",\"triangles\":" ++ (triangles as String)
+    ++ ",\"pos\":" ++ f3v(pos)
+    ++ ",\"heading\":" ++ (heading as String)
+    ++ ",\"speed\":" ++ (speed as String)
+    ++ ",\"gear\":" ++ (gear as String)
+    ++ "}"
+}
+
+fn join_json(&arr: &Array[String]) -> String {
+  let out = "[";
+  let i = 0;
+  while i < arr.len() {
+    if i > 0 { out = out ++ ","; }
+    out = out ++ arr.get(i).assume();
+    i += 1;
+  }
+  out ++ "]"
+}
+
+fn sector_ids_json(&st: &CityStreamer) -> String {
+  let out = "[";
+  let i = 0;
+  while i < st.active_sectors.len() {
+    if i > 0 { out = out ++ ","; }
+    out = out ++ (st.active_sectors.get(i).assume().sector_id as String);
+    i += 1;
+  }
+  out ++ "]"
+}
+
+fn fnv_u32(h: N32, v: N32) -> N32 {
+  (h ^ (v & 0xFFFFFFFF)) * 16777619
+}
+
+fn hash_f32_scaled(h: N32, v: F32, scale: F32, bias: F32) -> N32 {
+  let q = ((v * scale + bias) as I32) as N32;
+  fnv_u32(h, q)
+}
+
+pub fn main(&io: &IO) {
+  // ------------------------------------------------------------------
+  // Real full VC city data: gta_vc.dat manifest, all IDE/IPL placements,
+  // and all area/generic/vehicle/weapon COL files.
+  // ------------------------------------------------------------------
+  let city = load_city(&io);
+  io.println("city directives={city.directives} ides={city.ides} ipls={city.ipls} ide_files={city.ide_files_loaded} ipl_files={city.ipl_files_loaded} col_files={city.col_files_loaded} ide_models={ide::ide_model_count(&city.ide)} ipl_instances={city.ipl.instances.len()} placements={city.pdb.placements.len()} sectors={city.grid.nonempty_sectors} col_models={#revc::collision::collision_db_count(&city.col_db)}");
+
+  let handling_asset = kernel::open_asset(&io, "data/handling.cfg");
+  let handling_len = asset_len(&handling_asset);
+  let handling_buf = img::source_read_all(&handling_asset, 0, handling_len).assume();
+  handling_asset.release();
+  let hdb = #revc::vehicles::vehicle::handling_db_parse(&handling_buf, handling_len);
+  let hi = #revc::vehicles::vehicle::handling_db_find_name(&hdb, "INFERNUS");
+  let hd_inf = #revc::vehicles::vehicle::handling_db_get(&hdb, hi as N32).assume();
+
+  let weapon_asset = kernel::open_asset(&io, "data/weapon.dat");
+  let weapon_len = asset_len(&weapon_asset);
+  let weapon_buf = img::source_read_all(&weapon_asset, 0, weapon_len).assume();
+  weapon_asset.release();
+  let weapon_db = #revc::weapons::weapon::weapon_db_parse(&weapon_buf, weapon_len);
+  io.println("weapon_db rows={#revc::weapons::weapon::weapon_db_count(&weapon_db)}");
+
+  let hud_asset = kernel::open_asset(&io, "models/hud.txd");
+  let hud_len = asset_len(&hud_asset);
+  let hud_buf = img::source_read_all(&hud_asset, 0, hud_len).assume();
+  hud_asset.release();
+  let fonts_asset = kernel::open_asset(&io, "models/fonts.txd");
+  let fonts_len = asset_len(&fonts_asset);
+  let fonts_buf = img::source_read_all(&fonts_asset, 0, fonts_len).assume();
+  fonts_asset.release();
+  let hud_assets = #revc::renderer::hud::hud_assets_load_from_buffers(&hud_buf, hud_len, &fonts_buf, fonts_len);
+  io.println("hud_assets textures={hud_assets.hud_count} fonts={hud_assets.fonts_count}");
+
+  // ------------------------------------------------------------------
+  // IMG index + real player / Infernus visual assets
+  // ------------------------------------------------------------------
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+
+  let (pl_dff_e, pl_dff) = img::img_extract_named(&img_asset, &idx, "player.dff").assume();
+  let (pl_txd_e, pl_txd) = img::img_extract_named(&img_asset, &idx, "player.txd").assume();
+  let pl_cfg = scene::default_scene_config(W, H);
+  pl_cfg.attach_wheels = false;
+  pl_cfg.hide_damaged = false;
+  let pl_ts = scene::load_txd_textures(&pl_txd, pl_txd_e.size_bytes, "player.txd");
+  let player_scene = scene::load_clump_scene(&pl_dff, pl_dff_e.size_bytes, &pl_ts, &pl_cfg);
+  io.println("player_scene atomics={player_scene.atomics.len()} rigs={player_scene.rigs.len()} skin_bindings={player_scene.skin_bindings.len()}");
+
+  let (body_dff_e, body_dff) = img::img_extract_named(&img_asset, &idx, "Infernus.DFF").assume();
+  let (body_txd_e, body_txd) = img::img_extract_named(&img_asset, &idx, "infernus.txd").assume();
+  let wheels_dff_asset = kernel::open_asset(&io, "models/generic/wheels.DFF");
+  let wd_len = asset_len(&wheels_dff_asset);
+  let wheels_dff = img::source_read_all(&wheels_dff_asset, 0, wd_len).assume();
+  wheels_dff_asset.release();
+  let wheels_txd_asset = kernel::open_asset(&io, "models/generic/wheels.TXD");
+  let wt_len = asset_len(&wheels_txd_asset);
+  let wheels_txd = img::source_read_all(&wheels_txd_asset, 0, wt_len).assume();
+  wheels_txd_asset.release();
+  let car_cfg = scene::default_scene_config(W, H);
+  let car_scene = scene::load_vehicle_scene(
+    &body_dff, body_dff_e.size_bytes, &body_txd, body_txd_e.size_bytes,
+    &wheels_dff, wd_len, &wheels_txd, wt_len, &car_cfg,
+  );
+
+  // ------------------------------------------------------------------
+  // Full-city streaming around the spawn: only sectors near the focus
+  // hold visual + collision instances; focus movement streams new city
+  // sectors in and far ones out with hysteresis and cache eviction.
+  // ------------------------------------------------------------------
+  let sconfig = #revc::core::streaming::streaming_config_new(55.0, 70.0, 64, 40);
+  sconfig.draw_distance_scale = 0.35;
+  sconfig.include_lods = false;
+  sconfig.prefer_near_lods = true;
+  sconfig.lod_near_distance = 180.0;
+  let streamer = #revc::core::streaming::streaming_new(sconfig);
+  let cw = #revc::collision::collision_world_new();
+  #revc::core::streaming::streaming_update(
+    &streamer, &img_asset, &idx, &city.ide, &city.pdb.placements,
+    &city.grid, &city.col_db, &cw, -1080.0, -550.0, 10.3,
+  );
+  let init_sectors = #revc::core::streaming::streaming_active_sector_count(&streamer);
+  let init_placements = #revc::core::streaming::streaming_active_placement_count(&streamer);
+  let init_col_active = #revc::collision::collision_world_instance_count(&cw);
+  let init_cache_models = streamer.cache.models.len();
+  let init_cache_txds = streamer.cache.txds.len();
+  let init_sector_ids = sector_ids_json(&streamer);
+  io.println("streaming_initial sectors={init_sectors} placements={init_placements} instances={streamer.world.instances.len()} col_active={init_col_active} cache_models={init_cache_models} cache_txds={init_cache_txds} {#revc::core::streaming::streaming_stats_dump(&streamer.stats)}");
+
+  // ------------------------------------------------------------------
+  // Initial game state from streamed collision world
+  // ------------------------------------------------------------------
+  let pg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, -1080.0, -550.0, 30.0, 30.0) {
+    Some(z) { z }
+    None() { 10.3 }
+  };
+  let cg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, -1080.0, -540.0, 30.0, 30.0) {
+    Some(z) { z }
+    None() { 10.3 }
+  };
+  io.println("spawn_grounds player={pg} car={cg}");
+
+  let timer = #revc::core::timer::timer_new();
+  #revc::core::timer::timer_init(&timer);
+  let clk = #revc::core::clock::clock_new();
+  #revc::core::clock::clock_init(&clk, 1000, &timer);
+  let pad_state = #revc::core::pad::pad_new();
+  #revc::core::pad::pad_set_mode(&pad_state, +0);
+  let pl = #revc::peds::ped::player_new(
+    #revc::math::vec3(-1080.0, -550.0, pg),
+    0.0 - #revc::math::HALF_PI, &weapon_db,
+  );
+  let _ = #revc::weapons::weapon::weapon_state_equip(
+    &pl.weapon, #revc::weapons::weapon::WEAPONTYPE_COLT45, +68, &weapon_db,
+  );
+  pl.armor = 50.0;
+  let car = #revc::vehicles::vehicle::vehicle_new(
+    hi, #revc::math::vec3(-1080.0, -540.0, cg + 0.6), 0.0,
+  );
+  #revc::vehicles::vehicle::vehicle_exit(&car);
+  let cam = #revc::core::camera::free_camera_new();
+  #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_AIM);
+
+  let opts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x9FC5E8));
+  let timeline: Array[String] = Array::empty;
+  let frames: Array[String] = Array::empty;
+  let state_hash: N32 = 2166136261;
+  let shots_fired: N32 = 0;
+  let shots_hit: N32 = 0;
+  let hit_x: F32 = 0.0;
+  let hit_y: F32 = 0.0;
+  let hit_z: F32 = 0.0;
+  let hit_distance: F32 = 0.0;
+  let hit_surface: N32 = 0;
+  let hit_model: I32 = -1;
+  let entered = false;
+  let exited = false;
+  let enter_tick: N32 = 0;
+  let exit_tick: N32 = 0;
+  let last_pixels: N32 = 0;
+  let last_tris: N32 = 0;
+  let last_vis: N32 = 0;
+  let tick: N32 = 0;
+
+  while tick < 216 {
+    tick += 1;
+    #revc::core::timer::timer_update(&timer, TICK_DELTA_MS);
+    #revc::core::clock::clock_update(&clk, &timer, false);
+    let ts = #revc::core::timer::timer_get_time_step(&timer);
+    let dt_s = ts / 50.0;
+
+    // Pad for vehicle/camera; zero right stick look.
+    let ps = make_pad_input(tick);
+    #revc::core::pad::pad_advance_input(&pad_state, ps);
+
+    let ped_in = make_ped_input(tick);
+
+    if tick == 56 {
+      let _ = #revc::peds::ped::player_enter_vehicle(&pl, +0);
+      #revc::vehicles::vehicle::vehicle_enter(&car);
+      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_VEHICLE);
+      entered = true;
+      enter_tick = tick;
+    }
+    if tick == 26 {
+      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+    }
+    if tick == 211 {
+      let ch = car.heading;
+      let rx = #revc::math::cos_f32(ch);
+      let ry = #revc::math::sin_f32(ch);
+      let ex = car.pos.x - rx * 2.2;
+      let ey = car.pos.y - ry * 2.2;
+      let eg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, ex, ey, car.pos.z + 2.0, 30.0) {
+        Some(z) { z }
+        None() { car.pos.z }
+      };
+      let _ = #revc::peds::ped::player_exit_vehicle(&pl, #revc::math::vec3(ex, ey, eg), ch);
+      #revc::vehicles::vehicle::vehicle_exit(&car);
+      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+      exited = true;
+      exit_tick = tick;
+    }
+
+    // On-foot update (no-op while in vehicle; reports entering/exiting).
+    if !pl.in_vehicle {
+      let cam_h = if tick <= 25 { 0.0 - #revc::math::HALF_PI } else { 0.0 };
+      let ev = #revc::peds::ped::player_update_on_foot(
+        &pl, &ped_in, cam_h, &city.col_db, &cw, &weapon_db, ts,
+      );
+      if ev.fired {
+        shots_fired += 1;
+      }
+      if ev.hit {
+        shots_hit += 1;
+        hit_x = ev.hit_point.x;
+        hit_y = ev.hit_point.y;
+        hit_z = ev.hit_point.z;
+        hit_distance = ev.shot.distance;
+        hit_surface = ev.surface;
+        hit_model = ev.model;
+      }
+    } else {
+      let _ev = #revc::peds::ped::player_update_on_foot(
+        &pl, &ped_in, 0.0, &city.col_db, &cw, &weapon_db, ts,
+      );
+    }
+
+    // Vehicle physics every tick (gravity/settle before entry; controls after).
+    #revc::vehicles::vehicle::vehicle_update_physics(&car, &hd_inf, &pad_state, &city.col_db, &cw, ts);
+
+    // Stream full-city sectors around the active entity (player or vehicle).
+    if entered and !exited {
+      #revc::core::streaming::streaming_update(
+        &streamer, &img_asset, &idx, &city.ide, &city.pdb.placements,
+        &city.grid, &city.col_db, &cw, car.pos.x, car.pos.y, car.pos.z,
+      );
+    } else {
+      #revc::core::streaming::streaming_update(
+        &streamer, &img_asset, &idx, &city.ide, &city.pdb.placements,
+        &city.grid, &city.col_db, &cw, pl.pos.x, pl.pos.y, pl.pos.z,
+      );
+    }
+
+    // Camera.
+    if entered and !exited {
+      #revc::core::camera::free_camera_set_vehicle_input(
+        &cam, car.pos, car.heading, #revc::vehicles::vehicle::vehicle_forward_speed(&car),
+        &pad_state, &city.col_db, &cw, dt_s,
+      );
+    } else {
+      #revc::core::camera::free_camera_set_on_foot_input(
+        &cam, pl.pos, pl.heading, &pad_state, &city.col_db, &cw, dt_s,
+      );
+    }
+
+    state_hash = fnv_u32(state_hash, tick);
+    if entered and !exited {
+      state_hash = hash_f32_scaled(state_hash, car.pos.x, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.pos.y, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.heading, 10000.0, 100000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.speed, 10000.0, 1000000.0);
+    } else {
+      state_hash = hash_f32_scaled(state_hash, pl.pos.x, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, pl.pos.y, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, pl.heading, 10000.0, 100000000.0);
+      state_hash = hash_f32_scaled(state_hash, pl.move_speed, 10000.0, 1000000.0);
+    }
+
+    if tick % 20 == 0 {
+      io.println("tick={tick} pos=({pl.pos.x},{pl.pos.y},{pl.pos.z}) car=({car.pos.x},{car.pos.y},{car.pos.z}) in_vehicle={pl.in_vehicle} stream_sectors={#revc::core::streaming::streaming_active_sector_count(&streamer)} loaded={streamer.stats.sectors_loaded} unloaded={streamer.stats.sectors_unloaded} col_active={#revc::collision::collision_world_instance_count(&cw)} cache_models={streamer.cache.models.len()} cache_txds={streamer.cache.txds.len()}");
+    }
+
+    if tick == 18 or tick == 48 or tick == 120 or tick == 215 {
+      let file_name = if tick == 18 {
+        "freeroam_shoot.ppm"
+      } else {
+        if tick == 48 {
+          "freeroam_run.ppm"
+        } else {
+          if tick == 120 { "freeroam_drive.ppm" } else { "freeroam_exit.ppm" }
+        }
+      };
+      let file_rel = "out/" ++ file_name;
+      let file_abs = OUT ++ file_name;
+      let show_p = !pl.in_vehicle;
+      let show_c = true;
+      let radar_h = if pl.in_vehicle { car.heading } else { pl.heading };
+      let target_aiming = pl.aiming;
+      let xy = free_roam_frame(
+        #revc::core::streaming::streaming_cache(&streamer),
+        #revc::core::streaming::streaming_world(&streamer),
+        &player_scene, &car_scene, &pl, &car, &cam,
+        &clk, &hud_assets, &opts, show_p, show_c, target_aiming, radar_h, file_abs,
+      );
+      last_pixels = xy.0;
+      last_tris = xy.1;
+      last_vis = xy.2;
+      let pos3 = if pl.in_vehicle { render_v3(car.pos) } else { render_v3(pl.pos) };
+      let hd = if pl.in_vehicle { car.heading } else { pl.heading };
+      let spd = if pl.in_vehicle { #revc::vehicles::vehicle::vehicle_forward_speed(&car) } else { pl.move_speed };
+      let gr = if pl.in_vehicle { car.gear } else { 0 };
+      timeline.push_back(timeline_entry(
+        tick, #revc::core::timer::timer_get_time_ms(&timer),
+        #revc::core::clock::clock_get_seconds(&clk), pos3, hd, spd, gr,
+        pl.health, pl.armor, pl.weapon.weapon_type, pl.weapon.clip_ammo,
+        pl.weapon.reserve_ammo, shots_fired, shots_hit,
+        last_pixels, last_tris,
+        #revc::core::streaming::streaming_active_sector_count(&streamer),
+        #revc::core::streaming::streaming_active_placement_count(&streamer),
+        #revc::collision::collision_world_instance_count(&cw),
+        streamer.cache.models.len(),
+        &cam,
+      ));
+      frames.push_back(frame_entry(
+        tick, file_rel, last_pixels, last_tris, pos3, hd, spd, gr,
+      ));
+      io.println("capture tick={tick} file={file_rel} pixels={last_pixels} tris={last_tris} vis={last_vis}");
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Stats/evidence JSON
+  // ------------------------------------------------------------------
+  let pl_ground = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, pl.pos.x, pl.pos.y, pl.pos.z + 3.0, 20.0) {
+    Some(z) { z }
+    None() { -999.0 }
+  };
+  let s = streamer.stats;
+  let final_sector_ids = sector_ids_json(&streamer);
+  let timeline_json = join_json(&timeline);
+  let frames_json = join_json(&frames);
+  let json = "\{\"schema\":\"revc-vslice-freeroam/2\""
+    ++ ",\"width\":" ++ (W as String)
+    ++ ",\"height\":" ++ (H as String)
+    ++ ",\"ticks\":" ++ (tick as String)
+    ++ ",\"world_placements\":" ++ (city.pdb.placements.len() as String)
+    ++ ",\"world_sectors\":" ++ (city.grid.nonempty_sectors as String)
+    ++ ",\"city_directives\":" ++ (city.directives as String)
+    ++ ",\"city_ides\":" ++ (city.ides as String)
+    ++ ",\"city_ipls\":" ++ (city.ipls as String)
+    ++ ",\"city_ide_files\":" ++ (city.ide_files_loaded as String)
+    ++ ",\"city_ipl_files\":" ++ (city.ipl_files_loaded as String)
+    ++ ",\"city_col_files\":" ++ (city.col_files_loaded as String)
+    ++ ",\"city_ide_models\":" ++ (ide::ide_model_count(&city.ide) as String)
+    ++ ",\"collision_models\":" ++ (#revc::collision::collision_db_count(&city.col_db) as String)
+    ++ ",\"streaming_load_radius\":" ++ (streamer.config.load_radius as String)
+    ++ ",\"streaming_unload_radius\":" ++ (streamer.config.unload_radius as String)
+    ++ ",\"streaming_max_models\":" ++ (streamer.config.max_cached_models as String)
+    ++ ",\"streaming_max_txds\":" ++ (streamer.config.max_cached_txds as String)
+    ++ ",\"streaming_initial_sectors\":" ++ (init_sectors as String)
+    ++ ",\"streaming_initial_placements\":" ++ (init_placements as String)
+    ++ ",\"streaming_initial_col_active\":" ++ (init_col_active as String)
+    ++ ",\"streaming_initial_cache_models\":" ++ (init_cache_models as String)
+    ++ ",\"streaming_initial_cache_txds\":" ++ (init_cache_txds as String)
+    ++ ",\"streaming_initial_sector_ids\":" ++ init_sector_ids
+    ++ ",\"streaming_final_sector_ids\":" ++ final_sector_ids
+    ++ ",\"streaming_updates\":" ++ (s.updates as String)
+    ++ ",\"streaming_sectors_loaded\":" ++ (s.sectors_loaded as String)
+    ++ ",\"streaming_sectors_unloaded\":" ++ (s.sectors_unloaded as String)
+    ++ ",\"streaming_sectors_active\":" ++ (s.sectors_active as String)
+    ++ ",\"streaming_placements_active\":" ++ (s.placements_active as String)
+    ++ ",\"streaming_instances_active\":" ++ (s.instances_active as String)
+    ++ ",\"streaming_models_loaded\":" ++ (s.models_loaded as String)
+    ++ ",\"streaming_models_reused\":" ++ (s.models_reused as String)
+    ++ ",\"streaming_models_evicted\":" ++ (s.models_evicted as String)
+    ++ ",\"streaming_txds_loaded\":" ++ (s.txds_loaded as String)
+    ++ ",\"streaming_txds_reused\":" ++ (s.txds_reused as String)
+    ++ ",\"streaming_txds_evicted\":" ++ (s.txds_evicted as String)
+    ++ ",\"streaming_img_reads\":" ++ (s.img_reads as String)
+    ++ ",\"streaming_img_bytes\":" ++ (s.img_bytes as String)
+    ++ ",\"streaming_collision_added\":" ++ (s.collision_instances_added as String)
+    ++ ",\"streaming_collision_removed\":" ++ (s.collision_instances_removed as String)
+    ++ ",\"streaming_collision_active\":" ++ (s.collision_instances_active as String)
+    ++ ",\"streaming_collision_world_count\":" ++ (#revc::collision::collision_world_instance_count(&cw) as String)
+    ++ ",\"streaming_missing_asset\":" ++ (s.placements_missing_asset as String)
+    ++ ",\"streaming_missing_collision\":" ++ (s.placements_missing_collision as String)
+    ++ ",\"streaming_collision_add_failed\":" ++ (s.collision_add_failed as String)
+    ++ ",\"streaming_lods_skipped\":" ++ (s.lods_skipped as String)
+    ++ ",\"streaming_cache_models\":" ++ (s.cache_models as String)
+    ++ ",\"streaming_cache_txds\":" ++ (s.cache_txds as String)
+    ++ ",\"streaming_budget_overflows\":" ++ (s.budget_overflows as String)
+    ++ ",\"streaming_warnings\":" ++ (s.warnings_count as String)
+    ++ ",\"streaming_last_focus_sector\":" ++ (s.last_focus_sector as String)
+    ++ ",\"player_spawn\":[" ++ (-1080.0 as String) ++ "," ++ (-550.0 as String) ++ "," ++ (pg as String) ++ "]"
+    ++ ",\"player_final_pos\":" ++ f3r(pl.pos)
+    ++ ",\"player_final_heading\":" ++ (pl.heading as String)
+    ++ ",\"player_final_on_ground\":" ++ (if pl.on_ground { "true" } else { "false" })
+    ++ ",\"player_ground_z\":" ++ (pl_ground as String)
+    ++ ",\"player_in_vehicle\":" ++ (if pl.in_vehicle { "true" } else { "false" })
+    ++ ",\"player_health\":" ++ (pl.health as String)
+    ++ ",\"player_armor\":" ++ (pl.armor as String)
+    ++ ",\"weapon_type\":" ++ (pl.weapon.weapon_type as String)
+    ++ ",\"ammo_clip\":" ++ (pl.weapon.clip_ammo as String)
+    ++ ",\"ammo_reserve\":" ++ (pl.weapon.reserve_ammo as String)
+    ++ ",\"shots_fired\":" ++ (shots_fired as String)
+    ++ ",\"shots_hit\":" ++ (shots_hit as String)
+    ++ ",\"last_hit_point\":[" ++ (hit_x as String) ++ "," ++ (hit_y as String) ++ "," ++ (hit_z as String) ++ "]"
+    ++ ",\"last_hit_distance\":" ++ (hit_distance as String)
+    ++ ",\"last_hit_surface\":" ++ (hit_surface as String)
+    ++ ",\"last_hit_model\":" ++ (hit_model as String)
+    ++ ",\"entered_vehicle\":" ++ (if entered { "true" } else { "false" })
+    ++ ",\"exited_vehicle\":" ++ (if exited { "true" } else { "false" })
+    ++ ",\"enter_tick\":" ++ (enter_tick as String)
+    ++ ",\"exit_tick\":" ++ (exit_tick as String)
+    ++ ",\"vehicle_final_pos\":" ++ f3r(car.pos)
+    ++ ",\"vehicle_final_heading\":" ++ (car.heading as String)
+    ++ ",\"vehicle_final_speed\":" ++ (#revc::vehicles::vehicle::vehicle_forward_speed(&car) as String)
+    ++ ",\"vehicle_final_gear\":" ++ (car.gear as String)
+    ++ ",\"vehicle_on_ground\":" ++ (if car.on_ground { "true" } else { "false" })
+    ++ ",\"vehicle_contacts\":" ++ (car.wheel_contact_count as String)
+    ++ ",\"vehicle_health\":" ++ (car.health as String)
+    ++ ",\"vehicle_occupied\":" ++ (if car.occupied { "true" } else { "false" })
+    ++ ",\"clock_seconds\":" ++ (#revc::core::clock::clock_get_seconds(&clk) as String)
+    ++ ",\"state_hash\":" ++ (state_hash as String)
+    ++ ",\"timeline\":" ++ timeline_json
+    ++ ",\"frames\":" ++ frames_json
+    ++ "}";
+  let file = File::create(&io, "{OUT}freeroam_stats.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+  io.println("freeroam_state final_player=({pl.pos.x},{pl.pos.y},{pl.pos.z}) in_vehicle={pl.in_vehicle} health={pl.health} armor={pl.armor} shots={shots_fired}/{shots_hit} ammo={pl.weapon.clip_ammo}/{pl.weapon.reserve_ammo}");
+  io.println("freeroam_state car=({car.pos.x},{car.pos.y},{car.pos.z}) speed={#revc::vehicles::vehicle::vehicle_forward_speed(&car)} gear={car.gear} contacts={car.wheel_contact_count} occupied={car.occupied} hash={state_hash}");
+  io.println("freeroam_state streaming sectors_active={s.sectors_active} loaded={s.sectors_loaded} unloaded={s.sectors_unloaded} models={s.models_loaded}/{s.models_reused}/{s.models_evicted} txds={s.txds_loaded}/{s.txds_reused}/{s.txds_evicted} col_added={s.collision_instances_added} col_removed={s.collision_instances_removed} col_active={s.collision_instances_active} cache_models={s.cache_models} cache_txds={s.cache_txds} overflows={s.budget_overflows} warnings={s.warnings_count}");
+  io.println("ALL_REVC_FREEROAM ok=true");
+
+  body_dff.free().or_use(());
+  body_txd.free().or_use(());
+  wheels_dff.free().or_use(());
+  wheels_txd.free().or_use(());
+  pl_dff.free().or_use(());
+  pl_txd.free().or_use(());
+  img_asset.release();
+  hud_buf.free().or_use(());
+  fonts_buf.free().or_use(());
+  handling_buf.free().or_use(());
+  weapon_buf.free().or_use(());
+}

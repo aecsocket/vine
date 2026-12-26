@@ -3,6 +3,7 @@
 Branch: `exp/revc-port` (worktree
 `/var/home/boris/Projects/worktrees/vine-city/exp-revc-port`), branched from
 `vine-city` after merging `exp/librw-port` (commit `5950dd1d`).
+Free-roam follow-up workstreams and progress tracker: `slop/REVC_FREEROAM.md`.
 Reference sources stay read-only under `vine-city/references/reVC` and
 `vine-city/references/gtavc`; never commit assets or references.
 Audio is explicitly out of scope for V0.
@@ -64,8 +65,8 @@ Vine with real Vice City data, reusing `#librw` for rendering:
 |---|---|---|
 | Goal/plan + skeleton + branch | `slop/REVC_VERTICAL_SLICE.md`, `vine-city/revc/revc.vi` | done |
 | Core math/timer/clock/pad/pool/world | `revc/{math,timer,clock,pad,pool,world}.vi`, `experiments/revc-slice/tests_core.vi` | done — 132/132 checks pass (`ALL_REVC_CORE_TESTS ok=true`) |
-| Script loader/VM core | `revc/script.vi`, `experiments/revc-slice/tests_script.vi` | done — 9/9 script checks pass; real `main.scm` header/object/mission table + synthetic VM tests |
-| Handling/transmission/vehicle slice | `revc/vehicle.vi`, `experiments/revc-slice/tests_vehicle.vi` | done — 44/44 checks pass; 106 handling rows, Infernus/Cheetah values, transmission + kinematic tests |
+| Script loader/VM core | `revc/control/script.vi`, `experiments/revc-slice/tests_script.vi` | done — 9/9 script checks pass; real `main.scm` header/object/mission table + synthetic VM tests |
+| Handling/transmission/vehicle slice | `revc/vehicles/vehicle.vi`, `experiments/revc-slice/tests_vehicle.vi` | done — 44/44 checks pass; 106 handling rows, Infernus/Cheetah values, transmission + kinematic tests |
 | Slice integration + rendering | `experiments/revc-slice/{slice.vi,run.py,verify.py,README.md}` | done — real Littleha world + real IMG Infernus+wheels, 120 ticks, 3 rendered frames, `verify.py` 45/45 PASS |
 | Notes/evidence + commit | this note + `slop/LIBRW_INTEGRATION.md`, `out/`, screenshots | done (see evidence below) |
 

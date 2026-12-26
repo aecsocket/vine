@@ -80,7 +80,7 @@ def ppm_stats(img, clear=CLEAR_RGB):
 
 def check_boundary(r: Results):
     lib_dir = ROOT / "vine-city/revc"
-    files = sorted(lib_dir.glob("*.vi"))
+    files = sorted(lib_dir.rglob("*.vi"))
     bad_io, bad_file, bad_caps, bad_conc, bad_rwtext = [], [], [], [], []
     for p in files:
         src = "\n".join(line.split("//", 1)[0] for line in p.read_text().splitlines())
@@ -89,7 +89,7 @@ def check_boundary(r: Results):
             bad_io.append(rel)
         if "from_file" in src or "from_path" in src:
             bad_file.append(rel)
-        if "#hivm::caps" in src or "Asset" in src or "#kernel" in src:
+        if "#hivm::caps" in src or re.search(r"\bAsset\b", src) or "#kernel" in src:
             bad_caps.append(rel)
         if re.search(r"\b(Arc|Mutex|RwLock|std::thread|thread|spawn)\b", src):
             bad_conc.append(rel)
@@ -100,7 +100,7 @@ def check_boundary(r: Results):
     r.check("boundary.no_shared_mutable_or_threads", not bad_conc, f"files={bad_conc}")
     # Core test/slice experiments may use host file reads/caps, but the game
     # library must not hide unknown placeholders.
-    placeholders = [p.name for p in files if "PLACEHOLDER" in p.read_text()]
+    placeholders = [str(p.relative_to(ROOT)) for p in files if "PLACEHOLDER" in p.read_text()]
     r.check("boundary.no_placeholder_modules", not placeholders, f"files={placeholders}")
 
 

@@ -1,0 +1,800 @@
+/// Tests for reVC on-foot player locomotion/actions/shooting port.
+///
+/// Synthetic collision boxes drive deterministic ground/wall tests:
+///  - walk/run/sprint distances, crouch, aiming slowdown/facing
+///  - jump/gravity/landing
+///  - wall collision stop, ground snap
+///  - hit-scan shooting wall events/cooldown/ammo/reload
+///  - melee punch and bat swing events
+///  - enter/exit vehicle hooks and on-foot no-op while in vehicle
+///  - pad -> PedInput mapping and edge behavior
+///  - deterministic repeat + no NaN invariants
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_ped.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3, HALF_PI, PI};
+use #revc::core::pad::{
+  ControllerState, controller_state_new, Pad, pad_new, pad_advance_input,
+  pad_end_frame, pad_set_new_state, pad_set_disable_player_controls,
+  PLAYERCONTROL_CAMERA,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_world_new,
+  collision_world_add_box,
+};
+use #revc::weapons::weapon::{
+  WeaponDB, weapon_db_parse, weapon_db_count, weapon_state_equip, weapon_state_give,
+  WEAPONTYPE_UNARMED, WEAPONTYPE_BASEBALLBAT, WEAPONTYPE_COLT45,
+  WEAPONTYPE_SHOTGUN,
+};
+use #revc::peds::ped::{
+  PedInput, PlayerPed, PlayerEvents,
+  ped_input_default, ped_input_from_pad,
+  player_new, player_set_pos, player_forward,
+  player_update_on_foot, player_enter_vehicle, player_exit_vehicle,
+  player_take_damage, player_apply_damage, player_events_empty,
+  PED_STATE_ON_FOOT, PED_STATE_IN_VEHICLE, PED_STATE_DEAD,
+  PED_ACTION_IDLE, PED_ACTION_WALK, PED_ACTION_RUN, PED_ACTION_SPRINT,
+  PED_ACTION_CROUCH, PED_ACTION_AIM, PED_ACTION_FIRE, PED_ACTION_MELEE,
+  PED_ACTION_JUMP, PED_ACTION_FALL, PED_ACTION_RELOAD,
+  PED_ACTION_IN_VEHICLE, PED_ACTION_DEAD,
+  PEDMOVE_STILL, PEDMOVE_WALK, PEDMOVE_RUN, PEDMOVE_SPRINT,
+  WALK_SPEED, RUN_SPEED, SPRINT_SPEED, JUMP_SPEED, GRAVITY,
+  PLAYER_RADIUS, PLAYER_MAX_HEALTH, PLAYER_INITIAL_STAMINA,
+};
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn finite(x: F32) -> Bool {
+  x == x and x < 1000000.0 and x > -1000000.0
+}
+
+fn vec_finite(v: Vec3) -> Bool {
+  finite(v.x) and finite(v.y) and finite(v.z)
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("PED {name} ok=true"); true }
+  else { io.println("PED {name} ok=false"); false }
+}
+
+// World variants: ground plane top z=0 plus optional wall.
+fn make_flat_world() -> (CollisionDB, CollisionWorld) {
+  let cdb = collision_db_new();
+  let cw = collision_world_new();
+  collision_world_add_box(&cw, vec3(-200.0, -200.0, -2.0), vec3(200.0, 200.0, 0.0), 0);
+  (cdb, cw)
+}
+
+fn make_wall_world(wall_y: F32) -> (CollisionDB, CollisionWorld) {
+  let cdb = collision_db_new();
+  let cw = collision_world_new();
+  collision_world_add_box(&cw, vec3(-200.0, -200.0, -2.0), vec3(200.0, 200.0, 0.0), 0);
+  collision_world_add_box(&cw, vec3(-3.0, wall_y, -1.0), vec3(3.0, wall_y + 1.0, 4.0), 7);
+  (cdb, cw)
+}
+
+fn settle_player(
+  &p: &PlayerPed,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  &wdb: &WeaponDB,
+) -> PlayerEvents {
+  let idle = ped_input_default();
+  player_update_on_foot(&p, &idle, 0.0, &cdb, &cw, &wdb, 1.0)
+}
+
+fn ped_input_pad_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let pad = pad_new();
+  let cs = controller_state_new();
+  cs.left_stick_x = +0;
+  cs.left_stick_y = +128; // PC full forward (reVC W key)
+  cs.cross = +255;        // sprint
+  cs.square = +255;       // jump edge
+  cs.circle = +255;       // fire / melee
+  cs.right_shoulder1 = +255; // aim target
+  cs.left_shock = +255;   // crouch
+  cs.select = +255;       // reload (documented deviation)
+  cs.right_shoulder2 = +255; // cycle next
+  cs.left_shoulder2 = +255;  // cycle prev
+  cs.triangle = +255;     // enter/exit edge
+  pad_advance_input(&pad, cs);
+  let inp = ped_input_from_pad(&pad);
+  ok = check(&io, "pad.default_mapping",
+    approx(inp.move_x, 0.0, 0.001) and approx(inp.move_y, 1.0, 0.001)
+    and inp.run and inp.sprint and inp.jump and inp.crouch and inp.aim
+    and inp.fire and inp.melee and inp.reload
+    and inp.next_weapon and inp.prev_weapon and inp.enter_exit) and ok;
+
+  // Holding buttons: old_state now equals new after end_frame -> just-down
+  // actions become false, held analog/aim/fire/crouch remain true.
+  pad_end_frame(&pad);
+  let held = ped_input_from_pad(&pad);
+  ok = check(&io, "pad.just_down_edges_cleared",
+    !held.jump and !held.reload and !held.next_weapon and !held.prev_weapon
+    and !held.enter_exit and held.sprint and held.aim and held.fire
+    and held.crouch and approx(held.move_y, 1.0, 0.001)) and ok;
+
+  // Analog half deflection: walk (run false), axis normalized.
+  let cs2 = controller_state_new();
+  cs2.left_stick_y = +64;
+  pad_advance_input(&pad, cs2);
+  let analog = ped_input_from_pad(&pad);
+  ok = check(&io, "pad.analog_half_deflection",
+    approx(analog.move_x, 0.0, 0.001)
+    and approx(analog.move_y, 0.5, 0.001)
+    and !analog.run and !analog.sprint) and ok;
+
+  // Dpad in mode 0 blends with stick (dpad_left -> move_x -1).
+  let cs3 = controller_state_new();
+  cs3.dpad_left = +255;
+  cs3.dpad_up = +255;
+  pad_advance_input(&pad, cs3);
+  let dp = ped_input_from_pad(&pad);
+  ok = check(&io, "pad.dpad_mode0",
+    approx(dp.move_x, 0.0 - 127.0 / 128.0, 0.001)
+    and approx(dp.move_y, 127.0 / 128.0, 0.001)
+    and dp.run) and ok;
+
+  // Disabled controls map to neutral input.
+  pad_set_disable_player_controls(&pad, PLAYERCONTROL_CAMERA);
+  let dis = ped_input_from_pad(&pad);
+  ok = check(&io, "pad.disabled_neutral",
+    dis.move_x == 0.0 and dis.move_y == 0.0 and !dis.fire and !dis.aim
+    and !dis.sprint and !dis.jump and !dis.crouch) and ok;
+  pad_advance_input(&pad, controller_state_new());
+  ok
+}
+
+fn locomotion_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_flat_world();
+
+  // Spawn invariants.
+  let p0 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  ok = check(&io, "spawn.initial_state",
+    vec_near(p0.pos, 0.0, 0.0, 0.0, 0.0001)
+    and p0.heading == 0.0 and vec_near(p0.velocity, 0.0, 0.0, 0.0, 0.0001)
+    and p0.health == PLAYER_MAX_HEALTH and p0.armor == 0.0
+    and p0.stamina == PLAYER_INITIAL_STAMINA
+    and !p0.in_vehicle and p0.vehicle_handle == -1
+    and p0.state == PED_STATE_ON_FOOT and p0.action == PED_ACTION_IDLE
+    and p0.move_state == PEDMOVE_STILL
+    and p0.weapon.weapon_type == WEAPONTYPE_UNARMED
+    and !p0.crouched and !p0.aiming and p0.move_speed == 0.0) and ok;
+  let ev0 = settle_player(&p0, &cdb, &cw, &wdb);
+  ok = check(&io, "spawn.ground_settle",
+    p0.on_ground and approx(p0.pos.z, 0.0, 0.001)
+    and !ev0.jumped and p0.action == PED_ACTION_IDLE) and ok;
+
+  // Walk 60 frames (~1.2 s) straight forward.
+  let pw = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pw, &cdb, &cw, &wdb);
+  let in_walk = ped_input_default();
+  in_walk.move_y = 1.0;
+  let mut_ev_last = player_events_empty();
+  let wi = 0;
+  while wi < 60 {
+    mut_ev_last = player_update_on_foot(&pw, &in_walk, 0.0, &cdb, &cw, &wdb, 1.0);
+    wi += 1;
+  }
+  let walk_dist = pw.pos.y;
+  io.println("PED locomotion.walk_dist={walk_dist} speed={pw.move_speed} action={pw.action} move_state={pw.move_state}");
+  ok = check(&io, "walk.forward_distance",
+    walk_dist > 5.0 and walk_dist < 7.0
+    and approx(pw.pos.x, 0.0, 0.001) and approx(pw.pos.z, 0.0, 0.001)
+    and approx(pw.heading, 0.0, 0.001)
+    and pw.action == PED_ACTION_WALK and pw.move_state == PEDMOVE_WALK
+    and approx(pw.move_speed, WALK_SPEED, 0.001)
+    and pw.stamina == PLAYER_INITIAL_STAMINA) and ok;
+
+  // Run (run=true) 60 frames.
+  let pr = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pr, &cdb, &cw, &wdb);
+  let in_run = ped_input_default();
+  in_run.move_y = 1.0;
+  in_run.run = true;
+  let ri = 0;
+  while ri < 60 {
+    player_update_on_foot(&pr, &in_run, 0.0, &cdb, &cw, &wdb, 1.0);
+    ri += 1;
+  }
+  let run_dist = pr.pos.y;
+  io.println("PED locomotion.run_dist={run_dist} speed={pr.move_speed} action={pr.action} move_state={pr.move_state}");
+  ok = check(&io, "run.forward_distance",
+    run_dist > walk_dist + 2.0 and run_dist < 11.0
+    and approx(pr.pos.x, 0.0, 0.001)
+    and pr.action == PED_ACTION_RUN and pr.move_state == PEDMOVE_RUN
+    and approx(pr.move_speed, RUN_SPEED, 0.001)) and ok;
+
+  // Sprint 60 frames (drains stamina, distance largest).
+  let ps = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&ps, &cdb, &cw, &wdb);
+  let in_sprint = ped_input_default();
+  in_sprint.move_y = 1.0;
+  in_sprint.run = true;
+  in_sprint.sprint = true;
+  let si = 0;
+  while si < 60 {
+    player_update_on_foot(&ps, &in_sprint, 0.0, &cdb, &cw, &wdb, 1.0);
+    si += 1;
+  }
+  let sprint_dist = ps.pos.y;
+  io.println("PED locomotion.sprint_dist={sprint_dist} speed={ps.move_speed} stamina={ps.stamina} action={ps.action} move_state={ps.move_state}");
+  ok = check(&io, "sprint.forward_distance_and_stamina",
+    sprint_dist > run_dist + 2.0 and sprint_dist < 14.0
+    and approx(ps.pos.x, 0.0, 0.001)
+    and ps.action == PED_ACTION_SPRINT and ps.move_state == PEDMOVE_SPRINT
+    and approx(ps.move_speed, SPRINT_SPEED, 0.001)
+    and ps.stamina < PLAYER_INITIAL_STAMINA - 50.0) and ok;
+
+  // Camera-relative movement: camera_heading = +HALF_PI rotates forward to -X.
+  let pc = player_new(vec3(0.0, 0.0, 0.0), HALF_PI, &wdb);
+  settle_player(&pc, &cdb, &cw, &wdb);
+  let cam_in = ped_input_default();
+  cam_in.move_y = 1.0;
+  cam_in.run = true;
+  let ci = 0;
+  while ci < 20 {
+    player_update_on_foot(&pc, &cam_in, HALF_PI, &cdb, &cw, &wdb, 1.0);
+    ci += 1;
+  }
+  ok = check(&io, "camera.relative_forward",
+    pc.pos.x < -1.0 and approx(pc.pos.y, 0.0, 0.01)
+    and approx(pc.heading, HALF_PI, 0.01)) and ok;
+  // Camera-relative strafe right (move_x=+1) when facing +Y goes +X.
+  let psid = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&psid, &cdb, &cw, &wdb);
+  let strafe = ped_input_default();
+  strafe.move_x = 1.0;
+  strafe.run = true;
+  let xi = 0;
+  while xi < 20 {
+    player_update_on_foot(&psid, &strafe, 0.0, &cdb, &cw, &wdb, 1.0);
+    xi += 1;
+  }
+  ok = check(&io, "camera.relative_right_strafe",
+    psid.pos.x > 1.0 and approx(psid.pos.y, 0.0, 0.01)
+    and approx(psid.heading, 0.0 - HALF_PI, 0.05)) and ok;
+
+  // Crouch flag/action and slower movement.
+  let pcr = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pcr, &cdb, &cw, &wdb);
+  let in_crouch = ped_input_default();
+  in_crouch.crouch = true;
+  let cev = player_update_on_foot(&pcr, &in_crouch, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "crouch.enter",
+    pcr.crouched and cev.crouched_changed and pcr.action == PED_ACTION_CROUCH) and ok;
+  in_crouch.move_y = 1.0;
+  let ci2 = 0;
+  while ci2 < 60 {
+    player_update_on_foot(&pcr, &in_crouch, 0.0, &cdb, &cw, &wdb, 1.0);
+    ci2 += 1;
+  }
+  let crouch_dist = pcr.pos.y;
+  io.println("PED crouch.dist={crouch_dist}");
+  ok = check(&io, "crouch.slower_than_walk",
+    pcr.crouched and pcr.action == PED_ACTION_CROUCH
+    and crouch_dist > 2.0 and crouch_dist < walk_dist - 1.5) and ok;
+  let stand_in = ped_input_default();
+  let sev = player_update_on_foot(&pcr, &stand_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "crouch.stand",
+    !pcr.crouched and sev.crouched_changed and pcr.action == PED_ACTION_IDLE) and ok;
+
+  // Aiming requires CANAIM weapon, slows movement, faces camera heading.
+  let pa0 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pa0, &cdb, &cw, &wdb);
+  let aim_unarmed = ped_input_default();
+  aim_unarmed.aim = true;
+  let aev0 = player_update_on_foot(&pa0, &aim_unarmed, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "aim.unarmed_not_aimable", !pa0.aiming and !aev0.aiming) and ok;
+
+  let pa = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pa, &cdb, &cw, &wdb);
+  weapon_state_equip(&pa.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let in_aim = ped_input_default();
+  in_aim.move_y = 1.0;
+  in_aim.run = true;
+  in_aim.aim = true;
+  let ai = 0;
+  let mut_aim_ev = player_events_empty();
+  while ai < 60 {
+    mut_aim_ev = player_update_on_foot(&pa, &in_aim, 1.0, &cdb, &cw, &wdb, 1.0);
+    ai += 1;
+  }
+  let aim_dist = pa.pos.y;
+  io.println("PED aim.dist={aim_dist} heading={pa.heading} aiming={pa.aiming}");
+  ok = check(&io, "aim.slows_and_faces_camera",
+    pa.aiming and mut_aim_ev.aiming
+    and aim_dist > 1.0 and aim_dist < walk_dist - 2.0
+    and approx(pa.heading, 1.0, 0.01) and pa.action == PED_ACTION_AIM) and ok;
+  // Moving backwards while aiming faces camera and strafes at aim speed.
+  let pab = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pab, &cdb, &cw, &wdb);
+  weapon_state_equip(&pab.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let back_aim = ped_input_default();
+  back_aim.move_y = -1.0;
+  back_aim.aim = true;
+  let bi = 0;
+  while bi < 30 {
+    player_update_on_foot(&pab, &back_aim, 0.7, &cdb, &cw, &wdb, 1.0);
+    bi += 1;
+  }
+  ok = check(&io, "aim.backpedal_faces_camera",
+    pab.pos.y < -0.5 and approx(pab.heading, 0.7, 0.01) and pab.aiming) and ok;
+  ok
+}
+
+fn jump_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_flat_world();
+  let p = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p, &cdb, &cw, &wdb);
+  let jump_in = ped_input_default();
+  jump_in.jump = true;
+  let ev_jump = player_update_on_foot(&p, &jump_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  io.println("PED jump.first vz={p.velocity.z} z={p.pos.z} jumped={ev_jump.jumped} action={p.action}");
+  ok = check(&io, "jump.launch",
+    ev_jump.jumped and !p.on_ground and p.velocity.z > 0.0
+    and p.pos.z > 0.0 and p.action == PED_ACTION_JUMP) and ok;
+  // Next tick gravity reduces vertical velocity (JUMP_SPEED - GRAVITY).
+  let idle = ped_input_default();
+  let ev_g = player_update_on_foot(&p, &idle, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "jump.gravity",
+    !p.on_ground and p.velocity.z > 0.0
+    and p.velocity.z < JUMP_SPEED and p.pos.z > 0.05
+    and !ev_g.jumped) and ok;
+  // Continue the same jump until landing; track apex.
+  let apex = p.pos.z;
+  let landed_seen = false;
+  let landed_speed = 0.0;
+  let fi = 0;
+  while fi < 120 and !landed_seen {
+    let ev = player_update_on_foot(&p, &idle, 0.0, &cdb, &cw, &wdb, 1.0);
+    if p.pos.z > apex { apex = p.pos.z; }
+    if ev.landed {
+      landed_seen = true;
+      landed_speed = ev.landed_speed;
+    }
+    fi += 1;
+  }
+  io.println("PED jump.apex={apex} frames={fi} landed={landed_seen} speed={landed_speed} on_ground={p.on_ground}");
+  ok = check(&io, "jump.landing",
+    landed_seen and p.on_ground and approx(p.pos.z, 0.0, 0.001)
+    and approx(p.velocity.z, 0.0, 0.001)
+    and landed_speed > 0.1
+    and apex > 0.5 and apex < 1.2
+    and p.action == PED_ACTION_IDLE) and ok;
+  // Jump edge is ignored if held (no jump again on landing while held).
+  let p3 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p3, &cdb, &cw, &wdb);
+  let jump_held = ped_input_default();
+  jump_held.jump = true;
+  let jh_ev = player_update_on_foot(&p3, &jump_held, 0.0, &cdb, &cw, &wdb, 1.0);
+  let jh_ev2 = player_update_on_foot(&p3, &jump_held, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "jump.edge_only_while_held",
+    jh_ev.jumped and !jh_ev2.jumped) and ok;
+  ok
+}
+
+fn wall_and_collision_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_wall_world(3.0);
+  let p = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p, &cdb, &cw, &wdb);
+  let run_in = ped_input_default();
+  run_in.move_y = 1.0;
+  run_in.run = true;
+  run_in.sprint = true;
+  let hit_wall_seen = false;
+  let max_y = 0.0;
+  let i = 0;
+  while i < 120 {
+    let ev = player_update_on_foot(&p, &run_in, 0.0, &cdb, &cw, &wdb, 1.0);
+    if ev.hit_wall { hit_wall_seen = true; }
+    if p.pos.y > max_y { max_y = p.pos.y; }
+    i += 1;
+  }
+  io.println("PED wall.pos=({p.pos.x},{p.pos.y},{p.pos.z}) max_y={max_y} hit_wall={hit_wall_seen}");
+  ok = check(&io, "wall.stops_player",
+    hit_wall_seen and p.pos.y > 2.0 and p.pos.y <= 2.65
+    and max_y <= 2.65 and approx(p.pos.z, 0.0, 0.001)
+    and p.on_ground and finite(p.pos.x) and finite(p.pos.y)
+    and finite(p.velocity.x) and finite(p.velocity.y)) and ok;
+  // Walking back away from wall succeeds.
+  let back = ped_input_default();
+  back.move_y = -1.0;
+  back.run = true;
+  let bi = 0;
+  while bi < 30 {
+    player_update_on_foot(&p, &back, 0.0, &cdb, &cw, &wdb, 1.0);
+    bi += 1;
+  }
+  ok = check(&io, "wall.can_move_away", p.pos.y < 1.5) and ok;
+
+  // Ground collision: spawning above ground falls and lands on top.
+  let p2 = player_new(vec3(0.0, 0.0, 0.8), 0.0, &wdb);
+  let idle = ped_input_default();
+  let mut_landed = false;
+  let mut_frames = 0;
+  while mut_frames < 120 and !mut_landed {
+    let ev = player_update_on_foot(&p2, &idle, 0.0, &cdb, &cw, &wdb, 1.0);
+    if ev.landed and p2.on_ground { mut_landed = true; }
+    mut_frames += 1;
+  }
+  ok = check(&io, "ground.fall_and_land",
+    mut_landed and p2.on_ground and approx(p2.pos.z, 0.0, 0.001)
+    and approx(p2.velocity.z, 0.0, 0.001) and p2.action == PED_ACTION_IDLE) and ok;
+
+  // Damage/armor helper clears health, sets flash and dead state.
+  let p3 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  p3.armor = 20.0;
+  let rem = player_apply_damage(&p3, 50.0);
+  ok = check(&io, "damage.armor_then_health",
+    approx(rem, 30.0, 0.001) and approx(p3.armor, 0.0, 0.001)
+    and approx(p3.health, 70.0, 0.001) and approx(p3.last_damage, 50.0, 0.001)
+    and p3.hit_flash > 0.0 and p3.state == PED_STATE_ON_FOOT) and ok;
+  player_take_damage(&p3, 100.0);
+  ok = check(&io, "damage.death",
+    p3.health == 0.0 and p3.state == PED_STATE_DEAD
+    and p3.action == PED_ACTION_DEAD) and ok;
+  ok
+}
+
+fn shooting_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_wall_world(5.0);
+  let p = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p, &cdb, &cw, &wdb);
+  weapon_state_equip(&p.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  ok = check(&io, "shoot.equip_pistol",
+    p.weapon.clip_ammo == +17 and p.weapon.reserve_ammo == +17) and ok;
+
+  let fire_in = ped_input_default();
+  fire_in.fire = true;
+  let ev = player_update_on_foot(&p, &fire_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  io.println("PED shoot.hit fired={ev.fired} hit={ev.hit} point=({ev.hit_point.x},{ev.hit_point.y},{ev.hit_point.z}) dmg={ev.damage} ammo={ev.ammo_after} reserve={ev.reserve_after} cd={p.fire_cooldown_ms} action={ev.action}");
+  ok = check(&io, "shoot.wall_hit_event",
+    ev.fired and ev.hit and ev.shot.fired and ev.shot.hit
+    and ev.fired_weapon == WEAPONTYPE_COLT45
+    and approx(ev.hit_point.x, 0.0, 0.01)
+    and approx(ev.hit_point.y, 5.0, 0.01)
+    and approx(ev.hit_point.z, 1.35, 0.01)
+    and ev.surface == 7 and ev.model == -1
+    and ev.damage == 25 and ev.ammo_after == +16 and ev.reserve_after == +17
+    and p.weapon.clip_ammo == +16 and p.weapon.reserve_ammo == +17
+    and approx(p.fire_cooldown_ms, 210.0, 0.001)
+    and ev.action == PED_ACTION_FIRE) and ok;
+
+  // Cooldown prevents rapid fire over the next 5 frames (100 ms < 210 ms).
+  let rapid_fired = false;
+  let ri = 0;
+  while ri < 5 {
+    let evr = player_update_on_foot(&p, &fire_in, 0.0, &cdb, &cw, &wdb, 1.0);
+    if evr.fired { rapid_fired = true; }
+    ri += 1;
+  }
+  ok = check(&io, "shoot.cooldown_blocks_hold",
+    !rapid_fired and p.weapon.clip_ammo == +16
+    and p.fire_cooldown_ms > 0.0) and ok;
+  // Continue holding fire until cooldown expires -> next shot fires.
+  let second_fired = false;
+  let si = 0;
+  while si < 20 and !second_fired {
+    let evs = player_update_on_foot(&p, &fire_in, 0.0, &cdb, &cw, &wdb, 1.0);
+    if evs.fired { second_fired = true; }
+    si += 1;
+  }
+  ok = check(&io, "shoot.fire_after_cooldown",
+    second_fired and p.weapon.clip_ammo == +15) and ok;
+
+  // Aim-fire uses camera heading and hits the wall from an offset heading.
+  let pa = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pa, &cdb, &cw, &wdb);
+  weapon_state_equip(&pa.weapon, WEAPONTYPE_COLT45, +17, &wdb);
+  let aim_fire = ped_input_default();
+  aim_fire.aim = true;
+  aim_fire.fire = true;
+  let eva = player_update_on_foot(&pa, &aim_fire, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "shoot.aim_fire_hits",
+    pa.aiming and eva.fired and eva.hit
+    and eva.ammo_after == +16 and eva.action == PED_ACTION_FIRE) and ok;
+
+  // Reload event via input edge and completion event.
+  let pr = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pr, &cdb, &cw, &wdb);
+  weapon_state_equip(&pr.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  // Fire once, let cooldown pass fully.
+  let evf = player_update_on_foot(&pr, &fire_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  let idle = ped_input_default();
+  let di = 0;
+  while di < 15 {
+    player_update_on_foot(&pr, &idle, 0.0, &cdb, &cw, &wdb, 1.0);
+    di += 1;
+  }
+  let reload_in = ped_input_default();
+  reload_in.reload = true;
+  let evr1 = player_update_on_foot(&pr, &reload_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "reload.event_started",
+    evf.fired and evr1.reload_started and evr1.action == PED_ACTION_RELOAD
+    and pr.weapon.reload_ms > 0.0) and ok;
+  let completed = false;
+  let ci = 0;
+  let mut_evr_last = evr1;
+  while ci < 30 and !completed {
+    mut_evr_last = player_update_on_foot(&pr, &idle, 0.0, &cdb, &cw, &wdb, 1.0);
+    if mut_evr_last.reload_completed { completed = true; }
+    ci += 1;
+  }
+  ok = check(&io, "reload.event_completed",
+    completed and pr.weapon.clip_ammo == +17 and pr.weapon.reserve_ammo == +16
+    and pr.weapon.reload_ms <= 0.0) and ok;
+
+  // Weapon switch through PedInput.next_weapon (owned slots pistol/shotgun).
+  weapon_state_give(&pr.weapon, WEAPONTYPE_SHOTGUN, +7, &wdb);
+  let next_in = ped_input_default();
+  next_in.next_weapon = true;
+  let evn = player_update_on_foot(&pr, &next_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "switch.next_weapon_event",
+    evn.weapon_switched and evn.weapon_type == WEAPONTYPE_SHOTGUN
+    and pr.weapon.weapon_type == WEAPONTYPE_SHOTGUN) and ok;
+  let prev_in = ped_input_default();
+  prev_in.prev_weapon = true;
+  let evp = player_update_on_foot(&pr, &prev_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "switch.prev_weapon_event",
+    evp.weapon_switched and evp.weapon_type == WEAPONTYPE_COLT45
+    and pr.weapon.weapon_type == WEAPONTYPE_COLT45) and ok;
+
+  // Shotgun firing: deterministic pellet hit on wall, auto reload event.
+  let psh = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&psh, &cdb, &cw, &wdb);
+  weapon_state_equip(&psh.weapon, WEAPONTYPE_SHOTGUN, +7, &wdb);
+  let evsh = player_update_on_foot(&psh, &fire_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  io.println("PED shoot.shotgun hit={evsh.hit} dmg={evsh.damage} ammo={evsh.ammo_after} res={evsh.reserve_after} reload={evsh.reload_started}");
+  ok = check(&io, "shoot.shotgun_event",
+    evsh.fired and evsh.hit and evsh.damage == 240
+    and evsh.ammo_after == +0 and evsh.reserve_after == +6
+    and evsh.reload_started and psh.weapon.reload_ms > 0.0) and ok;
+
+  ok
+}
+
+fn melee_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_wall_world(1.5);
+  let idle = ped_input_default();
+
+  // Baseball bat swing via fire trigger (reVC attack button).
+  let p = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p, &cdb, &cw, &wdb);
+  weapon_state_equip(&p.weapon, WEAPONTYPE_BASEBALLBAT, +0, &wdb);
+  let fire = ped_input_default();
+  fire.fire = true;
+  let ev = player_update_on_foot(&p, &fire, 0.0, &cdb, &cw, &wdb, 1.0);
+  io.println("PED melee.bat fired={ev.fired} hit={ev.hit} melee={ev.melee} point_y={ev.hit_point.y} dmg={ev.damage} action={ev.action}");
+  ok = check(&io, "melee.bat_fire_hit",
+    ev.fired and ev.hit and ev.melee and ev.melee_hit
+    and ev.fired_weapon == WEAPONTYPE_BASEBALLBAT
+    and approx(ev.hit_point.y, 1.5, 0.01) and ev.damage == 21
+    and p.melee_cooldown_ms > 0.0 and ev.action == PED_ACTION_MELEE) and ok;
+  let ev2 = player_update_on_foot(&p, &fire, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "melee.cooldown_blocks_hold", !ev2.fired) and ok;
+
+  // Explicit melee input with bat.
+  let p2 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p2, &cdb, &cw, &wdb);
+  weapon_state_equip(&p2.weapon, WEAPONTYPE_BASEBALLBAT, +0, &wdb);
+  let mel = ped_input_default();
+  mel.melee = true;
+  let evm = player_update_on_foot(&p2, &mel, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "melee.bat_explicit_input",
+    evm.fired and evm.hit and evm.melee and evm.damage == 21
+    and evm.action == PED_ACTION_MELEE) and ok;
+
+  // Unarmed punch: damage 8, range 2.4, cooldown 250 ms.
+  let p3 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p3, &cdb, &cw, &wdb);
+  let evu = player_update_on_foot(&p3, &fire, 0.0, &cdb, &cw, &wdb, 1.0);
+  io.println("PED melee.unarmed fired={evu.fired} hit={evu.hit} dmg={evu.damage} cd={p3.melee_cooldown_ms}");
+  ok = check(&io, "melee.unarmed_punch",
+    evu.fired and evu.hit and evu.melee and evu.melee_hit
+    and evu.fired_weapon == WEAPONTYPE_UNARMED and evu.damage == 8
+    and approx(evu.hit_point.y, 1.5, 0.01)
+    and approx(p3.melee_cooldown_ms, 250.0, 0.001)
+    and evu.action == PED_ACTION_MELEE) and ok;
+
+  // Explicit melee while holding pistol punches with Unarmed and keeps gun.
+  let p4 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p4, &cdb, &cw, &wdb);
+  weapon_state_equip(&p4.weapon, WEAPONTYPE_COLT45, +17, &wdb);
+  let punch = ped_input_default();
+  punch.melee = true;
+  let evp = player_update_on_foot(&p4, &punch, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "melee.punch_with_gun",
+    evp.fired and evp.hit and evp.melee
+    and evp.fired_weapon == WEAPONTYPE_UNARMED and evp.damage == 8
+    and p4.weapon.weapon_type == WEAPONTYPE_COLT45
+    and p4.weapon.clip_ammo == +17 and p4.weapon.cooldown_ms == 0.0
+    and p4.melee_cooldown_ms > 0.0) and ok;
+  // Pistol can still fire immediately after the punch (separate cooldown).
+  let evg = player_update_on_foot(&p4, &fire, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "melee.punch_does_not_block_gun",
+    evg.fired and evg.hit and !evg.melee
+    and evg.fired_weapon == WEAPONTYPE_COLT45 and p4.weapon.clip_ammo == +16) and ok;
+
+  // Melee miss beyond range: still costs cooldown/action, no damage.
+  let (cdb2, cw2) = make_wall_world(5.0);
+  let p5 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p5, &cdb2, &cw2, &wdb);
+  let evmiss = player_update_on_foot(&p5, &fire, 0.0, &cdb2, &cw2, &wdb, 1.0);
+  ok = check(&io, "melee.miss_out_of_range",
+    evmiss.fired and !evmiss.hit and evmiss.melee
+    and !evmiss.melee_hit and evmiss.damage == 0
+    and p5.melee_cooldown_ms > 0.0) and ok;
+
+  // Cooldown expires after 250 ms (13 frames at 20 ms) for unarmed.
+  let pi = 0;
+  while pi < 13 {
+    player_update_on_foot(&p5, &idle, 0.0, &cdb2, &cw2, &wdb, 1.0);
+    pi += 1;
+  }
+  let evagain = player_update_on_foot(&p5, &fire, 0.0, &cdb2, &cw2, &wdb, 1.0);
+  ok = check(&io, "melee.cooldown_expires", evagain.fired) and ok;
+  ok
+}
+
+fn vehicle_hook_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_flat_world();
+  let p = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&p, &cdb, &cw, &wdb);
+  let enter_ok = player_enter_vehicle(&p, +42);
+  ok = check(&io, "vehicle.enter_hook",
+    enter_ok and p.in_vehicle and p.vehicle_handle == +42
+    and p.state == PED_STATE_IN_VEHICLE and p.action == PED_ACTION_IN_VEHICLE
+    and vec_near(p.velocity, 0.0, 0.0, 0.0, 0.0001)) and ok;
+  ok = check(&io, "vehicle.enter_twice_rejected", !player_enter_vehicle(&p, +43) and p.vehicle_handle == +42) and ok;
+
+  // First on-foot update while in vehicle reports entered_vehicle once and
+  // is otherwise a no-op even with movement/fire inputs.
+  let drive_in = ped_input_default();
+  drive_in.move_y = 1.0;
+  drive_in.run = true;
+  drive_in.fire = true;
+  let ev1 = player_update_on_foot(&p, &drive_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "vehicle.entered_event_and_noop",
+    ev1.entered_vehicle and !ev1.fired and !ev1.jumped
+    and vec_near(p.pos, 0.0, 0.0, 0.0, 0.0001)
+    and vec_near(p.velocity, 0.0, 0.0, 0.0, 0.0001)
+    and p.in_vehicle and p.action == PED_ACTION_IN_VEHICLE) and ok;
+  let ev2 = player_update_on_foot(&p, &drive_in, 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "vehicle.subsequent_update_noop",
+    !ev2.entered_vehicle and !ev2.exited_vehicle and !ev2.fired
+    and vec_near(p.pos, 0.0, 0.0, 0.0, 0.0001) and p.in_vehicle) and ok;
+
+  let exit_pos = vec3(2.0, 3.0, 0.0);
+  let exit_ok = player_exit_vehicle(&p, exit_pos, HALF_PI);
+  ok = check(&io, "vehicle.exit_hook",
+    exit_ok and !p.in_vehicle and p.vehicle_handle == -1
+    and vec_near(p.pos, 2.0, 3.0, 0.0, 0.0001)
+    and approx(p.heading, HALF_PI, 0.0001)
+    and p.state == PED_STATE_ON_FOOT and p.action == PED_ACTION_IDLE) and ok;
+  ok = check(&io, "vehicle.exit_twice_rejected", !player_exit_vehicle(&p, exit_pos, 0.0)) and ok;
+  let ev3 = player_update_on_foot(&p, &ped_input_default(), 0.0, &cdb, &cw, &wdb, 1.0);
+  ok = check(&io, "vehicle.exited_event_on_foot",
+    ev3.exited_vehicle and !p.in_vehicle and p.on_ground
+    and approx(p.pos.z, 0.0, 0.001) and p.action == PED_ACTION_IDLE) and ok;
+  ok
+}
+
+fn deterministic_scenario(
+  &p: &PlayerPed,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  &wdb: &WeaponDB,
+) -> (N32, N32, N32, N32, F32) {
+  let fires = 0;
+  let hits = 0;
+  let jumps = 0;
+  let lands = 0;
+  let f = 0;
+  while f < 90 {
+    let inp = ped_input_default();
+    if f < 20 {
+      inp.move_y = 1.0;
+    } else {
+      if f < 30 {
+        inp.move_y = 1.0;
+        inp.run = true;
+      } else {
+        if f < 60 {
+          inp.move_y = 1.0;
+          inp.run = true;
+          inp.fire = true;
+        } else {
+          inp.crouch = true;
+        }
+      }
+    }
+    if f == 20 { inp.jump = true; }
+    let ev = player_update_on_foot(&p, &inp, 0.0, &cdb, &cw, &wdb, 1.0);
+    if ev.fired { fires += 1; }
+    if ev.hit { hits += 1; }
+    if ev.jumped { jumps += 1; }
+    if ev.landed { lands += 1; }
+    f += 1;
+  }
+  (fires, hits, jumps, lands, p.pos.y)
+}
+
+fn determinism_tests(&io: &IO, &wdb: &WeaponDB) -> Bool {
+  let ok = true;
+  let (cdb, cw) = make_wall_world(6.0);
+  let pa = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  let pb = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle_player(&pa, &cdb, &cw, &wdb);
+  settle_player(&pb, &cdb, &cw, &wdb);
+  weapon_state_equip(&pa.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  weapon_state_equip(&pb.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let (fa, ha, ja, la, ya) = deterministic_scenario(&pa, &cdb, &cw, &wdb);
+  let (fb, hb, jb, lb, yb) = deterministic_scenario(&pb, &cdb, &cw, &wdb);
+  io.println("PED determinism fires={fa}/{fb} hits={ha}/{hb} jumps={ja}/{jb} lands={la}/{lb} y={ya}/{yb}");
+  ok = check(&io, "determinism.repeat_identical",
+    fa == fb and ha == hb and ja == jb and la == lb
+    and fa > 0 and ha > 0 and ja == 1 and la == 1
+    and vec_near(pa.pos, pb.pos.x, pb.pos.y, pb.pos.z, 0.000001)
+    and approx(pa.heading, pb.heading, 0.000001)
+    and vec_near(pa.velocity, pb.velocity.x, pb.velocity.y, pb.velocity.z, 0.000001)
+    and pa.action == pb.action and pa.move_state == pb.move_state
+    and pa.weapon.clip_ammo == pb.weapon.clip_ammo
+    and pa.weapon.reserve_ammo == pb.weapon.reserve_ammo
+    and approx(pa.weapon.cooldown_ms, pb.weapon.cooldown_ms, 0.000001)) and ok;
+
+  // No NaN / finite invariants across final states.
+  let p = pa;
+  ok = check(&io, "invariants.no_nan",
+    finite(p.pos.x) and finite(p.pos.y) and finite(p.pos.z)
+    and finite(p.heading) and vec_finite(p.velocity)
+    and finite(p.health) and finite(p.armor) and finite(p.move_speed)
+    and finite(p.fire_cooldown_ms) and finite(p.melee_cooldown_ms)
+    and finite(p.stamina) and finite(p.weapon.cooldown_ms)
+    and finite(p.weapon.reload_ms)
+    and vec_finite(player_forward(&p))) and ok;
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  match Buffer::from_file("vine-city/references/gtavc/data/weapon.dat") {
+    Err(code) {
+      io.println("PED weapon_load ok=false err={code}");
+      all_ok = false;
+    }
+    Ok(buf) {
+      let len = buf.byte_len();
+      let wdb = weapon_db_parse(&buf, len);
+      io.println("PED loaded weapon.dat bytes={len} rows={weapon_db_count(&wdb)}");
+      if !ped_input_pad_tests(&io, &wdb) { all_ok = false; }
+      if !locomotion_tests(&io, &wdb) { all_ok = false; }
+      if !jump_tests(&io, &wdb) { all_ok = false; }
+      if !wall_and_collision_tests(&io, &wdb) { all_ok = false; }
+      if !shooting_tests(&io, &wdb) { all_ok = false; }
+      if !melee_tests(&io, &wdb) { all_ok = false; }
+      if !vehicle_hook_tests(&io, &wdb) { all_ok = false; }
+      if !determinism_tests(&io, &wdb) { all_ok = false; }
+      buf.free().or_use(());
+    }
+  }
+  io.println("ALL_REVC_PED_TESTS ok={all_ok}");
+}

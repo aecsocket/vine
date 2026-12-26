@@ -1,0 +1,526 @@
+/// Free-roam collision/contact tests for the reVC Vine port.
+///
+/// Covers:
+///  - synthetic box fixtures preserved from the V0 stub contract
+///    (ground_z / line / sphere push, miss cases, nearest collider, walls)
+///  - real Vice City `.col` parsing: generic.col (306 entries), vehicles.col
+///    (110), weapons.col (4), peds.col (version-stamped stream: tolerant
+///    fallback salvages 26 structurally valid entries) + case-insensitive
+///    name lookups
+///  - real Littleha IDE/IPL placements against generic.col + littleha.col:
+///    ground_z near the road at (-1080,-540), ground/wall line queries,
+///    sphere/capsule push-out near ground and a building wall, determinism
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_collision.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_dot, mat4_identity, mat4_scale,
+  mat4_set_rotate_z, mat4_set_translate, mat4_from_pos_rot_z,
+};
+use #revc::collision::{
+  CollisionHit, CollisionDB, CollisionWorld,
+  collision_hit_miss, collision_db_new, collision_db_add_col_file,
+  collision_db_find, collision_db_count, collision_world_new,
+  collision_world_add_box, collision_world_add,
+  collision_world_add_instance, collision_world_remove_instance,
+  collision_world_instance_count, collision_world_clear_instances,
+  collision_world_ground_z, collision_world_line, collision_world_sphere,
+};
+use #librw::gta::{ide, ipl, world};
+use #librw::render;
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("COLLISION {name} ok=true"); true }
+  else { io.println("COLLISION {name} ok=false"); false }
+}
+
+fn show_opt_z(v: Option[F32]) -> String {
+  match v {
+    Some(z) { "Some({z})" }
+    None() { "None" }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic box tests
+// ---------------------------------------------------------------------------
+
+fn synthetic_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let w = collision_world_new();
+  ok = check(&io, "synthetic.db_empty",
+    collision_db_count(&db) == 0 and collision_db_find(&db, "anything") == -1) and ok;
+
+  // Ground slab z in [-1,0], wall x in [2,3], raised platform z in [3,4].
+  ok = check(&io, "synthetic.add_boxes",
+    collision_world_add_box(&w, vec3(-10.0, -10.0, -1.0), vec3(10.0, 10.0, 0.0), 1)
+    and collision_world_add_box(&w, vec3(2.0, -1.0, 0.0), vec3(3.0, 1.0, 4.0), 2)
+    and collision_world_add_box(&w, vec3(-2.0, -2.0, 3.0), vec3(2.0, 2.0, 4.0), 3)
+    and !collision_world_add_box(&w, vec3(1.0, 1.0, 1.0), vec3(0.0, 0.0, 0.0), 9)) and ok;
+
+  // ground_z: highest supporting surface <= from_z + 0.05.
+  let g0 = collision_world_ground_z(&db, &w, 0.0, 0.0, 2.0, 10.0);
+  let g0_hi = collision_world_ground_z(&db, &w, 0.0, 0.0, 4.0, 10.0);
+  let g0_mid = collision_world_ground_z(&db, &w, 0.0, 0.0, 2.5, 10.0);
+  let g0_tol = collision_world_ground_z(&db, &w, 0.0, 0.0, 3.96, 10.0);
+  let g0_edge = collision_world_ground_z(&db, &w, 0.0, 0.0, 0.03, 10.0);
+  let g_miss = collision_world_ground_z(&db, &w, 20.0, 20.0, 2.0, 10.0);
+  let g_drop = collision_world_ground_z(&db, &w, 0.0, 0.0, 10.0, 5.0);
+  let mut_g_ok = true;
+  match g0 { Some(z) { mut_g_ok = mut_g_ok and approx(z, 0.0, 0.0001); } None() { mut_g_ok = false; } }
+  match g0_hi { Some(z) { mut_g_ok = mut_g_ok and approx(z, 4.0, 0.0001); } None() { mut_g_ok = false; } }
+  match g0_mid { Some(z) { mut_g_ok = mut_g_ok and approx(z, 0.0, 0.0001); } None() { mut_g_ok = false; } }
+  match g0_tol { Some(z) { mut_g_ok = mut_g_ok and approx(z, 4.0, 0.0001); } None() { mut_g_ok = false; } }
+  match g0_edge { Some(z) { mut_g_ok = mut_g_ok and approx(z, 0.0, 0.0001); } None() { mut_g_ok = false; } }
+  match g_miss { Some(_) { mut_g_ok = false; } None() { } }
+  match g_drop { Some(_) { mut_g_ok = false; } None() { } }
+  io.println("COLLISION synthetic.ground lo={show_opt_z(g0)} hi={show_opt_z(g0_hi)} mid={show_opt_z(g0_mid)} tol={show_opt_z(g0_tol)} edge={show_opt_z(g0_edge)} miss={show_opt_z(g_miss)} drop={show_opt_z(g_drop)}");
+  ok = check(&io, "synthetic.ground_z_tops_tolerance_miss", mut_g_ok) and ok;
+
+  // line: downward ground hit, wall hit with outward normal, miss, platform.
+  let l_down = collision_world_line(&db, &w, vec3(5.0, 5.0, 5.0), vec3(5.0, 5.0, -5.0));
+  let l_wall = collision_world_line(&db, &w, vec3(-5.0, 0.0, 2.0), vec3(5.0, 0.0, 2.0));
+  let l_miss = collision_world_line(&db, &w, vec3(20.0, 20.0, 5.0), vec3(20.0, 20.0, -5.0));
+  let l_plat = collision_world_line(&db, &w, vec3(0.0, 0.0, 4.5), vec3(0.0, 0.0, 3.5));
+  let l_zero = collision_world_line(&db, &w, vec3(1.0, 1.0, 1.0), vec3(1.0, 1.0, 1.0));
+  io.println("COLLISION synthetic.line down_hit={l_down.hit} down_d={l_down.distance} down_n=({l_down.normal.x},{l_down.normal.y},{l_down.normal.z}) wall_hit={l_wall.hit} wall_d={l_wall.distance} wall_n=({l_wall.normal.x},{l_wall.normal.y},{l_wall.normal.z}) wall_surface={l_wall.surface} plat_hit={l_plat.hit} plat_d={l_plat.distance}");
+  ok = check(&io, "synthetic.line_ground",
+    l_down.hit and approx(l_down.distance, 5.0, 0.0001)
+    and vec_near(l_down.point, 5.0, 5.0, 0.0, 0.0001)
+    and vec_near(l_down.normal, 0.0, 0.0, 1.0, 0.0001)
+    and l_down.surface == 1 and l_down.model == -1) and ok;
+  ok = check(&io, "synthetic.line_wall_outward_normal",
+    l_wall.hit and approx(l_wall.distance, 7.0, 0.0001)
+    and vec_near(l_wall.point, 2.0, 0.0, 2.0, 0.0001)
+    and vec_near(l_wall.normal, -1.0, 0.0, 0.0, 0.0001)
+    and l_wall.surface == 2) and ok;
+  ok = check(&io, "synthetic.line_miss_platform_zero",
+    !l_miss.hit and l_miss.distance == 0.0 and l_miss.model == -1
+    and l_plat.hit and approx(l_plat.distance, 0.5, 0.0001)
+    and vec_near(l_plat.point, 0.0, 0.0, 4.0, 0.0001)
+    and vec_near(l_plat.normal, 0.0, 0.0, 1.0, 0.0001)
+    and l_plat.surface == 3 and !l_zero.hit) and ok;
+
+  // sphere/capsule push: ground, wall, vertical capsule and miss.
+  let s_ground = collision_world_sphere(&db, &w, vec3(0.0, 0.0, 0.4), 0.5, 0.0);
+  let s_wall = collision_world_sphere(&db, &w, vec3(1.7, 0.0, 1.0), 0.4, 0.0);
+  let s_capsule = collision_world_sphere(&db, &w, vec3(0.0, 0.0, 0.2), 0.4, 1.5);
+  let s_miss = collision_world_sphere(&db, &w, vec3(0.0, 0.0, 8.0), 0.5, 0.0);
+  io.println("COLLISION synthetic.sphere ground_d={s_ground.distance} ground_n=({s_ground.normal.x},{s_ground.normal.y},{s_ground.normal.z}) ground_pt=({s_ground.point.x},{s_ground.point.y},{s_ground.point.z}) wall_d={s_wall.distance} wall_n=({s_wall.normal.x},{s_wall.normal.y},{s_wall.normal.z}) cap_d={s_capsule.distance}");
+  ok = check(&io, "synthetic.sphere_ground",
+    s_ground.hit and approx(s_ground.distance, 0.1, 0.0001)
+    and vec_near(s_ground.normal, 0.0, 0.0, 1.0, 0.0001)
+    and vec_near(s_ground.point, 0.0, 0.0, 0.0, 0.0001)
+    and s_ground.surface == 1 and s_ground.model == -1) and ok;
+  ok = check(&io, "synthetic.sphere_wall",
+    s_wall.hit and approx(s_wall.distance, 0.1, 0.0001)
+    and vec_near(s_wall.normal, -1.0, 0.0, 0.0, 0.0001)
+    and vec_near(s_wall.point, 2.0, 0.0, 1.0, 0.0001)
+    and s_wall.surface == 2) and ok;
+  ok = check(&io, "synthetic.sphere_capsule_and_miss",
+    s_capsule.hit and approx(s_capsule.distance, 0.2, 0.001)
+    and s_capsule.normal.z > 0.9 and !s_miss.hit) and ok;
+
+  // Nearest of two boxes along a ray.
+  let w2 = collision_world_new();
+  let _ = collision_world_add_box(&w2, vec3(4.0, -1.0, -1.0), vec3(5.0, 1.0, 1.0), 7);
+  let _ = collision_world_add_box(&w2, vec3(2.0, -1.0, -1.0), vec3(3.0, 1.0, 1.0), 8);
+  let l_near = collision_world_line(&db, &w2, vec3(-2.0, 0.0, 0.0), vec3(8.0, 0.0, 0.0));
+  ok = check(&io, "synthetic.line_nearest_box",
+    l_near.hit and approx(l_near.distance, 4.0, 0.0001)
+    and l_near.surface == 8
+    and vec_near(l_near.normal, -1.0, 0.0, 0.0, 0.0001)) and ok;
+
+  // Invalid model indices are accepted/stored but skipped by queries.
+  let wbad = collision_world_new();
+  let _ = collision_world_add(&wbad, -1, mat4_identity());
+  let _ = collision_world_add(&wbad, +999, mat4_set_translate(vec3(0.0, 0.0, 0.0)));
+  let bad_g = collision_world_ground_z(&db, &wbad, 0.0, 0.0, 10.0, 20.0);
+  let bad_l = collision_world_line(&db, &wbad, vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, -5.0));
+  let bad_s = collision_world_sphere(&db, &wbad, vec3(0.0, 0.0, 0.0), 1.0, 1.0);
+  let bad_ok = true;
+  match bad_g { Some(_) { bad_ok = false; } None() { } }
+  ok = check(&io, "synthetic.invalid_model_skipped",
+    bad_ok and !bad_l.hit and !bad_s.hit) and ok;
+
+  // Transform helpers (identity/rotation) compile and behave for later instancing.
+  let r = mat4_from_pos_rot_z(vec3(1.0, 2.0, 3.0), 0.0);
+  ok = check(&io, "synthetic.mat4_available",
+    approx(r.pos.x, 1.0, 0.0001) and approx(r.up.z, 1.0, 0.0001)) and ok;
+  let _ = mat4_set_rotate_z(0.0);
+  let _ = collision_hit_miss();
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Streaming instance add/remove/clear tests
+// ---------------------------------------------------------------------------
+
+fn streaming_tests(&io: &IO, &db: &CollisionDB) -> Bool {
+  let ok = true;
+  let w = collision_world_new();
+  let idx = collision_db_find(&db, "bar_gatebar01");
+  // bar_gatebar01 has one local box [-0.25,-0.25,0]..[0.25,0.25,1].
+  let _ = collision_world_add_box(&w, vec3(29.0, 29.0, -1.0), vec3(31.0, 31.0, 0.0), 42);
+  let id0 = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let id1 = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(20.0, 20.0, 0.0)));
+  let bad_id = collision_world_add_instance(&w, -1, mat4_identity());
+  let sing_id = collision_world_add_instance(&w, idx, mat4_scale(0.0));
+  let add_ok = collision_world_add(&w, idx, mat4_set_translate(vec3(40.0, 40.0, 0.0)));
+  let id2 = collision_world_instance_count(&w) - 1;
+  let _ = id2;
+  io.println("COLLISION stream.add ids=({id0},{id1}) bad={bad_id} singular={sing_id} count={collision_world_instance_count(&w)}");
+  ok = check(&io, "stream.add_instance_ids_and_count",
+    idx == +0 and id0 == +0 and id1 == +1 and bad_id == -1 and sing_id == -1
+    and add_ok and collision_world_instance_count(&w) == 3) and ok;
+
+  // Start clean for the swap-remove sequence (keeps the synthetic box).
+  collision_world_clear_instances(&w);
+  ok = check(&io, "stream.clear_keeps_boxes",
+    collision_world_instance_count(&w) == 0
+    and collision_world_line(&db, &w, vec3(30.0, 30.0, 5.0), vec3(30.0, 30.0, -1.0)).hit) and ok;
+
+  let a = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let b = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(20.0, 20.0, 0.0)));
+  let l_a0 = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  let l_b0 = collision_world_line(&db, &w, vec3(20.0, 20.0, 5.0), vec3(20.0, 20.0, -1.0));
+  io.println("COLLISION stream.before_remove a={a} b={b} hit_a={l_a0.hit} d_a={l_a0.distance} n_a=({l_a0.normal.x},{l_a0.normal.y},{l_a0.normal.z}) surface_a={l_a0.surface} model_a={l_a0.model} hit_b={l_b0.hit}");
+  ok = check(&io, "stream.instance_ray_hit_before_remove",
+    a == +0 and b == +1
+    and l_a0.hit and approx(l_a0.distance, 4.0, 0.0001)
+    and approx(l_a0.point.z, 1.0, 0.0001)
+    and vec_near(l_a0.normal, 0.0, 0.0, 1.0, 0.0001)
+    and l_a0.model == idx and l_b0.hit) and ok;
+
+  let rm_a = collision_world_remove_instance(&w, a);
+  let rm_a_again = collision_world_remove_instance(&w, a);
+  let rm_neg = collision_world_remove_instance(&w, -1);
+  let l_a1 = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  let l_b1 = collision_world_line(&db, &w, vec3(20.0, 20.0, 5.0), vec3(20.0, 20.0, -1.0));
+  let g_b1 = collision_world_ground_z(&db, &w, 20.0, 20.0, 5.0, 10.0);
+  let mut_gb1 = false;
+  match g_b1 { Some(z) { mut_gb1 = approx(z, 1.0, 0.0001); } None() { } }
+  io.println("COLLISION stream.after_remove_a rm={rm_a.show()} again={rm_a_again.show()} count={collision_world_instance_count(&w)} hit_a={l_a1.hit} hit_b={l_b1.hit}");
+  ok = check(&io, "stream.remove_no_hit_and_swapped_moved_consistent",
+    rm_a and !rm_a_again and !rm_neg
+    and collision_world_instance_count(&w) == 1
+    and !l_a1.hit and l_b1.hit and mut_gb1) and ok;
+
+  // Add again (new monotonic id), then remove the swapped first id while the
+  // newer instance moves into slot 0; the slot map must still find it.
+  let c = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let l_a2 = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  let rm_b = collision_world_remove_instance(&w, b);
+  let l_b2 = collision_world_line(&db, &w, vec3(20.0, 20.0, 5.0), vec3(20.0, 20.0, -1.0));
+  let l_a3 = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  let rm_c = collision_world_remove_instance(&w, c);
+  let l_a4 = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  io.println("COLLISION stream.add_again c={c} hit_a2={l_a2.hit} rm_b={rm_b.show()} hit_b2={l_b2.hit} hit_a3={l_a3.hit} rm_c={rm_c.show()} hit_a4={l_a4.hit} count={collision_world_instance_count(&w)}");
+  ok = check(&io, "stream.add_again_and_remove_swapped",
+    c == +2 and l_a2.hit and rm_b and !l_b2.hit and l_a3.hit
+    and rm_c and !l_a4.hit and collision_world_instance_count(&w) == 0) and ok;
+
+  // Add after clear, clear all while preserving boxes, then add again.
+  let d = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let hit_d = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0)).hit;
+  collision_world_clear_instances(&w);
+  let hit_after_clear = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0)).hit;
+  let box_after_clear = collision_world_line(&db, &w, vec3(30.0, 30.0, 5.0), vec3(30.0, 30.0, -1.0));
+  let e = collision_world_add_instance(&w, idx, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let hit_e = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0)).hit;
+  io.println("COLLISION stream.clear_add_again d={d} hit_d={hit_d.show()} hit_clear={hit_after_clear.show()} box_surface={box_after_clear.surface} e={e} hit_e={hit_e.show()} count={collision_world_instance_count(&w)}");
+  ok = check(&io, "stream.clear_and_add_again_preserves_boxes",
+    d >= +0 and hit_d and !hit_after_clear
+    and box_after_clear.hit and box_after_clear.surface == 42
+    and e >= +0 and hit_e and collision_world_instance_count(&w) == 1) and ok;
+
+  // Out-of-range model id is accepted/stored by id API but skipped by queries.
+  collision_world_clear_instances(&w);
+  let oob = collision_world_add_instance(&w, +999, mat4_set_translate(vec3(0.0, 0.0, 0.0)));
+  let hit_oob = collision_world_line(&db, &w, vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, -5.0)).hit;
+  let rm_oob = collision_world_remove_instance(&w, oob);
+  ok = check(&io, "stream.oob_model_stored_and_skipped",
+    oob >= +0 and !hit_oob and rm_oob and collision_world_instance_count(&w) == 0) and ok;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Real .col parsing tests
+// ---------------------------------------------------------------------------
+
+fn load_col_into(path: String, &db: &CollisionDB, &io: &IO, label: String) -> N32 {
+  match Buffer::from_file(path) {
+    Err(code) {
+      io.println("COLLISION {label}.load ok=false err={code}");
+      0
+    }
+    Ok(b) {
+      let len = b.byte_len();
+      let added = collision_db_add_col_file(&db, &b, len);
+      b.free().or_use(());
+      io.println("COLLISION {label}.loaded bytes={len} added={added} total={collision_db_count(&db)}");
+      added
+    }
+  }
+}
+
+fn col_file_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let n_generic = load_col_into(
+    "vine-city/references/gtavc/models/coll/generic.col", &db, &io, "generic");
+  let idx_gate = collision_db_find(&db, "bar_gatebar01");
+  let idx_gate_up = collision_db_find(&db, "BAR_GATEBAR01");
+  let idx_gate_mixed = collision_db_find(&db, "Bar_GateBar01");
+  let idx_palm = collision_db_find(&db, "veg_palm01");
+  let idx_palm_up = collision_db_find(&db, "VEG_PALM01");
+  let idx_lh = collision_db_find(&db, "lh_buildingg1");
+  let idx_missing = collision_db_find(&db, "does_not_exist");
+  io.println("COLLISION generic.lookup gate={idx_gate} gate_up={idx_gate_up} gate_mixed={idx_gate_mixed} palm={idx_palm} palm_up={idx_palm_up} lh_buildingg1={idx_lh} missing={idx_missing}");
+  ok = check(&io, "real.generic_col_count_306", n_generic == 306 and collision_db_count(&db) == 306) and ok;
+  ok = check(&io, "real.generic_col_case_insensitive_names",
+    idx_gate >= +0 and idx_gate == idx_gate_up and idx_gate == idx_gate_mixed
+    and idx_palm >= +0 and idx_palm == idx_palm_up
+    and idx_lh == -1 and idx_missing == -1) and ok;
+  if !streaming_tests(&io, &db) { ok = false; }
+
+  let db_veh = collision_db_new();
+  let n_veh = load_col_into(
+    "vine-city/references/gtavc/models/coll/vehicles.col", &db_veh, &io, "vehicles");
+  let i_adm = collision_db_find(&db_veh, "admiral");
+  let i_inf = collision_db_find(&db_veh, "infernus");
+  let i_inf_up = collision_db_find(&db_veh, "INFERNUS");
+  let i_zeb = collision_db_find(&db_veh, "zebra");
+  io.println("COLLISION vehicles.lookup admiral={i_adm} infernus={i_inf} infernus_up={i_inf_up} zebra={i_zeb}");
+  ok = check(&io, "real.vehicles_col_count_110",
+    n_veh == 110 and collision_db_count(&db_veh) == 110
+    and i_adm == +0 and i_inf >= +0 and i_inf == i_inf_up
+    and i_zeb == +109) and ok;
+
+  let db_weap = collision_db_new();
+  let n_weap = load_col_into(
+    "vine-city/references/gtavc/models/coll/weapons.col", &db_weap, &io, "weapons");
+  let i_mol = collision_db_find(&db_weap, "molotov");
+  let i_tear = collision_db_find(&db_weap, "TearGas");
+  let i_tear_lo = collision_db_find(&db_weap, "teargas");
+  let i_miss = collision_db_find(&db_weap, "missile");
+  io.println("COLLISION weapons.lookup molotov={i_mol} teargas={i_tear} teargas_lo={i_tear_lo} missile={i_miss}");
+  ok = check(&io, "real.weapons_col_count_4",
+    n_weap == 4 and collision_db_count(&db_weap) == 4
+    and i_mol == +0 and i_tear >= +0 and i_tear == i_tear_lo
+    and i_miss == +3) and ok;
+
+  // peds.col embeds the GTA3 version stamp at stride 100, corrupting four
+  // entries; the tolerant parser salvages the 26 structurally valid entries.
+  let db_peds = collision_db_new();
+  let n_peds = load_col_into(
+    "vine-city/references/gtavc/models/coll/peds.col", &db_peds, &io, "peds");
+  let i_pt = collision_db_find(&db_peds, "playert");
+  let i_fire = collision_db_find(&db_peds, "fireman");
+  let i_m2 = collision_db_find(&db_peds, "male02");
+  let i_bus = collision_db_find(&db_peds, "busker4");
+  let i_cop = collision_db_find(&db_peds, "cop");
+  let i_pmiss = collision_db_find(&db_peds, "no_such_ped");
+  io.println("COLLISION peds.lookup playert={i_pt} fireman={i_fire} male02={i_m2} busker4={i_bus} cop_corrupt={i_cop} missing={i_pmiss}");
+  ok = check(&io, "real.peds_col_tolerant_count_26",
+    n_peds == 26 and collision_db_count(&db_peds) == 26
+    and i_pt == +0 and i_fire >= +0 and i_m2 >= +0 and i_bus >= +0
+    and i_cop == -1 and i_pmiss == -1) and ok;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Real Littleha world queries
+// ---------------------------------------------------------------------------
+
+fn load_ide_path(path: String, &db: &ide::IdeDB) -> Bool {
+  match Buffer::from_file(path) {
+    Err(_) { false }
+    Ok(b) {
+      let len = b.byte_len();
+      let r = ide::parse_ide(&b, len, &db);
+      b.free().or_use(());
+      match r { Ok(_) { true } Err(_) { false } }
+    }
+  }
+}
+
+fn load_ipl_path(path: String, &db: &ipl::IplDB) -> Bool {
+  match Buffer::from_file(path) {
+    Err(_) { false }
+    Ok(b) {
+      let len = b.byte_len();
+      let r = ipl::parse_ipl(&b, len, &db);
+      b.free().or_use(());
+      match r { Ok(_) { true } Err(_) { false } }
+    }
+  }
+}
+
+fn placement_mat4(&p: &world::Placement) -> Mat4 {
+  let render::M4((c0, c1, c2, c3)) = p.transform;
+  Mat4({
+    right: vec3(c0.x, c0.y, c0.z),
+    forward: vec3(c1.x, c1.y, c1.z),
+    up: vec3(c2.x, c2.y, c2.z),
+    pos: vec3(c3.x, c3.y, c3.z),
+  })
+}
+
+fn add_placements_with_cols(
+  &db: &CollisionDB,
+  &pdb: &world::PlacementDB,
+  &w: &CollisionWorld,
+) -> N32 {
+  let added: N32 = 0;
+  let i = 0;
+  while i < pdb.placements.len() {
+    let p = pdb.placements.get(i).assume();
+    let idx = collision_db_find(&db, p.model_name);
+    if idx >= +0 {
+      if collision_world_add(&w, idx, placement_mat4(&p)) {
+        added += 1;
+      }
+    }
+    i += 1;
+  }
+  added
+}
+
+fn littleha_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let idb = ide::ide_db_new();
+  let ide_ok = load_ide_path("vine-city/references/gtavc/data/default.ide", &idb)
+    and load_ide_path("vine-city/references/gtavc/data/maps/generic.ide", &idb)
+    and load_ide_path("vine-city/references/gtavc/data/maps/littleha/littleha.ide", &idb);
+  let ipl_db = ipl::ipl_db_new();
+  let ipl_ok = load_ipl_path("vine-city/references/gtavc/data/maps/littleha/littleha.ipl", &ipl_db);
+  let pdb = world::placement_db_build(&idb, &ipl_db);
+  io.println("COLLISION littleha.load ide_ok={ide_ok.show()} ipl_ok={ipl_ok.show()} ide_models={ide::ide_model_count(&idb)} ipl_instances={ipl_db.instances.len()} placements={pdb.placements.len()}");
+  ok = check(&io, "littleha.placements_loaded",
+    ide_ok and ipl_ok and pdb.placements.len() == 666) and ok;
+
+  let db = collision_db_new();
+  let n_generic = load_col_into(
+    "vine-city/references/gtavc/models/coll/generic.col", &db, &io, "littleha.generic");
+  let w_gen = collision_world_new();
+  let n_inst_gen = add_placements_with_cols(&db, &pdb, &w_gen);
+  io.println("COLLISION littleha.generic_world instances={n_inst_gen} models={collision_db_count(&db)}");
+  ok = check(&io, "littleha.generic_world_instances",
+    n_generic == 306 and n_inst_gen == 426) and ok;
+
+  let gz_gen = collision_world_ground_z(&db, &w_gen, -1080.0, -540.0, 30.0, 30.0);
+  io.println("COLLISION littleha.generic_only_ground_z at(-1080,-540)={show_opt_z(gz_gen)}");
+
+  let n_lh = load_col_into(
+    "vine-city/references/gtavc/data/maps/littleha/littleha.col", &db, &io, "littleha.map_col");
+  let w = collision_world_new();
+  let n_inst = add_placements_with_cols(&db, &pdb, &w);
+  io.println("COLLISION littleha.full_world instances={n_inst} models={collision_db_count(&db)}");
+  ok = check(&io, "littleha.full_world_instances",
+    n_lh == 252 and collision_db_count(&db) == 558 and n_inst == 666) and ok;
+
+  // Ground under the road near the Infernus start (-1080,-540).
+  let gz_opt = collision_world_ground_z(&db, &w, -1080.0, -540.0, 30.0, 30.0);
+  let mut_gz = -1000000.0;
+  let mut_gz_ok = false;
+  match gz_opt {
+    Some(z) {
+      mut_gz = z;
+      mut_gz_ok = z > 9.0 and z < 13.0;
+    }
+    None() { }
+  }
+  io.println("COLLISION littleha.ground_z at(-1080,-540)={show_opt_z(gz_opt)}");
+  ok = check(&io, "littleha.road_ground_z_near_11", mut_gz_ok) and ok;
+
+  // Ray straight down from above the car.
+  let line_down = collision_world_line(&db, &w, vec3(-1080.0, -540.0, 20.0), vec3(-1080.0, -540.0, 5.0));
+  io.println("COLLISION littleha.line_down hit={line_down.hit} distance={line_down.distance} point=({line_down.point.x},{line_down.point.y},{line_down.point.z}) normal=({line_down.normal.x},{line_down.normal.y},{line_down.normal.z}) surface={line_down.surface} model={line_down.model}");
+  ok = check(&io, "littleha.line_down_hits_road",
+    line_down.hit and approx(line_down.distance, 20.0 - mut_gz, 0.15)
+    and approx(line_down.point.z, mut_gz, 0.15)
+    and line_down.normal.z > 0.8 and line_down.model >= +0) and ok;
+
+  // Horizontal ray at z=14 into the lh_buildingg1 west wall.
+  let line_wall = collision_world_line(&db, &w, vec3(-1085.0, -550.0, 18.0), vec3(-1070.0, -550.0, 18.0));
+  io.println("COLLISION littleha.line_wall hit={line_wall.hit} distance={line_wall.distance} point=({line_wall.point.x},{line_wall.point.y},{line_wall.point.z}) normal=({line_wall.normal.x},{line_wall.normal.y},{line_wall.normal.z}) surface={line_wall.surface} model={line_wall.model}");
+  ok = check(&io, "littleha.line_wall_hits_building",
+    line_wall.hit and line_wall.distance > 0.0 and line_wall.distance < 15.0
+    and line_wall.normal.x < -0.5 and line_wall.model >= +0) and ok;
+
+  // Sphere/capsule push near the road surface.
+  let cap_center = vec3(-1080.0, -540.0, mut_gz + 0.2);
+  let sph_ground = collision_world_sphere(&db, &w, cap_center, 0.5, 0.0);
+  let cap_ground = collision_world_sphere(&db, &w, vec3(-1080.0, -540.0, mut_gz + 0.25), 0.4, 1.6);
+  io.println("COLLISION littleha.sphere_ground hit={sph_ground.hit} depth={sph_ground.distance} point=({sph_ground.point.x},{sph_ground.point.y},{sph_ground.point.z}) normal=({sph_ground.normal.x},{sph_ground.normal.y},{sph_ground.normal.z}) surface={sph_ground.surface} model={sph_ground.model}");
+  io.println("COLLISION littleha.capsule_ground hit={cap_ground.hit} depth={cap_ground.distance} normal=({cap_ground.normal.x},{cap_ground.normal.y},{cap_ground.normal.z})");
+  ok = check(&io, "littleha.sphere_ground_push",
+    sph_ground.hit and sph_ground.distance > 0.15 and sph_ground.distance < 0.5
+    and sph_ground.normal.z > 0.8 and sph_ground.model >= +0) and ok;
+  ok = check(&io, "littleha.capsule_ground_push",
+    cap_ground.hit and cap_ground.distance > 0.0 and cap_ground.normal.z > 0.8) and ok;
+
+  // Sphere near the building wall: place it 0.2 outside the hit point along
+  // the wall normal so a 0.5-radius sphere penetrates by ~0.3.
+  let mut_wall_sphere_ok = false;
+  let sph_wall = collision_world_sphere(
+    &db, &w,
+    vec3(
+      line_wall.point.x + line_wall.normal.x * 0.2,
+      line_wall.point.y + line_wall.normal.y * 0.2,
+      line_wall.point.z + line_wall.normal.z * 0.2,
+    ),
+    0.5, 0.0,
+  );
+  io.println("COLLISION littleha.sphere_wall hit={sph_wall.hit} depth={sph_wall.distance} point=({sph_wall.point.x},{sph_wall.point.y},{sph_wall.point.z}) normal=({sph_wall.normal.x},{sph_wall.normal.y},{sph_wall.normal.z}) model={sph_wall.model}");
+  if line_wall.hit and sph_wall.hit {
+    let ndot = vec3_dot(sph_wall.normal, line_wall.normal);
+    mut_wall_sphere_ok = ndot > 0.7 and sph_wall.distance > 0.1 and sph_wall.distance <= 0.55;
+  }
+  ok = check(&io, "littleha.sphere_wall_push", mut_wall_sphere_ok) and ok;
+
+  // Determinism: repeat identical queries and compare.
+  let mut_det = true;
+  let r = 0;
+  while r < 3 {
+    let gz2 = collision_world_ground_z(&db, &w, -1080.0, -540.0, 30.0, 30.0);
+    match gz2 {
+      Some(z) { mut_det = mut_det and approx(z, mut_gz, 0.000001); }
+      None() { mut_det = false; }
+    }
+    let l2 = collision_world_line(&db, &w, vec3(-1085.0, -550.0, 18.0), vec3(-1070.0, -550.0, 18.0));
+    mut_det = mut_det and l2.hit == line_wall.hit
+      and approx(l2.distance, line_wall.distance, 0.000001)
+      and approx(l2.point.x, line_wall.point.x, 0.000001)
+      and approx(l2.normal.x, line_wall.normal.x, 0.000001);
+    let s2 = collision_world_sphere(&db, &w, cap_center, 0.5, 0.0);
+    mut_det = mut_det and s2.hit == sph_ground.hit
+      and approx(s2.distance, sph_ground.distance, 0.000001)
+      and approx(s2.normal.z, sph_ground.normal.z, 0.000001);
+    r += 1;
+  }
+  ok = check(&io, "littleha.repeated_queries_deterministic", mut_det) and ok;
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  if !synthetic_tests(&io) { all_ok = false; }
+  if !col_file_tests(&io) { all_ok = false; }
+  if !littleha_tests(&io) { all_ok = false; }
+  io.println("ALL_REVC_COLLISION_TESTS ok={all_ok}");
+}

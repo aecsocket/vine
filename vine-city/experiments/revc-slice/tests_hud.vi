@@ -1,0 +1,633 @@
+/// Free-roam HUD tests for the reVC Vine port.
+///
+/// Loads the real loose Vice City `models/hud.txd` + `models/fonts.txd`,
+/// renders the HUD through `#librw` immediate mode at 640x360 and 480x270
+/// (plus 1280x720 layout check), exports PPM evidence under
+/// `vine-city/experiments/revc-slice/out/`, and verifies every HUD element
+/// region, clock changes, hidden radar/HUD behavior, unarmed fist icon,
+/// crosshair policy, render-state restoration and deterministic rendering.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_hud.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #revc::renderer::hud::{
+  HudAssets, HudState, HudRect,
+  hud_assets_load_from_buffers,
+  hud_state_default,
+  hud_draw,
+  hud_format_clock,
+  hud_format_money,
+  hud_screen_scale,
+  hud_radar_rect,
+  hud_weapon_icon_rect,
+};
+
+const OUT: String = "vine-city/experiments/revc-slice/out/";
+const HUD_TXD: String = "vine-city/references/gtavc/models/hud.txd";
+const FONTS_TXD: String = "vine-city/references/gtavc/models/fonts.txd";
+const CLEAR_RGBA: N32 = 0x121822; // render::rgba(18,24,34,255); RGB888 target word
+
+fn bg_word() -> N32 {
+  render::rgba_to_rgb888(render::rgba(18, 24, 34, 255))
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("HUD {name} ok=true"); true }
+  else { io.println("HUD {name} ok=false"); false }
+}
+
+fn sample_state() -> HudState {
+  HudState({
+    health: 87.0,
+    armor: 62.0,
+    money: +12345,
+    hours: 12,
+    minutes: 34,
+    weapon_type: 17, // COLT45 (firearm)
+    ammo_clip: 12,
+    ammo_reserve: 120,
+    wanted: 3,
+    radar_x: 0.35,
+    radar_y: 0.25,
+    radar_heading: 0.6,
+    aiming: true,
+    show_radar: true,
+    show_blip: true,
+    show_hud: true,
+  })
+}
+
+fn render_frame(&assets: &HudAssets, &state: &HudState, w: N32, h: N32) -> Buffer {
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  // Deliberately start from a scene-like state; hud_draw must configure its
+  // own states and restore these on exit.
+  dev.set_scissor(0, 0, w, h);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_BACK);
+  dev.set_render_state(render::RS_ZTESTENABLE, 1);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.set_render_state(render::RS_FOGENABLE, 1);
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(18, 24, 34, 255),
+    render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+  );
+  hud_draw(&dev, &color, &depth, &stencil, &assets, &state, w, h);
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  color
+}
+
+fn save_ppm(&io: &IO, &buf: &Buffer, w: N32, h: N32, name: String) {
+  let path = OUT ++ "hud_test_" ++ name ++ ".ppm";
+  match buf.export_ppm(path, w, h) {
+    Ok(_) { io.println("HUD wrote {path}"); }
+    Err(e) { io.println("HUD write_failed {path} err={e}"); }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel helpers (RGB888 target decisions: 0x00RRGGBB)
+// ---------------------------------------------------------------------------
+
+fn pr(p: N32) -> N32 { (p >> 16) & 0xFF }
+fn pg(p: N32) -> N32 { (p >> 8) & 0xFF }
+fn pb(p: N32) -> N32 { p & 0xFF }
+fn abs_n32(a: N32, b: N32) -> N32 { if a > b { a - b } else { b - a } }
+
+fn px_at(&buf: &Buffer, w: N32, x: N32, y: N32) -> N32 {
+  buf.load_u32(y * w + x).or_use(0)
+}
+
+// kinds: 1 green, 2 pink, 3 blue, 4 gray, 5 white, 6 non-background, 7 bright
+fn is_kind(p: N32, kind: N32, bg: N32) -> Bool {
+  let r = pr(p);
+  let g = pg(p);
+  let b = pb(p);
+  when {
+    kind == 1 { g > 120 and r < 100 and b > 40 and b < 200 }
+    kind == 2 { r > 170 and b > 120 and g > 50 and g < 220 and r > g }
+    kind == 3 { b > 160 and g > 120 and r < 180 and b > r + 25 }
+    kind == 4 {
+      r > 110 and g > 110 and b > 110
+        and abs_n32(r, g) < 25 and abs_n32(g, b) < 25 and abs_n32(r, b) < 25
+    }
+    kind == 5 { r > 230 and g > 230 and b > 230 }
+    kind == 6 { p != bg }
+    kind == 7 { r > 150 or g > 150 or b > 150 }
+    _ { false }
+  }
+}
+
+fn count_kind(
+  &buf: &Buffer,
+  w: N32, h: N32,
+  x0: N32, y0: N32, x1: N32, y1: N32,
+  kind: N32,
+  bg: N32,
+) -> N32 {
+  let ax0 = if x0 < 0 { 0 } else { x0 };
+  let ay0 = if y0 < 0 { 0 } else { y0 };
+  let ax1 = if x1 > w { w } else { x1 };
+  let ay1 = if y1 > h { h } else { y1 };
+  let count = 0;
+  let y = ay0;
+  while y < ay1 {
+    let x = ax0;
+    while x < ax1 {
+      if is_kind(buf.load_u32(y * w + x).or_use(0), kind, bg) {
+        count += 1;
+      }
+      x += 1;
+    }
+    y += 1;
+  }
+  count
+}
+
+fn rect_i(v: F32) -> N32 {
+  let x = v + 0.5;
+  if x < 0.0 { 0 } else { x as N32 }
+}
+
+fn count_rect_kind(
+  &buf: &Buffer,
+  w: N32, h: N32,
+  x: F32, y: F32, rw: F32, rh: F32,
+  kind: N32,
+  bg: N32,
+) -> N32 {
+  count_kind(
+    &buf, w, h,
+    rect_i(x), rect_i(y), rect_i(x + rw), rect_i(y + rh),
+    kind, bg,
+  )
+}
+
+fn hash_frame(&buf: &Buffer, w: N32, h: N32, step: N32) -> N64 {
+  let hval: N64 = 1469598103934665603[N64];
+  let y = 0;
+  while y < h {
+    let x = 0;
+    while x < w {
+      let p = buf.load_u32(y * w + x).or_use(0) as N64;
+      hval = (hval ^ p) * 1099511628211[N64];
+      x += step;
+    }
+    y += step;
+  }
+  hval
+}
+
+fn hash_region(&buf: &Buffer, w: N32, x0: N32, y0: N32, x1: N32, y1: N32, step: N32) -> N64 {
+  let hval: N64 = 1469598103934665603[N64];
+  let y = y0;
+  while y < y1 {
+    let x = x0;
+    while x < x1 {
+      let p = buf.load_u32(y * w + x).or_use(0) as N64;
+      hval = (hval ^ p) * 1099511628211[N64];
+      x += step;
+    }
+    y += step;
+  }
+  hval
+}
+
+// ---------------------------------------------------------------------------
+// Per-resolution region verification (mirrors hud.vi layout anchors)
+// ---------------------------------------------------------------------------
+
+fn check_frame_regions(&io: &IO, tag: String, &buf: &Buffer, w: N32, h: N32) -> Bool {
+  let ok = true;
+  let bg = bg_word();
+  let s = hud_screen_scale(h);
+  let wf = w as F32;
+
+  // Radar disc bottom-left: dark disc + real radardisc ring + blips.
+  let rr = hud_radar_rect(w, h);
+  let radar_region_nonbg = count_rect_kind(
+    &buf, w, h, rr.x - 10.0 * s, rr.y - 10.0 * s, rr.w + 20.0 * s, rr.h + 20.0 * s,
+    6, bg,
+  );
+  let radar_ring_pink = count_rect_kind(
+    &buf, w, h, rr.x, rr.y, rr.w, rr.h, 2, bg,
+  );
+  let radar_center_bright = count_rect_kind(
+    &buf, w, h,
+    rr.x + rr.w * 0.5 - 12.0 * s, rr.y + rr.h * 0.5 - 12.0 * s,
+    24.0 * s, 24.0 * s, 7, bg,
+  );
+  ok = check(&io, "{tag}.radar_disc_region",
+    radar_region_nonbg > 120 and radar_ring_pink > 20 and radar_center_bright > 2
+    and radar_region_nonbg < (w * h) / 3) and ok;
+
+  // Clock HH:MM top-right (blue) around right-111, y=22.
+  let clock_x0 = wf - 225.0 * s;
+  let clock_x1 = wf - 80.0 * s;
+  let clock_blue = count_rect_kind(
+    &buf, w, h, clock_x0, 14.0 * s, clock_x1 - clock_x0, 34.0 * s, 3, bg,
+  );
+  ok = check(&io, "{tag}.clock_text_blue", clock_blue > 12) and ok;
+
+  // Money $00012345 (green) around right-110, y=43.
+  let money_green = count_rect_kind(
+    &buf, w, h, wf - 230.0 * s, 30.0 * s, 180.0 * s, 34.0 * s, 1, bg,
+  );
+  ok = check(&io, "{tag}.money_text_green", money_green > 15) and ok;
+
+  // Health numeric + heart icon + bar (pink).
+  let health_pink = count_rect_kind(
+    &buf, w, h, wf - 290.0 * s, 52.0 * s, 210.0 * s, 76.0 * s, 2, bg,
+  );
+  // Armor numeric + shield icon + bar (gray).
+  let armor_gray = count_rect_kind(
+    &buf, w, h, wf - 294.0 * s, 52.0 * s, 140.0 * s, 76.0 * s, 4, bg,
+  );
+  ok = check(&io, "{tag}.health_icon_number_bar", health_pink > 20) and ok;
+  ok = check(&io, "{tag}.armor_icon_number_bar", armor_gray > 20) and ok;
+
+  // Health bar midpoint pink (health 87% > 50%), armor bar midpoint gray
+  // (armor 62% > 50%), and armor bar right end dark (unfilled).
+  let bar_y = rect_i(114.0 * s);
+  let health_bar_mid_x = rect_i(wf - 210.0 * s + 50.0 * s);
+  let armor_bar_mid_x = rect_i(wf - 282.0 * s + 50.0 * s);
+  let hp = px_at(&buf, w, health_bar_mid_x, bar_y);
+  let ap = px_at(&buf, w, armor_bar_mid_x, bar_y);
+  ok = check(&io, "{tag}.health_armor_bar_fill",
+    is_kind(hp, 2, bg) and is_kind(ap, 4, bg)) and ok;
+
+  // Wanted stars (3 active cyan, 3 dark blue) at y=87.
+  let wanted_blue = count_rect_kind(
+    &buf, w, h, wf - 290.0 * s, 80.0 * s, 215.0 * s, 32.0 * s, 3, bg,
+  );
+  ok = check(&io, "{tag}.wanted_stars", wanted_blue > 10) and ok;
+
+  // Weapon fallback icon (armed state): brighter/warm pixels inside icon box.
+  let wr = hud_weapon_icon_rect(w, h);
+  let weapon_bright = count_rect_kind(
+    &buf, w, h, wr.x, wr.y, wr.w, wr.h, 7, bg,
+  );
+  let weapon_pink = count_rect_kind(
+    &buf, w, h, wr.x, wr.y, wr.w, wr.h, 2, bg,
+  );
+  ok = check(&io, "{tag}.weapon_icon", weapon_bright > 15 and weapon_pink > 4) and ok;
+
+  // Ammo text (pink) below icon, centered on icon.
+  let ammo_region_x = wr.x - 2.0 * s;
+  let ammo_region_y = wr.y + wr.h + 1.0 * s;
+  let ammo_pink = count_rect_kind(
+    &buf, w, h, ammo_region_x, ammo_region_y, wr.w + 4.0 * s, 24.0 * s, 2, bg,
+  );
+  ok = check(&io, "{tag}.ammo_text", ammo_pink > 8) and ok;
+
+  // Crosshair white pixels at screen center.
+  let cx = (w as F32) * 0.5;
+  let cy = (h as F32) * 0.5;
+  let white_arm = count_rect_kind(
+    &buf, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 5, bg,
+  );
+  ok = check(&io, "{tag}.crosshair_center_white", white_arm > 8) and ok;
+
+  // Top-left untouched background (no stray HUD pixels).
+  let stray = count_rect_kind(
+    &buf, w, h, 0.0, 0.0, wf * 0.45, 14.0 * s, 6, bg,
+  );
+  ok = check(&io, "{tag}.corner_clean", stray == 0) and ok;
+
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Individual behavior checks
+// ---------------------------------------------------------------------------
+
+fn test_state_restore(&io: &IO, &assets: &HudAssets) -> Bool {
+  let w = 96;
+  let h = 96;
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  dev.set_scissor(0, 0, w, h);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_BACK);
+  dev.set_render_state(render::RS_ZTESTENABLE, 1);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.set_render_state(render::RS_FOGENABLE, 1);
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+  dev.bind_texture(None());
+  dev.clear(
+    &color, &depth, &stencil, render::rgba(18, 24, 34, 255),
+    render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+  );
+  let st = sample_state();
+  let rc = hud_draw(&dev, &color, &depth, &stencil, &assets, &st, w, h);
+  let ok = rc == 0
+    and dev.get_render_state(render::RS_CULLMODE) == render::CULL_BACK
+    and dev.get_render_state(render::RS_ZTESTENABLE) == 1
+    and dev.get_render_state(render::RS_ZWRITEENABLE) == 1
+    and dev.get_render_state(render::RS_FOGENABLE) == 1
+    and dev.get_render_state(render::RS_BLENDENABLE) == 0
+    and dev.get_render_state(render::RS_SRCBLEND) == render::BLEND_ONE
+    and dev.get_render_state(render::RS_DESTBLEND) == render::BLEND_ZERO;
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  check(&io, "draw.restores_device_state", ok)
+}
+
+fn test_assets(&io: &IO, &assets: &HudAssets) -> Bool {
+  let ok = true;
+  io.println("HUD assets hud_count={assets.hud_count} fonts_count={assets.fonts_count} loaded_ok={assets.loaded_ok}");
+  io.println("HUD assets flags radar_disc={assets.has_radar_disc} radar_centre={assets.has_radar_centre} radar_north={assets.has_radar_north} arrow={assets.has_arrow} fist={assets.has_fist} font1={assets.has_font1} font2={assets.has_font2}");
+  ok = check(&io, "assets.counts",
+    assets.hud_count > 0 and assets.fonts_count == 2) and ok;
+  ok = check(&io, "assets.loaded_all",
+    assets.loaded_ok and assets.has_radar_disc and assets.has_radar_centre
+    and assets.has_radar_north and assets.has_arrow and assets.has_fist
+    and assets.has_font1 and assets.has_font2) and ok;
+  ok = check(&io, "assets.real_dims",
+    assets.radar_disc.width == 128 and assets.radar_disc.height == 128
+    and assets.font1.width == 512 and assets.font1.height == 512
+    and assets.font2.width == 512 and assets.font2.height == 512
+    and assets.fist.width == 64 and assets.fist.height == 64) and ok;
+  // String formatting oracles: reVC `%08d` / `%02d:%02d`.
+  ok = check(&io, "format.money_clock",
+    hud_format_money(+12345) == "$00012345"
+    and hud_format_money(+0) == "$00000000"
+    and hud_format_money(-123) == "$-0000123"
+    and hud_format_clock(12, 34) == "12:34"
+    and hud_format_clock(3, 7) == "03:07"
+    and hud_format_clock(25, 70) == "01:10") and ok;
+  ok
+}
+
+fn test_hidden_and_toggles(&io: &IO, &assets: &HudAssets, &state: &HudState) -> Bool {
+  let ok = true;
+  let w = 640;
+  let h = 360;
+  let bg = bg_word();
+
+  // show_hud=false leaves every sampled pixel untouched.
+  let hidden_state = HudState({
+    health: state.health,
+    armor: state.armor,
+    money: state.money,
+    hours: state.hours,
+    minutes: state.minutes,
+    weapon_type: state.weapon_type,
+    ammo_clip: state.ammo_clip,
+    ammo_reserve: state.ammo_reserve,
+    wanted: state.wanted,
+    radar_x: state.radar_x,
+    radar_y: state.radar_y,
+    radar_heading: state.radar_heading,
+    aiming: state.aiming,
+    show_radar: state.show_radar,
+    show_blip: state.show_blip,
+    show_hud: false,
+  });
+  let hidden = render_frame(&assets, &hidden_state, w, h);
+  save_ppm(&io, &hidden, w, h, "hidden_640x360");
+  let hidden_nonbg = count_kind(&hidden, w, h, 0, 0, w, h, 6, bg);
+  ok = check(&io, "hidden.no_pixels", hidden_nonbg == 0) and ok;
+  hidden.free().or_use(());
+
+  // show_radar=false removes radar region pixels only.
+  let no_radar_state = HudState({
+    health: state.health,
+    armor: state.armor,
+    money: state.money,
+    hours: state.hours,
+    minutes: state.minutes,
+    weapon_type: state.weapon_type,
+    ammo_clip: state.ammo_clip,
+    ammo_reserve: state.ammo_reserve,
+    wanted: state.wanted,
+    radar_x: state.radar_x,
+    radar_y: state.radar_y,
+    radar_heading: state.radar_heading,
+    aiming: state.aiming,
+    show_radar: false,
+    show_blip: state.show_blip,
+    show_hud: true,
+  });
+  let no_radar = render_frame(&assets, &no_radar_state, w, h);
+  let rr = hud_radar_rect(w, h);
+  let radar_nonbg = count_rect_kind(
+    &no_radar, w, h, rr.x - 10.0, rr.y - 10.0, rr.w + 20.0, rr.h + 20.0, 6, bg,
+  );
+  let wf = w as F32;
+  let text_green = count_rect_kind(
+    &no_radar, w, h, wf - 230.0 * 0.75, 30.0 * 0.75, 180.0 * 0.75, 34.0 * 0.75, 1, bg,
+  );
+  ok = check(&io, "show_radar_false", radar_nonbg == 0 and text_green > 10) and ok;
+  no_radar.free().or_use(());
+
+  // show_blip=false changes radar region but keeps disc/ring.
+  let no_blip_state = HudState({
+    health: state.health,
+    armor: state.armor,
+    money: state.money,
+    hours: state.hours,
+    minutes: state.minutes,
+    weapon_type: state.weapon_type,
+    ammo_clip: state.ammo_clip,
+    ammo_reserve: state.ammo_reserve,
+    wanted: state.wanted,
+    radar_x: state.radar_x,
+    radar_y: state.radar_y,
+    radar_heading: state.radar_heading,
+    aiming: state.aiming,
+    show_radar: true,
+    show_blip: false,
+    show_hud: true,
+  });
+  let blip_on = render_frame(&assets, &state, w, h);
+  let blip_off = render_frame(&assets, &no_blip_state, w, h);
+  let x0 = rect_i(rr.x);
+  let y0 = rect_i(rr.y);
+  let x1 = rect_i(rr.x + rr.w);
+  let y1 = rect_i(rr.y + rr.h);
+  let h_on = hash_region(&blip_on, w, x0, y0, x1, y1, 1);
+  let h_off = hash_region(&blip_off, w, x0, y0, x1, y1, 1);
+  let disc_still = count_rect_kind(&blip_off, w, h, rr.x, rr.y, rr.w, rr.h, 2, bg);
+  ok = check(&io, "radar_blip_toggle", h_on != h_off and disc_still > 20) and ok;
+  blip_on.free().or_use(());
+  blip_off.free().or_use(());
+  ok
+}
+
+fn test_unarmed_and_clock(
+  &io: &IO,
+  &assets: &HudAssets,
+  &state: &HudState,
+) -> Bool {
+  let ok = true;
+  let w = 640;
+  let h = 360;
+  let s = hud_screen_scale(h);
+  let bg = bg_word();
+
+  // Unarmed state: real `fist` texture icon, no crosshair, no ammo.
+  let unarmed = HudState({
+    health: 100.0,
+    armor: 100.0,
+    money: +0,
+    hours: 9,
+    minutes: 5,
+    weapon_type: 0,
+    ammo_clip: 0,
+    ammo_reserve: 0,
+    wanted: 0,
+    radar_x: 0.0,
+    radar_y: 0.0,
+    radar_heading: -1.2,
+    aiming: true, // aiming flag alone must not draw a crosshair for unarmed
+    show_radar: true,
+    show_blip: false,
+    show_hud: true,
+  });
+  let uframe = render_frame(&assets, &unarmed, w, h);
+  save_ppm(&io, &uframe, w, h, "unarmed_640x360");
+  let wr = hud_weapon_icon_rect(w, h);
+  let fist_pink_cyan = count_rect_kind(
+    &uframe, w, h, wr.x, wr.y, wr.w, wr.h, 2, bg,
+  );
+  let fist_bright = count_rect_kind(
+    &uframe, w, h, wr.x, wr.y, wr.w, wr.h, 7, bg,
+  );
+  let cx = (w as F32) * 0.5;
+  let cy = (h as F32) * 0.5;
+  let cross_white = count_rect_kind(
+    &uframe, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 5, bg,
+  );
+  let ammo_pink = count_rect_kind(
+    &uframe, w, h,
+    wr.x - 2.0 * s, wr.y + wr.h + 1.0 * s, wr.w + 4.0 * s, 24.0 * s, 2, bg,
+  );
+  ok = check(&io, "unarmed.fist_icon_real", fist_pink_cyan > 15 and fist_bright > 30) and ok;
+  ok = check(&io, "unarmed.no_crosshair", cross_white == 0) and ok;
+  ok = check(&io, "unarmed.no_ammo", ammo_pink == 0) and ok;
+  uframe.free().or_use(());
+
+  // Clock change: 12:34 vs 03:07 must alter clock pixels (and only that text
+  // region when everything else is equal).
+  let clock2 = HudState({
+    health: state.health,
+    armor: state.armor,
+    money: state.money,
+    hours: 3,
+    minutes: 7,
+    weapon_type: state.weapon_type,
+    ammo_clip: state.ammo_clip,
+    ammo_reserve: state.ammo_reserve,
+    wanted: state.wanted,
+    radar_x: state.radar_x,
+    radar_y: state.radar_y,
+    radar_heading: state.radar_heading,
+    aiming: state.aiming,
+    show_radar: true,
+    show_blip: state.show_blip,
+    show_hud: true,
+  });
+  let base = render_frame(&assets, &state, w, h);
+  let c2 = render_frame(&assets, &clock2, w, h);
+  save_ppm(&io, &c2, w, h, "clock2_640x360");
+  let clock_x0 = rect_i(640.0 - 225.0 * s);
+  let clock_y0 = rect_i(14.0 * s);
+  let clock_x1 = rect_i(640.0 - 80.0 * s);
+  let clock_y1 = rect_i(48.0 * s);
+  let hc1 = hash_region(&base, w, clock_x0, clock_y0, clock_x1, clock_y1, 1);
+  let hc2 = hash_region(&c2, w, clock_x0, clock_y0, clock_x1, clock_y1, 1);
+  // Radar region must be identical between the two states.
+  let rr = hud_radar_rect(w, h);
+  let hr1 = hash_region(&base, w, rect_i(rr.x), rect_i(rr.y), rect_i(rr.x + rr.w), rect_i(rr.y + rr.h), 1);
+  let hr2 = hash_region(&c2, w, rect_i(rr.x), rect_i(rr.y), rect_i(rr.x + rr.w), rect_i(rr.y + rr.h), 1);
+  ok = check(&io, "clock_differs_between_states", hc1 != hc2 and hr1 == hr2) and ok;
+  c2.free().or_use(());
+  base.free().or_use(());
+  ok
+}
+
+fn test_determinism(&io: &IO, &assets: &HudAssets, &state: &HudState) -> Bool {
+  let w = 640;
+  let h = 360;
+  let a = render_frame(&assets, &state, w, h);
+  let b = render_frame(&assets, &state, w, h);
+  let ha = hash_frame(&a, w, h, 3);
+  let hb = hash_frame(&b, w, h, 3);
+  io.println("HUD deterministic hash_a={ha} hash_b={hb}");
+  let ok = check(&io, "deterministic_repeated_render", ha == hb);
+  a.free().or_use(());
+  b.free().or_use(());
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  let hud_txd = match Buffer::from_file(HUD_TXD) {
+    Ok(b) { b }
+    Err(_) {
+      io.println("HUD load_failed {HUD_TXD}");
+      io.println("ALL_REVC_HUD_TESTS ok=false");
+      return;
+    }
+  };
+  let fonts_txd = match Buffer::from_file(FONTS_TXD) {
+    Ok(b) { b }
+    Err(_) {
+      io.println("HUD load_failed {FONTS_TXD}");
+      hud_txd.free().or_use(());
+      io.println("ALL_REVC_HUD_TESTS ok=false");
+      return;
+    }
+  };
+  let hud_len = hud_txd.byte_len();
+  let fonts_len = fonts_txd.byte_len();
+  io.println("HUD loading {HUD_TXD} ({hud_len} bytes) + {FONTS_TXD} ({fonts_len} bytes)");
+  let assets = hud_assets_load_from_buffers(&hud_txd, hud_len, &fonts_txd, fonts_len);
+  hud_txd.free().or_use(());
+  fonts_txd.free().or_use(());
+
+  if !test_assets(&io, &assets) { all_ok = false; }
+  let state = sample_state();
+
+  // 640x360 evidence + regions.
+  let f640 = render_frame(&assets, &state, 640, 360);
+  save_ppm(&io, &f640, 640, 360, "640x360");
+  if !check_frame_regions(&io, "640x360", &f640, 640, 360) { all_ok = false; }
+  let h640 = hash_frame(&f640, 640, 360, 3);
+  io.println("HUD frame 640x360 hash={h640}");
+  f640.free().or_use(());
+
+  // 480x270 evidence + regions (smallest target).
+  let f480 = render_frame(&assets, &state, 480, 270);
+  save_ppm(&io, &f480, 480, 270, "480x270");
+  if !check_frame_regions(&io, "480x270", &f480, 480, 270) { all_ok = false; }
+  let h480 = hash_frame(&f480, 480, 270, 3);
+  io.println("HUD frame 480x270 hash={h480}");
+  f480.free().or_use(());
+
+  // 1280x720 layout/readability evidence.
+  let f1280 = render_frame(&assets, &state, 1280, 720);
+  save_ppm(&io, &f1280, 1280, 720, "1280x720");
+  if !check_frame_regions(&io, "1280x720", &f1280, 1280, 720) { all_ok = false; }
+  let h1280 = hash_frame(&f1280, 1280, 720, 6);
+  io.println("HUD frame 1280x720 hash={h1280}");
+  f1280.free().or_use(());
+
+  if !test_state_restore(&io, &assets) { all_ok = false; }
+  if !test_hidden_and_toggles(&io, &assets, &state) { all_ok = false; }
+  if !test_unarmed_and_clock(&io, &assets, &state) { all_ok = false; }
+  if !test_determinism(&io, &assets, &state) { all_ok = false; }
+
+  io.println("ALL_REVC_HUD_TESTS ok={all_ok}");
+}

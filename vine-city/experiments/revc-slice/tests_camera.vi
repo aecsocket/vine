@@ -1,0 +1,689 @@
+/// Free-roam camera V0 tests for the reVC Vine port.
+///
+/// Exercises pure `#revc::core::camera` math against synthetic collision boxes:
+/// on-foot orbit chase, right-stick look + deadzone, smooth/damped response,
+/// pitch clamp, over-shoulder aim/zoom/aim heading, vehicle chase + reverse
+/// view, wall collision clamp, mode switch/reset, determinism and NaN safety.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_camera.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_length, vec3_heading, vec3_dot,
+  sin_f32, cos_f32, atan2_f32, PI, HALF_PI,
+};
+use #revc::core::pad::{
+  Pad, pad_new, controller_state_new, pad_set_new_state,
+  pad_set_disable_player_controls, pad_set_enable_player_controls,
+  PLAYERCONTROL_CAMERA,
+};
+use #revc::collision::{
+  collision_db_new, collision_world_new, collision_world_add_box,
+};
+use #revc::core::camera::{
+  FreeCamera, CAM_MODE_ON_FOOT, CAM_MODE_AIM, CAM_MODE_VEHICLE,
+  CAM_MODE_FIXED, CAM_MODE_KEEP, CAM_BASE_FOCAL,
+  CAM_ON_FOOT_HORIZ_DIST, CAM_ON_FOOT_HEIGHT, CAM_ON_FOOT_TARGET_HEIGHT,
+  CAM_ON_FOOT_FOCAL, CAM_AIM_HORIZ_DIST, CAM_AIM_HEIGHT,
+  CAM_AIM_TARGET_HEIGHT, CAM_AIM_SHOULDER, CAM_AIM_FOCAL, CAM_AIM_LOOK_DIST,
+  CAM_VEHICLE_HORIZ_DIST, CAM_VEHICLE_HEIGHT, CAM_VEHICLE_TARGET_HEIGHT,
+  CAM_PITCH_MIN, CAM_PITCH_MAX, CAM_COLLISION_MARGIN,
+  camera_target_new, camera_target_with_mode, camera_target_vehicle,
+  free_camera_new, free_camera_reset, free_camera_set_mode,
+  free_camera_update, free_camera_set_on_foot_input,
+  free_camera_set_vehicle_input, free_camera_mode, free_camera_eye,
+  free_camera_target, free_camera_focal, free_camera_zoom, free_camera_yaw,
+  free_camera_pitch, free_camera_distance, free_camera_height,
+  free_camera_shoulder_offset, free_camera_smooth_pos,
+  free_camera_smooth_heading, free_camera_collision_hit,
+  free_camera_collision_distance, free_camera_view_heading,
+  free_camera_aim_heading, free_camera_look_dir, free_camera_forward,
+  free_camera_right,
+};
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("CAMERA {name} ok=true"); true }
+  else { io.println("CAMERA {name} ok=false"); false }
+}
+
+fn finite(x: F32) -> Bool {
+  x == x and x < 1000000.0 and x > -1000000.0
+}
+
+fn vec_finite(v: Vec3) -> Bool {
+  finite(v.x) and finite(v.y) and finite(v.z)
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn wrap(a: F32) -> F32 {
+  let x = a;
+  let g = 0;
+  while x >= PI and g < 1000 { x -= 2.0 * PI; g += 1; }
+  while x < -PI and g < 1000 { x += 2.0 * PI; g += 1; }
+  x
+}
+
+fn angle_near(a: F32, b: F32, eps: F32) -> Bool {
+  approx(wrap(a - b), 0.0, eps)
+}
+
+fn set_stick(&p: &Pad, rx: I32, ry: I32) {
+  let s = controller_state_new();
+  s.right_stick_x = rx;
+  s.right_stick_y = ry;
+  pad_set_new_state(&p, s);
+}
+
+fn cam_valid(&c: &FreeCamera) -> Bool {
+  vec_finite(free_camera_eye(&c)) and vec_finite(free_camera_target(&c))
+    and vec_finite(free_camera_smooth_pos(&c))
+    and finite(free_camera_yaw(&c)) and finite(free_camera_pitch(&c))
+    and finite(free_camera_focal(&c)) and finite(free_camera_zoom(&c))
+    and finite(free_camera_distance(&c)) and finite(free_camera_height(&c))
+    and finite(free_camera_shoulder_offset(&c))
+    and finite(free_camera_smooth_heading(&c))
+    and finite(free_camera_collision_distance(&c))
+}
+
+fn reset_pitch_expected() -> F32 {
+  -atan2_f32(CAM_ON_FOOT_HEIGHT, CAM_ON_FOOT_HORIZ_DIST)
+}
+
+// ---------------------------------------------------------------------------
+// On-foot chase, look input, damping, pitch clamp
+// ---------------------------------------------------------------------------
+
+fn on_foot_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let w = collision_world_new();
+  let pad = pad_new();
+  let dt = 1.0 / 30.0;
+
+  let c = free_camera_new();
+  ok = check(&io, "new_defaults",
+    free_camera_mode(&c) == CAM_MODE_ON_FOOT
+    and approx(free_camera_focal(&c), CAM_ON_FOOT_FOCAL, 0.0001)
+    and approx(free_camera_zoom(&c), 1.0, 0.0001)
+    and approx(free_camera_pitch(&c), reset_pitch_expected(), 0.0001)
+    and !free_camera_collision_hit(&c)
+    and cam_valid(&c)) and ok;
+
+  // Behind a heading-0 target looking toward +Y: eye at (0, -4.5, 2.7).
+  let t0 = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+  free_camera_update(&c, &t0, &pad, &db, &w, dt);
+  let eye0 = free_camera_eye(&c);
+  let tgt0 = free_camera_target(&c);
+  ok = check(&io, "on_foot_behind_heading0",
+    vec_near(eye0, 0.0, -CAM_ON_FOOT_HORIZ_DIST,
+      CAM_ON_FOOT_TARGET_HEIGHT + CAM_ON_FOOT_HEIGHT, 0.01)
+    and vec_near(tgt0, 0.0, 0.0, CAM_ON_FOOT_TARGET_HEIGHT, 0.01)
+    and approx(free_camera_view_heading(&c), 0.0, 0.001)
+    and approx(free_camera_height(&c), CAM_ON_FOOT_HEIGHT, 0.01)
+    and approx(free_camera_focal(&c), CAM_ON_FOOT_FOCAL, 0.0001)
+    and !free_camera_collision_hit(&c) and cam_valid(&c)) and ok;
+
+  // Heading pi/2 faces -X, so the camera sits at +X behind the player.
+  let c_h = free_camera_new();
+  let th = camera_target_new(vec3(0.0, 0.0, 0.0), HALF_PI);
+  free_camera_update(&c_h, &th, &pad, &db, &w, dt);
+  let eyeh = free_camera_eye(&c_h);
+  ok = check(&io, "on_foot_behind_heading_halfpi",
+    vec_near(eyeh, CAM_ON_FOOT_HORIZ_DIST, 0.0,
+      CAM_ON_FOOT_TARGET_HEIGHT + CAM_ON_FOOT_HEIGHT, 0.01)
+    and approx(free_camera_view_heading(&c_h), HALF_PI, 0.001)
+    and cam_valid(&c_h)) and ok;
+
+  // View heading equals look_dir heading; forward/right are unit orthogonal.
+  let ld0 = free_camera_look_dir(&c);
+  let fwd0 = free_camera_forward(&c);
+  let right0 = free_camera_right(&c);
+  ok = check(&io, "look_dir_axes",
+    approx(vec3_heading(ld0), free_camera_view_heading(&c), 0.001)
+    and approx(vec3_length(ld0), 1.0, 0.001)
+    and approx(vec3_length(fwd0), 1.0, 0.001)
+    and approx(vec3_length(right0), 1.0, 0.001)
+    and approx(vec3_dot(fwd0, right0), 0.0, 0.001)) and ok;
+
+  // Deadzone: tiny right-stick deflection leaves yaw/pitch unchanged.
+  let cd = free_camera_new();
+  free_camera_update(&cd, &t0, &pad, &db, &w, dt);
+  set_stick(&pad, +1000, -1000); // ~0.03 < deadzone 0.12
+  let i_dz = 0;
+  while i_dz < 10 {
+    free_camera_update(&cd, &t0, &pad, &db, &w, dt);
+    i_dz += 1;
+  }
+  ok = check(&io, "look_deadzone",
+    approx(free_camera_yaw(&cd), 0.0, 0.0001)
+    and approx(free_camera_pitch(&cd), reset_pitch_expected(), 0.0001)
+    and !free_camera_collision_hit(&cd)) and ok;
+
+  // Right stick X orbits right (yaw decreases) and moves the eye around.
+  set_stick(&pad, +0, +0);
+  let cl = free_camera_new();
+  free_camera_update(&cl, &t0, &pad, &db, &w, dt);
+  set_stick(&pad, +32767, +0);
+  let i_look = 0;
+  while i_look < 10 {
+    free_camera_update(&cl, &t0, &pad, &db, &w, dt);
+    i_look += 1;
+  }
+  let yaw_look = free_camera_yaw(&cl);
+  ok = check(&io, "right_stick_changes_yaw",
+    yaw_look < -0.2 and yaw_look > -PI
+    and free_camera_eye(&cl).x < -0.3
+    and approx(vec3_heading(free_camera_look_dir(&cl)), yaw_look, 0.001)
+    and cam_valid(&cl)) and ok;
+
+  // Right stick Y adjusts pitch (down reduces pitch, up increases) and clamps.
+  set_stick(&pad, +0, +32767);
+  let cp = free_camera_new();
+  free_camera_update(&cp, &t0, &pad, &db, &w, dt);
+  let i_p = 0;
+  while i_p < 240 {
+    free_camera_update(&cp, &t0, &pad, &db, &w, dt);
+    i_p += 1;
+  }
+  let p_lo = free_camera_pitch(&cp);
+  ok = check(&io, "pitch_clamp_down",
+    p_lo <= CAM_PITCH_MAX + 0.0001 and p_lo >= CAM_PITCH_MIN - 0.0001
+    and approx(p_lo, CAM_PITCH_MIN, 0.001) and cam_valid(&cp)) and ok;
+
+  let cp2 = free_camera_new();
+  set_stick(&pad, +0, -32767);
+  free_camera_update(&cp2, &t0, &pad, &db, &w, dt);
+  let i_p2 = 0;
+  while i_p2 < 240 {
+    free_camera_update(&cp2, &t0, &pad, &db, &w, dt);
+    i_p2 += 1;
+  }
+  let p_hi = free_camera_pitch(&cp2);
+  ok = check(&io, "pitch_clamp_up",
+    p_hi <= CAM_PITCH_MAX + 0.0001 and p_hi >= CAM_PITCH_MIN - 0.0001
+    and approx(p_hi, CAM_PITCH_MAX, 0.001) and cam_valid(&cp2)) and ok;
+  set_stick(&pad, +0, +0);
+
+  // Heading change is damped: one frame moves partway, then converges.
+  let cs = free_camera_new();
+  free_camera_update(&cs, &t0, &pad, &db, &w, dt);
+  let t_turn = camera_target_new(vec3(0.0, 0.0, 0.0), 1.0);
+  free_camera_update(&cs, &t_turn, &pad, &db, &w, dt);
+  let yaw1 = free_camera_yaw(&cs);
+  let sh1 = free_camera_smooth_heading(&cs);
+  let i_conv = 0;
+  while i_conv < 150 {
+    free_camera_update(&cs, &t_turn, &pad, &db, &w, dt);
+    i_conv += 1;
+  }
+  ok = check(&io, "yaw_damped_converges",
+    yaw1 > 0.01 and yaw1 < 0.9
+    and sh1 > 0.01 and sh1 < 0.9 and yaw1 < sh1
+    and approx(free_camera_yaw(&cs), 1.0, 0.01)
+    and approx(free_camera_view_heading(&cs), 1.0, 0.01)
+    and cam_valid(&cs)) and ok;
+
+  // Position smoothing: one frame lags behind a 2m target move, then catches up.
+  let cm = free_camera_new();
+  free_camera_update(&cm, &t0, &pad, &db, &w, dt);
+  let t_move = camera_target_new(vec3(2.0, 0.0, 0.0), 0.0);
+  free_camera_update(&cm, &t_move, &pad, &db, &w, dt);
+  let sp1 = free_camera_smooth_pos(&cm);
+  let i_m = 0;
+  while i_m < 90 {
+    free_camera_update(&cm, &t_move, &pad, &db, &w, dt);
+    i_m += 1;
+  }
+  let sp_end = free_camera_smooth_pos(&cm);
+  ok = check(&io, "position_damped_converges",
+    sp1.x > 0.1 and sp1.x < 1.9
+    and approx(sp_end.x, 2.0, 0.01) and approx(sp_end.y, 0.0, 0.01)
+    and cam_valid(&cm)) and ok;
+
+  // Disabled player controls suppress right-stick look.
+  let cdis = free_camera_new();
+  free_camera_update(&cdis, &t0, &pad, &db, &w, dt);
+  let yaw_before = free_camera_yaw(&cdis);
+  pad_set_disable_player_controls(&pad, PLAYERCONTROL_CAMERA);
+  set_stick(&pad, +32767, +32767);
+  let i_dis = 0;
+  while i_dis < 10 {
+    free_camera_update(&cdis, &t0, &pad, &db, &w, dt);
+    i_dis += 1;
+  }
+  let yaw_dis = free_camera_yaw(&cdis);
+  pad_set_enable_player_controls(&pad, PLAYERCONTROL_CAMERA);
+  let i_en = 0;
+  while i_en < 10 {
+    free_camera_update(&cdis, &t0, &pad, &db, &w, dt);
+    i_en += 1;
+  }
+  ok = check(&io, "disabled_controls_no_look",
+    approx(yaw_dis, yaw_before, 0.0001)
+    and free_camera_yaw(&cdis) < yaw_dis - 0.1
+    and cam_valid(&cdis)) and ok;
+  set_stick(&pad, +0, +0);
+
+  // On-foot wrapper selects on-foot mode from vehicle mode.
+  let cw = free_camera_new();
+  free_camera_set_mode(&cw, CAM_MODE_VEHICLE);
+  free_camera_set_on_foot_input(&cw, vec3(1.0, 2.0, 0.0), 0.3,
+    &pad, &db, &w, dt);
+  ok = check(&io, "on_foot_wrapper_mode",
+    free_camera_mode(&cw) == CAM_MODE_ON_FOOT
+    and vec_finite(free_camera_eye(&cw)) and cam_valid(&cw)) and ok;
+
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Aim mode
+// ---------------------------------------------------------------------------
+
+fn aim_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let w = collision_world_new();
+  let pad = pad_new();
+  let dt = 1.0 / 30.0;
+
+  let c = free_camera_new();
+  free_camera_set_mode(&c, CAM_MODE_AIM);
+  let t = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+  free_camera_update(&c, &t, &pad, &db, &w, dt);
+  let f1 = free_camera_focal(&c);
+  let i_wait = 0;
+  while i_wait < 30 {
+    free_camera_update(&c, &t, &pad, &db, &w, dt);
+    i_wait += 1;
+  }
+  let eye = free_camera_eye(&c);
+  let tgt = free_camera_target(&c);
+  let ld = free_camera_look_dir(&c);
+  ok = check(&io, "aim_closer_and_shoulder",
+    free_camera_mode(&c) == CAM_MODE_AIM
+    and vec_near(eye, CAM_AIM_SHOULDER, -CAM_AIM_HORIZ_DIST,
+      CAM_AIM_TARGET_HEIGHT + CAM_AIM_HEIGHT, 0.01)
+    and approx(free_camera_shoulder_offset(&c), CAM_AIM_SHOULDER, 0.0001)
+    and approx(free_camera_distance(&c),
+      (CAM_AIM_HORIZ_DIST * CAM_AIM_HORIZ_DIST
+        + CAM_AIM_HEIGHT * CAM_AIM_HEIGHT).sqrt(), 0.0001)
+    and cam_valid(&c)) and ok;
+
+  ok = check(&io, "aim_zoom_focal",
+    f1 > CAM_ON_FOOT_FOCAL
+    and approx(free_camera_focal(&c), CAM_AIM_FOCAL, 0.01)
+    and free_camera_focal(&c) > CAM_ON_FOOT_FOCAL
+    and approx(free_camera_zoom(&c), CAM_AIM_FOCAL / CAM_BASE_FOCAL, 0.01)) and ok;
+
+  ok = check(&io, "aim_heading_and_far_target",
+    approx(free_camera_aim_heading(&c), 0.0, 0.001)
+    and approx(free_camera_view_heading(&c), 0.0, 0.001)
+    and approx(vec3_heading(ld), free_camera_aim_heading(&c), 0.001)
+    and ld.y > 0.9
+    and tgt.y > eye.y + CAM_AIM_LOOK_DIST - 1.0
+    and approx(vec3_length(vec3_sub(tgt, eye)), CAM_AIM_LOOK_DIST, 0.01)) and ok;
+
+  // Right stick orbit changes aim heading and target look direction together.
+  set_stick(&pad, +32767, +0);
+  let i_r = 0;
+  while i_r < 10 {
+    free_camera_update(&c, &t, &pad, &db, &w, dt);
+    i_r += 1;
+  }
+  let ah = free_camera_aim_heading(&c);
+  let ld2 = free_camera_look_dir(&c);
+  ok = check(&io, "aim_right_stick_heading",
+    ah < -0.2
+    and approx(vec3_heading(ld2), ah, 0.001)
+    and approx(vec3_heading(vec3_sub(free_camera_target(&c), free_camera_eye(&c))), ah, 0.001)
+    and cam_valid(&c)) and ok;
+  set_stick(&pad, +0, +0);
+
+  // Aim mode is preserved by free_camera_set_on_foot_input.
+  let c2 = free_camera_new();
+  free_camera_set_mode(&c2, CAM_MODE_AIM);
+  free_camera_set_on_foot_input(&c2, vec3(1.0, 2.0, 0.0), 0.4,
+    &pad, &db, &w, dt);
+  ok = check(&io, "aim_preserved_by_on_foot_input",
+    free_camera_mode(&c2) == CAM_MODE_AIM
+    and vec_finite(free_camera_eye(&c2))
+    and cam_valid(&c2)) and ok;
+
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle chase + reverse view
+// ---------------------------------------------------------------------------
+
+fn vehicle_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let w = collision_world_new();
+  let pad = pad_new();
+  let dt = 1.0 / 30.0;
+
+  let c = free_camera_new();
+  free_camera_set_mode(&c, CAM_MODE_VEHICLE);
+  let t = camera_target_vehicle(vec3(10.0, 20.0, 0.0), 0.0, 5.0);
+  free_camera_update(&c, &t, &pad, &db, &w, dt);
+  let eye = free_camera_eye(&c);
+  ok = check(&io, "vehicle_behind_heading0",
+    free_camera_mode(&c) == CAM_MODE_VEHICLE
+    and vec_near(eye, 10.0, 20.0 - CAM_VEHICLE_HORIZ_DIST,
+      CAM_VEHICLE_TARGET_HEIGHT + CAM_VEHICLE_HEIGHT, 0.01)
+    and approx(free_camera_yaw(&c), 0.0, 0.001)
+    and approx(free_camera_focal(&c), CAM_ON_FOOT_FOCAL, 0.001)
+    and vec_near(free_camera_target(&c), 10.0, 20.0,
+      CAM_VEHICLE_TARGET_HEIGHT, 0.01)
+    and cam_valid(&c)) and ok;
+
+  // Target moves and turns by 0.5 rad; camera follows position and heading.
+  let cm = free_camera_new();
+  free_camera_set_mode(&cm, CAM_MODE_VEHICLE);
+  free_camera_update(&cm, &t, &pad, &db, &w, dt);
+  let t2 = camera_target_vehicle(vec3(3.0, 4.0, 0.0), 0.5, 8.0);
+  let i_mv = 0;
+  while i_mv < 180 {
+    free_camera_update(&cm, &t2, &pad, &db, &w, dt);
+    i_mv += 1;
+  }
+  let e2 = free_camera_eye(&cm);
+  let anchor2 = vec3(3.0, 4.0, CAM_VEHICLE_TARGET_HEIGHT);
+  let rel_xy = vec3(e2.x - anchor2.x, e2.y - anchor2.y, 0.0);
+  let fwd2 = vec3(-sin_f32(0.5), cos_f32(0.5), 0.0);
+  ok = check(&io, "vehicle_follow_move_heading",
+    approx(vec3_length(rel_xy), CAM_VEHICLE_HORIZ_DIST, 0.05)
+    and approx(vec3_dot(rel_xy, fwd2), -CAM_VEHICLE_HORIZ_DIST, 0.05)
+    and approx(e2.z, CAM_VEHICLE_TARGET_HEIGHT + CAM_VEHICLE_HEIGHT, 0.05)
+    and angle_near(free_camera_yaw(&cm), 0.5, 0.01)
+    and angle_near(free_camera_view_heading(&cm), 0.5, 0.01)
+    and cam_valid(&cm)) and ok;
+
+  // Right stick orbits around the vehicle; offset persists without input.
+  set_stick(&pad, +32767, +0);
+  let i_vl = 0;
+  while i_vl < 30 {
+    free_camera_update(&cm, &t2, &pad, &db, &w, dt);
+    i_vl += 1;
+  }
+  let yaw_orbit = free_camera_yaw(&cm);
+  set_stick(&pad, +0, +0);
+  let i_vs = 0;
+  while i_vs < 60 {
+    free_camera_update(&cm, &t2, &pad, &db, &w, dt);
+    i_vs += 1;
+  }
+  let yaw_hold = free_camera_yaw(&cm);
+  let i_vs2 = 0;
+  while i_vs2 < 30 {
+    free_camera_update(&cm, &t2, &pad, &db, &w, dt);
+    i_vs2 += 1;
+  }
+  let yaw_hold2 = free_camera_yaw(&cm);
+  ok = check(&io, "vehicle_right_stick_orbit",
+    wrap(yaw_orbit - 0.5) < -0.2
+    and yaw_hold < 0.3
+    and approx(wrap(yaw_hold2 - yaw_hold), 0.0, 0.01)
+    and cam_valid(&cm)) and ok;
+
+  // Reverse speed swings the chase camera in front to look back.
+  let cr = free_camera_new();
+  free_camera_set_mode(&cr, CAM_MODE_VEHICLE);
+  let tf = camera_target_vehicle(vec3(0.0, 0.0, 0.0), 0.0, 5.0);
+  free_camera_update(&cr, &tf, &pad, &db, &w, dt);
+  let tr = camera_target_vehicle(vec3(0.0, 0.0, 0.0), 0.0, -5.0);
+  let i_rv = 0;
+  while i_rv < 240 {
+    free_camera_update(&cr, &tr, &pad, &db, &w, dt);
+    i_rv += 1;
+  }
+  let er = free_camera_eye(&cr);
+  ok = check(&io, "vehicle_reverse_camera_front",
+    angle_near(free_camera_yaw(&cr), PI, 0.02)
+    and er.y > CAM_VEHICLE_HORIZ_DIST - 0.1
+    and approx(er.z, CAM_VEHICLE_TARGET_HEIGHT + CAM_VEHICLE_HEIGHT, 0.05)
+    and cam_valid(&cr)) and ok;
+
+  let i_fwd = 0;
+  while i_fwd < 240 {
+    free_camera_update(&cr, &tf, &pad, &db, &w, dt);
+    i_fwd += 1;
+  }
+  ok = check(&io, "vehicle_forward_returns_behind",
+    angle_near(free_camera_yaw(&cr), 0.0, 0.02)
+    and free_camera_eye(&cr).y < -CAM_VEHICLE_HORIZ_DIST + 0.1
+    and cam_valid(&cr)) and ok;
+
+  // Convenience vehicle wrapper selects CAM_MODE_VEHICLE.
+  let cw = free_camera_new();
+  free_camera_set_vehicle_input(&cw, vec3(0.0, 0.0, 0.0), 0.0, 3.0,
+    &pad, &db, &w, dt);
+  ok = check(&io, "vehicle_wrapper_mode",
+    free_camera_mode(&cw) == CAM_MODE_VEHICLE
+    and vec_finite(free_camera_eye(&cw)) and cam_valid(&cw)) and ok;
+
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Collision clamp
+// ---------------------------------------------------------------------------
+
+fn collision_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let pad = pad_new();
+  let dt = 1.0 / 30.0;
+
+  // Empty world: no collision, normal orbit eye.
+  let w_empty = collision_world_new();
+  let c0 = free_camera_new();
+  let t0 = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+  free_camera_update(&c0, &t0, &pad, &db, &w_empty, dt);
+  ok = check(&io, "empty_world_no_hit",
+    !free_camera_collision_hit(&c0)
+    and approx(free_camera_collision_distance(&c0), 0.0, 0.0001)
+    and approx(free_camera_eye(&c0).y, -CAM_ON_FOOT_HORIZ_DIST, 0.01)) and ok;
+
+  // Wall just behind the player: box x[-5,5], y[-5,-2], z[0,6].
+  let w = collision_world_new();
+  let added_ground = collision_world_add_box(&w,
+    vec3(-10.0, -10.0, -1.0), vec3(10.0, 10.0, 0.0), 1);
+  let added_wall = collision_world_add_box(&w,
+    vec3(-5.0, -5.0, 0.0), vec3(5.0, -2.0, 6.0), 2);
+  let cw = free_camera_new();
+  free_camera_update(&cw, &t0, &pad, &db, &w, dt);
+  let ew = free_camera_eye(&cw);
+  let hit_dist = free_camera_collision_distance(&cw);
+  let anchor = vec3(0.0, 0.0, CAM_ON_FOOT_TARGET_HEIGHT);
+  let eye_dist = vec3_length(vec3_sub(ew, anchor));
+  ok = check(&io, "wall_behind_pulls_camera_in",
+    added_ground and added_wall
+    and free_camera_collision_hit(&cw)
+    and hit_dist > 1.5 and hit_dist < 3.0
+    and ew.y > -2.0 + 0.001 // stays on the player side of wall face y=-2
+    and ew.y < -1.0
+    and eye_dist < free_camera_distance(&cw) - 0.5
+    and cam_valid(&cw)) and ok;
+
+  // Backed-off eye keeps roughly CAM_COLLISION_MARGIN clearance along ray.
+  ok = check(&io, "wall_margin_no_penetration",
+    ew.y > -2.0 + 0.05
+    and hit_dist > eye_dist
+    and hit_dist - eye_dist < CAM_COLLISION_MARGIN + 0.05) and ok;
+
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Mode switching / reset / determinism
+// ---------------------------------------------------------------------------
+
+fn state_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let db = collision_db_new();
+  let w = collision_world_new();
+  let pad = pad_new();
+  let dt = 1.0 / 30.0;
+  let t0 = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+
+  let c = free_camera_new();
+  free_camera_update(&c, &t0, &pad, &db, &w, dt);
+  let eye_foot = free_camera_eye(&c);
+
+  // Switch to vehicle mode.
+  free_camera_set_mode(&c, CAM_MODE_VEHICLE);
+  let tv = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+  free_camera_update(&c, &tv, &pad, &db, &w, dt);
+  ok = check(&io, "set_mode_vehicle",
+    free_camera_mode(&c) == CAM_MODE_VEHICLE
+    and approx(free_camera_eye(&c).y, -CAM_VEHICLE_HORIZ_DIST, 0.01)
+    and approx(free_camera_height(&c), CAM_VEHICLE_HEIGHT, 0.01)
+    and cam_valid(&c)) and ok;
+
+  // Switch to aim mode: snaps closer immediately, zoom ramps.
+  free_camera_set_mode(&c, CAM_MODE_AIM);
+  free_camera_update(&c, &t0, &pad, &db, &w, dt);
+  let eye_aim = free_camera_eye(&c);
+  let i_z = 0;
+  while i_z < 30 {
+    free_camera_update(&c, &t0, &pad, &db, &w, dt);
+    i_z += 1;
+  }
+  ok = check(&io, "set_mode_aim",
+    free_camera_mode(&c) == CAM_MODE_AIM
+    and approx(eye_aim.y, -CAM_AIM_HORIZ_DIST, 0.01)
+    and eye_aim.y > eye_foot.y + 1.5
+    and approx(free_camera_focal(&c), CAM_AIM_FOCAL, 0.01)
+    and cam_valid(&c)) and ok;
+
+  // Calling set_mode with current mode is a no-op (preserves look offset).
+  set_stick(&pad, +32767, +0);
+  let i_l = 0;
+  while i_l < 8 {
+    free_camera_update(&c, &t0, &pad, &db, &w, dt);
+    i_l += 1;
+  }
+  set_stick(&pad, +0, +0);
+  free_camera_update(&c, &t0, &pad, &db, &w, dt);
+  let yaw_before = free_camera_yaw(&c);
+  free_camera_set_mode(&c, CAM_MODE_AIM);
+  free_camera_update(&c, &t0, &pad, &db, &w, dt);
+  ok = check(&io, "set_mode_same_is_noop",
+    approx(free_camera_yaw(&c), yaw_before, 0.05)
+    and free_camera_yaw(&c) < -0.2) and ok;
+
+  // Reset returns to clean on-foot defaults and reproduces the first frame.
+  free_camera_reset(&c);
+  ok = check(&io, "reset_defaults",
+    free_camera_mode(&c) == CAM_MODE_ON_FOOT
+    and approx(free_camera_yaw(&c), 0.0, 0.0001)
+    and approx(free_camera_pitch(&c), reset_pitch_expected(), 0.0001)
+    and approx(free_camera_focal(&c), CAM_ON_FOOT_FOCAL, 0.0001)
+    and approx(free_camera_zoom(&c), 1.0, 0.0001)
+    and !free_camera_collision_hit(&c)
+    and vec_near(free_camera_eye(&c), 0.0, 0.0, 0.0, 0.0001)
+    and vec_near(free_camera_target(&c), 0.0, 0.0, 0.0, 0.0001)) and ok;
+
+  let cr = free_camera_new();
+  free_camera_update(&cr, &t0, &pad, &db, &w, dt);
+  let er = free_camera_eye(&cr);
+  ok = check(&io, "reset_on_foot_frame",
+    vec_near(er, eye_foot.x, eye_foot.y, eye_foot.z, 0.0001)
+    and cam_valid(&cr)) and ok;
+
+  // Target.mode switches camera mode; CAM_MODE_KEEP leaves it unchanged.
+  let ct = free_camera_new();
+  let t_mode = camera_target_with_mode(vec3(0.0, 0.0, 0.0), 0.0, 0.0, CAM_MODE_VEHICLE);
+  free_camera_update(&ct, &t_mode, &pad, &db, &w, dt);
+  let mode_after_explicit = free_camera_mode(&ct);
+  let t_keep = camera_target_new(vec3(0.0, 0.0, 0.0), 0.0);
+  free_camera_update(&ct, &t_keep, &pad, &db, &w, dt);
+  ok = check(&io, "target_mode_switch_and_keep",
+    mode_after_explicit == CAM_MODE_VEHICLE
+    and free_camera_mode(&ct) == CAM_MODE_VEHICLE
+    and cam_valid(&ct)) and ok;
+
+  // Fixed mode is supported and deterministic (world heading 0 base).
+  let cf = free_camera_new();
+  free_camera_set_mode(&cf, CAM_MODE_FIXED);
+  let tf = camera_target_new(vec3(0.0, 0.0, 0.0), 1.2);
+  free_camera_update(&cf, &tf, &pad, &db, &w, dt);
+  ok = check(&io, "fixed_mode",
+    free_camera_mode(&cf) == CAM_MODE_FIXED
+    and approx(free_camera_yaw(&cf), 0.0, 0.001)
+    and approx(free_camera_eye(&cf).y, -CAM_ON_FOOT_HORIZ_DIST, 0.01)
+    and cam_valid(&cf)) and ok;
+
+  // Deterministic repeated sequence: two independent cameras match bit-near.
+  let a = free_camera_new();
+  let b = free_camera_new();
+  let db2 = collision_db_new();
+  let w2 = collision_world_new();
+  let _ = collision_world_add_box(&w2,
+    vec3(-5.0, -5.0, 0.0), vec3(5.0, -2.0, 6.0), 2);
+  let bad = false;
+  let i = 0;
+  let px = 0.0;
+  let py = 0.0;
+  let ph = 0.0;
+  while i < 90 {
+    px = (i as F32) * 0.05;
+    py = (i as F32) * 0.02;
+    ph = (i as F32) * 0.03;
+    let rx = if (i % 20) < 5 { +20000 } else { +0 };
+    let ry = if (i % 20) > 12 and (i % 20) < 17 { -12000 } else { +0 };
+    set_stick(&pad, rx, ry);
+    let tt = camera_target_with_mode(vec3(px, py, 0.0), ph, 0.0,
+      if i == 0 { CAM_MODE_ON_FOOT } else { CAM_MODE_KEEP });
+    free_camera_update(&a, &tt, &pad, &db2, &w2, 1.0 / 30.0);
+    free_camera_update(&b, &tt, &pad, &db2, &w2, 1.0 / 30.0);
+    if !cam_valid(&a) or !cam_valid(&b) { bad = true; }
+    if !vec_near(free_camera_eye(&a),
+      free_camera_eye(&b).x, free_camera_eye(&b).y, free_camera_eye(&b).z, 0.00001) {
+      bad = true;
+    }
+    if !approx(free_camera_yaw(&a), free_camera_yaw(&b), 0.00001)
+      or !approx(free_camera_focal(&a), free_camera_focal(&b), 0.00001) {
+      bad = true;
+    }
+    i += 1;
+  }
+  set_stick(&pad, +0, +0);
+  ok = check(&io, "deterministic_repeated_updates",
+    !bad and cam_valid(&a)
+    and approx(free_camera_eye(&a).x, free_camera_eye(&b).x, 0.00001)
+    and approx(free_camera_eye(&a).y, free_camera_eye(&b).y, 0.00001)
+    and approx(free_camera_eye(&a).z, free_camera_eye(&b).z, 0.00001)
+    and approx(free_camera_target(&a).x, free_camera_target(&b).x, 0.00001)) and ok;
+
+  // Zero / negative time_step is safe and finite (no NaN).
+  let cz = free_camera_new();
+  free_camera_update(&cz, &t0, &pad, &db, &w, 0.0);
+  free_camera_update(&cz, &t0, &pad, &db, &w, -1.0);
+  ok = check(&io, "zero_negative_dt_safe",
+    cam_valid(&cz) and approx(free_camera_eye(&cz).y, -CAM_ON_FOOT_HORIZ_DIST, 0.01)) and ok;
+
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  if !on_foot_tests(&io) { all_ok = false; }
+  if !aim_tests(&io) { all_ok = false; }
+  if !vehicle_tests(&io) { all_ok = false; }
+  if !collision_tests(&io) { all_ok = false; }
+  if !state_tests(&io) { all_ok = false; }
+  io.println("ALL_REVC_CAMERA_TESTS ok={all_ok}");
+}

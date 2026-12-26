@@ -1,0 +1,1302 @@
+/// reVC weapon data / shooting subset for the free-roam on-foot port.
+///
+/// References (read-only):
+///  - vine-city/references/reVC/src/weapons/WeaponInfo.h/.cpp
+///  - vine-city/references/reVC/src/weapons/WeaponType.h
+///  - vine-city/references/reVC/src/weapons/Weapon.h/.cpp
+///  - vine-city/references/gtavc/data/weapon.dat
+///
+/// Pure library code: no host IO, no globals, no threads.  `weapon_db_parse`
+/// parses a caller-owned `Buffer` containing `weapon.dat`; tests load the file
+/// through `Buffer::from_file`.
+///
+/// Implemented actions:
+///  - real weapon.dat rows -> WeaponInfo (all 26 columns preserved)
+///  - 10-slot inventory (reVC `m_weapons[TOTAL_WEAPON_SLOTS]`), give/equip/
+///    switch/cycle/reload and deterministic cooldown/ammo bookkeeping
+///  - MELEE (Unarmed / BrassKnuckle / Knife / BaseballBat / ...) short-range
+///    trace + sphere fallback, no ammo consumption
+///  - INSTANT_HIT (Colt45 / Python / Shotguns / Uzi / Mp5 / M4 / Ruger /
+///    Sniper / LaserScope / M60 / Minigun / HeliCannon) hit-scan trace
+///    through `collision_world_line`, deterministic spread only where the
+///    parsed row has a positive spread column
+///  - shotguns fire reVC's pellet fan (Shotgun/Spas12 3 pellets, Stubby 5)
+///
+/// Deferred (documented in slop/REVC_FREEROAM_PLAYER.md): projectiles
+/// (Grenade/Molotov/Rocket/...), AREA_EFFECT (FlameThrower) and Camera.
+/// Calling `weapon_fire` with one of those rows returns `fired=false` and
+/// does not consume ammo.
+///
+/// Units: `range`/positions are GTA world units, rates/cooldowns are
+/// milliseconds, `WeaponState` callers advance timers via
+/// `weapon_state_update(dt_ms)`.  No host RNG is used; spread uses a small
+/// explicit LCG seed stored in `WeaponState.rng_seed`.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_2d,
+  vec3_normalize, atan2_f32, sin_f32, cos_f32,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, CollisionHit, collision_hit_miss,
+  collision_world_line, collision_world_sphere,
+};
+
+// ---------------------------------------------------------------------------
+// eWeaponType (WeaponType.h), exact reVC enum order
+// ---------------------------------------------------------------------------
+
+pub const WEAPONTYPE_UNARMED: N32 = 0;
+pub const WEAPONTYPE_BRASSKNUCKLE: N32 = 1;
+pub const WEAPONTYPE_SCREWDRIVER: N32 = 2;
+pub const WEAPONTYPE_GOLFCLUB: N32 = 3;
+pub const WEAPONTYPE_NIGHTSTICK: N32 = 4;
+pub const WEAPONTYPE_KNIFE: N32 = 5;
+pub const WEAPONTYPE_BASEBALLBAT: N32 = 6;
+pub const WEAPONTYPE_HAMMER: N32 = 7;
+pub const WEAPONTYPE_CLEAVER: N32 = 8;
+pub const WEAPONTYPE_MACHETE: N32 = 9;
+pub const WEAPONTYPE_KATANA: N32 = 10;
+pub const WEAPONTYPE_CHAINSAW: N32 = 11;
+pub const WEAPONTYPE_GRENADE: N32 = 12;
+pub const WEAPONTYPE_DETONATOR_GRENADE: N32 = 13;
+pub const WEAPONTYPE_TEARGAS: N32 = 14;
+pub const WEAPONTYPE_MOLOTOV: N32 = 15;
+pub const WEAPONTYPE_ROCKET: N32 = 16;
+pub const WEAPONTYPE_COLT45: N32 = 17;
+pub const WEAPONTYPE_PYTHON: N32 = 18;
+pub const WEAPONTYPE_SHOTGUN: N32 = 19;
+pub const WEAPONTYPE_SPAS12_SHOTGUN: N32 = 20;
+pub const WEAPONTYPE_STUBBY_SHOTGUN: N32 = 21;
+pub const WEAPONTYPE_TEC9: N32 = 22;
+pub const WEAPONTYPE_UZI: N32 = 23;
+pub const WEAPONTYPE_SILENCED_INGRAM: N32 = 24;
+pub const WEAPONTYPE_MP5: N32 = 25;
+pub const WEAPONTYPE_M4: N32 = 26;
+pub const WEAPONTYPE_RUGER: N32 = 27;
+pub const WEAPONTYPE_SNIPERRIFLE: N32 = 28;
+pub const WEAPONTYPE_LASERSCOPE: N32 = 29;
+pub const WEAPONTYPE_ROCKETLAUNCHER: N32 = 30;
+pub const WEAPONTYPE_FLAMETHROWER: N32 = 31;
+pub const WEAPONTYPE_M60: N32 = 32;
+pub const WEAPONTYPE_MINIGUN: N32 = 33;
+pub const WEAPONTYPE_DETONATOR: N32 = 34;
+pub const WEAPONTYPE_HELICANNON: N32 = 35;
+pub const WEAPONTYPE_CAMERA: N32 = 36;
+pub const WEAPONTYPE_TOTALWEAPONS: N32 = 37;
+
+// Friendly aliases for common names used by integration/tests.
+pub const WEAPONTYPE_PISTOL: N32 = WEAPONTYPE_COLT45;
+pub const WEAPONTYPE_MICRO_UZI: N32 = WEAPONTYPE_UZI;
+pub const WEAPONTYPE_SMG: N32 = WEAPONTYPE_UZI;
+pub const WEAPONTYPE_AK47: N32 = WEAPONTYPE_M4;
+
+// Weapon slots (WeaponType.h).
+pub const WEAPONSLOT_UNARMED: N32 = 0;
+pub const WEAPONSLOT_MELEE: N32 = 1;
+pub const WEAPONSLOT_PROJECTILE: N32 = 2;
+pub const WEAPONSLOT_HANDGUN: N32 = 3;
+pub const WEAPONSLOT_SHOTGUN: N32 = 4;
+pub const WEAPONSLOT_SUBMACHINEGUN: N32 = 5;
+pub const WEAPONSLOT_RIFLE: N32 = 6;
+pub const WEAPONSLOT_HEAVY: N32 = 7;
+pub const WEAPONSLOT_SNIPER: N32 = 8;
+pub const WEAPONSLOT_OTHER: N32 = 9;
+pub const TOTAL_WEAPON_SLOTS: N32 = 10;
+
+// eWeaponFire (WeaponType.h).
+pub const WEAPON_FIRE_MELEE: N32 = 0;
+pub const WEAPON_FIRE_INSTANT_HIT: N32 = 1;
+pub const WEAPON_FIRE_PROJECTILE: N32 = 2;
+pub const WEAPON_FIRE_AREA_EFFECT: N32 = 3;
+pub const WEAPON_FIRE_CAMERA: N32 = 4;
+
+// eWeaponState (WeaponType.h).
+pub const WEAPONSTATE_READY: N32 = 0;
+pub const WEAPONSTATE_FIRING: N32 = 1;
+pub const WEAPONSTATE_RELOADING: N32 = 2;
+pub const WEAPONSTATE_OUT_OF_AMMO: N32 = 3;
+pub const WEAPONSTATE_MELEE_MADECONTACT: N32 = 4;
+
+// Weapon flags (WeaponInfo.h).
+pub const WEAPONFLAG_USE_GRAVITY: N32 = 1;
+pub const WEAPONFLAG_SLOWS_DOWN: N32 = 2;
+pub const WEAPONFLAG_DISSIPATES: N32 = 4;
+pub const WEAPONFLAG_RAND_SPEED: N32 = 8;
+pub const WEAPONFLAG_EXPANDS: N32 = 16;
+pub const WEAPONFLAG_EXPLODES: N32 = 32;
+pub const WEAPONFLAG_CANAIM: N32 = 64;
+pub const WEAPONFLAG_CANAIM_WITHARM: N32 = 128;
+pub const WEAPONFLAG_1ST_PERSON: N32 = 256;
+pub const WEAPONFLAG_HEAVY: N32 = 512;
+pub const WEAPONFLAG_THROW: N32 = 1024;
+pub const WEAPONFLAG_RELOAD_LOOP2START: N32 = 2048;
+pub const WEAPONFLAG_USE_2ND: N32 = 4096;
+pub const WEAPONFLAG_GROUND_2ND: N32 = 8192;
+pub const WEAPONFLAG_FINISH_3RD: N32 = 16384;
+pub const WEAPONFLAG_RELOAD: N32 = 32768;
+pub const WEAPONFLAG_FIGHTMODE: N32 = 65536;
+pub const WEAPONFLAG_CROUCHFIRE: N32 = 131072;
+pub const WEAPONFLAG_COP3_RD: N32 = 262144;
+pub const WEAPONFLAG_GROUND_3RD: N32 = 524288;
+pub const WEAPONFLAG_PARTIALATTACK: N32 = 1048576;
+pub const WEAPONFLAG_ANIMDETONATE: N32 = 2097152;
+
+// AssocGroupId values used by weapon.dat anim names (AnimManager.h).
+pub const ASSOCGRP_STD: N32 = 0;
+pub const ASSOCGRP_UNARMED: N32 = 7;
+pub const ASSOCGRP_SCREWDRIVER: N32 = 8;
+pub const ASSOCGRP_KNIFE: N32 = 9;
+pub const ASSOCGRP_BASEBALLBAT: N32 = 10;
+pub const ASSOCGRP_GOLFCLUB: N32 = 11;
+pub const ASSOCGRP_CHAINSAW: N32 = 12;
+pub const ASSOCGRP_PYTHON: N32 = 13;
+pub const ASSOCGRP_COLT: N32 = 14;
+pub const ASSOCGRP_SHOTGUN: N32 = 15;
+pub const ASSOCGRP_BUDDY: N32 = 16;
+pub const ASSOCGRP_TEC: N32 = 17;
+pub const ASSOCGRP_UZI: N32 = 18;
+pub const ASSOCGRP_RIFLE: N32 = 19;
+pub const ASSOCGRP_M60: N32 = 20;
+pub const ASSOCGRP_SNIPER: N32 = 21;
+pub const ASSOCGRP_THROW: N32 = 22;
+pub const ASSOCGRP_FLAMETHROWER: N32 = 23;
+
+// ---------------------------------------------------------------------------
+// WeaponInfo / WeaponDB
+// ---------------------------------------------------------------------------
+
+pub struct* WeaponInfo(pub {
+  weapon_type: N32,
+  name: String,
+  fire_type: N32,
+  range: F32,
+  firing_rate: N32,           // ms, after CWeaponInfo LoadWeaponData override
+  reload: N32,                // ms
+  ammo: N32,                  // m_nAmountofAmmunition (clip capacity)
+  damage: N32,
+  speed: F32,
+  radius: F32,
+  lifespan: F32,
+  spread: F32,
+  fire_offset: Vec3,
+  anim_to_play: String,
+  anim_group: N32,
+  anim_loop_start: F32,       // seconds (raw frames / 30)
+  anim_loop_end: F32,
+  anim_frame_fire: F32,
+  anim2_loop_start: F32,
+  anim2_loop_end: F32,
+  anim2_frame_fire: F32,
+  anim_breakout: F32,
+  // Raw frame columns as parsed from the file, for diagnostics.
+  anim_loop_start_raw: F32,
+  anim_loop_end_raw: F32,
+  model_id: I32,              // m_nModelId / weapon HUD icon model id
+  model2_id: I32,             // m_nModel2Id
+  flags: N32,
+  weapon_slot: N32,
+});
+
+pub struct* WeaponDB(pub {
+  entries: Array[WeaponInfo],
+});
+
+pub fn weapon_info_default() -> WeaponInfo {
+  WeaponInfo({
+    weapon_type: WEAPONTYPE_UNARMED,
+    name: "Unarmed",
+    fire_type: WEAPON_FIRE_MELEE,
+    range: 0.0,
+    firing_rate: 0,
+    reload: 0,
+    ammo: 0,
+    damage: 0,
+    speed: 0.0,
+    radius: 0.0,
+    lifespan: 0.0,
+    spread: 0.0,
+    fire_offset: vec3(0.0, 0.0, 0.0),
+    anim_to_play: "",
+    anim_group: ASSOCGRP_UNARMED,
+    anim_loop_start: 0.0,
+    anim_loop_end: 0.0,
+    anim_frame_fire: 0.0,
+    anim2_loop_start: 0.0,
+    anim2_loop_end: 0.0,
+    anim2_frame_fire: 0.0,
+    anim_breakout: 0.0,
+    anim_loop_start_raw: 0.0,
+    anim_loop_end_raw: 0.0,
+    model_id: -1,
+    model2_id: -1,
+    flags: 0,
+    weapon_slot: WEAPONSLOT_UNARMED,
+  })
+}
+
+/// CWeaponInfo::ms_aWeaponNames (WeaponInfo.cpp).
+fn weapon_name_for_type(t: N32) -> String {
+  when {
+    t == WEAPONTYPE_UNARMED { "Unarmed" }
+    t == WEAPONTYPE_BRASSKNUCKLE { "BrassKnuckle" }
+    t == WEAPONTYPE_SCREWDRIVER { "ScrewDriver" }
+    t == WEAPONTYPE_GOLFCLUB { "GolfClub" }
+    t == WEAPONTYPE_NIGHTSTICK { "NightStick" }
+    t == WEAPONTYPE_KNIFE { "Knife" }
+    t == WEAPONTYPE_BASEBALLBAT { "BaseballBat" }
+    t == WEAPONTYPE_HAMMER { "Hammer" }
+    t == WEAPONTYPE_CLEAVER { "Cleaver" }
+    t == WEAPONTYPE_MACHETE { "Machete" }
+    t == WEAPONTYPE_KATANA { "Katana" }
+    t == WEAPONTYPE_CHAINSAW { "Chainsaw" }
+    t == WEAPONTYPE_GRENADE { "Grenade" }
+    t == WEAPONTYPE_DETONATOR_GRENADE { "DetonateGrenade" }
+    t == WEAPONTYPE_TEARGAS { "TearGas" }
+    t == WEAPONTYPE_MOLOTOV { "Molotov" }
+    t == WEAPONTYPE_ROCKET { "Rocket" }
+    t == WEAPONTYPE_COLT45 { "Colt45" }
+    t == WEAPONTYPE_PYTHON { "Python" }
+    t == WEAPONTYPE_SHOTGUN { "Shotgun" }
+    t == WEAPONTYPE_SPAS12_SHOTGUN { "Spas12Shotgun" }
+    t == WEAPONTYPE_STUBBY_SHOTGUN { "StubbyShotgun" }
+    t == WEAPONTYPE_TEC9 { "Tec9" }
+    t == WEAPONTYPE_UZI { "Uzi" }
+    t == WEAPONTYPE_SILENCED_INGRAM { "SilencedIngram" }
+    t == WEAPONTYPE_MP5 { "Mp5" }
+    t == WEAPONTYPE_M4 { "m4" }
+    t == WEAPONTYPE_RUGER { "Ruger" }
+    t == WEAPONTYPE_SNIPERRIFLE { "SniperRifle" }
+    t == WEAPONTYPE_LASERSCOPE { "LaserScope" }
+    t == WEAPONTYPE_ROCKETLAUNCHER { "RocketLauncher" }
+    t == WEAPONTYPE_FLAMETHROWER { "FlameThrower" }
+    t == WEAPONTYPE_M60 { "M60" }
+    t == WEAPONTYPE_MINIGUN { "Minigun" }
+    t == WEAPONTYPE_DETONATOR { "Detonator" }
+    t == WEAPONTYPE_HELICANNON { "HeliCannon" }
+    t == WEAPONTYPE_CAMERA { "Camera" }
+    _ { "Unarmed" }
+  }
+}
+
+/// CWeaponInfo::FindWeaponType (case-sensitive strcmp in reVC; fallback
+/// WEAPONTYPE_UNARMED).
+pub fn weapon_type_from_name(name: String) -> N32 {
+  let i: N32 = 0;
+  let found: N32 = WEAPONTYPE_UNARMED;
+  let done = false;
+  while i < WEAPONTYPE_TOTALWEAPONS and !done {
+    if weapon_name_for_type(i) == name {
+      found = i;
+      done = true;
+    }
+    i += 1;
+  }
+  found
+}
+
+fn field_str(&f: &Array[String], i: N32) -> String {
+  if i < f.len() { f.get(i).assume() } else { "" }
+}
+
+fn field_f32(&f: &Array[String], i: N32, fallback: F32) -> F32 {
+  if i >= f.len() { return fallback; }
+  let s = f.get(i).assume();
+  if s.len() == 0 { return fallback; }
+  parse_f32_local(s, fallback)
+}
+
+fn field_i32(&f: &Array[String], i: N32, fallback: I32) -> I32 {
+  if i >= f.len() { return fallback; }
+  let s = f.get(i).assume();
+  if s.len() == 0 { return fallback; }
+  parse_i32_local(s, fallback)
+}
+
+fn parse_f32_local(s: String, fallback: F32) -> F32 {
+  match F32::parse(s) {
+    Some(v) { v }
+    None() { fallback }
+  }
+}
+
+fn parse_i32_local(s: String, fallback: I32) -> I32 {
+  match I32::parse(s) {
+    Some(v) { v }
+    None() { fallback }
+  }
+}
+
+fn char_is_hex(c: N32) -> Bool {
+  (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+}
+
+fn hex_digit(c: N32) -> N32 {
+  if c >= 48 and c <= 57 { c - 48 }
+  else { if c >= 65 and c <= 70 { c - 55 } else { c - 87 } }
+}
+
+/// sscanf("%x") equivalent for the weapon Flags column.
+fn parse_hex_n32(s: String) -> N32 {
+  let out: N32 = 0;
+  let any = false;
+  for c in s {
+    let v = c as N32;
+    if v == 120 or v == 88 {
+      // skip 0x / 0X
+    } else {
+      if char_is_hex(v) {
+        out = out * 16 + hex_digit(v);
+        any = true;
+      }
+    }
+  }
+  if any { out } else { 0 }
+}
+
+/// CWeaponInfo::FindWeaponFireType (WeaponInfo.cpp).
+fn weapon_fire_type_from_name(name: String) -> N32 {
+  if name == "MELEE" { WEAPON_FIRE_MELEE }
+  else { if name == "INSTANT_HIT" { WEAPON_FIRE_INSTANT_HIT }
+  else { if name == "PROJECTILE" { WEAPON_FIRE_PROJECTILE }
+  else { if name == "AREA_EFFECT" { WEAPON_FIRE_AREA_EFFECT }
+  else { if name == "CAMERA" { WEAPON_FIRE_CAMERA }
+  else { WEAPON_FIRE_INSTANT_HIT } } } } }
+}
+
+/// CWeaponInfo::LoadWeaponData anim-name lookup against
+/// CAnimManager::ms_aAnimAssocDefinitions names.
+fn anim_group_from_name(name: String) -> N32 {
+  when {
+    name == "man" { ASSOCGRP_STD }
+    name == "van" { 1 }
+    name == "coach" { 2 }
+    name == "bikes" { 3 }
+    name == "bikev" { 4 }
+    name == "bikeh" { 5 }
+    name == "biked" { 6 }
+    name == "unarmed" { ASSOCGRP_UNARMED }
+    name == "screwdrv" { ASSOCGRP_SCREWDRIVER }
+    name == "knife" { ASSOCGRP_KNIFE }
+    name == "baseball" { ASSOCGRP_BASEBALLBAT }
+    name == "golfclub" { ASSOCGRP_GOLFCLUB }
+    name == "chainsaw" { ASSOCGRP_CHAINSAW }
+    name == "python" { ASSOCGRP_PYTHON }
+    name == "colt45" { ASSOCGRP_COLT }
+    name == "shotgun" { ASSOCGRP_SHOTGUN }
+    name == "buddy" { ASSOCGRP_BUDDY }
+    name == "tec" { ASSOCGRP_TEC }
+    name == "uzi" { ASSOCGRP_UZI }
+    name == "rifle" { ASSOCGRP_RIFLE }
+    name == "m60" { ASSOCGRP_M60 }
+    name == "sniper" { ASSOCGRP_SNIPER }
+    name == "grenade" { ASSOCGRP_THROW }
+    name == "flame" { ASSOCGRP_FLAMETHROWER }
+    name == "medic" { 24 }
+    name == "sunbathe" { 25 }
+    name == "playidles" { 26 }
+    _ { ASSOCGRP_UNARMED }
+  }
+}
+
+/// CWeapon::IsShotgun (Weapon.h).
+pub fn weapon_type_is_shotgun(weapon_type: N32) -> Bool {
+  weapon_type == WEAPONTYPE_SHOTGUN
+    or weapon_type == WEAPONTYPE_SPAS12_SHOTGUN
+    or weapon_type == WEAPONTYPE_STUBBY_SHOTGUN
+}
+
+pub fn weapon_info_is_flag_set(&info: &WeaponInfo, flag: N32) -> Bool {
+  (info.flags & flag) != 0
+}
+
+pub fn weapon_info_is_melee(&info: &WeaponInfo) -> Bool {
+  info.fire_type == WEAPON_FIRE_MELEE
+}
+
+/// Model/icon id exposed under an explicit alias for HUD integration.
+pub fn weapon_info_icon_id(&info: &WeaponInfo) -> I32 { info.model_id }
+
+fn parse_weapon_row(&f: &Array[String]) -> WeaponInfo {
+  let info = weapon_info_default();
+  let wname = field_str(&f, 0);
+  let wt = weapon_type_from_name(wname);
+  info.weapon_type = wt;
+  info.name = if wname.len() > 0 { wname } else { weapon_name_for_type(wt) };
+  info.fire_type = weapon_fire_type_from_name(field_str(&f, 1));
+
+  info.range = field_f32(&f, 2, 0.0);
+  let raw_rate = field_i32(&f, 3, +0);
+  info.firing_rate = if raw_rate > +0 { raw_rate as N32 } else { 0 };
+  let raw_reload = field_i32(&f, 4, +0);
+  info.reload = if raw_reload > +0 { raw_reload as N32 } else { 0 };
+  let raw_ammo = field_i32(&f, 5, +0);
+  info.ammo = if raw_ammo > +0 { raw_ammo as N32 } else { 0 };
+  let raw_damage = field_i32(&f, 6, +0);
+  info.damage = if raw_damage > +0 { raw_damage as N32 } else { 0 };
+  info.speed = field_f32(&f, 7, 0.0);
+  info.radius = field_f32(&f, 8, 0.0);
+  info.lifespan = field_f32(&f, 9, 0.0);
+  info.spread = field_f32(&f, 10, 0.0);
+  info.fire_offset = vec3(
+    field_f32(&f, 11, 0.0),
+    field_f32(&f, 12, 0.0),
+    field_f32(&f, 13, 0.0),
+  );
+  let anim_name = field_str(&f, 14);
+  info.anim_to_play = anim_name;
+  info.anim_group = anim_group_from_name(anim_name);
+
+  let loop_start_raw = field_f32(&f, 15, 0.0);
+  let loop_end_raw = field_f32(&f, 16, 0.0);
+  info.anim_loop_start_raw = loop_start_raw;
+  info.anim_loop_end_raw = loop_end_raw;
+  info.anim_loop_start = loop_start_raw / 30.0;
+  info.anim_loop_end = loop_end_raw / 30.0;
+  info.anim_frame_fire = field_f32(&f, 17, 0.0) / 30.0;
+  info.anim2_loop_start = field_f32(&f, 18, 0.0) / 30.0;
+  info.anim2_loop_end = field_f32(&f, 19, 0.0) / 30.0;
+  info.anim2_frame_fire = field_f32(&f, 20, 0.0) / 30.0;
+  info.anim_breakout = field_f32(&f, 21, 0.0) / 30.0;
+
+  info.model_id = field_i32(&f, 22, -1);
+  info.model2_id = field_i32(&f, 23, -1);
+  info.flags = parse_hex_n32(field_str(&f, 24));
+  let raw_slot = field_i32(&f, 25, +0);
+  info.weapon_slot = if raw_slot >= +0 and raw_slot < (TOTAL_WEAPON_SLOTS as I32) {
+    raw_slot as N32
+  } else { 0 };
+
+  // CWeaponInfo::LoadWeaponData override:
+  //   if (animLoopEnd < 98.0f && weaponType != FLAMETHROWER &&
+  //       !IsShotgun(weaponType))
+  //       m_nFiringRate = (m_fAnimLoopEnd - m_fAnimLoopStart) * 900.0f;
+  // Note the C++ float arithmetic and truncation to uint32 (e.g. Uzi 59).
+  if loop_end_raw < 98.0
+    and wt != WEAPONTYPE_FLAMETHROWER
+    and !weapon_type_is_shotgun(wt)
+  {
+    let rate_f = (info.anim_loop_end - info.anim_loop_start) * 900.0;
+    if rate_f > 0.0 {
+      info.firing_rate = rate_f as N32;
+    } else {
+      info.firing_rate = 0;
+    }
+  }
+  info
+}
+
+/// Parse `data/weapon.dat` bytes into a `WeaponDB`.  Skips comments/blank
+/// lines, stops at `ENDWEAPONDATA`, follows `CWeaponInfo::LoadWeaponData`
+/// including its firing-rate override.  Rows are stored in file order.
+pub fn weapon_db_parse(&buf: &Buffer, len: N32) -> WeaponDB {
+  let db = WeaponDB({ entries: Array::empty });
+  let lines = buffer_lines(&buf, len);
+  let i = 0;
+  let done = false;
+  while i < lines.len() and !done {
+    let f = fields_of_line(lines.get(i).assume());
+    i += 1;
+    if f.len() > 0 {
+      if field_str(&f, 0) == "ENDWEAPONDATA" {
+        done = true;
+      } else {
+        if f.len() >= 26 {
+          db.entries.push_back(parse_weapon_row(&f));
+        }
+      }
+    }
+  }
+  db
+}
+
+pub fn weapon_db_count(&db: &WeaponDB) -> N32 { db.entries.len() }
+
+pub fn weapon_db_get(&db: &WeaponDB, idx: N32) -> Option[WeaponInfo] {
+  if idx < db.entries.len() {
+    Some(db.entries.get(idx).assume())
+  } else {
+    None()
+  }
+}
+
+/// Find row index by eWeaponType (-1 if absent).
+pub fn weapon_db_find_index(&db: &WeaponDB, weapon_type: N32) -> I32 {
+  let found: I32 = -1;
+  let i = 0;
+  while i < db.entries.len() and found < +0 {
+    if db.entries.get(i).assume().weapon_type == weapon_type {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Find entry by eWeaponType.
+pub fn weapon_db_find(&db: &WeaponDB, weapon_type: N32) -> Option[WeaponInfo] {
+  let idx = weapon_db_find_index(&db, weapon_type);
+  if idx >= +0 {
+    Some(db.entries.get(idx as N32).assume())
+  } else {
+    None()
+  }
+}
+
+/// Find row index by weapon name (case-insensitive, whitespace trimmed).
+pub fn weapon_db_find_name(&db: &WeaponDB, name: String) -> I32 {
+  let want = ascii_lower_local(name.trim());
+  let found: I32 = -1;
+  let i = 0;
+  while i < db.entries.len() and found < +0 {
+    let e = db.entries.get(i).assume();
+    if ascii_lower_local(e.name.trim()) == want {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+pub fn weapon_db_find_by_name(&db: &WeaponDB, name: String) -> Option[WeaponInfo] {
+  let idx = weapon_db_find_name(&db, name);
+  if idx >= +0 {
+    Some(db.entries.get(idx as N32).assume())
+  } else {
+    None()
+  }
+}
+
+pub fn weapon_db_find_by_name_type(&db: &WeaponDB, name: String) -> N32 {
+  let idx = weapon_db_find_name(&db, name);
+  if idx >= +0 {
+    db.entries.get(idx as N32).assume().weapon_type
+  } else {
+    WEAPONTYPE_UNARMED
+  }
+}
+
+pub fn weapon_db_lookup_name(&db: &WeaponDB, name: String) -> Option[WeaponInfo] {
+  weapon_db_find_by_name(&db, name)
+}
+
+fn ascii_lower_local(s: String) -> String {
+  let chars: List[Char] = [];
+  for c in s {
+    let v = c as N32;
+    if v >= 65 and v <= 90 { chars.push_back((v + 32) as Char); }
+    else { chars.push_back(c); }
+  }
+  chars as String
+}
+
+/// Lookup with reVC's fallback-to-Unarmed behavior; never fails.
+pub fn weapon_db_info(&db: &WeaponDB, weapon_type: N32) -> WeaponInfo {
+  match weapon_db_find(&db, weapon_type) {
+    Some(info) { info }
+    None() { weapon_info_default() }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WeaponState inventory + timers
+// ---------------------------------------------------------------------------
+
+pub struct* WeaponSlot(pub {
+  weapon_type: N32,
+  clip_ammo: I32,
+  reserve_ammo: I32,
+  owned: Bool,
+});
+
+fn weapon_slot_empty() -> WeaponSlot {
+  WeaponSlot({ weapon_type: WEAPONTYPE_UNARMED, clip_ammo: +0, reserve_ammo: +0, owned: false })
+}
+
+pub struct* WeaponState(pub {
+  current_slot: N32,
+  weapon_type: N32,
+  clip_ammo: I32,
+  reserve_ammo: I32,
+  cooldown_ms: F32,       // remaining weapon fire cooldown
+  reload_ms: F32,         // remaining reload time (0 = not reloading)
+  state: N32,             // WEAPONSTATE_*
+  aiming: Bool,
+  rng_seed: N32,
+  shot_counter: N32,
+  melee_cooldown_ms: F32, // cooldown for explicit punch/melee fallback
+  slots: Array[WeaponSlot],
+});
+
+pub fn weapon_state_new() -> WeaponState {
+  let slots: Array[WeaponSlot] = Array::new(TOTAL_WEAPON_SLOTS, weapon_slot_empty());
+  let unarmed = WeaponSlot({
+    weapon_type: WEAPONTYPE_UNARMED,
+    clip_ammo: +0,
+    reserve_ammo: +0,
+    owned: true,
+  });
+  slots.at(WEAPONSLOT_UNARMED).assume().* = unarmed;
+  WeaponState({
+    current_slot: WEAPONSLOT_UNARMED,
+    weapon_type: WEAPONTYPE_UNARMED,
+    clip_ammo: +0,
+    reserve_ammo: +0,
+    cooldown_ms: 0.0,
+    reload_ms: 0.0,
+    state: WEAPONSTATE_READY,
+    aiming: false,
+    rng_seed: 1,
+    shot_counter: 0,
+    melee_cooldown_ms: 0.0,
+    slots,
+  })
+}
+
+fn weapon_slot_get(&w: &WeaponState, slot: N32) -> WeaponSlot {
+  if slot < w.slots.len() {
+    w.slots.get(slot).assume()
+  } else {
+    weapon_slot_empty()
+  }
+}
+
+fn weapon_slot_set(&w: &WeaponState, slot: N32, s: WeaponSlot) {
+  if slot < w.slots.len() {
+    w.slots.at(slot).assume().* = s;
+  }
+}
+
+fn weapon_state_store_active(&w: &WeaponState) {
+  let cs = w.current_slot;
+  let s = weapon_slot_get(&w, cs);
+  s.weapon_type = w.weapon_type;
+  s.clip_ammo = w.clip_ammo;
+  s.reserve_ammo = w.reserve_ammo;
+  s.owned = true;
+  weapon_slot_set(&w, cs, s);
+}
+
+fn weapon_state_load_active(&w: &WeaponState) {
+  let cs = w.current_slot;
+  let s = weapon_slot_get(&w, cs);
+  w.weapon_type = s.weapon_type;
+  w.clip_ammo = s.clip_ammo;
+  w.reserve_ammo = s.reserve_ammo;
+}
+
+fn weapon_state_refresh_action_state(&w: &WeaponState, &db: &WeaponDB) {
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE {
+    if w.state != WEAPONSTATE_RELOADING { w.state = WEAPONSTATE_READY; }
+  } else {
+    if w.reload_ms > 0.0 {
+      w.state = WEAPONSTATE_RELOADING;
+    } else {
+      if w.clip_ammo > +0 or w.reserve_ammo > +0 {
+        if w.state == WEAPONSTATE_OUT_OF_AMMO or w.state == WEAPONSTATE_RELOADING {
+          w.state = WEAPONSTATE_READY;
+        }
+      } else {
+        w.state = WEAPONSTATE_OUT_OF_AMMO;
+      }
+    }
+  }
+}
+
+/// Give/add a weapon in reVC's slot model (`CPed::GiveWeapon`).  `ammo` is
+/// total rounds given for a new weapon, or added total rounds for an existing
+/// one.  The active weapon is not switched; returns the destination slot.
+pub fn weapon_state_give(&w: &WeaponState, weapon_type: N32, ammo: I32, &db: &WeaponDB) -> N32 {
+  let info = weapon_db_info(&db, weapon_type);
+  let slot = if info.weapon_slot < TOTAL_WEAPON_SLOTS { info.weapon_slot } else { WEAPONSLOT_UNARMED };
+  let cur = weapon_slot_get(&w, slot);
+  let cap: I32 = info.ammo as I32;
+  let mut_total = if ammo > +0 { ammo } else { +0 };
+  let mergeable = slot == WEAPONSLOT_SHOTGUN
+    or slot == WEAPONSLOT_SUBMACHINEGUN
+    or slot == WEAPONSLOT_RIFLE;
+  if cur.owned and cur.weapon_type == weapon_type {
+    mut_total += cur.clip_ammo + cur.reserve_ammo;
+  } else {
+    if cur.owned and mergeable and weapon_type != WEAPONTYPE_UNARMED {
+      mut_total += cur.clip_ammo + cur.reserve_ammo;
+    }
+  }
+  let mut_clip = if mut_total > cap { cap } else { mut_total };
+  if mut_clip < +0 { mut_clip = +0; }
+  let mut_reserve = mut_total - mut_clip;
+  if mut_reserve < +0 { mut_reserve = +0; }
+  let new_slot = WeaponSlot({
+    weapon_type,
+    clip_ammo: mut_clip,
+    reserve_ammo: mut_reserve,
+    owned: true,
+  });
+  weapon_slot_set(&w, slot, new_slot);
+  if slot == w.current_slot {
+    weapon_state_load_active(&w);
+    weapon_state_refresh_action_state(&w, &db);
+  }
+  slot
+}
+
+/// Give and immediately select the weapon (convenience for spawn/tests).
+pub fn weapon_state_equip(&w: &WeaponState, weapon_type: N32, ammo: I32, &db: &WeaponDB) -> Bool {
+  let slot = weapon_state_give(&w, weapon_type, ammo, &db);
+  weapon_state_select_slot(&w, slot)
+}
+
+/// Switch to an owned slot (reVC `CPed::SetCurrentWeapon`).  Cancels reload
+/// and clears any remaining fire cooldown so a fresh weapon can fire at once.
+pub fn weapon_state_select_slot(&w: &WeaponState, slot: N32) -> Bool {
+  if slot >= TOTAL_WEAPON_SLOTS { return false; }
+  let target = weapon_slot_get(&w, slot);
+  if !target.owned { return false; }
+  let old = w.current_slot;
+  if old != slot {
+    weapon_state_store_active(&w);
+    w.current_slot = slot;
+    weapon_state_load_active(&w);
+  } else {
+    w.weapon_type = target.weapon_type;
+    w.clip_ammo = target.clip_ammo;
+    w.reserve_ammo = target.reserve_ammo;
+  }
+  w.reload_ms = 0.0;
+  w.cooldown_ms = 0.0;
+  w.aiming = false;
+  w.state = WEAPONSTATE_READY;
+  weapon_state_load_active(&w);
+  true
+}
+
+pub fn weapon_state_select_type(&w: &WeaponState, weapon_type: N32, &db: &WeaponDB) -> Bool {
+  let info = weapon_db_info(&db, weapon_type);
+  let slot = info.weapon_slot;
+  let s = weapon_slot_get(&w, slot);
+  if s.owned and s.weapon_type == weapon_type {
+    weapon_state_select_slot(&w, slot)
+  } else {
+    false
+  }
+}
+
+/// CWeapon::HasWeaponAmmoToBeUsed.
+pub fn weapon_slot_usable(&w: &WeaponState, slot: N32, &db: &WeaponDB) -> Bool {
+  let s = weapon_slot_get(&w, slot);
+  if !s.owned { return false; }
+  if s.weapon_type <= WEAPONTYPE_CHAINSAW { return true; }
+  let _ = db;
+  (s.clip_ammo + s.reserve_ammo) > +0
+}
+
+pub fn weapon_state_cycle_next(&w: &WeaponState, &db: &WeaponDB) -> Bool {
+  let start = w.current_slot;
+  let i: N32 = 1;
+  let chosen: I32 = -1;
+  while i < TOTAL_WEAPON_SLOTS and chosen < +0 {
+    let cand = (start + i) % TOTAL_WEAPON_SLOTS;
+    if weapon_slot_usable(&w, cand, &db) { chosen = cand as I32; }
+    i += 1;
+  }
+  if chosen >= +0 {
+    if (chosen as N32) != start {
+      weapon_state_select_slot(&w, chosen as N32)
+    } else { true }
+  } else { false }
+}
+
+pub fn weapon_state_cycle_prev(&w: &WeaponState, &db: &WeaponDB) -> Bool {
+  let start = w.current_slot;
+  let i: N32 = 1;
+  let chosen: I32 = -1;
+  while i < TOTAL_WEAPON_SLOTS and chosen < +0 {
+    let back = (start + TOTAL_WEAPON_SLOTS - i) % TOTAL_WEAPON_SLOTS;
+    if weapon_slot_usable(&w, back, &db) { chosen = back as I32; }
+    i += 1;
+  }
+  if chosen >= +0 {
+    if (chosen as N32) != start {
+      weapon_state_select_slot(&w, chosen as N32)
+    } else { true }
+  } else { false }
+}
+
+pub fn weapon_state_set_ammo(&w: &WeaponState, clip_ammo: I32, reserve_ammo: I32) {
+  w.clip_ammo = if clip_ammo > +0 { clip_ammo } else { +0 };
+  w.reserve_ammo = if reserve_ammo > +0 { reserve_ammo } else { +0 };
+  weapon_state_store_active(&w);
+}
+
+pub fn weapon_state_ammo_total(&w: &WeaponState) -> I32 {
+  let total = w.clip_ammo + w.reserve_ammo;
+  if total < +0 { +0 } else { total }
+}
+
+pub fn weapon_state_set_aiming(&w: &WeaponState, aiming: Bool) {
+  w.aiming = aiming;
+}
+
+pub fn weapon_state_set_seed(&w: &WeaponState, seed: N32) {
+  w.rng_seed = (seed & 65535);
+  if w.rng_seed == 0 { w.rng_seed = 1; }
+}
+
+pub fn weapon_state_is_reloading(&w: &WeaponState) -> Bool { w.reload_ms > 0.0 }
+
+/// Start a manual reload.  Returns true if a reload was started (instant
+/// reloads with reload==0 return true after filling).  Cannot reload while
+/// already reloading, when the clip is full, or with no reserve ammo.
+pub fn weapon_state_reload(&w: &WeaponState, &db: &WeaponDB) -> Bool {
+  if w.reload_ms > 0.0 { return false; }
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE { return false; }
+  let cap = info.ammo as I32;
+  if w.clip_ammo >= cap or w.reserve_ammo <= +0 { return false; }
+  if info.reload == 0 {
+    let take = cap - w.clip_ammo;
+    let moved = if take < w.reserve_ammo { take } else { w.reserve_ammo };
+    if moved <= +0 { return false; }
+    w.clip_ammo += moved;
+    w.reserve_ammo -= moved;
+    w.reload_ms = 0.0;
+    w.state = WEAPONSTATE_READY;
+    weapon_state_store_active(&w);
+    return true;
+  }
+  w.reload_ms = info.reload as F32;
+  w.state = WEAPONSTATE_RELOADING;
+  weapon_state_store_active(&w);
+  true
+}
+
+/// Advance weapon cooldowns/reload by `dt_ms` milliseconds (callers derive
+/// dt_ms from `time_step * 20.0` for reVC's 50 Hz timer step).  Returns true
+/// on the tick a reload completes.
+pub fn weapon_state_update(&w: &WeaponState, dt_ms: F32, &db: &WeaponDB) -> Bool {
+  let mut_dt = if dt_ms > 0.0 { dt_ms } else { 0.0 };
+  let reload_completed = false;
+  if w.cooldown_ms > 0.0 {
+    w.cooldown_ms = w.cooldown_ms - mut_dt;
+    if w.cooldown_ms < 0.0 { w.cooldown_ms = 0.0; }
+  }
+  if w.melee_cooldown_ms > 0.0 {
+    w.melee_cooldown_ms = w.melee_cooldown_ms - mut_dt;
+    if w.melee_cooldown_ms < 0.0 { w.melee_cooldown_ms = 0.0; }
+  }
+  if w.reload_ms > 0.0 {
+    w.reload_ms = w.reload_ms - mut_dt;
+    if w.reload_ms <= 0.0 {
+      w.reload_ms = 0.0;
+      let info = weapon_db_info(&db, w.weapon_type);
+      let cap = info.ammo as I32;
+      let mut_space = cap - w.clip_ammo;
+      if mut_space < +0 { mut_space = +0; }
+      let moved = if mut_space < w.reserve_ammo { mut_space } else { w.reserve_ammo };
+      if moved > +0 {
+        w.clip_ammo += moved;
+        w.reserve_ammo -= moved;
+      }
+      if w.clip_ammo > +0 or w.reserve_ammo == +0 {
+        w.state = if w.clip_ammo > +0 { WEAPONSTATE_READY } else { WEAPONSTATE_OUT_OF_AMMO };
+      } else {
+        w.state = WEAPONSTATE_READY;
+      }
+      reload_completed = true;
+      weapon_state_store_active(&w);
+    }
+  }
+  if w.state == WEAPONSTATE_FIRING and w.cooldown_ms <= 0.0 and w.reload_ms <= 0.0 {
+    let info = weapon_db_info(&db, w.weapon_type);
+    if info.fire_type == WEAPON_FIRE_MELEE or w.clip_ammo > +0 or w.reserve_ammo > +0 {
+      w.state = WEAPONSTATE_READY;
+    } else {
+      w.state = WEAPONSTATE_OUT_OF_AMMO;
+    }
+  }
+  reload_completed
+}
+
+// ---------------------------------------------------------------------------
+// ShotResult + firing
+// ---------------------------------------------------------------------------
+
+pub struct* ShotResult(pub {
+  fired: Bool,
+  hit: Bool,
+  hit_point: Vec3,
+  normal: Vec3,
+  distance: F32,
+  surface: N32,
+  model: I32,
+  fired_weapon: N32,
+  ammo_after: I32,
+  reserve_after: I32,
+  cooldown_ms: F32,
+  damage: N32,
+  melee: Bool,
+  reload_started: Bool,
+  hit_count: N32,
+  pellet_count: N32,
+});
+
+pub fn shot_result_none() -> ShotResult {
+  ShotResult({
+    fired: false,
+    hit: false,
+    hit_point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 0.0),
+    distance: 0.0,
+    surface: 0,
+    model: -1,
+    fired_weapon: WEAPONTYPE_UNARMED,
+    ammo_after: +0,
+    reserve_after: +0,
+    cooldown_ms: 0.0,
+    damage: 0,
+    melee: false,
+    reload_started: false,
+    hit_count: 0,
+    pellet_count: 0,
+  })
+}
+
+fn shot_result_empty_for(&w: &WeaponState) -> ShotResult {
+  let r = shot_result_none();
+  r.fired_weapon = w.weapon_type;
+  r.ammo_after = w.clip_ammo;
+  r.reserve_after = w.reserve_ammo;
+  r.cooldown_ms = w.cooldown_ms;
+  r
+}
+
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+fn wrap_angle(a: F32) -> F32 {
+  let x = a;
+  let guard = 0;
+  while x > 3.141592653589793 and guard < 1000 {
+    x = x - 6.283185307179586;
+    guard += 1;
+  }
+  while x < -3.141592653589793 and guard < 1000 {
+    x = x + 6.283185307179586;
+    guard += 1;
+  }
+  x
+}
+
+fn normalize_dir(dir: Vec3) -> Vec3 {
+  let len = vec3_length(dir);
+  if len > 0.000001 {
+    vec3(dir.x / len, dir.y / len, dir.z / len)
+  } else {
+    vec3(0.0, 1.0, 0.0)
+  }
+}
+
+fn weapon_rand_signed(&w: &WeaponState) -> F32 {
+  // 16-bit explicit LCG: stays well inside N32; deterministic per seed.
+  let next = (w.rng_seed * 25173 + 13849) & 65535;
+  w.rng_seed = next;
+  ((next as F32) / 65535.0) * 2.0 - 1.0
+}
+
+fn rotate_dir_z(dir: Vec3, angle: F32) -> Vec3 {
+  let c = cos_f32(angle);
+  let s = sin_f32(angle);
+  vec3(dir.x * c - dir.y * s, dir.x * s + dir.y * c, dir.z)
+}
+
+fn apply_deterministic_spread(&w: &WeaponState, dir: Vec3, spread: F32) -> Vec3 {
+  if spread <= 0.0 { return dir; }
+  // Spread column is a dimensionless magnitude in weapon.dat; map it to a
+  // small deterministic yaw/pitch cone (no host RNG).
+  let scale = clamp_f32(spread, 0.0, 2.0) * 0.035;
+  let yaw = weapon_rand_signed(&w) * scale;
+  let pitch = weapon_rand_signed(&w) * scale * 0.5;
+  let mut_d = rotate_dir_z(dir, yaw);
+  let right = vec3(mut_d.y, -mut_d.x, 0.0);
+  let rlen = vec3_length_2d(right);
+  if rlen > 0.000001 {
+    let rx = right.x / rlen;
+    let ry = right.y / rlen;
+    let zoff = pitch * rlen;
+    mut_d = normalize_dir(vec3(mut_d.x + rx * zoff * 0.0, mut_d.y + ry * zoff * 0.0, mut_d.z + pitch));
+  }
+  mut_d
+}
+
+fn trace_hitscan(
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  dir: Vec3,
+  range: F32,
+) -> (CollisionHit, Vec3) {
+  let dist = if range > 0.0 { range } else { 0.0 };
+  let end = vec3_add(origin, vec3_scale(dir, dist));
+  let hit = collision_world_line(&cdb, &cw, origin, end);
+  (hit, end)
+}
+
+fn melee_trace(
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  dir: Vec3,
+  &info: &WeaponInfo,
+) -> (Bool, Vec3, Vec3, F32, N32, I32) {
+  let range = if info.range > 0.0 { info.range } else { 1.5 };
+  let (hit, end) = trace_hitscan(&cdb, &cw, origin, dir, range);
+  if hit.hit {
+    return (true, hit.point, hit.normal, hit.distance, hit.surface, hit.model);
+  }
+  // Short-range sphere fallback for glancing hits at the fist/weapon tip.
+  // Require a non-ground (wall-ish) outward normal and a surface point that
+  // differs from the probe center so a flat ground plane under the probe
+  // does not register as a melee contact.
+  let radius = if info.radius > 0.05 { info.radius } else { 0.5 };
+  let sh = collision_world_sphere(&cdb, &cw, end, radius, 0.0);
+  if sh.hit {
+    let to_surface = vec3_length(vec3_sub(sh.point, end));
+    if to_surface > 0.001 and abs_f32(sh.normal.z) < 0.7 {
+      let d = vec3_length(vec3_sub(sh.point, origin));
+      return (true, sh.point, sh.normal, d, sh.surface, sh.model);
+    }
+  }
+  (false, end, vec3(0.0, 0.0, 0.0), range, 0, -1)
+}
+
+fn fire_melee_common(
+  &w: &WeaponState,
+  &db: &WeaponDB,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  aim_dir: Vec3,
+  info: WeaponInfo,
+  use_weapon_cooldown: Bool,
+) -> ShotResult {
+  let r = shot_result_empty_for(&w);
+  if use_weapon_cooldown {
+    if w.cooldown_ms > 0.0 or w.reload_ms > 0.0 { return r; }
+  } else {
+    if w.melee_cooldown_ms > 0.0 or w.reload_ms > 0.0 { return r; }
+  }
+  let dir = normalize_dir(aim_dir);
+  let (hit, point, normal, dist, surface, model) = melee_trace(&cdb, &cw, origin, dir, &info);
+  let rate = if info.firing_rate > 0 { info.firing_rate as F32 } else { 250.0 };
+  if use_weapon_cooldown {
+    w.cooldown_ms = rate;
+    w.melee_cooldown_ms = rate;
+    w.state = WEAPONSTATE_FIRING;
+  } else {
+    w.melee_cooldown_ms = rate;
+  }
+  w.shot_counter += 1;
+  w.aiming = false;
+  let _ = db;
+  if use_weapon_cooldown {
+    weapon_state_store_active(&w);
+  }
+  r.fired = true;
+  r.hit = hit;
+  r.hit_point = point;
+  r.normal = normal;
+  r.distance = dist;
+  r.surface = surface;
+  r.model = model;
+  r.fired_weapon = info.weapon_type;
+  r.ammo_after = w.clip_ammo;
+  r.reserve_after = w.reserve_ammo;
+  r.cooldown_ms = if use_weapon_cooldown { w.cooldown_ms } else { w.melee_cooldown_ms };
+  r.damage = if hit { info.damage } else { 0 };
+  r.melee = true;
+  r.reload_started = false;
+  r.hit_count = if hit { 1 } else { 0 };
+  r.pellet_count = 1;
+  r
+}
+
+/// Fire the current weapon once (respecting cooldown/reload/ammo).  For
+/// melee weapons this performs the melee action; for INSTANT_HIT it traces
+/// through the collision world.  `origin` is the muzzle/eye position and
+/// `aim_dir` the facing direction (normalized internally).
+pub fn weapon_fire(
+  &w: &WeaponState,
+  &db: &WeaponDB,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  aim_dir: Vec3,
+) -> ShotResult {
+  let mut_r = shot_result_empty_for(&w);
+  if w.reload_ms > 0.0 or w.cooldown_ms > 0.0 {
+    return mut_r;
+  }
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE {
+    return fire_melee_common(&w, &db, &cdb, &cw, origin, aim_dir, info, true);
+  }
+  if info.fire_type != WEAPON_FIRE_INSTANT_HIT {
+    // Deferred fire types (projectile/area/camera): no ammo consumed.
+    return mut_r;
+  }
+  if w.clip_ammo <= +0 {
+    if w.reserve_ammo > +0 {
+      if weapon_state_reload(&w, &db) {
+        mut_r.reload_started = true;
+        mut_r.ammo_after = w.clip_ammo;
+        mut_r.reserve_after = w.reserve_ammo;
+        mut_r.cooldown_ms = w.cooldown_ms;
+      }
+    } else {
+      w.state = WEAPONSTATE_OUT_OF_AMMO;
+      weapon_state_store_active(&w);
+    }
+    return mut_r;
+  }
+
+  // Consume one round from the clip (conventional clip+reserve model is
+  // equivalent to reVC's m_nAmmoInClip/m_nAmmoTotal both decrementing).
+  w.clip_ammo -= +1;
+  let dir0 = normalize_dir(aim_dir);
+  let range = if info.range > 0.0 { info.range } else { 1.0 };
+  let mut_damage: N32 = 0;
+  let mut_hit = false;
+  let mut_best_dist: F32 = 1000000.0;
+  let mut_point = vec3_add(origin, vec3_scale(dir0, range));
+  let mut_normal = vec3(0.0, 0.0, 0.0);
+  let mut_surface: N32 = 0;
+  let mut_model: I32 = -1;
+  let mut_hit_count: N32 = 0;
+  let mut_pellets: N32 = 1;
+
+  if weapon_type_is_shotgun(w.weapon_type) {
+    let mut_angle_range: F32 = 0.15707963267948966; // 9 deg default
+    let mut_pellets_n: N32 = 3;
+    if w.weapon_type == WEAPONTYPE_SPAS12_SHOTGUN {
+      mut_angle_range = 0.10471975511965977; // 6 deg
+      mut_pellets_n = 3;
+    } else {
+      if w.weapon_type == WEAPONTYPE_STUBBY_SHOTGUN {
+        mut_angle_range = 0.3141592653589793; // 18 deg
+        mut_pellets_n = 5;
+      }
+    }
+    mut_pellets = mut_pellets_n;
+    let half = mut_angle_range / 2.0;
+    let step = if mut_pellets_n > 1 { mut_angle_range / ((mut_pellets_n - 1) as F32) } else { 0.0 };
+    let mut_i: N32 = 0;
+    while mut_i < mut_pellets_n {
+      let offset = half - step * (mut_i as F32);
+      let pdir = rotate_dir_z(dir0, offset);
+      let (hit, end) = trace_hitscan(&cdb, &cw, origin, pdir, range);
+      if hit.hit {
+        mut_hit = true;
+        mut_hit_count += 1;
+        mut_damage += info.damage;
+        if hit.distance < mut_best_dist {
+          mut_best_dist = hit.distance;
+          mut_point = hit.point;
+          mut_normal = hit.normal;
+          mut_surface = hit.surface;
+          mut_model = hit.model;
+        }
+      } else {
+        if mut_i == 0 and !mut_hit {
+          mut_point = end;
+        }
+      }
+      mut_i += 1;
+    }
+  } else {
+    let pdir = apply_deterministic_spread(&w, dir0, info.spread);
+    let (hit, end) = trace_hitscan(&cdb, &cw, origin, pdir, range);
+    if hit.hit {
+      mut_hit = true;
+      mut_hit_count = 1;
+      mut_damage = info.damage;
+      mut_best_dist = hit.distance;
+      mut_point = hit.point;
+      mut_normal = hit.normal;
+      mut_surface = hit.surface;
+      mut_model = hit.model;
+    } else {
+      mut_point = end;
+    }
+  }
+
+  w.shot_counter += 1;
+  w.aiming = false;
+  let rate = if info.firing_rate > 0 { info.firing_rate as F32 } else { 0.0 };
+  w.cooldown_ms = rate;
+  if r_should_auto_reload(&w, &info) {
+    w.reload_ms = info.reload as F32;
+    w.state = WEAPONSTATE_RELOADING;
+    mut_r.reload_started = true;
+  } else {
+    if w.clip_ammo <= +0 and w.reserve_ammo <= +0 {
+      w.state = WEAPONSTATE_OUT_OF_AMMO;
+    } else {
+      w.state = if rate > 0.0 { WEAPONSTATE_FIRING } else { WEAPONSTATE_READY };
+    }
+  }
+  weapon_state_store_active(&w);
+
+  mut_r.fired = true;
+  mut_r.hit = mut_hit;
+  mut_r.hit_point = mut_point;
+  mut_r.normal = mut_normal;
+  mut_r.distance = if mut_hit { mut_best_dist } else { range };
+  mut_r.surface = mut_surface;
+  mut_r.model = mut_model;
+  mut_r.fired_weapon = info.weapon_type;
+  mut_r.ammo_after = w.clip_ammo;
+  mut_r.reserve_after = w.reserve_ammo;
+  mut_r.cooldown_ms = w.cooldown_ms;
+  mut_r.damage = mut_damage;
+  mut_r.melee = false;
+  mut_r.hit_count = mut_hit_count;
+  mut_r.pellet_count = mut_pellets;
+  mut_r
+}
+
+fn r_should_auto_reload(&w: &WeaponState, &info: &WeaponInfo) -> Bool {
+  w.clip_ammo <= +0 and w.reserve_ammo > +0 and info.reload > 0
+}
+
+/// Explicit melee/punch action.  If the currently held weapon is a melee
+/// weapon this is the same as firing it; otherwise it performs an Unarmed
+/// punch using the parsed Unarmed row, leaving gun ammo/cooldowns untouched.
+pub fn weapon_melee(
+  &w: &WeaponState,
+  &db: &WeaponDB,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  aim_dir: Vec3,
+) -> ShotResult {
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE {
+    return fire_melee_common(&w, &db, &cdb, &cw, origin, aim_dir, info, true);
+  }
+  let unarmed = weapon_db_info(&db, WEAPONTYPE_UNARMED);
+  fire_melee_common(&w, &db, &cdb, &cw, origin, aim_dir, unarmed, false)
+}
+
+pub fn weapon_state_current_info(&w: &WeaponState, &db: &WeaponDB) -> WeaponInfo {
+  weapon_db_info(&db, w.weapon_type)
+}
+
+pub fn weapon_state_is_type_melee(&w: &WeaponState, &db: &WeaponDB) -> Bool {
+  weapon_db_info(&db, w.weapon_type).fire_type == WEAPON_FIRE_MELEE
+}

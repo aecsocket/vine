@@ -1,0 +1,963 @@
+/// World streaming for the reVC Vine port (V0, single-threaded synchronous).
+///
+/// Turns the full-city IDE/IPL placement index into a moving window of active
+/// 50 m sectors around an explicit focus point.  Active sectors own:
+///  - shared-geometry `WorldInstance`s referencing `WorldCache.models` /
+///    `model_atomics` (no geometry copies),
+///  - collision instances added through `collision_world_add_instance` and
+///    removed by exact stable id,
+///  - per-model reference counts for residency budgeting.
+///
+/// Pure library code: no `&IO`, no host paths / `from_file`, no kernel assets,
+/// no threads or globals.  Callers pass an IMG `ByteSource`, parsed IDE /
+/// placements / sector grid / collision DB, and a focus position; tests load
+/// files through the kernel `Asset` capability or `Buffer::from_file`.
+///
+/// Residency policy (see `slop/REVC_FREEROAM_STREAMING.md`):
+///  - load a sector when its placement-bounds rectangle is within `load_radius`
+///    of the focus,
+///  - keep an active sector until its rectangle is beyond `unload_radius`
+///    (hysteresis; `unload_radius` is clamped >= `load_radius`),
+///  - retain already-loaded models/TXDs up to `max_cached_models` /
+///    `max_cached_txds`; when over budget evict zero-ref models LRU-first
+///    (oldest `last_used`) and compact `cache.models` + remap every
+///    `WorldInstance.model_index` / active placement index, and evict oldest
+///    TXDs (preferring TXDs no cached model references; geometry materials own
+///    their immutable texture blobs so TXD eviction never invalidates
+///    already-loaded models),
+///  - if the active sectors alone need more models than the budget allows the
+///    budget is soft for that update (`stats.budget_overflows` increments);
+///    zero-ref entries are still evicted so memory stays bounded by active
+///    residency plus the configured cap.
+
+use #root::data::Array;
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_find,
+  collision_world_add_instance, collision_world_remove_instance,
+};
+use #revc::math::{Mat4, vec3};
+use #librw::render;
+use #librw::scene;
+use #librw::gta::ide::IdeDB;
+use #librw::gta::img::{ByteSource, ImgIndex};
+use #librw::gta::world::{
+  Placement, SectorGrid, SectorBucket,
+  WorldCache, WorldInstances, WorldInstance, LoadedModel, TxCacheEntry,
+  cache_new, cache_load_model, sector_coords_for_pos,
+};
+
+// ---------------------------------------------------------------------------
+// Public configuration / stats / residency records
+// ---------------------------------------------------------------------------
+
+pub struct* StreamingConfig(pub {
+  load_radius: F32,
+  unload_radius: F32,
+  max_cached_models: N32,
+  max_cached_txds: N32,
+  draw_distance_scale: F32,
+  include_lods: Bool,
+  prefer_near_lods: Bool,
+  lod_near_distance: F32,
+  use_collision: Bool,
+});
+
+/// Free-roam defaults: ~100 m streaming window with 40 m unload hysteresis,
+/// bounded model/TXD cache suitable for a small active city neighbourhood.
+pub fn streaming_config_default() -> StreamingConfig {
+  StreamingConfig({
+    load_radius: 100.0,
+    unload_radius: 140.0,
+    max_cached_models: 120,
+    max_cached_txds: 60,
+    draw_distance_scale: 1.0,
+    include_lods: false,
+    prefer_near_lods: true,
+    lod_near_distance: 180.0,
+    use_collision: true,
+  })
+}
+
+/// Convenience constructor; remaining fields take default values.
+pub fn streaming_config_new(
+  load_radius: F32,
+  unload_radius: F32,
+  max_cached_models: N32,
+  max_cached_txds: N32,
+) -> StreamingConfig {
+  let c = streaming_config_default();
+  c.load_radius = load_radius;
+  c.unload_radius = if unload_radius < load_radius { load_radius } else { unload_radius };
+  c.max_cached_models = max_cached_models;
+  c.max_cached_txds = max_cached_txds;
+  c
+}
+
+pub struct* StreamingStats(pub {
+  updates: N32,
+  sectors_loaded: N32,
+  sectors_unloaded: N32,
+  sectors_active: N32,
+  placements_active: N32,
+  instances_active: N32,
+  models_loaded: N32,
+  models_reused: N32,
+  models_evicted: N32,
+  txds_loaded: N32,
+  txds_reused: N32,
+  txds_evicted: N32,
+  img_reads: N32,
+  img_bytes: N32,
+  collision_instances_added: N32,
+  collision_instances_removed: N32,
+  collision_instances_active: N32,
+  placements_missing_asset: N32,
+  placements_missing_collision: N32,
+  collision_add_failed: N32,
+  lods_skipped: N32,
+  lods_preferred_near: N32,
+  cache_models: N32,
+  cache_txds: N32,
+  models_active: N32,
+  warnings_count: N32,
+  budget_overflows: N32,
+  last_focus_sector: I32,
+  focus_gx: I32,
+  focus_gy: I32,
+  focus_x: F32,
+  focus_y: F32,
+  focus_z: F32,
+});
+
+pub fn streaming_stats_new() -> StreamingStats {
+  StreamingStats({
+    updates: 0,
+    sectors_loaded: 0,
+    sectors_unloaded: 0,
+    sectors_active: 0,
+    placements_active: 0,
+    instances_active: 0,
+    models_loaded: 0,
+    models_reused: 0,
+    models_evicted: 0,
+    txds_loaded: 0,
+    txds_reused: 0,
+    txds_evicted: 0,
+    img_reads: 0,
+    img_bytes: 0,
+    collision_instances_added: 0,
+    collision_instances_removed: 0,
+    collision_instances_active: 0,
+    placements_missing_asset: 0,
+    placements_missing_collision: 0,
+    collision_add_failed: 0,
+    lods_skipped: 0,
+    lods_preferred_near: 0,
+    cache_models: 0,
+    cache_txds: 0,
+    models_active: 0,
+    warnings_count: 0,
+    budget_overflows: 0,
+    last_focus_sector: -1,
+    focus_gx: -1,
+    focus_gy: -1,
+    focus_x: 0.0,
+    focus_y: 0.0,
+    focus_z: 0.0,
+  })
+}
+
+/// Parallel to `WorldCache.models`: tracks runtime active refs and LRU stamp.
+pub struct* ResidentModel(pub {
+  name_lower: String,
+  txd_lower: String,
+  cache_index: N32,
+  refs: N32,
+  last_used: N32,
+});
+
+pub struct* ActivePlacement(pub {
+  placement_index: N32,
+  model_lower: String,
+  model_index: I32,
+  visual_loaded: Bool,
+  collision_ids: Array[I32],
+});
+
+pub struct* ActiveSector(pub {
+  sector_id: N32,
+  gx: I32,
+  gy: I32,
+  min_x: F32,
+  max_x: F32,
+  min_y: F32,
+  max_y: F32,
+  placement_indices: Array[N32],
+  placements: Array[ActivePlacement],
+  collision_ids: Array[I32],
+});
+
+/// Streaming state.  All fields are public so render/integration code can
+/// borrow `st.cache` and `st.world` directly with `#librw::gta::world`'s
+/// instanced render helper (`WorldInstance.model_index` indexes
+/// `st.cache.models`; `atomic_index` indexes `model_atomics`).
+pub struct* CityStreamer(pub {
+  config: StreamingConfig,
+  cache: WorldCache,
+  world: WorldInstances,
+  stats: StreamingStats,
+  active_sectors: Array[ActiveSector],
+  resident_models: Array[ResidentModel],
+  warnings: Array[String],
+  update_count: N32,
+});
+
+pub fn streaming_new(config: StreamingConfig) -> CityStreamer {
+  let cfg = config;
+  if cfg.unload_radius < cfg.load_radius {
+    cfg.unload_radius = cfg.load_radius;
+  }
+  CityStreamer({
+    config: cfg,
+    cache: cache_new(),
+    world: WorldInstances({
+      instances: Array::empty,
+      lights: scene::default_test_lights(),
+    }),
+    stats: streaming_stats_new(),
+    active_sectors: Array::empty,
+    resident_models: Array::empty,
+    warnings: Array::empty,
+    update_count: 0,
+  })
+}
+
+// Public accessors (pub fields remain available for direct borrowing).
+pub fn streaming_cache(&st: &CityStreamer) -> &WorldCache {
+  &st.cache
+}
+
+pub fn streaming_world(&st: &CityStreamer) -> &WorldInstances {
+  &st.world
+}
+
+pub fn streaming_stats(&st: &CityStreamer) -> &StreamingStats {
+  &st.stats
+}
+
+pub fn streaming_active_sector_count(&st: &CityStreamer) -> N32 {
+  st.active_sectors.len()
+}
+
+pub fn streaming_active_placement_count(&st: &CityStreamer) -> N32 {
+  st.stats.placements_active
+}
+
+pub fn streaming_config(&st: &CityStreamer) -> &StreamingConfig {
+  &st.config
+}
+
+pub fn streaming_stats_dump(&s: &StreamingStats) -> String {
+  "streaming updates=" ++ (s.updates as String)
+    ++ " sectors_active=" ++ (s.sectors_active as String)
+    ++ " sector=" ++ (s.last_focus_sector as String)
+    ++ " loaded=" ++ (s.sectors_loaded as String)
+    ++ " unloaded=" ++ (s.sectors_unloaded as String)
+    ++ " placements=" ++ (s.placements_active as String)
+    ++ " instances=" ++ (s.instances_active as String)
+    ++ " models=" ++ (s.models_loaded as String)
+    ++ " models_reused=" ++ (s.models_reused as String)
+    ++ " models_evicted=" ++ (s.models_evicted as String)
+    ++ " txds=" ++ (s.txds_loaded as String)
+    ++ " txds_reused=" ++ (s.txds_reused as String)
+    ++ " txds_evicted=" ++ (s.txds_evicted as String)
+    ++ " cache_models=" ++ (s.cache_models as String)
+    ++ " cache_txds=" ++ (s.cache_txds as String)
+    ++ " img_reads=" ++ (s.img_reads as String)
+    ++ " img_bytes=" ++ (s.img_bytes as String)
+    ++ " col_added=" ++ (s.collision_instances_added as String)
+    ++ " col_removed=" ++ (s.collision_instances_removed as String)
+    ++ " col_active=" ++ (s.collision_instances_active as String)
+    ++ " missing_asset=" ++ (s.placements_missing_asset as String)
+    ++ " missing_col=" ++ (s.placements_missing_collision as String)
+    ++ " lods_skipped=" ++ (s.lods_skipped as String)
+    ++ " budget_overflows=" ++ (s.budget_overflows as String)
+    ++ " warnings=" ++ (s.warnings_count as String)
+}
+
+pub fn streaming_stats_json(&s: &StreamingStats) -> String {
+  "\{\"updates\":" ++ (s.updates as String)
+    ++ ",\"sectors_loaded\":" ++ (s.sectors_loaded as String)
+    ++ ",\"sectors_unloaded\":" ++ (s.sectors_unloaded as String)
+    ++ ",\"sectors_active\":" ++ (s.sectors_active as String)
+    ++ ",\"placements_active\":" ++ (s.placements_active as String)
+    ++ ",\"instances_active\":" ++ (s.instances_active as String)
+    ++ ",\"models_loaded\":" ++ (s.models_loaded as String)
+    ++ ",\"models_reused\":" ++ (s.models_reused as String)
+    ++ ",\"models_evicted\":" ++ (s.models_evicted as String)
+    ++ ",\"txds_loaded\":" ++ (s.txds_loaded as String)
+    ++ ",\"txds_reused\":" ++ (s.txds_reused as String)
+    ++ ",\"txds_evicted\":" ++ (s.txds_evicted as String)
+    ++ ",\"img_reads\":" ++ (s.img_reads as String)
+    ++ ",\"img_bytes\":" ++ (s.img_bytes as String)
+    ++ ",\"collision_instances_added\":" ++ (s.collision_instances_added as String)
+    ++ ",\"collision_instances_removed\":" ++ (s.collision_instances_removed as String)
+    ++ ",\"collision_instances_active\":" ++ (s.collision_instances_active as String)
+    ++ ",\"placements_missing_asset\":" ++ (s.placements_missing_asset as String)
+    ++ ",\"placements_missing_collision\":" ++ (s.placements_missing_collision as String)
+    ++ ",\"collision_add_failed\":" ++ (s.collision_add_failed as String)
+    ++ ",\"lods_skipped\":" ++ (s.lods_skipped as String)
+    ++ ",\"lods_preferred_near\":" ++ (s.lods_preferred_near as String)
+    ++ ",\"cache_models\":" ++ (s.cache_models as String)
+    ++ ",\"cache_txds\":" ++ (s.cache_txds as String)
+    ++ ",\"models_active\":" ++ (s.models_active as String)
+    ++ ",\"warnings_count\":" ++ (s.warnings_count as String)
+    ++ ",\"budget_overflows\":" ++ (s.budget_overflows as String)
+    ++ ",\"last_focus_sector\":" ++ (s.last_focus_sector as String)
+    ++ ",\"focus_x\":" ++ (s.focus_x as String)
+    ++ ",\"focus_y\":" ++ (s.focus_y as String)
+    ++ ",\"focus_z\":" ++ (s.focus_z as String)
+    ++ "}"
+}
+
+// ---------------------------------------------------------------------------
+// Geometry / math helpers
+// ---------------------------------------------------------------------------
+
+fn column_scale_max(m: render::M4) -> F32 {
+  let render::M4((c0, c1, c2, _c3)) = m;
+  let s0 = (c0.x * c0.x + c0.y * c0.y + c0.z * c0.z).sqrt();
+  let s1 = (c1.x * c1.x + c1.y * c1.y + c1.z * c1.z).sqrt();
+  let s2 = (c2.x * c2.x + c2.y * c2.y + c2.z * c2.z).sqrt();
+  let mut_s = s0;
+  if s1 > mut_s { mut_s = s1; }
+  if s2 > mut_s { mut_s = s2; }
+  mut_s
+}
+
+/// RenderWare placement matrix (columns right/up/at/pos) to reVC `Mat4`
+/// (right/forward/up/pos), matching the freeroam/collision bridge.
+fn revc_mat_from_render(m: render::M4) -> Mat4 {
+  let render::M4((c0, c1, c2, c3)) = m;
+  Mat4({
+    right: vec3(c0.x, c0.y, c0.z),
+    forward: vec3(c1.x, c1.y, c1.z),
+    up: vec3(c2.x, c2.y, c2.z),
+    pos: vec3(c3.x, c3.y, c3.z),
+  })
+}
+
+fn dist_sq_point_rect(
+  px: F32, py: F32,
+  min_x: F32, max_x: F32,
+  min_y: F32, max_y: F32,
+) -> F32 {
+  let nx = if px < min_x { min_x } else { if px > max_x { max_x } else { px } };
+  let ny = if py < min_y { min_y } else { if py > max_y { max_y } else { py } };
+  let dx = px - nx;
+  let dy = py - ny;
+  dx * dx + dy * dy
+}
+
+fn lod_near_name(lower: String) -> String {
+  if lower.len() < 4 { return lower; }
+  let (prefix, rest) = lower.split_at(3);
+  if prefix == "lod" { rest } else { lower }
+}
+
+fn near_lod_counterpart_present(
+  &placements: &Array[Placement],
+  self_instance: N32,
+  near_lower: String,
+  px: F32, py: F32, pz: F32,
+  max_dist: F32,
+) -> Bool {
+  let max2 = max_dist * max_dist;
+  let i = 0;
+  while i < placements.len() {
+    let p2 = placements.get(i).assume();
+    if p2.instance_index != self_instance and !p2.is_lod
+      and p2.model_lower == near_lower
+    {
+      let dx = p2.x - px;
+      let dy = p2.y - py;
+      let dz = p2.z - pz;
+      if dx * dx + dy * dy + dz * dz <= max2 { return true; }
+    }
+    i += 1;
+  }
+  false
+}
+
+fn note_warning(&st: &CityStreamer, msg: String) {
+  st.stats.warnings_count += 1;
+  if st.warnings.len() < 32 {
+    st.warnings.push_back(msg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Residency eviction / cache compaction / index remapping
+// ---------------------------------------------------------------------------
+
+fn evict_models(&st: &CityStreamer) {
+  let old_n = st.cache.models.len();
+  if old_n == 0 { return; }
+  let max_m = if st.config.max_cached_models > 0 {
+    st.config.max_cached_models
+  } else {
+    old_n
+  };
+  if old_n <= max_m { return; }
+  let remove: Array[Bool] = Array::new(old_n, false);
+  let mut_keep = old_n;
+  let mut_search = true;
+  while mut_keep > max_m and mut_search {
+    let best: I32 = -1;
+    let best_used: N32 = 0;
+    let i = 0;
+    while i < old_n {
+      if !remove.get(i).assume() {
+        let rm = st.resident_models.get(i).assume();
+        if rm.refs == 0 {
+          if best < +0 or rm.last_used < best_used {
+            best = i as I32;
+            best_used = rm.last_used;
+          }
+        }
+      }
+      i += 1;
+    }
+    if best < +0 {
+      mut_search = false;
+    } else {
+      remove.at(best as N32).assume().* = true;
+      mut_keep -= 1;
+    }
+  }
+  let removed = old_n - mut_keep;
+  if removed == 0 { return; }
+
+  let remap: Array[I32] = Array::new(old_n, -1);
+  let new_models: Array[LoadedModel] = Array::empty;
+  let new_res: Array[ResidentModel] = Array::empty;
+  let i = 0;
+  while i < old_n {
+    if !remove.get(i).assume() {
+      let ni = new_models.len();
+      new_models.push_back(st.cache.models.get(i).assume());
+      let rm = st.resident_models.get(i).assume();
+      new_res.push_back(ResidentModel({
+        name_lower: rm.name_lower,
+        txd_lower: rm.txd_lower,
+        cache_index: ni,
+        refs: rm.refs,
+        last_used: rm.last_used,
+      }));
+      remap.at(i).assume().* = ni as I32;
+    }
+    i += 1;
+  }
+  st.cache.models = new_models;
+  st.resident_models = new_res;
+
+  // Remap active world instances to compacted cache model indices.
+  let old_inst = st.world.instances;
+  let new_inst: Array[WorldInstance] = Array::empty;
+  let k = 0;
+  while k < old_inst.len() {
+    let inst = old_inst.get(k).assume();
+    if inst.model_index < old_n {
+      let mapped = remap.get(inst.model_index).assume();
+      if mapped >= +0 {
+        new_inst.push_back(WorldInstance({
+          placement_index: inst.placement_index,
+          model_index: mapped as N32,
+          atomic_index: inst.atomic_index,
+          world: inst.world,
+          center: inst.center,
+          radius: inst.radius,
+          draw_distance: inst.draw_distance,
+        }));
+      }
+    }
+    k += 1;
+  }
+  st.world.instances = new_inst;
+
+  // Remap active placement records (and rebuild arrays to avoid stale refs).
+  let new_sectors: Array[ActiveSector] = Array::empty;
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    let npl: Array[ActivePlacement] = Array::empty;
+    let pj = 0;
+    while pj < sec.placements.len() {
+      let ap = sec.placements.get(pj).assume();
+      let mut_mi: I32 = -1;
+      if ap.visual_loaded and ap.model_index >= +0 {
+        mut_mi = remap.get(ap.model_index as N32).assume();
+      }
+      npl.push_back(ActivePlacement({
+        placement_index: ap.placement_index,
+        model_lower: ap.model_lower,
+        model_index: mut_mi,
+        visual_loaded: ap.visual_loaded,
+        collision_ids: ap.collision_ids,
+      }));
+      pj += 1;
+    }
+    new_sectors.push_back(ActiveSector({
+      sector_id: sec.sector_id,
+      gx: sec.gx,
+      gy: sec.gy,
+      min_x: sec.min_x,
+      max_x: sec.max_x,
+      min_y: sec.min_y,
+      max_y: sec.max_y,
+      placement_indices: sec.placement_indices,
+      placements: npl,
+      collision_ids: sec.collision_ids,
+    }));
+    si += 1;
+  }
+  st.active_sectors = new_sectors;
+  st.stats.models_evicted += removed;
+}
+
+fn txd_used_by_cached_model(&cache: &WorldCache, txd_lower: String) -> Bool {
+  let i = 0;
+  while i < cache.models.len() {
+    if cache.models.get(i).assume().txd_lower == txd_lower { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn evict_txds(&st: &CityStreamer) {
+  let old_n = st.cache.txds.len();
+  if old_n == 0 { return; }
+  let max_t = if st.config.max_cached_txds > 0 {
+    st.config.max_cached_txds
+  } else {
+    old_n
+  };
+  if old_n <= max_t { return; }
+  let remove: Array[Bool] = Array::new(old_n, false);
+  let mut_keep = old_n;
+  // First prefer unused TXDs (oldest first in insertion order).
+  let i = 0;
+  while i < old_n and mut_keep > max_t {
+    let nm = st.cache.txds.get(i).assume().txd_lower;
+    if !txd_used_by_cached_model(&st.cache, nm) {
+      remove.at(i).assume().* = true;
+      mut_keep -= 1;
+    }
+    i += 1;
+  }
+  // If still over budget, evict oldest TXD entries regardless of model usage
+  // (already-loaded geometries hold their own immutable texture blobs).
+  let j = 0;
+  while j < old_n and mut_keep > max_t {
+    if !remove.get(j).assume() {
+      remove.at(j).assume().* = true;
+      mut_keep -= 1;
+    }
+    j += 1;
+  }
+  let removed = old_n - mut_keep;
+  if removed == 0 { return; }
+  let new_txds: Array[TxCacheEntry] = Array::empty;
+  let k = 0;
+  while k < old_n {
+    if !remove.get(k).assume() {
+      new_txds.push_back(st.cache.txds.get(k).assume());
+    }
+    k += 1;
+  }
+  st.cache.txds = new_txds;
+  st.stats.txds_evicted += removed;
+}
+
+// ---------------------------------------------------------------------------
+// Sector unload / load
+// ---------------------------------------------------------------------------
+
+fn unload_sector(
+  &st: &CityStreamer,
+  sector_id: N32,
+  &placements: &Array[Placement],
+  &col_world: &CollisionWorld,
+) {
+  let sidx: I32 = -1;
+  let i = 0;
+  while i < st.active_sectors.len() and sidx < +0 {
+    if st.active_sectors.get(i).assume().sector_id == sector_id {
+      sidx = i as I32;
+    }
+    i += 1;
+  }
+  if sidx < +0 { return; }
+  let sec = st.active_sectors.get(sidx as N32).assume();
+
+  // Remove exact collision instance ids owned by this sector.
+  let ci = 0;
+  while ci < sec.collision_ids.len() {
+    let id = sec.collision_ids.get(ci).assume();
+    if collision_world_remove_instance(&col_world, id) {
+      st.stats.collision_instances_removed += 1;
+    }
+    ci += 1;
+  }
+
+  // Decrement shared model refcounts for placements that resolved a model.
+  let pi = 0;
+  while pi < sec.placements.len() {
+    let ap = sec.placements.get(pi).assume();
+    if ap.visual_loaded and ap.model_index >= +0 {
+      let mi = ap.model_index as N32;
+      if mi < st.resident_models.len() {
+        let rm = st.resident_models.get(mi).assume();
+        if rm.refs > 0 {
+          st.resident_models.at(mi).assume().*.refs -= 1;
+        }
+      }
+    }
+    pi += 1;
+  }
+
+  // Drop sector record.
+  let kept: Array[ActiveSector] = Array::empty;
+  let k = 0;
+  while k < st.active_sectors.len() {
+    let s = st.active_sectors.get(k).assume();
+    if s.sector_id != sector_id { kept.push_back(s); }
+    k += 1;
+  }
+  st.active_sectors = kept;
+
+  // Remove world instances whose placement belongs to the unloaded sector.
+  let new_inst: Array[WorldInstance] = Array::empty;
+  let wi = 0;
+  while wi < st.world.instances.len() {
+    let inst = st.world.instances.get(wi).assume();
+    let mut_keep = true;
+    if inst.placement_index < placements.len() {
+      let p = placements.get(inst.placement_index).assume();
+      if p.sector_id == (sector_id as I32) { mut_keep = false; }
+    }
+    if mut_keep { new_inst.push_back(inst); }
+    wi += 1;
+  }
+  st.world.instances = new_inst;
+  st.stats.sectors_unloaded += 1;
+}
+
+fn stream_load_sector[S; ByteSource[S]](
+  &st: &CityStreamer,
+  &src: &S,
+  &index: &ImgIndex,
+  &ide: &IdeDB,
+  &placements: &Array[Placement],
+  &col_db: &CollisionDB,
+  &col_world: &CollisionWorld,
+  &b: &SectorBucket,
+) {
+  let sector_id = b.sector_id;
+  let plist: Array[ActivePlacement] = Array::empty;
+  let pidx: Array[N32] = Array::empty;
+  let col_ids: Array[I32] = Array::empty;
+  let update_stamp = st.update_count;
+  let j = 0;
+  while j < b.placements.len() {
+    let pi = b.placements.get(j).assume();
+    if pi < placements.len() {
+      let p = placements.get(pi).assume();
+      let mut_skip = false;
+
+      // LOD policy mirroring world::StreamOptions.
+      if p.is_lod {
+        if !st.config.include_lods {
+          st.stats.lods_skipped += 1;
+          mut_skip = true;
+        } else {
+          if st.config.prefer_near_lods {
+            let near_lower = lod_near_name(p.model_lower);
+            if near_lower != p.model_lower
+              and near_lod_counterpart_present(
+                &placements, p.instance_index, near_lower,
+                p.x, p.y, p.z, st.config.lod_near_distance,
+              )
+            {
+              st.stats.lods_preferred_near += 1;
+              mut_skip = true;
+            }
+          }
+        }
+      }
+
+      if !mut_skip {
+        let mut_model_index: I32 = -1;
+        let mut_visual_ok = false;
+        match cache_load_model(
+          &src, &index, &ide, p.model_name, &st.cache,
+        ) {
+          Ok(mi) {
+            // Keep resident_models parallel to cache.models: cache_load_model
+            // appends a LoadedModel on a cache miss; record its residency
+            // entry with zero refs before this placement acquires one.
+            while st.resident_models.len() < st.cache.models.len() {
+              let ri = st.resident_models.len();
+              let lm0 = st.cache.models.get(ri).assume();
+              st.resident_models.push_back(ResidentModel({
+                name_lower: lm0.name_lower,
+                txd_lower: lm0.txd_lower,
+                cache_index: ri,
+                refs: 0,
+                last_used: 0,
+              }));
+            }
+            if mi < st.resident_models.len() {
+              st.resident_models.at(mi).assume().*.refs += 1;
+              st.resident_models.at(mi).assume().*.last_used = update_stamp;
+              mut_model_index = mi as I32;
+              mut_visual_ok = true;
+
+              let lm = st.cache.models.at(mi).assume();
+              let wc3 = render::M4::mul_vec3(p.transform, lm.*.bounds_center);
+              let scale = column_scale_max(p.transform);
+              let wr = lm.*.bounds_radius * scale;
+              let dd = if p.draw_distance > 0.0 {
+                p.draw_distance * st.config.draw_distance_scale
+              } else {
+                st.config.load_radius
+              };
+              let ai = 0;
+              while ai < lm.*.model_atomics.len() {
+                let ta = lm.*.model_atomics.get(ai).assume();
+                if (ta.flags & render::ATOMIC_RENDER) != 0 {
+                  st.world.instances.push_back(WorldInstance({
+                    placement_index: pi,
+                    model_index: mi,
+                    atomic_index: ai,
+                    world: render::M4::mul(p.transform, ta.world),
+                    center: wc3,
+                    radius: wr,
+                    draw_distance: dd,
+                  }));
+                }
+                ai += 1;
+              }
+            } else {
+              // Should not happen while invariant holds; record gracefully.
+              note_warning(&st, "resident_invariant:" ++ p.model_name);
+              mut_model_index = mi as I32;
+              mut_visual_ok = true;
+            }
+          }
+          Err(code) {
+            st.stats.placements_missing_asset += 1;
+            note_warning(&st, "missing_visual:" ++ p.model_name ++ ":" ++ (code as String));
+          }
+        }
+
+        let mut_col_ids: Array[I32] = Array::empty;
+        if st.config.use_collision {
+          let cm = collision_db_find(&col_db, p.model_name);
+          if cm >= +0 {
+            let xf = revc_mat_from_render(p.transform);
+            let cid = collision_world_add_instance(&col_world, cm, xf);
+            if cid >= +0 {
+              mut_col_ids.push_back(cid);
+              col_ids.push_back(cid);
+              st.stats.collision_instances_added += 1;
+            } else {
+              st.stats.collision_add_failed += 1;
+            }
+          } else {
+            st.stats.placements_missing_collision += 1;
+          }
+        }
+
+        pidx.push_back(pi);
+        plist.push_back(ActivePlacement({
+          placement_index: pi,
+          model_lower: p.model_lower,
+          model_index: mut_model_index,
+          visual_loaded: mut_visual_ok,
+          collision_ids: mut_col_ids,
+        }));
+      }
+    }
+    j += 1;
+  }
+
+  st.active_sectors.push_back(ActiveSector({
+    sector_id,
+    gx: b.gx,
+    gy: b.gy,
+    min_x: b.min_x,
+    max_x: b.max_x,
+    min_y: b.min_y,
+    max_y: b.max_y,
+    placement_indices: pidx,
+    placements: plist,
+    collision_ids: col_ids,
+  }));
+  st.stats.sectors_loaded += 1;
+}
+
+// ---------------------------------------------------------------------------
+// Main update
+// ---------------------------------------------------------------------------
+
+fn refresh_stats(&st: &CityStreamer) {
+  let mut_pl: N32 = 0;
+  let mut_col: N32 = 0;
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    mut_pl += sec.placements.len();
+    mut_col += sec.collision_ids.len();
+    si += 1;
+  }
+  let mut_active_models: N32 = 0;
+  let mi = 0;
+  while mi < st.resident_models.len() {
+    if st.resident_models.get(mi).assume().refs > 0 {
+      mut_active_models += 1;
+    }
+    mi += 1;
+  }
+  st.stats.updates = st.update_count;
+  st.stats.sectors_active = st.active_sectors.len();
+  st.stats.placements_active = mut_pl;
+  st.stats.instances_active = st.world.instances.len();
+  st.stats.collision_instances_active = mut_col;
+  st.stats.models_active = mut_active_models;
+  st.stats.models_loaded = st.cache.model_loads;
+  st.stats.models_reused = st.cache.reused_models;
+  st.stats.txds_loaded = st.cache.txd_loads;
+  st.stats.txds_reused = st.cache.reused_txds;
+  st.stats.img_reads = st.cache.img_reads;
+  st.stats.img_bytes = st.cache.img_bytes_read;
+  st.stats.cache_models = st.cache.models.len();
+  st.stats.cache_txds = st.cache.txds.len();
+}
+
+/// Advance world streaming to an explicit focus position.
+///
+/// Synchronous V0: sectors within `load_radius` are loaded immediately
+/// (models/TXDs via `cache_load_model`, visual instances into `st.world`,
+/// collision instances into `col_world`); active sectors beyond
+/// `unload_radius` are unloaded, then zero-ref cache entries are evicted /
+/// compacted to the configured residency budget.
+pub fn streaming_update[S; ByteSource[S]](
+  &st: &CityStreamer,
+  &src: &S,
+  &index: &ImgIndex,
+  &ide: &IdeDB,
+  &placements: &Array[Placement],
+  &grid: &SectorGrid,
+  &col_db: &CollisionDB,
+  &col_world: &CollisionWorld,
+  focus_x: F32,
+  focus_y: F32,
+  focus_z: F32,
+) {
+  st.update_count += 1;
+  st.stats.focus_x = focus_x;
+  st.stats.focus_y = focus_y;
+  st.stats.focus_z = focus_z;
+  let (gx, gy, focus_sid) = sector_coords_for_pos(focus_x, focus_y);
+  st.stats.focus_gx = gx;
+  st.stats.focus_gy = gy;
+  st.stats.last_focus_sector = focus_sid;
+
+  // 1) Unload active sectors strictly outside the hysteresis radius.
+  let unload_sq = st.config.unload_radius * st.config.unload_radius;
+  let unload_ids: Array[N32] = Array::empty;
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    let dsq = dist_sq_point_rect(
+      focus_x, focus_y, sec.min_x, sec.max_x, sec.min_y, sec.max_y,
+    );
+    if dsq > unload_sq {
+      unload_ids.push_back(sec.sector_id);
+    }
+    si += 1;
+  }
+  let ui = 0;
+  while ui < unload_ids.len() {
+    unload_sector(&st, unload_ids.get(ui).assume(), &placements, &col_world);
+    ui += 1;
+  }
+
+  // 2) Load grid sectors within the load radius that are not already active.
+  let load_sq = st.config.load_radius * st.config.load_radius;
+  let bi = 0;
+  while bi < grid.buckets.len() {
+    let b = grid.buckets.get(bi).assume();
+    let dsq = dist_sq_point_rect(
+      focus_x, focus_y, b.min_x, b.max_x, b.min_y, b.max_y,
+    );
+    if dsq <= load_sq {
+      let mut_active = false;
+      let ai = 0;
+      while ai < st.active_sectors.len() and !mut_active {
+        if st.active_sectors.get(ai).assume().sector_id == b.sector_id {
+          mut_active = true;
+        }
+        ai += 1;
+      }
+      if !mut_active {
+        stream_load_sector(
+          &st, &src, &index, &ide, &placements, &col_db, &col_world, &b,
+        );
+      }
+    }
+    bi += 1;
+  }
+
+  // 3) Residency budget: evict zero-ref models oldest-first, compact and
+  //    remap indices, then evict TXDs to budget.
+  evict_models(&st);
+  evict_txds(&st);
+  if st.config.max_cached_models > 0
+    and st.cache.models.len() > st.config.max_cached_models
+  {
+    st.stats.budget_overflows += 1;
+  }
+
+  refresh_stats(&st);
+}
+
+/// Remove all streamed collision instances, visual instances, cached models
+/// and reset stats.  Synthetic boxes and any externally-added collision
+/// instances are preserved.
+pub fn streaming_reset(&st: &CityStreamer, &col_world: &CollisionWorld) {
+  let si = 0;
+  while si < st.active_sectors.len() {
+    let sec = st.active_sectors.get(si).assume();
+    let ci = 0;
+    while ci < sec.collision_ids.len() {
+      let id = sec.collision_ids.get(ci).assume();
+      let _ = collision_world_remove_instance(&col_world, id);
+      ci += 1;
+    }
+    si += 1;
+  }
+  st.active_sectors = Array::empty;
+  st.resident_models = Array::empty;
+  st.warnings = Array::empty;
+  st.world.instances = Array::empty;
+  st.cache = cache_new();
+  st.stats = streaming_stats_new();
+  st.update_count = 0;
+}
+
+/// Alias for end-of-free-roam cleanup.
+pub fn streaming_shutdown(&st: &CityStreamer, &col_world: &CollisionWorld) {
+  streaming_reset(&st, &col_world);
+}

@@ -1,0 +1,1082 @@
+/// Free-roam HUD for the reVC Vine port (V0).
+///
+/// Real Vice City `models/hud.txd` + `models/fonts.txd` assets are decoded by
+/// `#librw::scene::load_txd_textures` into `render::Texture`s and drawn with
+/// the `#librw::immediate` screen-space renderer.  No host IO, no globals and
+/// no renderer/host coupling live here: callers pass decoded Buffers (or
+/// `TextureSet`s) and a plain state value.
+///
+/// Layout follows reVC `CHud::Draw()` at a virtual 640x480 canvas with proper
+/// uniform scaling (`scale = height / 480`), anchored to the right/bottom edges
+/// so 480x270, 640x360 and 1280x720 all keep the same proportions and readable
+/// text.  All HUD drawing restores the Device render state it found.
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
+use #librw::render;
+use #librw::immediate::{im2d, Im2DVertex};
+use #librw::scene::{TextureSet, load_txd_textures};
+
+// ---------------------------------------------------------------------------
+// Public data contracts
+// ---------------------------------------------------------------------------
+
+/// Decoded HUD + font assets.  Full TextureSets are retained for inspection
+/// (counts/names/metas) and the handful of real sprites/fonts are cached with
+/// clamp addressing + HUD-appropriate filtering.
+pub struct* HudAssets(pub {
+  hud: TextureSet,
+  fonts: TextureSet,
+  hud_count: N32,
+  fonts_count: N32,
+  loaded_ok: Bool,
+  has_radar_disc: Bool,
+  has_radar_centre: Bool,
+  has_radar_north: Bool,
+  has_arrow: Bool,
+  has_fist: Bool,
+  has_font1: Bool,
+  has_font2: Bool,
+  radar_disc: render::Texture,
+  radar_centre: render::Texture,
+  radar_north: render::Texture,
+  arrow: render::Texture,
+  fist: render::Texture,
+  font1: render::Texture,
+  font2: render::Texture,
+});
+
+/// Plain HUD state.  Integration adapters map reVC `CPlayerPed`, `CWeapon`,
+/// `CClock` and `CRadar` values into this; this module intentionally does not
+/// depend on concurrent ped/weapon modules.
+///
+/// Field semantics:
+/// - `health`, `armor`: 0..100; out-of-range values are clamped for bars/text.
+/// - `money`: signed score; formatted like reVC `$%08d`.
+/// - `hours`, `minutes`: game clock; formatted `HH:MM`.
+/// - `weapon_type`: reVC `eWeaponType` numeric value (0 = unarmed; 17 = pistol,
+///   29 = M4, ...).  Used for the fist icon, fallback weapon icon/label,
+///   ammo visibility and crosshair policy (firearm range 17..38).
+/// - `ammo_clip`, `ammo_reserve`: drawn as `clip-reserve` under the icon.
+/// - `wanted`: 0..6; six stars are always laid out VC-style, active ones lit.
+/// - `radar_x`, `radar_y`: target/waypoint blip world-space delta from the
+///   player in radar-range units (x east, y north); rotated by `radar_heading`
+///   and clamped to the radar rim.  Only drawn when `show_blip` is true.
+/// - `radar_heading`: player heading in radians (0 = north/up, positive turns
+///   left/counter-clockwise as in reVC `CPlaceable` heading).
+/// - `aiming`: aiming flag; crosshair is shown only for firearms (17..38).
+/// - `show_radar`, `show_hud`: independent visibility toggles.
+pub struct* HudState(pub {
+  health: F32,
+  armor: F32,
+  money: I32,
+  hours: N32,
+  minutes: N32,
+  weapon_type: N32,
+  ammo_clip: N32,
+  ammo_reserve: N32,
+  wanted: N32,
+  radar_x: F32,
+  radar_y: F32,
+  radar_heading: F32,
+  aiming: Bool,
+  show_radar: Bool,
+  show_blip: Bool,
+  show_hud: Bool,
+});
+
+pub struct* HudRect(pub {
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+});
+
+/// Default state: healthy unarmed player at noon, zero wanted level, radar on.
+pub fn hud_state_default() -> HudState {
+  HudState({
+    health: 100.0,
+    armor: 100.0,
+    money: +0,
+    hours: 12,
+    minutes: 0,
+    weapon_type: 0,
+    ammo_clip: 0,
+    ammo_reserve: 0,
+    wanted: 0,
+    radar_x: 0.0,
+    radar_y: 0.0,
+    radar_heading: 0.0,
+    aiming: false,
+    show_radar: true,
+    show_blip: false,
+    show_hud: true,
+  })
+}
+
+/// Uniform HUD scale from virtual 640x480 (reVC `PROPER_SCALING`).
+pub fn hud_screen_scale(height: N32) -> F32 {
+  (height as F32) / 480.0
+}
+
+/// Bottom-left radar square (virtual 82x82 at 40px margins, FIX_RADAR).
+pub fn hud_radar_rect(width: N32, height: N32) -> HudRect {
+  let s = hud_screen_scale(height);
+  let w = width as F32;
+  let h = height as F32;
+  HudRect({
+    x: 40.0 * s,
+    y: h - (40.0 + 82.0) * s,
+    w: 82.0 * s,
+    h: 82.0 * s,
+  })
+}
+
+/// Top-right weapon icon square: reVC rect
+/// `(right-99, 27)-(right-35, 91)` on the 640x480 canvas.
+pub fn hud_weapon_icon_rect(width: N32, height: N32) -> HudRect {
+  let s = hud_screen_scale(height);
+  let w = width as F32;
+  HudRect({
+    x: w - 99.0 * s,
+    y: 27.0 * s,
+    w: 64.0 * s,
+    h: 64.0 * s,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Asset loading / lookup
+// ---------------------------------------------------------------------------
+
+fn placeholder_texture() -> render::Texture {
+  let b = Buffer::alloc(1).assume();
+  b.store_u32(0, render::RGBA_WHITE).or_use(());
+  let blob = Blob::freeze(b).assume();
+  render::Texture::from_rgba_blob(1, 1, blob, false)
+    .with_filter(render::FILTER_NEAREST)
+    .with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP)
+}
+
+fn find_texture_by_name(&set: &TextureSet, name: String) -> I32 {
+  let i = 0;
+  while i < set.names.len() {
+    let n = set.names.get(i).assume();
+    if n == name {
+      return i as I32;
+    }
+    i += 1;
+  }
+  -1
+}
+
+fn pick_texture(&set: &TextureSet, name: String, filter: N32) -> (render::Texture, Bool) {
+  let idx = find_texture_by_name(&set, name);
+  if idx < +0 {
+    return (placeholder_texture(), false);
+  }
+  let t = set.textures.get(idx as N32).assume();
+  let out = t.with_filter(filter).with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP);
+  (out, true)
+}
+
+/// Build `HudAssets` from already-decoded TextureSets (consumes them).
+/// Required real names: `radardisc`, `radar_centre`, `radar_north`, `arrow`,
+/// `fist` from hud.txd and `font1`, `font2` from fonts.txd.
+pub fn hud_assets_from_sets(hud: TextureSet, fonts: TextureSet) -> HudAssets {
+  let (radar_disc, has_radar_disc) = pick_texture(&hud, "radardisc", render::FILTER_NEAREST);
+  let (radar_centre, has_radar_centre) = pick_texture(&hud, "radar_centre", render::FILTER_LINEAR);
+  let (radar_north, has_radar_north) = pick_texture(&hud, "radar_north", render::FILTER_LINEAR);
+  let (arrow, has_arrow) = pick_texture(&hud, "arrow", render::FILTER_LINEAR);
+  let (fist, has_fist) = pick_texture(&hud, "fist", render::FILTER_LINEAR);
+  let (font1, has_font1) = pick_texture(&fonts, "font1", render::FILTER_NEAREST);
+  let (font2, has_font2) = pick_texture(&fonts, "font2", render::FILTER_NEAREST);
+  let loaded_ok = has_radar_disc and has_radar_centre and has_radar_north
+    and has_arrow and has_fist and has_font1 and has_font2;
+  HudAssets({
+    hud_count: hud.textures.len(),
+    fonts_count: fonts.textures.len(),
+    hud,
+    fonts,
+    loaded_ok,
+    has_radar_disc,
+    has_radar_centre,
+    has_radar_north,
+    has_arrow,
+    has_fist,
+    has_font1,
+    has_font2,
+    radar_disc,
+    radar_centre,
+    radar_north,
+    arrow,
+    fist,
+    font1,
+    font2,
+  })
+}
+
+/// Decode the real loose `hud.txd` + `fonts.txd` buffers and pick HUD sprites.
+/// `hud_len`/`fonts_len` are byte lengths of the TXD streams.
+pub fn hud_assets_load_from_buffers(
+  &hud_txd: &Buffer,
+  hud_len: N32,
+  &fonts_txd: &Buffer,
+  fonts_len: N32,
+) -> HudAssets {
+  let hud = load_txd_textures(&hud_txd, hud_len, "hud.txd");
+  let fonts = load_txd_textures(&fonts_txd, fonts_len, "fonts.txd");
+  hud_assets_from_sets(hud, fonts)
+}
+
+// ---------------------------------------------------------------------------
+// Small math / string helpers
+// ---------------------------------------------------------------------------
+
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn clamp_f32_local(v: F32, lo: F32, hi: F32) -> F32 {
+  let x = if v < lo { lo } else { v };
+  if x > hi { hi } else { x }
+}
+fn abs_f32_local(v: F32) -> F32 { if v < 0.0 { -v } else { v } }
+
+fn pad_digits(value: N32, width: N32) -> String {
+  let s = value as String;
+  while s.len() < width {
+    s = "0" ++ s;
+  }
+  s
+}
+
+pub fn hud_format_clock(hours: N32, minutes: N32) -> String {
+  let h = hours % 24;
+  let m = minutes % 60;
+  pad_digits(h, 2) ++ ":" ++ pad_digits(m, 2)
+}
+
+pub fn hud_format_money(money: I32) -> String {
+  if money < +0 {
+    let mag = (-money) as N32;
+    "$-" ++ pad_digits(mag, 7)
+  } else {
+    "$" ++ pad_digits(money as N32, 8)
+  }
+}
+
+fn weapon_is_firearm(wt: N32) -> Bool {
+  wt >= 17 and wt <= 38
+}
+
+fn weapon_short_name(wt: N32) -> String {
+  when {
+    wt == 0 { "FIST" }
+    wt == 1 { "KNUCK" }
+    wt == 2 { "SCREW" }
+    wt == 3 { "GOLF" }
+    wt == 4 { "NIGHT" }
+    wt == 5 { "KNIFE" }
+    wt == 6 { "BAT" }
+    wt == 7 { "HAMMER" }
+    wt == 8 { "CLEAVE" }
+    wt == 9 { "MACHET" }
+    wt == 10 { "KATANA" }
+    wt == 11 { "SAW" }
+    wt == 12 { "GREN" }
+    wt == 13 { "GREN" }
+    wt == 14 { "TEAR" }
+    wt == 15 { "MOLO" }
+    wt == 16 { "ROCKET" }
+    wt == 17 { "PISTOL" }
+    wt == 19 { "PYTHON" }
+    wt == 20 { "SHOT" }
+    wt == 21 { "SPAS" }
+    wt == 22 { "STUB" }
+    wt == 23 { "TEC9" }
+    wt == 24 { "UZI" }
+    wt == 25 { "UZI" }
+    wt == 26 { "MP5" }
+    wt == 29 { "M4" }
+    wt == 30 { "RUGER" }
+    wt == 31 { "SNIPER" }
+    wt == 32 { "LASER" }
+    wt == 34 { "ROCKET" }
+    wt == 35 { "FLAME" }
+    wt == 36 { "M60" }
+    wt == 37 { "MINI" }
+    wt == 38 { "BOMB" }
+    wt == 40 { "CAMERA" }
+    _ { "WEAPON" }
+  }
+}
+
+/// reVC `CFont::FindNewCharacter` (Font.cpp, FIX_BUGS) for the Pricedown
+/// half-texture (font1 lower glyph bank used by FONT_HEADING).
+fn find_new_character(c: N32) -> N32 {
+  if c >= 16 and c <= 26 { return c + 128; }
+  if c >= 8 and c <= 9 { return c + 86; }
+  if c == 4 { return c + 89; }
+  if c == 7 { return 206; }
+  if c == 14 { return 207; }
+  if c >= 33 and c <= 58 { return c + 122; }
+  if c >= 65 and c <= 90 { return c + 90; }
+  if c >= 96 and c <= 118 { return c + 85; }
+  if c >= 119 and c <= 140 { return c + 62; }
+  if c >= 141 and c <= 142 { return 204; }
+  if c == 143 { return 205; }
+  if c == 1 { return 208; }
+  c
+}
+
+/// reVC `CFont::Size[FONT_STANDARD]` (font1 EFIGS) proportional widths for the
+/// ASCII subset the HUD prints (0..63 => space through 'Z').
+fn std_char_width(c: N32) -> F32 {
+  when {
+    c == 0 { 15.0 }
+    c == 1 { 7.0 }
+    c == 2 { 31.0 }
+    c == 3 { 25.0 }
+    c == 4 { 20.0 }
+    c == 5 { 23.0 }
+    c == 6 { 21.0 }
+    c == 7 { 7.0 }
+    c == 8 { 11.0 }
+    c == 9 { 10.0 }
+    c == 10 { 26.0 }
+    c == 11 { 14.0 }
+    c == 12 { 6.0 }
+    c == 13 { 12.0 }
+    c == 14 { 6.0 }
+    c == 15 { 26.0 }
+    c == 16 { 20.0 }
+    c == 17 { 7.0 }
+    c == 18 { 20.0 }
+    c == 19 { 20.0 }
+    c == 20 { 21.0 }
+    c == 21 { 20.0 }
+    c == 22 { 20.0 }
+    c == 23 { 19.0 }
+    c == 24 { 21.0 }
+    c == 25 { 20.0 }
+    c == 26 { 8.0 }
+    c == 27 { 30.0 }
+    c == 28 { 24.0 }
+    c == 29 { 30.0 }
+    c == 30 { 24.0 }
+    c == 31 { 19.0 }
+    c == 32 { 20.0 }
+    c == 33 { 22.0 }
+    c == 34 { 22.0 }
+    c == 35 { 21.0 }
+    c == 36 { 22.0 }
+    c == 37 { 18.0 }
+    c == 38 { 18.0 }
+    c == 39 { 22.0 }
+    c == 40 { 22.0 }
+    c == 41 { 9.0 }
+    c == 42 { 14.0 }
+    c == 43 { 21.0 }
+    c == 44 { 18.0 }
+    c == 45 { 27.0 }
+    c == 46 { 21.0 }
+    c == 47 { 24.0 }
+    c == 48 { 22.0 }
+    c == 49 { 22.0 }
+    c == 50 { 23.0 }
+    c == 51 { 20.0 }
+    c == 52 { 19.0 }
+    c == 53 { 23.0 }
+    c == 54 { 22.0 }
+    c == 55 { 31.0 }
+    c == 56 { 23.0 }
+    c == 57 { 23.0 }
+    c == 58 { 21.0 }
+    c == 59 { 25.0 }
+    c == 60 { 13.0 }
+    c == 61 { 30.0 }
+    c == 62 { 7.0 }
+    c == 63 { 19.0 }
+    _ { 15.0 }
+  }
+}
+
+fn std_text_width_units(text: String) -> F32 {
+  let w = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    w += std_char_width(code);
+  }
+  w
+}
+
+// ---------------------------------------------------------------------------
+// Drawing primitives (all through #librw::immediate / #librw::render)
+// ---------------------------------------------------------------------------
+
+fn draw_textured_quad_pts(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  x0: F32, y0: F32,
+  x1: F32, y1: F32,
+  x2: F32, y2: F32,
+  x3: F32, y3: F32,
+  u0: F32, v0: F32, u1: F32, v1: F32,
+  rgba_color: N32,
+) {
+  let verts: Array[Im2DVertex] = Array::empty;
+  verts.push_back(Im2DVertex::at(x0, y0, rgba_color).with_uv(u0, v0));
+  verts.push_back(Im2DVertex::at(x1, y1, rgba_color).with_uv(u1, v0));
+  verts.push_back(Im2DVertex::at(x2, y2, rgba_color).with_uv(u0, v1));
+  verts.push_back(Im2DVertex::at(x3, y3, rgba_color).with_uv(u1, v1));
+  let idx: Array[N32] = Array::empty;
+  idx.push_back(0);
+  idx.push_back(1);
+  idx.push_back(2);
+  idx.push_back(2);
+  idx.push_back(1);
+  idx.push_back(3);
+  im2d::render_indexed_primitive_textured(
+    &dev, &color, &depth, &stencil, &tex, render::PRIM_TRILIST, &verts, &idx,
+  );
+}
+
+fn draw_sprite(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  x: F32, y: F32, w: F32, h: F32,
+  rgba_color: N32,
+) {
+  draw_textured_quad_pts(
+    &dev, &color, &depth, &stencil, &tex,
+    x, y, x + w, y, x, y + h, x + w, y + h,
+    0.0, 0.0, 1.0, 1.0, rgba_color,
+  );
+}
+
+fn draw_sprite_rotated(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  cx: F32, cy: F32, half_w: F32, half_h: F32,
+  angle: F32, rgba_color: N32,
+) {
+  let c = render::cos_f32(angle);
+  let s = render::sin_f32(angle);
+  let ax = cx + (-half_w) * c - (-half_h) * s;
+  let ay = cy + (-half_w) * s + (-half_h) * c;
+  let bx = cx + (half_w) * c - (-half_h) * s;
+  let by = cy + (half_w) * s + (-half_h) * c;
+  let dx = cx + (-half_w) * c - (half_h) * s;
+  let dy = cy + (-half_w) * s + (half_h) * c;
+  let ex = cx + (half_w) * c - (half_h) * s;
+  let ey = cy + (half_w) * s + (half_h) * c;
+  draw_textured_quad_pts(
+    &dev, &color, &depth, &stencil, &tex,
+    ax, ay, bx, by, dx, dy, ex, ey,
+    0.0, 0.0, 1.0, 1.0, rgba_color,
+  );
+}
+
+fn draw_filled_circle(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  cx: F32, cy: F32, radius: F32,
+  rgba_color: N32,
+) {
+  let segments = 32;
+  let verts: Array[Im2DVertex] = Array::empty;
+  verts.push_back(Im2DVertex::at(cx, cy, rgba_color));
+  let i = 0;
+  while i <= segments {
+    let a = 6.28318530718 * (i as F32) / (segments as F32);
+    verts.push_back(Im2DVertex::at(
+      cx + render::cos_f32(a) * radius,
+      cy + render::sin_f32(a) * radius,
+      rgba_color,
+    ));
+    i += 1;
+  }
+  im2d::render_primitive(
+    &dev, &color, &depth, &stencil, render::PRIM_TRIFAN, &verts,
+  );
+}
+
+fn fill_rect(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, w: F32, h: F32,
+  rgba_color: N32,
+) {
+  if w <= 0.0 or h <= 0.0 { return; }
+  im2d::render_rect(&dev, &color, &depth, &stencil, x, y, w, h, rgba_color);
+}
+
+/// Draw one glyph from the real font atlas using reVC PrintChar UV mapping.
+/// `cell_w`/`cell_h` are grader cells in the 512x512 atlas: 32x40 (v spans
+/// 40/512 = yoff/12.8).  `dest_h` is half the cell height scaled, matching
+/// `y + 40 * scaleY * 0.5` in reVC's Font.cpp branch for font1/font2.
+fn draw_glyph(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  glyph: N32,
+  x: F32, y: F32,
+  scale_x: F32, scale_y: F32,
+  rgba_color: N32,
+) {
+  let xoff = glyph % 16;
+  let yoff = glyph / 16;
+  let u0 = (xoff as F32) / 16.0;
+  let u1 = ((xoff + 1) as F32) / 16.0 - 0.001;
+  let v0 = (yoff as F32) / 12.8 + 0.0021;
+  let v1 = ((yoff + 1) as F32) / 12.8 - 0.0021;
+  let w = 32.0 * scale_x;
+  let h = 20.0 * scale_y;
+  draw_textured_quad_pts(
+    &dev, &color, &depth, &stencil, &tex,
+    x, y, x + w, y, x, y + h, x + w, y + h,
+    u0, v0, u1, v1, rgba_color,
+  );
+}
+
+/// FONT_HEADING (Pricedown via font1 half-texture) right-justified string.
+/// Non-proportional: every character advances Size[1][209] = 20 * scale_x.
+fn draw_heading_right(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  text: String,
+  right_x: F32, y: F32,
+  canvas_scale: F32,
+  rgba_color: N32,
+  shadow: Bool,
+) {
+  if !assets.has_font1 { return; }
+  let sx = 0.7 * canvas_scale;
+  let sy = 1.25 * canvas_scale;
+  let adv = 20.0 * sx;
+  let count = text.len() as F32;
+  let start_x = right_x - count * adv;
+  if shadow {
+    let sh = render::rgba(0, 0, 0, render::rgba_a(rgba_color));
+    let off = 2.0 * canvas_scale;
+    let x = 0.0;
+    for ch in text {
+      let ascii = ch as N32;
+      let code = if ascii >= 32 { ascii - 32 } else { 0 };
+      let g = find_new_character(code);
+      draw_glyph(
+        &dev, &color, &depth, &stencil, &assets.font1, g,
+        start_x + x + off, y + off, sx, sy, sh,
+      );
+      x += adv;
+    }
+  }
+  let x2 = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    let g = find_new_character(code);
+    draw_glyph(
+      &dev, &color, &depth, &stencil, &assets.font1, g,
+      start_x + x2, y, sx, sy, rgba_color,
+    );
+    x2 += adv;
+  }
+}
+
+/// FONT_STANDARD (font1 upper glyph bank, not half-texture) string.
+fn draw_std_text(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  text: String,
+  x: F32, y: F32,
+  sx: F32, sy: F32,
+  rgba_color: N32,
+  shadow: Bool,
+  shadow_off: F32,
+) {
+  if !assets.has_font1 { return; }
+  if shadow {
+    let sh = render::rgba(0, 0, 0, render::rgba_a(rgba_color));
+    let cx = 0.0;
+    for ch in text {
+      let ascii = ch as N32;
+      let code = if ascii >= 32 { ascii - 32 } else { 0 };
+      draw_glyph(
+        &dev, &color, &depth, &stencil, &assets.font1, code,
+        x + cx + shadow_off, y + shadow_off, sx, sy, sh,
+      );
+      cx += std_char_width(code) * sx;
+    }
+  }
+  let cx2 = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    draw_glyph(
+      &dev, &color, &depth, &stencil, &assets.font1, code,
+      x + cx2, y, sx, sy, rgba_color,
+    );
+    cx2 += std_char_width(code) * sx;
+  }
+}
+
+fn draw_std_text_right(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  text: String,
+  right_x: F32, y: F32,
+  sx: F32, sy: F32,
+  rgba_color: N32,
+  shadow: Bool,
+  shadow_off: F32,
+) {
+  let w = std_text_width_units(text) * sx;
+  draw_std_text(
+    &dev, &color, &depth, &stencil, &assets,
+    text, right_x - w, y, sx, sy, rgba_color, shadow, shadow_off,
+  );
+}
+
+fn draw_std_text_center(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  text: String,
+  center_x: F32, y: F32,
+  sx: F32, sy: F32,
+  rgba_color: N32,
+  shadow: Bool,
+  shadow_off: F32,
+) {
+  let w = std_text_width_units(text) * sx;
+  draw_std_text(
+    &dev, &color, &depth, &stencil, &assets,
+    text, center_x - w * 0.5, y, sx, sy, rgba_color, shadow, shadow_off,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// HUD element drawers
+// ---------------------------------------------------------------------------
+
+const COLOR_MONEY: N32 = 0;
+const COLOR_AMMO: N32 = 1;
+const COLOR_HEALTH: N32 = 2;
+const COLOR_ARMOR: N32 = 3;
+const COLOR_CLOCK: N32 = 4;
+const COLOR_WANTED: N32 = 5;
+const COLOR_NOT_WANTED: N32 = 6;
+
+fn hud_color(kind: N32, alpha: N32) -> N32 {
+  when {
+    kind == COLOR_MONEY { render::rgba(0, 207, 133, alpha) }
+    kind == COLOR_AMMO { render::rgba(255, 150, 225, alpha) }
+    kind == COLOR_HEALTH { render::rgba(255, 150, 225, alpha) }
+    kind == COLOR_ARMOR { render::rgba(185, 185, 185, alpha) }
+    kind == COLOR_CLOCK { render::rgba(97, 194, 247, alpha) }
+    kind == COLOR_WANTED { render::rgba(97, 194, 247, alpha) }
+    kind == COLOR_NOT_WANTED { render::rgba(27, 89, 130, alpha) }
+    _ { render::rgba(255, 255, 255, alpha) }
+  }
+}
+
+fn draw_radar(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+) {
+  let s = hud_screen_scale(height);
+  let r = hud_radar_rect(width, height);
+  let cx = r.x + r.w * 0.5;
+  let cy = r.y + r.h * 0.5;
+  let radius = r.w * 0.5;
+
+  // Fallback map backing: real VC radar map tiles (radar00..63 in gta3.img)
+  // are not part of the loose hud.txd/fonts.txd input, so fill a dark disc
+  // and overlay the real radardisc rim + local blips/heading marker.
+  draw_filled_circle(
+    &dev, &color, &depth, &stencil,
+    cx, cy, radius * 0.94, render::rgba(10, 18, 28, 176),
+  );
+
+  // Faint cardinal grid lines inside the disc (clipped by length).
+  let grid_col = render::rgba(90, 130, 170, 70);
+  let line_len = radius * 0.78;
+  let line_w = max_f32(1.0, 1.0 * s);
+  fill_rect(&dev, &color, &depth, &stencil, cx - line_len, cy - line_w * 0.5, line_len * 2.0, line_w, grid_col);
+  fill_rect(&dev, &color, &depth, &stencil, cx - line_w * 0.5, cy - line_len, line_w, line_len * 2.0, grid_col);
+
+  if assets.has_radar_disc {
+    draw_sprite(
+      &dev, &color, &depth, &stencil, &assets.radar_disc,
+      r.x, r.y, r.w, r.h, render::rgba(255, 255, 255, 255),
+    );
+  }
+
+  // North marker on the rim rotates with heading (out.x=sin(h), out.y=cos(h)
+  // for world north (0,1) under the reVC radar transform).
+  let h = state.radar_heading;
+  let sh = render::sin_f32(h);
+  let ch = render::cos_f32(h);
+  if assets.has_radar_north {
+    let nx = cx + sh * radius * 0.78;
+    let ny = cy - ch * radius * 0.78;
+    let nw = 12.0 * s;
+    draw_sprite(
+      &dev, &color, &depth, &stencil, &assets.radar_north,
+      nx - nw * 0.5, ny - nw * 0.5, nw, nw,
+      render::rgba(255, 255, 255, 255),
+    );
+  }
+
+  // Target/waypoint blip in rotated, clamped radar space.
+  if state.show_blip and assets.has_arrow {
+    let rx = state.radar_x;
+    let ry = state.radar_y;
+    let ox = sh * ry + ch * rx;
+    let oy = ch * ry - sh * rx;
+    let max_r = 0.80;
+    let len = (ox * ox + oy * oy).sqrt();
+    let sc = if len > max_r and len > 0.0001 { max_r / len } else { 1.0 };
+    let px = cx + ox * sc * radius;
+    let py = cy - oy * sc * radius;
+    let bs = 16.0 * s;
+    // Dark halo so the blip stays readable over any world colour.
+    draw_filled_circle(
+      &dev, &color, &depth, &stencil,
+      px, py, bs * 0.52, render::rgba(0, 0, 0, 150),
+    );
+    draw_sprite(
+      &dev, &color, &depth, &stencil, &assets.arrow,
+      px - bs * 0.5, py - bs * 0.5, bs, bs,
+      render::rgba(255, 255, 255, 255),
+    );
+  }
+
+  // Player arrow/centre marker rotated by heading (positive heading turns
+  // left / counter-clockwise on screen, so screen angle = -heading).
+  if assets.has_radar_centre {
+    let ms = 18.0 * s;
+    draw_sprite_rotated(
+      &dev, &color, &depth, &stencil, &assets.radar_centre,
+      cx, cy, ms * 0.5, ms * 0.5, -h,
+      render::rgba(255, 255, 255, 255),
+    );
+  }
+}
+
+fn draw_energy_bars(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+  s: F32,
+) {
+  let w = width as F32;
+  let bar_h = 6.0 * s;
+  let bar_y = 112.0 * s;
+  let bar_w = 100.0 * s;
+  let health = clamp_f32_local(state.health, 0.0, 100.0);
+  let armor = clamp_f32_local(state.armor, 0.0, 100.0);
+
+  // Health bar under the health number.
+  let hx = w - 210.0 * s;
+  fill_rect(&dev, &color, &depth, &stencil, hx - 1.0, bar_y - 1.0, bar_w + 2.0, bar_h + 2.0, render::rgba(0, 0, 0, 190));
+  fill_rect(&dev, &color, &depth, &stencil, hx, bar_y, bar_w, bar_h, render::rgba(50, 20, 45, 210));
+  fill_rect(&dev, &color, &depth, &stencil, hx, bar_y, bar_w * (health / 100.0), bar_h, hud_color(COLOR_HEALTH, 255));
+
+  // Armor bar under the armor number.
+  let ax = w - 282.0 * s;
+  fill_rect(&dev, &color, &depth, &stencil, ax - 1.0, bar_y - 1.0, bar_w + 2.0, bar_h + 2.0, render::rgba(0, 0, 0, 190));
+  fill_rect(&dev, &color, &depth, &stencil, ax, bar_y, bar_w, bar_h, render::rgba(30, 34, 40, 210));
+  fill_rect(&dev, &color, &depth, &stencil, ax, bar_y, bar_w * (armor / 100.0), bar_h, hud_color(COLOR_ARMOR, 255));
+}
+
+fn draw_weapon_fallback_icon(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+  s: F32,
+) {
+  let wr = hud_weapon_icon_rect(width, height);
+  let x = wr.x;
+  let y = wr.y;
+  let w = wr.w;
+  let h = wr.h;
+  let accent = if weapon_is_firearm(state.weapon_type) {
+    render::rgba(255, 150, 225, 255)
+  } else {
+    render::rgba(220, 190, 120, 255)
+  };
+  fill_rect(&dev, &color, &depth, &stencil, x, y, w, h, render::rgba(12, 18, 28, 200));
+  let border = max_f32(1.0, 2.0 * s);
+  fill_rect(&dev, &color, &depth, &stencil, x, y, w, border, accent);
+  fill_rect(&dev, &color, &depth, &stencil, x, y + h - border, w, border, accent);
+  fill_rect(&dev, &color, &depth, &stencil, x, y, border, h, accent);
+  fill_rect(&dev, &color, &depth, &stencil, x + w - border, y, border, h, accent);
+
+  // Simple gun silhouette (barrel, slide/body, grip) scaled inside the box.
+  let body_col = render::rgba(225, 235, 245, 255);
+  let dark_col = render::rgba(70, 90, 110, 255);
+  fill_rect(&dev, &color, &depth, &stencil, x + 12.0 * s, y + 22.0 * s, 44.0 * s, 8.0 * s, body_col);
+  fill_rect(&dev, &color, &depth, &stencil, x + 18.0 * s, y + 16.0 * s, 24.0 * s, 16.0 * s, body_col);
+  fill_rect(&dev, &color, &depth, &stencil, x + 14.0 * s, y + 16.0 * s, 8.0 * s, 20.0 * s, dark_col);
+  fill_rect(&dev, &color, &depth, &stencil, x + 38.0 * s, y + 32.0 * s, 10.0 * s, 16.0 * s, dark_col);
+  fill_rect(&dev, &color, &depth, &stencil, x + 20.0 * s, y + 30.0 * s, 4.0 * s, 12.0 * s, dark_col);
+  fill_rect(&dev, &color, &depth, &stencil, x + 50.0 * s, y + 24.0 * s, 4.0 * s, 4.0 * s, accent);
+
+  // Weapon name label fitted inside the bottom of the icon box.
+  let label = weapon_short_name(state.weapon_type);
+  let units = std_text_width_units(label);
+  let max_label_w = w - 8.0 * s;
+  let mut_sx = 0.34 * s;
+  if units > 0.0 and units * mut_sx > max_label_w {
+    mut_sx = max_label_w / units;
+  }
+  let sy = 0.52 * s;
+  let label_sx = mut_sx;
+  // Vertically place near the box bottom (cell height = 20*sy).
+  let label_y = y + h - 20.0 * sy - 2.0 * s;
+  draw_std_text_center(
+    &dev, &color, &depth, &stencil, &assets,
+    label, x + w * 0.5, label_y, label_sx, sy,
+    render::rgba(255, 255, 255, 255), false, 0.0,
+  );
+}
+
+fn draw_top_right(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+) {
+  let s = hud_screen_scale(height);
+  let w = width as F32;
+
+  // Clock (top-right, above money): reVC anchor right-111, y=22.
+  let clock = hud_format_clock(state.hours, state.minutes);
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, clock,
+    w - 111.0 * s, 22.0 * s, s, hud_color(COLOR_CLOCK, 255), true,
+  );
+
+  // Money: reVC anchor right-110, y=43.
+  let money = hud_format_money(state.money);
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, money,
+    w - 110.0 * s, 43.0 * s, s, hud_color(COLOR_MONEY, 255), true,
+  );
+
+  // Health icon (heart glyph "{") + value at right-110, y=65;
+  // heart icon right edge at right-(110+54), matching reVC.
+  let health_v = clamp_f32_local(state.health, 0.0, 100.0);
+  let health_n = (health_v + 0.5) as N32;
+  let hp = pad_digits(health_n, 3);
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, hp,
+    w - 110.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
+  );
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, "\{",
+    w - 164.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
+  );
+
+  // Armor icon (shield glyph "<") + value at right-182, y=65;
+  // shield icon right edge at right-(182+52).
+  let armor_v = clamp_f32_local(state.armor, 0.0, 100.0);
+  let armor_n = (armor_v + 0.5) as N32;
+  let ap = pad_digits(armor_n, 3);
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, ap,
+    w - 182.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
+  );
+  draw_heading_right(
+    &dev, &color, &depth, &stencil, &assets, "<",
+    w - 234.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
+  );
+
+  // Health/armor bars (supplement the authentic icons/numbers).
+  draw_energy_bars(&dev, &color, &depth, &stencil, &state, width, height, s);
+
+  // Wanted stars: 6 star glyphs (font1 standard glyph index 30) at y=87,
+  // spacing 23, anchored trailing right-110.  Active stars cyan, inactive
+  // dark blue, as in reVC.
+  if assets.has_font1 {
+    let sx = 0.7 * s;
+    let sy = 1.25 * s;
+    let star_cell_w = 32.0 * sx;
+    let wanted = if state.wanted > 6 { 6 } else { state.wanted };
+    let i = 0;
+    while i < 6 {
+      let cell_right = w - (110.0 + 23.0 * (i as F32)) * s;
+      let x = cell_right - star_cell_w;
+      let y = 87.0 * s;
+      let col = if (i as N32) < wanted {
+        hud_color(COLOR_WANTED, 255)
+      } else {
+        hud_color(COLOR_NOT_WANTED, 255)
+      };
+      draw_glyph(
+        &dev, &color, &depth, &stencil, &assets.font1, 30,
+        x, y, sx, sy, col,
+      );
+      i += 1;
+    }
+  }
+
+  // Weapon icon: real fist texture for unarmed; fallback coloured silhouette
+  // + weapon label for other weapons (their icons live in model TXDs, not in
+  // loose hud.txd).
+  let wr = hud_weapon_icon_rect(width, height);
+  if state.weapon_type == 0 and assets.has_fist {
+    draw_sprite(
+      &dev, &color, &depth, &stencil, &assets.fist,
+      wr.x, wr.y, wr.w, wr.h, render::rgba(255, 255, 255, 255),
+    );
+  } else {
+    if state.weapon_type != 0 {
+      draw_weapon_fallback_icon(&dev, &color, &depth, &stencil, &assets, &state, width, height, s);
+    }
+  }
+
+  // Ammo display under the weapon icon: clip-reserve, font1 standard,
+  // proportional, pink with black drop shadow like reVC DrawAmmo.
+  let show_ammo = weapon_is_firearm(state.weapon_type)
+    or state.ammo_clip > 0 or state.ammo_reserve > 0;
+  if show_ammo {
+    let ammo = (state.ammo_clip as String) ++ "-" ++ (state.ammo_reserve as String);
+    let asx = 0.5 * s;
+    let asy = 0.8 * s;
+    let ammo_y = 92.0 * s;
+    draw_std_text_center(
+      &dev, &color, &depth, &stencil, &assets, ammo,
+      wr.x + wr.w * 0.5, ammo_y, asx, asy,
+      hud_color(COLOR_AMMO, 255), true, 2.0 * s,
+    );
+  }
+}
+
+fn draw_crosshair(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  width: N32,
+  height: N32,
+) {
+  let s = hud_screen_scale(height);
+  let cx = (width as F32) * 0.5;
+  let cy = (height as F32) * 0.5;
+  let arm = 11.0 * s;
+  let gap = 3.5 * s;
+  let thick = max_f32(1.0, 2.0 * s);
+  let outline = thick + max_f32(1.0, 1.2 * s);
+  let black = render::rgba(0, 0, 0, 190);
+  let white = render::rgba(255, 255, 255, 255);
+
+  // Black outlines (four arms + center gap).
+  fill_rect(&dev, &color, &depth, &stencil, cx - arm - 1.0, cy - outline * 0.5, arm + gap - 1.0, outline, black);
+  fill_rect(&dev, &color, &depth, &stencil, cx + gap + 1.0, cy - outline * 0.5, arm, outline, black);
+  fill_rect(&dev, &color, &depth, &stencil, cx - outline * 0.5, cy - arm - 1.0, outline, arm - gap + 1.0, black);
+  fill_rect(&dev, &color, &depth, &stencil, cx - outline * 0.5, cy + gap + 1.0, outline, arm, black);
+  fill_rect(&dev, &color, &depth, &stencil, cx - 2.0 * s, cy - 2.0 * s, 4.0 * s, 4.0 * s, black);
+
+  // White arms + center dot.
+  fill_rect(&dev, &color, &depth, &stencil, cx - arm, cy - thick * 0.5, arm - gap, thick, white);
+  fill_rect(&dev, &color, &depth, &stencil, cx + gap, cy - thick * 0.5, arm - gap, thick, white);
+  fill_rect(&dev, &color, &depth, &stencil, cx - thick * 0.5, cy - arm, thick, arm - gap, white);
+  fill_rect(&dev, &color, &depth, &stencil, cx - thick * 0.5, cy + gap, thick, arm - gap, white);
+  let dot = max_f32(1.0, 1.5 * s);
+  fill_rect(&dev, &color, &depth, &stencil, cx - dot * 0.5, cy - dot * 0.5, dot, dot, white);
+}
+
+// ---------------------------------------------------------------------------
+// Public draw entry point
+// ---------------------------------------------------------------------------
+
+/// Draw the complete free-roam HUD onto `color` (depth/stencil kept for API
+/// symmetry with the other immediate-mode helpers).  The Device render state
+/// is saved at entry and restored at exit; HUD rendering configures no-ztest,
+/// no-zwrite, no-cull, no-fog, no-stencil, alpha blend (SRCALPHA/INVSRCALPHA)
+/// and vertex alpha.  Returns 0.
+pub fn hud_draw(
+  &dev: &render::Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+) -> N32 {
+  if !state.show_hud {
+    return 0;
+  }
+  let saved = render::device_save_state(&dev);
+  dev.bind_texture(None());
+  dev.set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+  dev.set_render_state(render::RS_FOGENABLE, 0);
+  dev.set_render_state(render::RS_STENCILENABLE, 0);
+  dev.set_render_state(render::RS_ALPHATESTENABLE, 0);
+  dev.set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.set_render_state(render::RS_BLENDENABLE, 1);
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  dev.set_render_state(render::RS_SHADEMODE, render::SHADE_SMOOTH);
+
+  if state.show_radar {
+    draw_radar(&dev, &color, &depth, &stencil, &assets, &state, width, height);
+  }
+  draw_top_right(&dev, &color, &depth, &stencil, &assets, &state, width, height);
+  if state.aiming and weapon_is_firearm(state.weapon_type) {
+    draw_crosshair(&dev, &color, &depth, &stencil, width, height);
+  }
+
+  render::device_restore_state(&dev, saved);
+  0
+}

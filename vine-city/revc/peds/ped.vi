@@ -1,0 +1,958 @@
+/// reVC on-foot player locomotion + actions + shooting subset.
+///
+/// References (read-only):
+///  - vine-city/references/reVC/src/peds/PlayerPed.h/.cpp
+///  - vine-city/references/reVC/src/peds/Ped.h/.cpp
+///  - vine-city/references/reVC/src/core/Pad.h/.cpp
+///  - vine-city/references/reVC/src/weapons/Weapon.cpp
+///
+/// Pure library code: no host IO, no globals, no threads.  All input, camera
+/// heading, collision world, weapon database and time step are explicit.
+///
+/// Units / time base match reVC's 50 Hz game step:
+///  - `time_step` is `CTimer::ms_fTimeStep` (1.0 == 20 ms; 50/30 at 30 Hz).
+///  - velocities are game units per frame (`pos += velocity * time_step`).
+///  - `time_step_ms = time_step * 20.0` drives weapon ms timers.
+///  - heading 0 faces +Y: forward = (-sin(heading), cos(heading), 0).
+///
+/// Movement model (see slop/REVC_FREEROAM_PLAYER.md for equations/choices):
+///  - camera-relative move vector from PedInput.move_x (+right) / move_y
+///    (+forward, i.e. camera look direction).
+///  - walk 0.10, run 0.17, sprint 0.22 game units/frame; crouch x0.5;
+///    aiming x0.35 and faces camera heading; smooth turn rate 15 deg/frame
+///    (CalcNewVelocity headingChangeRate) and planar acceleration 0.02/frame.
+///  - jump impulse 8.5/70 = 0.1214286 (CPed::FinishLaunchCB + mass 70),
+///    gravity 0.008 per frame^2 (Physical.h GRAVITY).
+///  - collision: ground_z snaps feet with 0.2 step up / 0.2 snap down while
+///    grounded; horizontal line sweep + sphere push resolves walls.
+///  - weapon actions call #revc::weapons::weapon.
+///
+/// Deferred (documented): swimming, climbing/ladders, fall damage, ragdoll,
+/// drive-by, weapon models/animations, vehicle-enter search (hooks are
+/// explicit), headshots/ped hitboxes (shots only test collision world solids).
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_length,
+  vec3_heading, sin_f32, cos_f32, atan2_f32, PI,
+};
+use #revc::core::pad::{
+  Pad, pad_are_player_controls_disabled, pad_get_target,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, CollisionHit, collision_world_ground_z,
+  collision_world_line, collision_world_sphere,
+};
+use #revc::weapons::weapon::{
+  WeaponDB, WeaponInfo, WeaponState, ShotResult,
+  weapon_state_new, weapon_state_equip, weapon_state_update,
+  weapon_state_reload, weapon_state_cycle_next, weapon_state_cycle_prev,
+  weapon_state_set_aiming, weapon_fire, weapon_melee, weapon_db_info,
+  shot_result_none,
+  WEAPONTYPE_UNARMED, WEAPON_FIRE_MELEE, WEAPONFLAG_CANAIM,
+};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const GRAVITY: F32 = 0.008;
+pub const PED_MASS: F32 = 70.0;
+pub const JUMP_FORCE: F32 = 8.5;
+pub const JUMP_SPEED: F32 = 8.5 / 70.0;
+
+// Velocities in game units per 1/50 s frame (Ped.cpp CalculateNewVelocity
+// animation-derived velocities: walk ~0.10, run ~0.17, sprint ~0.22).
+pub const WALK_SPEED: F32 = 0.10;
+pub const RUN_SPEED: F32 = 0.17;
+pub const SPRINT_SPEED: F32 = 0.22;
+pub const CROUCH_SPEED_FACTOR: F32 = 0.5;
+pub const AIM_SPEED_FACTOR: F32 = 0.35;
+pub const AIR_CONTROL_FACTOR: F32 = 0.25;
+pub const MOVE_ACCEL: F32 = 0.02;
+pub const MOVE_DECEL: F32 = 0.03;
+pub const HEADING_CHANGE_RATE_DEG: F32 = 15.0; // Ped.cpp m_headingRate
+pub const HEADING_TURN_RATE: F32 = 0.2617993877991494; // 15 deg in rad
+pub const MAX_FALL_SPEED: F32 = 1.5;
+
+pub const PLAYER_RADIUS: F32 = 0.4;
+pub const PLAYER_HEIGHT: F32 = 1.8;
+pub const STAND_CENTER_HEIGHT: F32 = 0.9;
+pub const CROUCH_CENTER_HEIGHT: F32 = 0.5;
+pub const STAND_MUZZLE_HEIGHT: F32 = 1.35;
+pub const CROUCH_MUZZLE_HEIGHT: F32 = 0.85;
+pub const MUZZLE_FORWARD: F32 = 0.25;
+pub const GROUND_STEP_UP: F32 = 0.2;
+pub const GROUND_SNAP_DOWN: F32 = 0.2;
+pub const WALL_PROBE_MARGIN: F32 = 0.005;
+
+pub const PLAYER_MAX_HEALTH: F32 = 100.0;
+pub const PLAYER_MAX_ARMOR: F32 = 100.0;
+pub const PLAYER_INITIAL_STAMINA: F32 = 150.0;
+pub const PLAYER_MAX_STAMINA: F32 = 150.0;
+pub const PLAYER_MIN_STAMINA: F32 = -150.0;
+pub const HIT_FLASH_MS: F32 = 200.0;
+
+// reVC eMoveState (Ped.h).
+pub const PEDMOVE_NONE: N32 = 0;
+pub const PEDMOVE_STILL: N32 = 1;
+pub const PEDMOVE_WALK: N32 = 2;
+pub const PEDMOVE_JOG: N32 = 3;
+pub const PEDMOVE_RUN: N32 = 4;
+pub const PEDMOVE_SPRINT: N32 = 5;
+pub const PEDMOVE_THROWN: N32 = 6;
+
+// High-level PlayerPed states and actions for HUD/script integration.
+pub const PED_STATE_ON_FOOT: N32 = 0;
+pub const PED_STATE_IN_VEHICLE: N32 = 1;
+pub const PED_STATE_DEAD: N32 = 2;
+
+pub const PED_ACTION_IDLE: N32 = 0;
+pub const PED_ACTION_WALK: N32 = 1;
+pub const PED_ACTION_RUN: N32 = 2;
+pub const PED_ACTION_SPRINT: N32 = 3;
+pub const PED_ACTION_CROUCH: N32 = 4;
+pub const PED_ACTION_AIM: N32 = 5;
+pub const PED_ACTION_FIRE: N32 = 6;
+pub const PED_ACTION_MELEE: N32 = 7;
+pub const PED_ACTION_JUMP: N32 = 8;
+pub const PED_ACTION_FALL: N32 = 9;
+pub const PED_ACTION_RELOAD: N32 = 10;
+pub const PED_ACTION_IN_VEHICLE: N32 = 11;
+pub const PED_ACTION_DEAD: N32 = 12;
+
+// ---------------------------------------------------------------------------
+// PedInput + Pad mapping
+// ---------------------------------------------------------------------------
+
+/// Explicit on-foot input.
+///  - move_x: -1 left .. +1 right (camera-relative)
+///  - move_y: -1 back .. +1 forward (camera-relative)
+///  - run: hold to run (otherwise walk); sprint: hold to sprint
+///  - jump/crouch/aim/fire/melee: see player_update_on_foot
+///  - reload/next_weapon/prev_weapon/enter_exit: edge-triggered actions
+pub struct* PedInput(pub {
+  move_x: F32,
+  move_y: F32,
+  run: Bool,
+  sprint: Bool,
+  jump: Bool,
+  crouch: Bool,
+  aim: Bool,
+  fire: Bool,
+  reload: Bool,
+  next_weapon: Bool,
+  prev_weapon: Bool,
+  melee: Bool,
+  enter_exit: Bool,
+});
+
+pub fn ped_input_default() -> PedInput {
+  PedInput({
+    move_x: 0.0,
+    move_y: 0.0,
+    run: false,
+    sprint: false,
+    jump: false,
+    crouch: false,
+    aim: false,
+    fire: false,
+    reload: false,
+    next_weapon: false,
+    prev_weapon: false,
+    melee: false,
+    enter_exit: false,
+  })
+}
+
+fn abs_i32(x: I32) -> I32 { if x < +0 { -x } else { x } }
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn wrap_angle(a: F32) -> F32 {
+  let x = a;
+  let guard = 0;
+  while x > PI and guard < 1000 {
+    x = x - 6.283185307179586;
+    guard += 1;
+  }
+  while x < -PI and guard < 1000 {
+    x = x + 6.283185307179586;
+    guard += 1;
+  }
+  x
+}
+
+/// Pad stick/dpad raw axis following CPad::GetPedWalkLeftRight/UpDown modes
+/// (0/2 blend analog stick with half dpad, 1/3 use stick directly).
+/// Sign is already PedInput convention: +x right, +y forward (dpad_up).
+fn ped_pad_raw_axis(&pad: &Pad, horizontal: Bool) -> I32 {
+  let axis = if horizontal { pad.new_state.left_stick_x } else { pad.new_state.left_stick_y };
+  if pad.mode == +1 or pad.mode == +3 {
+    axis
+  } else {
+    if pad.mode == +0 or pad.mode == +2 {
+      let dpad = if horizontal {
+        (pad.new_state.dpad_right - pad.new_state.dpad_left) / +2
+      } else {
+        (pad.new_state.dpad_up - pad.new_state.dpad_down) / +2
+      };
+      if abs_i32(axis) > abs_i32(dpad) { axis } else { dpad }
+    } else {
+      +0
+    }
+  }
+}
+
+/// Normalize gamepad/PC axis.  reVC PC temp pad states use +-128 for full
+/// deflection, PS2 raw sticks can be +-32767; clamp /128 covers both.
+fn ped_axis_norm(raw: I32) -> F32 {
+  clamp_f32((raw as F32) / 128.0, -1.0, 1.0)
+}
+
+fn ped_pad_fire(&pad: &Pad) -> Bool {
+  if pad.mode == +0 or pad.mode == +1 { pad.new_state.circle != +0 }
+  else {
+    if pad.mode == +2 { pad.new_state.cross != +0 }
+    else {
+      if pad.mode == +3 { pad.new_state.right_shoulder1 != +0 }
+      else { false }
+    }
+  }
+}
+
+/// reVC CPad::GetSprint.
+fn ped_pad_sprint(&pad: &Pad) -> Bool {
+  if pad.mode == +0 or pad.mode == +1 or pad.mode == +3 {
+    pad.new_state.cross != +0
+  } else {
+    if pad.mode == +2 { pad.new_state.circle != +0 } else { false }
+  }
+}
+
+fn pad_just_down(a: I32, b: I32) -> Bool {
+  a != +0 and b == +0
+}
+
+/// Map a reVC `Pad` to `PedInput` using the PS2/reVC default controller
+/// layout (mode 0) and analogous buttons for extra actions:
+///  - move: left stick / dpad (mode 0/2 blend as CPad)
+///  - run: automatically when stick magnitude >= 0.5
+///  - sprint: Cross (GetSprint; Circle in mode 2)
+///  - jump: Square just-down (JumpJustDown)
+///  - crouch: LeftShock held (DuckJustDown toggles in reVC; held here)
+///  - aim: GetTarget (RightShoulder1 mode 0/1/2, LeftShoulder1 mode 3)
+///  - fire: Circle (GetWeapon mode 0/1, Cross mode 2, RightShoulder1 mode 3)
+///  - melee: same trigger as fire (reVC unarmed/melee uses attack button);
+///    PlayerPed prioritizes firearm fire if both are set.
+///  - reload: Select just-down (VC has no dedicated reload button; deviation)
+///  - next/prev weapon: RightShoulder2 / LeftShoulder2 just-down
+///    (CycleWeaponRightJustDown / LeftJustDown)
+///  - enter_exit: Triangle just-down (ExitVehicleJustDown; on-foot hooks are
+///    explicit so PlayerPed ignores this for vehicle search)
+pub fn ped_input_from_pad(&pad: &Pad) -> PedInput {
+  let inp = ped_input_default();
+  if pad_are_player_controls_disabled(&pad) {
+    return inp;
+  }
+  let mx = ped_axis_norm(ped_pad_raw_axis(&pad, true));
+  let my = ped_axis_norm(ped_pad_raw_axis(&pad, false));
+  let mag = (mx * mx + my * my).sqrt();
+  inp.move_x = mx;
+  inp.move_y = my;
+  inp.run = mag > 0.5;
+  inp.sprint = ped_pad_sprint(&pad);
+  inp.jump = pad_just_down(pad.new_state.square, pad.old_state.square);
+  inp.crouch = pad.new_state.left_shock != +0;
+  inp.aim = pad_get_target(&pad);
+  inp.fire = ped_pad_fire(&pad);
+  inp.melee = inp.fire;
+  inp.reload = pad_just_down(pad.new_state.select, pad.old_state.select);
+  inp.next_weapon = pad_just_down(pad.new_state.right_shoulder2, pad.old_state.right_shoulder2);
+  inp.prev_weapon = pad_just_down(pad.new_state.left_shoulder2, pad.old_state.left_shoulder2);
+  inp.enter_exit = pad_just_down(pad.new_state.triangle, pad.old_state.triangle);
+  inp
+}
+
+// ---------------------------------------------------------------------------
+// PlayerPed / PlayerEvents
+// ---------------------------------------------------------------------------
+
+pub struct* PlayerPed(pub {
+  pos: Vec3,                 // feet position
+  heading: F32,              // facing yaw, forward = (-sin, cos)
+  velocity: Vec3,            // game units per frame
+  health: F32,
+  armor: F32,
+  on_ground: Bool,
+  crouched: Bool,
+  state: N32,                // PED_STATE_*
+  action: N32,               // PED_ACTION_*
+  move_state: N32,           // PEDMOVE_*
+  stamina: F32,
+  max_stamina: F32,
+  in_vehicle: Bool,
+  vehicle_handle: I32,
+  weapon: WeaponState,
+  aiming: Bool,
+  fire_cooldown_ms: F32,     // mirror of weapon.cooldown_ms
+  melee_cooldown_ms: F32,    // mirror of weapon.melee_cooldown_ms
+  hit_flash: F32,            // ms remaining
+  last_damage: F32,
+  move_speed: F32,           // planar speed magnitude game units/frame
+  // Edge detection / deferred vehicle transition events (internal).
+  prev_jump: Bool,
+  prev_enter_exit: Bool,
+  prev_reload: Bool,
+  prev_next_weapon: Bool,
+  prev_prev_weapon: Bool,
+  prev_melee: Bool,
+  entered_vehicle_pending: Bool,
+  exited_vehicle_pending: Bool,
+});
+
+pub struct* PlayerEvents(pub {
+  shot: ShotResult,
+  fired: Bool,
+  hit: Bool,
+  hit_point: Vec3,
+  normal: Vec3,
+  surface: N32,
+  model: I32,
+  damage: N32,
+  fired_weapon: N32,
+  ammo_after: I32,
+  reserve_after: I32,
+  jumped: Bool,
+  landed: Bool,
+  landed_speed: F32,
+  melee: Bool,
+  melee_hit: Bool,
+  reload_started: Bool,
+  reload_completed: Bool,
+  weapon_switched: Bool,
+  weapon_type: N32,
+  crouched_changed: Bool,
+  aiming: Bool,
+  entered_vehicle: Bool,
+  exited_vehicle: Bool,
+  hit_wall: Bool,
+  action: N32,
+});
+
+pub fn player_events_empty() -> PlayerEvents {
+  PlayerEvents({
+    shot: shot_result_none(),
+    fired: false,
+    hit: false,
+    hit_point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 0.0),
+    surface: 0,
+    model: -1,
+    damage: 0,
+    fired_weapon: WEAPONTYPE_UNARMED,
+    ammo_after: +0,
+    reserve_after: +0,
+    jumped: false,
+    landed: false,
+    landed_speed: 0.0,
+    melee: false,
+    melee_hit: false,
+    reload_started: false,
+    reload_completed: false,
+    weapon_switched: false,
+    weapon_type: WEAPONTYPE_UNARMED,
+    crouched_changed: false,
+    aiming: false,
+    entered_vehicle: false,
+    exited_vehicle: false,
+    hit_wall: false,
+    action: PED_ACTION_IDLE,
+  })
+}
+
+/// `CPlayerPed` constructor subset.  Starts on foot with Unarmed selected
+/// (owned slots empty), full health/stamina and zero velocity.
+pub fn player_new(spawn_pos: Vec3, heading: F32, &weapons: &WeaponDB) -> PlayerPed {
+  let wstate = weapon_state_new();
+  weapon_state_equip(&wstate, WEAPONTYPE_UNARMED, +0, &weapons);
+  PlayerPed({
+    pos: spawn_pos,
+    heading: wrap_angle(heading),
+    velocity: vec3(0.0, 0.0, 0.0),
+    health: PLAYER_MAX_HEALTH,
+    armor: 0.0,
+    on_ground: false,
+    crouched: false,
+    state: PED_STATE_ON_FOOT,
+    action: PED_ACTION_IDLE,
+    move_state: PEDMOVE_STILL,
+    stamina: PLAYER_INITIAL_STAMINA,
+    max_stamina: PLAYER_MAX_STAMINA,
+    in_vehicle: false,
+    vehicle_handle: -1,
+    weapon: wstate,
+    aiming: false,
+    fire_cooldown_ms: 0.0,
+    melee_cooldown_ms: 0.0,
+    hit_flash: 0.0,
+    last_damage: 0.0,
+    move_speed: 0.0,
+    prev_jump: false,
+    prev_enter_exit: false,
+    prev_reload: false,
+    prev_next_weapon: false,
+    prev_prev_weapon: false,
+    prev_melee: false,
+    entered_vehicle_pending: false,
+    exited_vehicle_pending: false,
+  })
+}
+
+pub fn player_set_pos(&p: &PlayerPed, pos: Vec3) {
+  p.pos = pos;
+  p.velocity = vec3(0.0, 0.0, 0.0);
+  p.on_ground = false;
+  p.move_speed = 0.0;
+  if !p.in_vehicle {
+    p.state = PED_STATE_ON_FOOT;
+    p.action = PED_ACTION_IDLE;
+    p.move_state = PEDMOVE_STILL;
+  }
+}
+
+pub fn player_forward(&p: &PlayerPed) -> Vec3 {
+  vec3(-sin_f32(p.heading), cos_f32(p.heading), 0.0)
+}
+
+/// Enter vehicle state hook: freezes on-foot updates until
+/// `player_exit_vehicle`; next on-foot update reports `entered_vehicle`.
+pub fn player_enter_vehicle(&p: &PlayerPed, handle: I32) -> Bool {
+  if p.in_vehicle or p.state == PED_STATE_DEAD {
+    return false;
+  }
+  p.in_vehicle = true;
+  p.vehicle_handle = handle;
+  p.state = PED_STATE_IN_VEHICLE;
+  p.action = PED_ACTION_IN_VEHICLE;
+  p.move_state = PEDMOVE_STILL;
+  p.velocity = vec3(0.0, 0.0, 0.0);
+  p.move_speed = 0.0;
+  p.crouched = false;
+  p.aiming = false;
+  p.on_ground = false;
+  p.entered_vehicle_pending = true;
+  true
+}
+
+/// Exit vehicle state hook: places player at `pos`/`heading`; next on-foot
+/// update reports `exited_vehicle`.
+pub fn player_exit_vehicle(&p: &PlayerPed, pos: Vec3, heading: F32) -> Bool {
+  if !p.in_vehicle {
+    return false;
+  }
+  p.in_vehicle = false;
+  p.vehicle_handle = -1;
+  p.pos = pos;
+  p.heading = wrap_angle(heading);
+  p.velocity = vec3(0.0, 0.0, 0.0);
+  p.on_ground = false;
+  p.crouched = false;
+  p.aiming = false;
+  p.move_speed = 0.0;
+  p.move_state = PEDMOVE_STILL;
+  if p.state != PED_STATE_DEAD {
+    p.state = PED_STATE_ON_FOOT;
+    p.action = PED_ACTION_IDLE;
+  }
+  p.exited_vehicle_pending = true;
+  true
+}
+
+/// Damage helper for HUD/health integration (armor absorbs first).
+pub fn player_take_damage(&p: &PlayerPed, damage: F32) -> F32 {
+  if damage <= 0.0 { return 0.0; }
+  let absorbed = if p.armor >= damage { damage } else { p.armor };
+  if absorbed > 0.0 {
+    p.armor = p.armor - absorbed;
+    if p.armor < 0.0 { p.armor = 0.0; }
+  }
+  let remaining = damage - absorbed;
+  p.health = p.health - remaining;
+  if p.health < 0.0 { p.health = 0.0; }
+  p.last_damage = damage;
+  p.hit_flash = HIT_FLASH_MS;
+  if p.health <= 0.0 {
+    p.state = PED_STATE_DEAD;
+    p.action = PED_ACTION_DEAD;
+    p.aiming = false;
+    p.velocity = vec3(0.0, 0.0, 0.0);
+    p.move_speed = 0.0;
+  }
+  remaining
+}
+
+pub fn player_apply_damage(&p: &PlayerPed, damage: F32) -> F32 {
+  player_take_damage(&p, damage)
+}
+
+/// Resolve horizontal wall motion: line sweep stops the capsule center one
+/// radius short of the first wall, then sphere push-out resolves overlaps
+/// (iterated up to 3 times).  Returns updated (x, y) and whether hit.
+fn resolve_horizontal_walls(
+  &db: &CollisionDB,
+  &cw: &CollisionWorld,
+  old_pos: Vec3,
+  desired_x: F32,
+  desired_y: F32,
+  z: F32,
+  crouched: Bool,
+  &velocity: &Vec3,
+) -> (F32, F32, Bool) {
+  let mut_x = desired_x;
+  let mut_y = desired_y;
+  let mut_hit = false;
+  let dx = desired_x - old_pos.x;
+  let dy = desired_y - old_pos.y;
+  let len = (dx * dx + dy * dy).sqrt();
+  let center_h = if crouched { CROUCH_CENTER_HEIGHT } else { STAND_CENTER_HEIGHT };
+  if len > 0.000001 {
+    let sx = dx / len;
+    let sy = dy / len;
+    let start = vec3(old_pos.x, old_pos.y, z + center_h);
+    // Extend the sweep by the capsule radius so a step that does not itself
+    // cross the wall still detects a wall already within the player radius
+    // (prevents creeping toward the face when a step is very small).
+    let probe_len = len + PLAYER_RADIUS + WALL_PROBE_MARGIN + 0.001;
+    let end = vec3(
+      old_pos.x + sx * probe_len,
+      old_pos.y + sy * probe_len,
+      z + center_h,
+    );
+    let hit = collision_world_line(&db, &cw, start, end);
+    if hit.hit {
+      // Orient the collision normal outward against the motion so the
+      // projection is robust to either normal sign convention.
+      let n_dot_dir = hit.normal.x * sx + hit.normal.y * sy;
+      let nx = if n_dot_dir > 0.0 { 0.0 - hit.normal.x } else { hit.normal.x };
+      let ny = if n_dot_dir > 0.0 { 0.0 - hit.normal.y } else { hit.normal.y };
+      let nlen = (nx * nx + ny * ny).sqrt();
+      if nlen > 0.000001 {
+        let ux = nx / nlen;
+        let uy = ny / nlen;
+        let target = PLAYER_RADIUS + WALL_PROBE_MARGIN;
+        let signed = (desired_x - hit.point.x) * ux + (desired_y - hit.point.y) * uy;
+        if signed < target {
+          let push = target - signed;
+          mut_x = desired_x + ux * push;
+          mut_y = desired_y + uy * push;
+          let vn = velocity.x * ux + velocity.y * uy;
+          if vn < 0.0 {
+            velocity.x = velocity.x - ux * vn;
+            velocity.y = velocity.y - uy * vn;
+          }
+          mut_hit = true;
+        }
+      }
+    }
+  }
+  // Sphere push-out (handles walls/tight corners/start overlaps).  Ignore
+  // mostly-vertical contacts: grounding is resolved by ground_z.
+  let pass = 0;
+  let active = true;
+  while pass < 3 and active {
+    let center = vec3(mut_x, mut_y, z + center_h);
+    let sh = collision_world_sphere(&db, &cw, center, PLAYER_RADIUS, 0.0);
+    if sh.hit and abs_f32(sh.normal.z) < 0.7 {
+      let push = sh.distance + WALL_PROBE_MARGIN;
+      mut_x += sh.normal.x * push;
+      mut_y += sh.normal.y * push;
+      let vn = velocity.x * sh.normal.x + velocity.y * sh.normal.y;
+      if vn < 0.0 {
+        velocity.x = velocity.x - sh.normal.x * vn;
+        velocity.y = velocity.y - sh.normal.y * vn;
+      }
+      mut_hit = true;
+    } else {
+      active = false;
+    }
+    pass += 1;
+  }
+  (mut_x, mut_y, mut_hit)
+}
+
+/// One deterministic on-foot update.
+///
+/// `camera_heading` uses the same yaw convention as player heading
+/// (forward = (-sin(camera_heading), cos(camera_heading))).  If the ped is in
+/// a vehicle this performs no locomotion/weapon work and returns only a
+/// pending `entered_vehicle`/`exited_vehicle` event.
+pub fn player_update_on_foot(
+  &p: &PlayerPed,
+  &input: &PedInput,
+  camera_heading: F32,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  &weapons: &WeaponDB,
+  time_step: F32,
+) -> PlayerEvents {
+  let ev = player_events_empty();
+  ev.weapon_type = p.weapon.weapon_type;
+  ev.action = p.action;
+
+  if p.in_vehicle {
+    if p.entered_vehicle_pending {
+      ev.entered_vehicle = true;
+      p.entered_vehicle_pending = false;
+    }
+    ev.weapon_type = p.weapon.weapon_type;
+    ev.action = p.action;
+    return ev;
+  }
+  if p.exited_vehicle_pending {
+    ev.exited_vehicle = true;
+    p.exited_vehicle_pending = false;
+  }
+  if p.state == PED_STATE_DEAD {
+    ev.weapon_type = p.weapon.weapon_type;
+    ev.action = PED_ACTION_DEAD;
+    return ev;
+  }
+  if time_step <= 0.0 {
+    ev.weapon_type = p.weapon.weapon_type;
+    ev.action = p.action;
+    return ev;
+  }
+
+  let dt_ms = time_step * 20.0;
+  let dt = time_step;
+
+  // Timers.
+  let reload_completed = weapon_state_update(&p.weapon, dt_ms, &weapons);
+  ev.reload_completed = reload_completed;
+  p.fire_cooldown_ms = p.weapon.cooldown_ms;
+  p.melee_cooldown_ms = p.weapon.melee_cooldown_ms;
+  if p.hit_flash > 0.0 {
+    p.hit_flash = p.hit_flash - dt_ms;
+    if p.hit_flash < 0.0 { p.hit_flash = 0.0; }
+  }
+
+  // Input edges.
+  let jump_edge = input.jump and !p.prev_jump;
+  let enter_exit_edge = input.enter_exit and !p.prev_enter_exit;
+  let reload_edge = input.reload and !p.prev_reload;
+  let next_edge = input.next_weapon and !p.prev_next_weapon;
+  let prev_edge = input.prev_weapon and !p.prev_prev_weapon;
+  let _ = enter_exit_edge; // vehicle entity search is handled by hooks
+
+  // Weapon switching / reload requests.
+  if next_edge {
+    if weapon_state_cycle_next(&p.weapon, &weapons) {
+      ev.weapon_switched = true;
+    }
+  }
+  if prev_edge {
+    if weapon_state_cycle_prev(&p.weapon, &weapons) {
+      ev.weapon_switched = true;
+    }
+  }
+  if reload_edge {
+    if weapon_state_reload(&p.weapon, &weapons) {
+      ev.reload_started = true;
+    }
+  }
+  let info = weapon_db_info(&weapons, p.weapon.weapon_type);
+
+  // Aim state: reVC CANAIM flag gates target aiming.
+  let aimable = (info.flags & WEAPONFLAG_CANAIM) != 0;
+  p.aiming = input.aim and aimable;
+  weapon_state_set_aiming(&p.weapon, p.aiming);
+  ev.aiming = p.aiming;
+
+  // Input vector (clamped to unit disc; strength keeps analog magnitude).
+  let raw_mx = clamp_f32(input.move_x, -1.0, 1.0);
+  let raw_my = clamp_f32(input.move_y, -1.0, 1.0);
+  let raw_mag = (raw_mx * raw_mx + raw_my * raw_my).sqrt();
+  let strength = if raw_mag > 1.0 { 1.0 } else { raw_mag };
+  let mut_nx = 0.0;
+  let mut_ny = 0.0;
+  if raw_mag > 0.000001 {
+    mut_nx = raw_mx / raw_mag;
+    mut_ny = raw_my / raw_mag;
+  }
+  let cam_sin = sin_f32(camera_heading);
+  let cam_cos = cos_f32(camera_heading);
+  // camera forward = (-sin, cos), right = (cos, sin)
+  let move_dx = cam_cos * mut_nx - cam_sin * mut_ny;
+  let move_dy = cam_sin * mut_nx + cam_cos * mut_ny;
+
+  // Crouch (held; cleared by sprint/jump/air).
+  let want_crouch = input.crouch and p.on_ground and !input.sprint and !jump_edge;
+  if want_crouch != p.crouched {
+    p.crouched = want_crouch;
+    ev.crouched_changed = true;
+  }
+
+  // Heading target: moving faces move direction; aiming faces camera.
+  let has_move = strength > 0.001;
+  if p.aiming {
+    let turn = wrap_angle(camera_heading - p.heading);
+    let max_turn = HEADING_TURN_RATE * dt;
+    if abs_f32(turn) <= max_turn {
+      p.heading = wrap_angle(p.heading + turn);
+    } else {
+      let sgn = if turn < 0.0 { -1.0 } else { 1.0 };
+      p.heading = wrap_angle(p.heading + sgn * max_turn);
+    }
+  } else {
+    if has_move {
+      let target_heading = atan2_f32(-move_dx, move_dy);
+      let turn = wrap_angle(target_heading - p.heading);
+      let max_turn = HEADING_TURN_RATE * dt;
+      if abs_f32(turn) <= max_turn {
+        p.heading = wrap_angle(p.heading + turn);
+      } else {
+        let sgn = if turn < 0.0 { -1.0 } else { 1.0 };
+        p.heading = wrap_angle(p.heading + sgn * max_turn);
+      }
+    }
+  }
+
+  // Movement speed selection.
+  let sprint_eff = input.sprint and has_move and !p.crouched and p.on_ground
+    and p.stamina > PLAYER_MIN_STAMINA;
+  let mut_target_speed = WALK_SPEED;
+  if input.run and !sprint_eff {
+    mut_target_speed = RUN_SPEED;
+  }
+  if sprint_eff {
+    mut_target_speed = SPRINT_SPEED;
+  }
+  if p.crouched {
+    mut_target_speed = mut_target_speed * CROUCH_SPEED_FACTOR;
+  }
+  if p.aiming {
+    mut_target_speed = WALK_SPEED * AIM_SPEED_FACTOR;
+    if p.crouched {
+      mut_target_speed = mut_target_speed * CROUCH_SPEED_FACTOR;
+    }
+  }
+  mut_target_speed = mut_target_speed * strength;
+
+  let desired_vx = move_dx * mut_target_speed;
+  let desired_vy = move_dy * mut_target_speed;
+  let cur_vx = p.velocity.x;
+  let cur_vy = p.velocity.y;
+  let dvx = desired_vx - cur_vx;
+  let dvy = desired_vy - cur_vy;
+  let dv_len = (dvx * dvx + dvy * dvy).sqrt();
+  let mut_accel = if has_move { MOVE_ACCEL } else { MOVE_DECEL };
+  if !p.on_ground { mut_accel = mut_accel * AIR_CONTROL_FACTOR; }
+  let max_delta = mut_accel * dt;
+  if dv_len <= max_delta or dv_len < 0.0000001 {
+    p.velocity.x = desired_vx;
+    p.velocity.y = desired_vy;
+  } else {
+    p.velocity.x = cur_vx + (dvx / dv_len) * max_delta;
+    p.velocity.y = cur_vy + (dvy / dv_len) * max_delta;
+  }
+
+  // Stamina (UseSprintEnergy / RestoreSprintEnergy scaled by time_step).
+  if sprint_eff {
+    p.stamina = p.stamina - dt;
+    if p.stamina < PLAYER_MIN_STAMINA { p.stamina = PLAYER_MIN_STAMINA; }
+  } else {
+    let restore = if input.run and has_move { 0.3 } else { 1.0 };
+    p.stamina = p.stamina + restore * dt * 0.5;
+    if p.stamina > p.max_stamina { p.stamina = p.max_stamina; }
+  }
+
+  // Jump / vertical step.
+  let was_on_ground = p.on_ground;
+  let was_jumped = jump_edge and p.on_ground and !p.crouched;
+  if was_jumped {
+    p.velocity.z = JUMP_SPEED;
+    p.on_ground = false;
+    ev.jumped = true;
+  }
+  let was_grounded = was_on_ground and !was_jumped;
+
+  let airborne_before = !p.on_ground;
+  if airborne_before {
+    p.velocity.z = p.velocity.z - GRAVITY * dt;
+    if p.velocity.z < -MAX_FALL_SPEED { p.velocity.z = -MAX_FALL_SPEED; }
+  }
+
+  let old_pos = p.pos;
+  let new_x0 = old_pos.x + p.velocity.x * dt;
+  let new_y0 = old_pos.y + p.velocity.y * dt;
+  let new_z0 = old_pos.z + p.velocity.z * dt;
+
+  // Horizontal collision sweep + sphere push at current feet z.
+  let (new_x, new_y, hit_wall) = resolve_horizontal_walls(
+    &db, &w, old_pos, new_x0, new_y0, old_pos.z, p.crouched, &p.velocity,
+  );
+  let mut_new_z = new_z0;
+  if hit_wall { ev.hit_wall = true; }
+
+  // Ground snap / landing.
+  let snap_down = if was_grounded { GROUND_SNAP_DOWN } else { 0.02 };
+  let from_z = mut_new_z + GROUND_STEP_UP;
+  let max_drop = GROUND_STEP_UP + snap_down;
+  let ground_opt = collision_world_ground_z(&db, &w, new_x, new_y, from_z, max_drop);
+  match ground_opt {
+    Some(gz) {
+      if was_grounded or p.velocity.z <= 0.0 {
+        if !was_grounded and p.velocity.z < 0.0 {
+          ev.landed = true;
+          ev.landed_speed = 0.0 - p.velocity.z;
+        }
+        mut_new_z = gz;
+        if p.velocity.z < 0.0 or was_grounded {
+          p.velocity.z = 0.0;
+        }
+        p.on_ground = true;
+      } else {
+        // Rising jump still close to the ground: do not snap.
+        p.on_ground = false;
+      }
+    }
+    None() {
+      if was_on_ground and !was_jumped {
+        // Walked off a ledge: begin falling next step.
+        p.on_ground = false;
+        p.velocity.z = 0.0 - GRAVITY * dt;
+      } else {
+        p.on_ground = false;
+      }
+    }
+  }
+  p.pos = vec3(new_x, new_y, mut_new_z);
+  p.move_speed = (p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y).sqrt();
+
+  // Shooting / melee after movement so aim heading/origin are current.
+  let aim_heading = if p.aiming { camera_heading } else { p.heading };
+  let aim_dir = vec3(-sin_f32(aim_heading), cos_f32(aim_heading), 0.0);
+  let muzzle_h = if p.crouched { CROUCH_MUZZLE_HEIGHT } else { STAND_MUZZLE_HEIGHT };
+  let muzzle = vec3(
+    p.pos.x + aim_dir.x * MUZZLE_FORWARD,
+    p.pos.y + aim_dir.y * MUZZLE_FORWARD,
+    p.pos.z + muzzle_h,
+  );
+  let fire_trigger = input.fire;
+  let melee_only = input.melee and !input.fire;
+  let mut_shot = shot_result_none();
+  let mut_shot_valid = false;
+  if fire_trigger {
+    let s = weapon_fire(&p.weapon, &weapons, &db, &w, muzzle, aim_dir);
+    mut_shot = s;
+    mut_shot_valid = true;
+    if s.fired {
+      ev.fired = true;
+    }
+    if s.reload_started {
+      ev.reload_started = true;
+    }
+  } else {
+    if melee_only {
+      let s = weapon_melee(&p.weapon, &weapons, &db, &w, muzzle, aim_dir);
+      mut_shot = s;
+      mut_shot_valid = true;
+      if s.fired {
+        ev.fired = true;
+      }
+    }
+  }
+  if mut_shot_valid {
+    ev.shot = mut_shot;
+    ev.hit = mut_shot.hit;
+    ev.hit_point = mut_shot.hit_point;
+    ev.normal = mut_shot.normal;
+    ev.surface = mut_shot.surface;
+    ev.model = mut_shot.model;
+    ev.damage = mut_shot.damage;
+    ev.fired_weapon = mut_shot.fired_weapon;
+    ev.ammo_after = mut_shot.ammo_after;
+    ev.reserve_after = mut_shot.reserve_after;
+    ev.melee = mut_shot.melee and mut_shot.fired;
+    ev.melee_hit = mut_shot.melee and mut_shot.fired and mut_shot.hit;
+  } else {
+    ev.shot = shot_result_none();
+    ev.fired_weapon = p.weapon.weapon_type;
+    ev.ammo_after = p.weapon.clip_ammo;
+    ev.reserve_after = p.weapon.reserve_ammo;
+  }
+  p.fire_cooldown_ms = p.weapon.cooldown_ms;
+  p.melee_cooldown_ms = p.weapon.melee_cooldown_ms;
+
+  // Action / move state.
+  let mut_action = PED_ACTION_IDLE;
+  let mut_move_state = PEDMOVE_STILL;
+  if !p.on_ground {
+    if p.velocity.z > 0.0 {
+      mut_action = PED_ACTION_JUMP;
+    } else {
+      mut_action = PED_ACTION_FALL;
+    }
+  } else {
+    if has_move and p.move_speed > 0.005 {
+      if sprint_eff {
+        mut_action = PED_ACTION_SPRINT;
+        mut_move_state = PEDMOVE_SPRINT;
+      } else {
+        if input.run {
+          mut_action = PED_ACTION_RUN;
+          mut_move_state = PEDMOVE_RUN;
+        } else {
+          mut_action = PED_ACTION_WALK;
+          mut_move_state = PEDMOVE_WALK;
+        }
+      }
+      if p.crouched {
+        mut_action = PED_ACTION_CROUCH;
+      }
+      if p.aiming and !p.crouched {
+        mut_action = PED_ACTION_AIM;
+      }
+    } else {
+      if p.crouched {
+        mut_action = PED_ACTION_CROUCH;
+      } else {
+        if p.aiming {
+          mut_action = PED_ACTION_AIM;
+        } else {
+          mut_action = PED_ACTION_IDLE;
+        }
+      }
+    }
+  }
+  if ev.fired {
+    if ev.melee {
+      mut_action = PED_ACTION_MELEE;
+    } else {
+      mut_action = PED_ACTION_FIRE;
+    }
+  }
+  if p.weapon.reload_ms > 0.0 {
+    mut_action = PED_ACTION_RELOAD;
+  }
+  if ev.jumped and !p.on_ground {
+    mut_action = PED_ACTION_JUMP;
+  }
+  p.action = mut_action;
+  p.move_state = mut_move_state;
+  p.state = if p.in_vehicle { PED_STATE_IN_VEHICLE } else { PED_STATE_ON_FOOT };
+  ev.action = p.action;
+  ev.weapon_type = p.weapon.weapon_type;
+
+  // Latch edges.
+  p.prev_jump = input.jump;
+  p.prev_enter_exit = input.enter_exit;
+  p.prev_reload = input.reload;
+  p.prev_next_weapon = input.next_weapon;
+  p.prev_prev_weapon = input.prev_weapon;
+  p.prev_melee = input.melee;
+
+  ev
+}

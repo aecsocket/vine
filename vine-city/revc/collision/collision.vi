@@ -1,0 +1,1341 @@
+/// Collision/contact subset for the reVC Vine free-roam slice.
+///
+/// Contract shared by vehicle/player/weapon/camera/integration workstreams:
+///  - CollisionDB owns parsed COL model payloads keyed by model name.
+///  - CollisionWorld owns map placements (model index + world Mat4) plus
+///    optional synthetic box colliders for contact tests/fallback.
+///  - ground_z returns the highest supporting solid top under (x,y) reachable
+///    from from_z within max_drop.
+///  - line returns the nearest segment hit (t in [0,1]) with outward normal.
+///  - sphere returns penetration response for a vertical capsule vs solids:
+///    hit=true, distance=penetration depth, normal=push-out direction,
+///    point=closest surface point.
+///
+/// Real `.col` files are parsed through `#librw::plugins::geoplg`
+/// (`parse_col_file`, with a tolerant per-entry fallback for malformed streams
+/// such as the version-stamped `peds.col`).  The collision query code follows
+/// reVC's `CCollision` model-space approach: transform the query into model
+/// space with the inverse placement matrix, test model spheres/boxes/triangles,
+/// then transform the hit point/normal back to world space.
+///
+/// Pure library code: no &IO, no file loading, no kernel/threads/globals.
+use #root::data::Array;
+use #root::data::Map;
+use #hivm::buffer::Buffer;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_sub, vec3_add, vec3_dot, vec3_cross, vec3_scale,
+  vec3_length, vec3_length_sq, vec3_normalize, mat4_identity,
+  mat4_transform_point, mat4_transform_vector,
+};
+use #librw::gta::text::ascii_lower;
+use #librw::plugins::geoplg::{CColModel, parse_col_file, parse_col_model};
+use #librw::plugins::stream::{ld_u32, ld_u8};
+
+const COL_IDENT: N32 = 0x4C4C4F43; // 'COLL' little-endian
+const EPS: F32 = 0.000001;
+
+pub struct* CollisionHit(pub {
+  hit: Bool,
+  distance: F32,
+  point: Vec3,
+  normal: Vec3,
+  surface: N32,
+  model: I32,
+});
+
+pub fn collision_hit_miss() -> CollisionHit {
+  CollisionHit({
+    hit: false,
+    distance: 0.0,
+    point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 1.0),
+    surface: 0,
+    model: -1,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Small math helpers
+// ---------------------------------------------------------------------------
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn vec3_lerp(a: Vec3, b: Vec3, t: F32) -> Vec3 {
+  vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+fn vec3_min(a: Vec3, b: Vec3) -> Vec3 {
+  vec3(min_f32(a.x, b.x), min_f32(a.y, b.y), min_f32(a.z, b.z))
+}
+
+fn vec3_max(a: Vec3, b: Vec3) -> Vec3 {
+  vec3(max_f32(a.x, b.x), max_f32(a.y, b.y), max_f32(a.z, b.z))
+}
+
+fn lvec(p: Vec3) -> Vec3 { p }
+fn lv(x: F32, y: F32, z: F32) -> Vec3 { vec3(x, y, z) }
+
+fn aabb_overlap(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> Bool {
+  min_a.x <= max_b.x and max_a.x >= min_b.x
+    and min_a.y <= max_b.y and max_a.y >= min_b.y
+    and min_a.z <= max_b.z and max_a.z >= min_b.z
+}
+
+fn point_in_box(p: Vec3, lo: Vec3, hi: Vec3) -> Bool {
+  p.x >= lo.x and p.x <= hi.x
+    and p.y >= lo.y and p.y <= hi.y
+    and p.z >= lo.z and p.z <= hi.z
+}
+
+fn point_strictly_in_box(p: Vec3, lo: Vec3, hi: Vec3) -> Bool {
+  p.x > lo.x + EPS and p.x < hi.x - EPS
+    and p.y > lo.y + EPS and p.y < hi.y - EPS
+    and p.z > lo.z + EPS and p.z < hi.z - EPS
+}
+
+fn point_in_sphere(p: Vec3, c: Vec3, r: F32) -> Bool {
+  vec3_length_sq(vec3_sub(p, c)) < r * r
+}
+
+fn aabb_of_segment_radius(a: Vec3, b: Vec3, r: F32) -> (Vec3, Vec3) {
+  let lo = vec3(
+    min_f32(a.x, b.x) - r,
+    min_f32(a.y, b.y) - r,
+    min_f32(a.z, b.z) - r,
+  );
+  let hi = vec3(
+    max_f32(a.x, b.x) + r,
+    max_f32(a.y, b.y) + r,
+    max_f32(a.z, b.z) + r,
+  );
+  (lo, hi)
+}
+
+/// Affine inverse of a revc Mat4 (columns right/forward/up, translation pos).
+/// Returns (inverse, ok, min_column_scale).  The inverse columns store the
+/// world->local linear map; its transpose maps local normals to world normals.
+fn mat4_affine_inverse(&m: &Mat4) -> (Mat4, Bool, F32) {
+  let c0 = m.right;
+  let c1 = m.forward;
+  let c2 = m.up;
+  let c12 = vec3_cross(c1, c2);
+  let c20 = vec3_cross(c2, c0);
+  let c01 = vec3_cross(c0, c1);
+  let det = vec3_dot(c0, c12);
+  let adet = abs_f32(det);
+  let len0 = vec3_length(c0);
+  let len1 = vec3_length(c1);
+  let len2 = vec3_length(c2);
+  let min_scale = min_f32(len0, min_f32(len1, len2));
+  if adet < 0.000000000001 {
+    return (mat4_identity(), false, 1.0);
+  }
+  let inv_det = 1.0 / det;
+  let row0 = vec3_scale(c12, inv_det);
+  let row1 = vec3_scale(c20, inv_det);
+  let row2 = vec3_scale(c01, inv_det);
+  let inv_right = vec3(row0.x, row1.x, row2.x);
+  let inv_forward = vec3(row0.y, row1.y, row2.y);
+  let inv_up = vec3(row0.z, row1.z, row2.z);
+  let inv_pos = vec3(
+    -vec3_dot(row0, m.pos),
+    -vec3_dot(row1, m.pos),
+    -vec3_dot(row2, m.pos),
+  );
+  let inv = Mat4({ right: inv_right, forward: inv_forward, up: inv_up, pos: inv_pos });
+  (inv, true, if min_scale > EPS { min_scale } else { 1.0 })
+}
+
+/// Local normal -> world normal using (A^-1)^T = B^T.
+fn local_normal_to_world(&inv: &Mat4, n: Vec3) -> Vec3 {
+  let w = vec3_add(
+    vec3_add(vec3_scale(inv.right, n.x), vec3_scale(inv.forward, n.y)),
+    vec3_scale(inv.up, n.z),
+  );
+  vec3_normalize(w)
+}
+
+// ---------------------------------------------------------------------------
+// CollisionDB: parsed COL models
+// ---------------------------------------------------------------------------
+
+pub struct* CollisionModel(pub {
+  name: String,
+  name_lower: String,
+  model: CColModel,
+});
+
+pub struct* CollisionDB(pub {
+  models: Array[CollisionModel],
+  by_name: Map[String, I32],
+});
+
+pub fn collision_db_new() -> CollisionDB {
+  CollisionDB({
+    models: Array::empty,
+    by_name: Map::empty,
+  })
+}
+
+fn db_push_model(&db: &CollisionDB, name: String, model: CColModel) {
+  let lower = ascii_lower(name);
+  let idx = db.models.len() as I32;
+  db.models.push_back(CollisionModel({ name, name_lower: lower, model }));
+  let _ = db.by_name.insert(lower, idx);
+}
+
+fn col_name_at(&b: &Buffer, off: N32) -> String {
+  let chars = [];
+  let k = 0;
+  let stop = false;
+  while k < 24 and !stop {
+    let c = ld_u8(&b, off + k);
+    if c == 0 { stop = true; } else { chars.push_back(c as Char); k += 1; }
+  }
+  chars as String
+}
+
+pub fn collision_db_add_col_file(&db: &CollisionDB, &buf: &Buffer, len: N32) -> N32 {
+  if len < 8 { return 0; }
+  let added: N32 = 0;
+  // Fast path: complete well-formed stream through geoplg.
+  match parse_col_file(&buf, 0, len) {
+    Ok(entries) {
+      let i = 0;
+      while i < entries.len() {
+        let e = entries.get(i).assume();
+        db_push_model(&db, e.name, e.model);
+        added += 1;
+        i += 1;
+      }
+      return added;
+    }
+    Err(_) { }
+  }
+  // Tolerant fallback for a stream with a damaged entry/header (e.g. the
+  // version-stamped peds.col).  Only enter it if the buffer starts with COLL.
+  if ld_u32(&buf, 0) != COL_IDENT {
+    return 0;
+  }
+  let mut_p = 0;
+  while mut_p + 8 <= len {
+    if ld_u32(&buf, mut_p) != COL_IDENT {
+      // Resync to the next COLL header (byte scan; col files are small).
+      let mut_found = false;
+      while mut_p + 8 <= len and !mut_found {
+        mut_p += 1;
+        if ld_u32(&buf, mut_p) == COL_IDENT {
+          mut_found = true;
+        }
+      }
+      if !mut_found { mut_p = len; }
+    } else {
+      let size = ld_u32(&buf, mut_p + 4);
+      if size < 24 or mut_p + 8 + size > len {
+        mut_p += 1;
+      } else {
+        let name = col_name_at(&buf, mut_p + 8);
+        let mstart = mut_p + 32;
+        let mend = mut_p + 8 + size;
+        match parse_col_model(&buf, mstart, mend) {
+          Ok(model) {
+            db_push_model(&db, name, model);
+            added += 1;
+            mut_p = mend;
+          }
+          Err(_) {
+            mut_p += 1;
+          }
+        }
+      }
+    }
+  }
+  added
+}
+
+pub fn collision_db_find(&db: &CollisionDB, name: String) -> I32 {
+  let lower = ascii_lower(name);
+  match db.by_name.get(&lower) {
+    Some(idx) { idx }
+    None() { -1 }
+  }
+}
+
+pub fn collision_db_count(&db: &CollisionDB) -> N32 {
+  db.models.len()
+}
+
+// ---------------------------------------------------------------------------
+// CollisionWorld: synthetic boxes + placed COL instances
+// ---------------------------------------------------------------------------
+
+pub struct* BoxCollider(pub {
+  min: Vec3,
+  max: Vec3,
+  surface: N32,
+});
+
+pub struct* WorldInstance(pub {
+  id: I32,
+  model: I32,
+  transform: Mat4,
+  inv: Mat4,
+  inv_ok: Bool,
+  min_scale: F32,
+  aabb_ready: Bool,
+  aabb_min: Vec3,
+  aabb_max: Vec3,
+});
+
+pub struct* CollisionWorld(pub {
+  boxes: Array[BoxCollider],
+  instances: Array[WorldInstance],
+  // Stable instance id -> slot in `instances` (swap-remove keeps this current).
+  instance_slots: Map[I32, N32],
+  next_instance_id: I32,
+});
+
+pub fn collision_world_new() -> CollisionWorld {
+  CollisionWorld({
+    boxes: Array::empty,
+    instances: Array::empty,
+    instance_slots: Map::empty,
+    next_instance_id: +0,
+  })
+}
+
+pub fn collision_world_add_box(
+  &w: &CollisionWorld,
+  min: Vec3,
+  max: Vec3,
+  surface: N32,
+) -> Bool {
+  if min.x > max.x or min.y > max.y or min.z > max.z {
+    return false;
+  }
+  w.boxes.push_back(BoxCollider({ min, max, surface }));
+  true
+}
+
+/// Add a placed COL instance and return its stable id (>= 0), or -1 on an
+/// invalid model index / singular transform.  The model index is validated
+/// lazily against the CollisionDB at query time (the signature has no &db).
+pub fn collision_world_add_instance(
+  &w: &CollisionWorld,
+  model: I32,
+  transform: Mat4,
+) -> I32 {
+  if model < +0 { return -1; }
+  let (inv, inv_ok, min_scale) = mat4_affine_inverse(&transform);
+  if !inv_ok { return -1; }
+  let id = w.next_instance_id;
+  let slot = w.instances.len();
+  w.instances.push_back(WorldInstance({
+    id,
+    model,
+    transform,
+    inv,
+    inv_ok,
+    min_scale,
+    aabb_ready: false,
+    aabb_min: vec3(0.0, 0.0, 0.0),
+    aabb_max: vec3(0.0, 0.0, 0.0),
+  }));
+  let _ = w.instance_slots.insert(id, slot);
+  w.next_instance_id = id + +1;
+  id
+}
+
+pub fn collision_world_add(
+  &w: &CollisionWorld,
+  model: I32,
+  transform: Mat4,
+) -> Bool {
+  collision_world_add_instance(&w, model, transform) >= +0
+}
+
+/// Remove one instance by stable id (swap-remove; boxes are untouched).
+/// O(log n) map/array operations, no full rebuild; the moved last instance's
+/// slot mapping is updated in place.
+pub fn collision_world_remove_instance(&w: &CollisionWorld, id: I32) -> Bool {
+  if id < +0 { return false; }
+  let slot = match w.instance_slots.get(&id) {
+    Some(s) { s }
+    None() { return false; }
+  };
+  let n = w.instances.len();
+  if slot >= n { return false; }
+  let last_idx = n - 1;
+  if slot != last_idx {
+    let moved = w.instances.get(last_idx).assume();
+    w.instances.at(slot).assume().* = moved;
+    let _ = w.instance_slots.insert(moved.id, slot);
+  }
+  let _ = w.instances.pop_back();
+  let _ = w.instance_slots.remove(&id);
+  true
+}
+
+pub fn collision_world_instance_count(&w: &CollisionWorld) -> N32 {
+  w.instances.len()
+}
+
+/// Clear all placed instances while preserving synthetic box colliders.
+pub fn collision_world_clear_instances(&w: &CollisionWorld) {
+  w.instances = Array::empty;
+  w.instance_slots = Map::empty;
+  w.next_instance_id = +0;
+}
+
+fn instance_model_index(&db: &CollisionDB, &inst: &WorldInstance) -> Option[N32] {
+  if !inst.inv_ok or inst.model < +0 { return None(); }
+  let idx = inst.model as N32;
+  if idx >= db.models.len() { return None(); }
+  Some(idx)
+}
+
+fn instance_ensure_aabb(&db: &CollisionDB, &inst: &WorldInstance) {
+  if inst.aabb_ready { return; }
+  let idx = match instance_model_index(&db, &inst) {
+    Some(v) { v }
+    None() { return; }
+  };
+  let model = db.models.get(idx).assume().model;
+  let bb = model.bounding_box;
+  let mut_have = false;
+  let mut_min = vec3(0.0, 0.0, 0.0);
+  let mut_max = vec3(0.0, 0.0, 0.0);
+  let ci = 0;
+  while ci < 8 {
+    let px = if (ci & 1) == 0 { bb.inf.x } else { bb.sup.x };
+    let py = if (ci & 2) == 0 { bb.inf.y } else { bb.sup.y };
+    let pz = if (ci & 4) == 0 { bb.inf.z } else { bb.sup.z };
+    let wp = mat4_transform_point(&inst.transform, vec3(px, py, pz));
+    if !mut_have {
+      mut_min = wp;
+      mut_max = wp;
+      mut_have = true;
+    } else {
+      mut_min = vec3_min(mut_min, wp);
+      mut_max = vec3_max(mut_max, wp);
+    }
+    ci += 1;
+  }
+  inst.aabb_min = mut_min;
+  inst.aabb_max = mut_max;
+  inst.aabb_ready = true;
+}
+
+// ---------------------------------------------------------------------------
+// Local-space primitive line tests (reVC ProcessLine* semantics)
+// ---------------------------------------------------------------------------
+
+struct* LineAcc(pub {
+  hit: Bool,
+  t: F32,
+  point: Vec3,
+  normal: Vec3,
+  surface: N32,
+});
+
+fn line_acc_new() -> LineAcc {
+  LineAcc({
+    hit: false,
+    t: 2.0,
+    point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 1.0),
+    surface: 0,
+  })
+}
+
+fn line_acc_offer(&acc: &LineAcc, t: F32, point: Vec3, normal: Vec3, surface: N32) {
+  if t < 0.0 or t > 1.0 { return; }
+  if !acc.hit or t < acc.t {
+    acc.hit = true;
+    acc.t = t;
+    acc.point = point;
+    acc.normal = normal;
+    acc.surface = surface;
+  }
+}
+
+fn segment_aabb_hit(a: Vec3, b: Vec3, lo: Vec3, hi: Vec3) -> Bool {
+  let d = vec3_sub(b, a);
+  let mut_tmin = 0.0;
+  let mut_tmax = 1.0;
+  let axis = 0;
+  let miss = false;
+  while axis < 3 and !miss {
+    let o = if axis == 0 { a.x } else { if axis == 1 { a.y } else { a.z } };
+    let dv = if axis == 0 { d.x } else { if axis == 1 { d.y } else { d.z } };
+    let mn = if axis == 0 { lo.x } else { if axis == 1 { lo.y } else { lo.z } };
+    let mx = if axis == 0 { hi.x } else { if axis == 1 { hi.y } else { hi.z } };
+    if abs_f32(dv) <= EPS {
+      if o < mn or o > mx { miss = true; }
+    } else {
+      let inv = 1.0 / dv;
+      let mut_t1 = (mn - o) * inv;
+      let mut_t2 = (mx - o) * inv;
+      if mut_t1 > mut_t2 {
+        let tmp = mut_t1;
+        mut_t1 = mut_t2;
+        mut_t2 = tmp;
+      }
+      if mut_t1 > mut_tmin { mut_tmin = mut_t1; }
+      if mut_t2 < mut_tmax { mut_tmax = mut_t2; }
+      if mut_tmin > mut_tmax { miss = true; }
+    }
+    axis += 1;
+  }
+  !miss
+}
+
+fn local_line_box(
+  p0: Vec3,
+  p1: Vec3,
+  lo: Vec3,
+  hi: Vec3,
+  surface: N32,
+  skip_inside: Bool,
+  &acc: &LineAcc,
+) {
+  if skip_inside and point_strictly_in_box(p0, lo, hi) { return; }
+  let d = vec3_sub(p1, p0);
+  let mut_tmin = 0.0;
+  let mut_tmax = 1.0;
+  let mut_axis_hit: I32 = -1;
+  let mut_normal = vec3(0.0, 0.0, 1.0);
+  let miss = false;
+  let axis = 0;
+  while axis < 3 and !miss {
+    let o = if axis == 0 { p0.x } else { if axis == 1 { p0.y } else { p0.z } };
+    let dv = if axis == 0 { d.x } else { if axis == 1 { d.y } else { d.z } };
+    let mn = if axis == 0 { lo.x } else { if axis == 1 { lo.y } else { lo.z } };
+    let mx = if axis == 0 { hi.x } else { if axis == 1 { hi.y } else { hi.z } };
+    if abs_f32(dv) <= EPS {
+      if o < mn or o > mx { miss = true; }
+    } else {
+      let inv = 1.0 / dv;
+      let mut_t1 = (mn - o) * inv;
+      let mut_t2 = (mx - o) * inv;
+      if mut_t1 > mut_t2 {
+        let tmp = mut_t1;
+        mut_t1 = mut_t2;
+        mut_t2 = tmp;
+      }
+      if mut_t1 > mut_tmin {
+        mut_tmin = mut_t1;
+        mut_axis_hit = axis as I32;
+        let sgn = if dv > 0.0 { -1.0 } else { 1.0 };
+        if axis == 0 { mut_normal = vec3(sgn, 0.0, 0.0); }
+        else { if axis == 1 { mut_normal = vec3(0.0, sgn, 0.0); }
+        else { mut_normal = vec3(0.0, 0.0, sgn); } }
+      }
+      if mut_t2 < mut_tmax { mut_tmax = mut_t2; }
+      if mut_tmin > mut_tmax { miss = true; }
+    }
+    axis += 1;
+  }
+  if miss { return; }
+  if mut_axis_hit < +0 { mut_normal = vec3(0.0, 0.0, 1.0); }
+  let pt = vec3_add(p0, vec3_scale(d, mut_tmin));
+  line_acc_offer(&acc, mut_tmin, pt, mut_normal, surface);
+}
+
+fn local_line_sphere(
+  p0: Vec3,
+  p1: Vec3,
+  center: Vec3,
+  radius: F32,
+  surface: N32,
+  &acc: &LineAcc,
+) {
+  let d = vec3_sub(p1, p0);
+  let a = vec3_length_sq(d);
+  if a <= EPS * EPS { return; }
+  let oc = vec3_sub(p0, center);
+  let b = vec3_dot(oc, d);
+  let c = vec3_dot(oc, oc) - radius * radius;
+  let disc = b * b - a * c;
+  if disc < 0.0 { return; }
+  let sq = disc.sqrt();
+  let t = (-b - sq) / a;
+  if t < 0.0 { return; }
+  if t > 1.0 { return; }
+  let pt = vec3_add(p0, vec3_scale(d, t));
+  let diff = vec3_sub(pt, center);
+  let n = if radius > EPS { vec3_scale(diff, 1.0 / radius) } else { vec3(0.0, 0.0, 1.0) };
+  line_acc_offer(&acc, t, pt, n, surface);
+}
+
+fn local_line_triangle(
+  p0: Vec3,
+  p1: Vec3,
+  va: Vec3,
+  vb: Vec3,
+  vc: Vec3,
+  surface: N32,
+  &acc: &LineAcc,
+) {
+  let e1 = vec3_sub(vb, va);
+  let e2 = vec3_sub(vc, va);
+  let n_raw = vec3_cross(e1, e2);
+  let n_len_sq = vec3_length_sq(n_raw);
+  if n_len_sq <= EPS * EPS { return; }
+  let d = vec3_sub(p1, p0);
+  let denom = vec3_dot(d, n_raw);
+  if abs_f32(denom) <= EPS { return; }
+  let t = vec3_dot(vec3_sub(va, p0), n_raw) / denom;
+  if t < 0.0 or t > 1.0 { return; }
+  let pt = vec3_add(p0, vec3_scale(d, t));
+  let vp = vec3_sub(pt, va);
+  let d00 = vec3_dot(e1, e1);
+  let d01 = vec3_dot(e1, e2);
+  let d11 = vec3_dot(e2, e2);
+  let d20 = vec3_dot(vp, e1);
+  let d21 = vec3_dot(vp, e2);
+  let den = d00 * d11 - d01 * d01;
+  if abs_f32(den) <= EPS * EPS { return; }
+  let inv_den = 1.0 / den;
+  let u = (d11 * d20 - d01 * d21) * inv_den;
+  let v = (d00 * d21 - d01 * d20) * inv_den;
+  if u < -0.00001 or v < -0.00001 or u + v > 1.00001 { return; }
+  let mut_n = vec3_normalize(n_raw);
+  if vec3_dot(mut_n, d) > 0.0 { mut_n = vec3_scale(mut_n, -1.0); }
+  line_acc_offer(&acc, t, pt, mut_n, surface);
+}
+
+// ---------------------------------------------------------------------------
+// Local-space capsule (segment + radius) contact resolution
+// ---------------------------------------------------------------------------
+
+struct* Resolve(pub {
+  hit: Bool,
+  depth: F32,
+  point: Vec3,
+  normal: Vec3,
+  surface: N32,
+});
+
+fn resolve_new() -> Resolve {
+  Resolve({
+    hit: false,
+    depth: 0.0,
+    point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 1.0),
+    surface: 0,
+  })
+}
+
+fn resolve_offer(&best: &Resolve, depth: F32, point: Vec3, normal: Vec3, surface: N32) {
+  if depth <= 0.0 { return; }
+  if !best.hit or depth > best.depth {
+    best.hit = true;
+    best.depth = depth;
+    best.point = point;
+    best.normal = normal;
+    best.surface = surface;
+  }
+}
+
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, F32) {
+  let ab = vec3_sub(b, a);
+  let denom = vec3_dot(ab, ab);
+  if denom <= EPS * EPS { return (a, 0.0); }
+  let t = clamp_f32(vec3_dot(vec3_sub(p, a), ab) / denom, 0.0, 1.0);
+  (vec3_add(a, vec3_scale(ab, t)), t)
+}
+
+fn closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+  let ab = vec3_sub(b, a);
+  let ac = vec3_sub(c, a);
+  let ap = vec3_sub(p, a);
+  let d1 = vec3_dot(ab, ap);
+  let d2 = vec3_dot(ac, ap);
+  if d1 <= 0.0 and d2 <= 0.0 { return a; }
+  let bp = vec3_sub(p, b);
+  let d3 = vec3_dot(ab, bp);
+  let d4 = vec3_dot(ac, bp);
+  if d3 >= 0.0 and d4 <= d3 { return b; }
+  let vc = d1 * d4 - d3 * d2;
+  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 {
+    let v = d1 / (d1 - d3);
+    return vec3_add(a, vec3_scale(ab, v));
+  }
+  let cp = vec3_sub(p, c);
+  let d5 = vec3_dot(ab, cp);
+  let d6 = vec3_dot(ac, cp);
+  if d6 >= 0.0 and d5 <= d6 { return c; }
+  let vb = d5 * d2 - d1 * d6;
+  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 {
+    let w = d2 / (d2 - d6);
+    return vec3_add(a, vec3_scale(ac, w));
+  }
+  let va = d3 * d6 - d5 * d4;
+  if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0 {
+    let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    return vec3_add(b, vec3_scale(vec3_sub(c, b), w));
+  }
+  let denom = va + vb + vc;
+  if abs_f32(denom) <= EPS {
+    return a;
+  }
+  let inv = 1.0 / denom;
+  let v = vb * inv;
+  let w = vc * inv;
+  vec3_add(a, vec3_add(vec3_scale(ab, v), vec3_scale(ac, w)))
+}
+
+fn seg_seg_pair(a: Vec3, b: Vec3, c: Vec3, d: Vec3, s: F32, t: F32) -> (Vec3, Vec3) {
+  let p = vec3_add(a, vec3_scale(vec3_sub(b, a), s));
+  let q = vec3_add(c, vec3_scale(vec3_sub(d, c), t));
+  (p, q)
+}
+
+fn closest_segment_segment(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> (Vec3, Vec3) {
+  let u = vec3_sub(b, a);
+  let v = vec3_sub(d, c);
+  let w = vec3_sub(a, c);
+  let a_dot = vec3_dot(u, u);
+  let b_dot = vec3_dot(u, v);
+  let c_dot = vec3_dot(v, v);
+  let d_dot = vec3_dot(u, w);
+  let e_dot = vec3_dot(v, w);
+  let det = a_dot * c_dot - b_dot * b_dot;
+  if abs_f32(det) <= EPS {
+    // Parallel: test the four endpoint projections and keep the nearest pair.
+    let mut_p = a;
+    let mut_q = c;
+    let mut_best = vec3_length_sq(vec3_sub(a, c));
+    let t0 = if c_dot > EPS { clamp_f32(e_dot / c_dot, 0.0, 1.0) } else { 0.0 };
+    let (p1, q1) = seg_seg_pair(a, b, c, d, 0.0, t0);
+    let d1 = vec3_length_sq(vec3_sub(p1, q1));
+    if d1 < mut_best { mut_best = d1; mut_p = p1; mut_q = q1; }
+    let t1raw = if c_dot > EPS { clamp_f32((e_dot + b_dot) / c_dot, 0.0, 1.0) } else { 0.0 };
+    let (p2, q2) = seg_seg_pair(a, b, c, d, 1.0, t1raw);
+    let d2 = vec3_length_sq(vec3_sub(p2, q2));
+    if d2 < mut_best { mut_best = d2; mut_p = p2; mut_q = q2; }
+    let s0 = if a_dot > EPS { clamp_f32(-d_dot / a_dot, 0.0, 1.0) } else { 0.0 };
+    let (p3, q3) = seg_seg_pair(a, b, c, d, s0, 0.0);
+    let d3 = vec3_length_sq(vec3_sub(p3, q3));
+    if d3 < mut_best { mut_best = d3; mut_p = p3; mut_q = q3; }
+    let s1raw = if a_dot > EPS { clamp_f32((b_dot - d_dot) / a_dot, 0.0, 1.0) } else { 0.0 };
+    let (p4, q4) = seg_seg_pair(a, b, c, d, s1raw, 1.0);
+    let d4 = vec3_length_sq(vec3_sub(p4, q4));
+    if d4 < mut_best { mut_best = d4; mut_p = p4; mut_q = q4; }
+    // If segments are points, the above still returns a valid pair.
+    return (mut_p, mut_q);
+  }
+  let mut_s = (b_dot * e_dot - c_dot * d_dot) / det;
+  let mut_t = (a_dot * e_dot - b_dot * d_dot) / det;
+  if mut_s < 0.0 {
+    mut_s = 0.0;
+    if c_dot > EPS { mut_t = clamp_f32(e_dot / c_dot, 0.0, 1.0); } else { mut_t = 0.0; }
+  } else {
+    if mut_s > 1.0 {
+      mut_s = 1.0;
+      if c_dot > EPS { mut_t = clamp_f32((e_dot + b_dot) / c_dot, 0.0, 1.0); } else { mut_t = 0.0; }
+    } else {
+      if mut_t < 0.0 {
+        mut_t = 0.0;
+        if a_dot > EPS { mut_s = clamp_f32(-d_dot / a_dot, 0.0, 1.0); } else { mut_s = 0.0; }
+      } else {
+        if mut_t > 1.0 {
+          mut_t = 1.0;
+          if a_dot > EPS { mut_s = clamp_f32((b_dot - d_dot) / a_dot, 0.0, 1.0); } else { mut_s = 0.0; }
+        }
+      }
+    }
+  }
+  seg_seg_pair(a, b, c, d, mut_s, mut_t)
+}
+
+/// Closest point pair between segment ab and triangle (va,vb,vc).
+/// Returns (segment_point, triangle_point, dist_sq).
+fn closest_segment_triangle(
+  a: Vec3,
+  b: Vec3,
+  va: Vec3,
+  vb: Vec3,
+  vc: Vec3,
+) -> (Vec3, Vec3, F32) {
+  let mut_s = a;
+  let mut_q = va;
+  let mut_best = 1000000000000000000000000000000.0;
+
+  // Segment endpoints and midpoint to triangle face/edges.
+  let qa = closest_point_triangle(a, va, vb, vc);
+  let da = vec3_length_sq(vec3_sub(a, qa));
+  if da < mut_best { mut_best = da; mut_s = a; mut_q = qa; }
+  let qb = closest_point_triangle(b, va, vb, vc);
+  let db = vec3_length_sq(vec3_sub(b, qb));
+  if db < mut_best { mut_best = db; mut_s = b; mut_q = qb; }
+  let mid = vec3_scale(vec3_add(a, b), 0.5);
+  let qm = closest_point_triangle(mid, va, vb, vc);
+  let dm = vec3_length_sq(vec3_sub(mid, qm));
+  if dm < mut_best { mut_best = dm; mut_s = mid; mut_q = qm; }
+
+  // Segment to each triangle edge.
+  let (e0p, e0q) = closest_segment_segment(a, b, va, vb);
+  let de0 = vec3_length_sq(vec3_sub(e0p, e0q));
+  if de0 < mut_best { mut_best = de0; mut_s = e0p; mut_q = e0q; }
+  let (e1p, e1q) = closest_segment_segment(a, b, vb, vc);
+  let de1 = vec3_length_sq(vec3_sub(e1p, e1q));
+  if de1 < mut_best { mut_best = de1; mut_s = e1p; mut_q = e1q; }
+  let (e2p, e2q) = closest_segment_segment(a, b, vc, va);
+  let de2 = vec3_length_sq(vec3_sub(e2p, e2q));
+  if de2 < mut_best { mut_best = de2; mut_s = e2p; mut_q = e2q; }
+  (mut_s, mut_q, mut_best)
+}
+
+fn segment_triangle_intersect(
+  a: Vec3,
+  b: Vec3,
+  va: Vec3,
+  vb: Vec3,
+  vc: Vec3,
+) -> (Bool, Vec3) {
+  let d = vec3_sub(b, a);
+  let e1 = vec3_sub(vb, va);
+  let e2 = vec3_sub(vc, va);
+  let pvec = vec3_cross(d, e2);
+  let det = vec3_dot(e1, pvec);
+  if abs_f32(det) <= EPS { return (false, a); }
+  let inv = 1.0 / det;
+  let tvec = vec3_sub(a, va);
+  let u = vec3_dot(tvec, pvec) * inv;
+  if u < -0.00001 or u > 1.00001 { return (false, a); }
+  let qvec = vec3_cross(tvec, e1);
+  let v = vec3_dot(d, qvec) * inv;
+  if v < -0.00001 or u + v > 1.00001 { return (false, a); }
+  let t = vec3_dot(e2, qvec) * inv;
+  if t < 0.0 or t > 1.0 { return (false, a); }
+  (true, vec3_add(a, vec3_scale(d, t)))
+}
+
+fn sphere_box_depth(p: Vec3, lo: Vec3, hi: Vec3, r: F32) -> F32 {
+  if point_in_box(p, lo, hi) {
+    let dx_lo = p.x - lo.x;
+    let dx_hi = hi.x - p.x;
+    let dy_lo = p.y - lo.y;
+    let dy_hi = hi.y - p.y;
+    let dz_lo = p.z - lo.z;
+    let dz_hi = hi.z - p.z;
+    let dmin = min_f32(
+      min_f32(min_f32(dx_lo, dx_hi), min_f32(dy_lo, dy_hi)),
+      min_f32(dz_lo, dz_hi),
+    );
+    return r + dmin;
+  }
+  let qx = clamp_f32(p.x, lo.x, hi.x);
+  let qy = clamp_f32(p.y, lo.y, hi.y);
+  let qz = clamp_f32(p.z, lo.z, hi.z);
+  let dx = p.x - qx;
+  let dy = p.y - qy;
+  let dz = p.z - qz;
+  let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+  r - dist
+}
+
+/// Deepest sphere/capsule (segment ab, radius r) contact against an AABB.
+/// Returns (hit, depth, point, normal) in the same space as the inputs.
+fn capsule_box_best(
+  a: Vec3,
+  b: Vec3,
+  lo: Vec3,
+  hi: Vec3,
+  r: F32,
+) -> (Bool, F32, Vec3, Vec3) {
+  let mut_t = 0.0;
+  let mut_depth = sphere_box_depth(a, lo, hi, r);
+  let samples = 8;
+  let k = 1;
+  while k <= samples {
+    let t = (k as F32) / (samples as F32);
+    let p = vec3_lerp(a, b, t);
+    let d = sphere_box_depth(p, lo, hi, r);
+    if d > mut_depth { mut_depth = d; mut_t = t; }
+    k += 1;
+  }
+  let step = 1.0 / (samples as F32);
+  let mut_lo_t = max_f32(0.0, mut_t - step);
+  let mut_hi_t = min_f32(1.0, mut_t + step);
+  let it = 0;
+  while it < 12 {
+    let m1 = mut_lo_t + (mut_hi_t - mut_lo_t) / 3.0;
+    let m2 = mut_hi_t - (mut_hi_t - mut_lo_t) / 3.0;
+    let d1 = sphere_box_depth(vec3_lerp(a, b, m1), lo, hi, r);
+    let d2 = sphere_box_depth(vec3_lerp(a, b, m2), lo, hi, r);
+    if d1 < d2 {
+      mut_lo_t = m1;
+      if d2 > mut_depth { mut_depth = d2; mut_t = m2; }
+    } else {
+      mut_hi_t = m2;
+      if d1 > mut_depth { mut_depth = d1; mut_t = m1; }
+    }
+    it += 1;
+  }
+  let tc = (mut_lo_t + mut_hi_t) * 0.5;
+  let dc = sphere_box_depth(vec3_lerp(a, b, tc), lo, hi, r);
+  if dc > mut_depth { mut_depth = dc; mut_t = tc; }
+  if mut_depth <= 0.0 { return (false, 0.0, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0)); }
+  let p = vec3_lerp(a, b, mut_t);
+  if point_in_box(p, lo, hi) {
+    let dx_lo = p.x - lo.x;
+    let dx_hi = hi.x - p.x;
+    let dy_lo = p.y - lo.y;
+    let dy_hi = hi.y - p.y;
+    let dz_lo = p.z - lo.z;
+    let dz_hi = hi.z - p.z;
+    // Pick the nearest face to exit through.
+    let mut_best = dx_lo;
+    let mut_n = vec3(-1.0, 0.0, 0.0);
+    let mut_pt = vec3(lo.x, p.y, p.z);
+    if dx_hi < mut_best { mut_best = dx_hi; mut_n = vec3(1.0, 0.0, 0.0); mut_pt = vec3(hi.x, p.y, p.z); }
+    if dy_lo < mut_best { mut_best = dy_lo; mut_n = vec3(0.0, -1.0, 0.0); mut_pt = vec3(p.x, lo.y, p.z); }
+    if dy_hi < mut_best { mut_best = dy_hi; mut_n = vec3(0.0, 1.0, 0.0); mut_pt = vec3(p.x, hi.y, p.z); }
+    if dz_lo < mut_best { mut_best = dz_lo; mut_n = vec3(0.0, 0.0, -1.0); mut_pt = vec3(p.x, p.y, lo.z); }
+    if dz_hi < mut_best { mut_best = dz_hi; mut_n = vec3(0.0, 0.0, 1.0); mut_pt = vec3(p.x, p.y, hi.z); }
+    return (true, r + mut_best, mut_pt, mut_n);
+  }
+  let qx = clamp_f32(p.x, lo.x, hi.x);
+  let qy = clamp_f32(p.y, lo.y, hi.y);
+  let qz = clamp_f32(p.z, lo.z, hi.z);
+  let q = vec3(qx, qy, qz);
+  let diff = vec3_sub(p, q);
+  let dist = vec3_length(diff);
+  let n = if dist > EPS { vec3_scale(diff, 1.0 / dist) } else { vec3(0.0, 0.0, 1.0) };
+  (true, r - dist, q, n)
+}
+
+fn resolve_box_local(
+  a: Vec3,
+  b: Vec3,
+  r: F32,
+  lo: Vec3,
+  hi: Vec3,
+  surface: N32,
+  &best: &Resolve,
+) {
+  let (alo, ahi) = aabb_of_segment_radius(a, b, r);
+  if !aabb_overlap(alo, ahi, lo, hi) { return; }
+  let (hit, depth, pt, n) = capsule_box_best(a, b, lo, hi, r);
+  if hit {
+    resolve_offer(&best, depth, pt, n, surface);
+  }
+}
+
+fn resolve_sphere_local(
+  a: Vec3,
+  b: Vec3,
+  r: F32,
+  center: Vec3,
+  rs: F32,
+  surface: N32,
+  &best: &Resolve,
+) {
+  let (cp, _) = closest_point_on_segment(center, a, b);
+  let diff = vec3_sub(cp, center);
+  let dist = vec3_length(diff);
+  let depth = (r + rs) - dist;
+  if depth <= 0.0 { return; }
+  let n = if dist > EPS { vec3_scale(diff, 1.0 / dist) } else { vec3(0.0, 0.0, 1.0) };
+  let pt = vec3_add(center, vec3_scale(n, rs));
+  resolve_offer(&best, depth, pt, n, surface);
+}
+
+fn resolve_triangle_local(
+  a: Vec3,
+  b: Vec3,
+  r: F32,
+  va: Vec3,
+  vb: Vec3,
+  vc: Vec3,
+  surface: N32,
+  &best: &Resolve,
+) {
+  let tlo = vec3_min(va, vec3_min(vb, vc));
+  let thi = vec3_max(va, vec3_max(vb, vc));
+  let (alo, ahi) = aabb_of_segment_radius(a, b, r);
+  if !aabb_overlap(alo, ahi, tlo, thi) { return; }
+  let (crosses, cpt) = segment_triangle_intersect(a, b, va, vb, vc);
+  if crosses {
+    let e1 = vec3_sub(vb, va);
+    let e2 = vec3_sub(vc, va);
+    let n_raw = vec3_cross(e1, e2);
+    let mut_n = vec3_normalize(n_raw);
+    let center_seg = vec3_scale(vec3_add(a, b), 0.5);
+    let tri_center = vec3_scale(vec3_add(va, vec3_add(vb, vc)), 1.0 / 3.0);
+    if vec3_dot(mut_n, vec3_sub(center_seg, tri_center)) < 0.0 {
+      mut_n = vec3_scale(mut_n, -1.0);
+    }
+    resolve_offer(&best, r, cpt, mut_n, surface);
+    return;
+  }
+  let (seg_pt, tri_pt, dist_sq) = closest_segment_triangle(a, b, va, vb, vc);
+  let dist = dist_sq.sqrt();
+  if dist >= r { return; }
+  let depth = r - dist;
+  let mut_n = if dist > EPS {
+    vec3_scale(vec3_sub(seg_pt, tri_pt), 1.0 / dist)
+  } else {
+    vec3_normalize(vec3_cross(vec3_sub(vb, va), vec3_sub(vc, va)))
+  };
+  resolve_offer(&best, depth, tri_pt, mut_n, surface);
+}
+
+// ---------------------------------------------------------------------------
+// Queries: ground_z
+// ---------------------------------------------------------------------------
+
+/// Highest supporting surface top <= from_z + 0.05 and >= from_z - max_drop.
+pub fn collision_world_ground_z(
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  x: F32,
+  y: F32,
+  from_z: F32,
+  max_drop: F32,
+) -> Option[F32] {
+  let best: F32 = -1000000.0;
+  let found = false;
+  let limit_hi = from_z + 0.05;
+  let limit_lo = from_z - max_drop;
+  // Synthetic boxes (preserved stub behavior: top face within range).
+  let i = 0;
+  while i < w.boxes.len() {
+    let b = w.boxes.get(i).assume();
+    if x >= b.min.x and x <= b.max.x and y >= b.min.y and y <= b.max.y
+      and b.max.z <= limit_hi and b.max.z >= limit_lo and b.max.z > best {
+      best = b.max.z;
+      found = true;
+    }
+    i += 1;
+  }
+  if max_drop < -0.05 { return if found { Some(best) } else { None() }; }
+  let p_top = vec3(x, y, limit_hi);
+  let p_bot = vec3(x, y, limit_lo);
+  let mut_i = 0;
+  while mut_i < w.instances.len() {
+    let &inst = w.instances.at(mut_i).assume();
+    match instance_model_index(&db, &inst) {
+      Some(idx) {
+        instance_ensure_aabb(&db, &inst);
+        let amin = inst.aabb_min;
+        let amax = inst.aabb_max;
+        if x >= amin.x - EPS and x <= amax.x + EPS
+          and y >= amin.y - EPS and y <= amax.y + EPS
+          and amax.z >= limit_lo - EPS and amin.z <= limit_hi + EPS {
+          let model = db.models.get(idx).assume().model;
+          let bb = model.bounding_box;
+          let s_loc = mat4_transform_point(&inst.inv, p_top);
+          let e_loc = mat4_transform_point(&inst.inv, p_bot);
+          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
+          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
+          if segment_aabb_hit(s_loc, e_loc, blo, bhi) {
+            let acc = line_acc_new();
+            // Model boxes (skip solid that already encloses start: its top
+            // is above limit_hi, matching the synthetic box top contract).
+            let bi = 0;
+            while bi < model.boxes.len() {
+              let b = model.boxes.get(bi).assume();
+              local_line_box(
+                s_loc, e_loc,
+                lv(b.min.x, b.min.y, b.min.z),
+                lv(b.max.x, b.max.y, b.max.z),
+                b.surface, true, &acc,
+              );
+              bi += 1;
+            }
+            // Model spheres.
+            let si = 0;
+            while si < model.spheres.len() {
+              let s = model.spheres.get(si).assume();
+              local_line_sphere(
+                s_loc, e_loc,
+                lv(s.center.x, s.center.y, s.center.z),
+                s.radius, s.surface, &acc,
+              );
+              si += 1;
+            }
+            // Model triangles.
+            let ti = 0;
+            while ti < model.triangles.len() {
+              let t = model.triangles.get(ti).assume();
+              if t.a < model.vertices.len() and t.b < model.vertices.len()
+                and t.c < model.vertices.len() {
+                let va = model.vertices.get(t.a).assume();
+                let vb = model.vertices.get(t.b).assume();
+                let vc = model.vertices.get(t.c).assume();
+                local_line_triangle(
+                  s_loc, e_loc,
+                  lv(va.x, va.y, va.z),
+                  lv(vb.x, vb.y, vb.z),
+                  lv(vc.x, vc.y, vc.z),
+                  t.surface, &acc,
+                );
+              }
+              ti += 1;
+            }
+            if acc.hit {
+              let z = limit_hi + (limit_lo - limit_hi) * acc.t;
+              if z <= limit_hi + 0.00001 and z >= limit_lo - 0.00001 and z > best {
+                best = z;
+                found = true;
+              }
+            }
+          }
+        }
+      }
+      None() { }
+    }
+    mut_i += 1;
+  }
+  if found { Some(best) } else { None() }
+}
+
+// ---------------------------------------------------------------------------
+// Queries: line
+// ---------------------------------------------------------------------------
+
+pub fn collision_world_line(
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  start: Vec3,
+  end: Vec3,
+) -> CollisionHit {
+  let delta = vec3_sub(end, start);
+  let len = vec3_length(delta);
+  if len <= EPS { return collision_hit_miss(); }
+  let dir = vec3_scale(delta, 1.0 / len);
+  let mut_best = collision_hit_miss();
+  let mut_best_t = 2.0;
+
+  // Synthetic boxes.
+  let bi = 0;
+  while bi < w.boxes.len() {
+    let b = w.boxes.get(bi).assume();
+    let acc = line_acc_new();
+    local_line_box(start, end, b.min, b.max, b.surface, false, &acc);
+    if acc.hit and acc.t < mut_best_t {
+      mut_best_t = acc.t;
+      mut_best = CollisionHit({
+        hit: true,
+        distance: acc.t * len,
+        point: vec3_add(start, vec3_scale(dir, acc.t * len)),
+        normal: acc.normal,
+        surface: b.surface,
+        model: -1,
+      });
+    }
+    bi += 1;
+  }
+
+  // Placed COL models (reVC order: spheres, boxes, triangles).
+  let ii = 0;
+  while ii < w.instances.len() {
+    let &inst = w.instances.at(ii).assume();
+    match instance_model_index(&db, &inst) {
+      Some(idx) {
+        instance_ensure_aabb(&db, &inst);
+        if segment_aabb_hit(start, end, inst.aabb_min, inst.aabb_max) {
+          let model = db.models.get(idx).assume().model;
+          let bb = model.bounding_box;
+          let s_loc = mat4_transform_point(&inst.inv, start);
+          let e_loc = mat4_transform_point(&inst.inv, end);
+          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
+          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
+          if segment_aabb_hit(s_loc, e_loc, blo, bhi) {
+            let acc = line_acc_new();
+            let si = 0;
+            while si < model.spheres.len() {
+              let s = model.spheres.get(si).assume();
+              local_line_sphere(
+                s_loc, e_loc,
+                lv(s.center.x, s.center.y, s.center.z),
+                s.radius, s.surface, &acc,
+              );
+              si += 1;
+            }
+            let bxi = 0;
+            while bxi < model.boxes.len() {
+              let bx = model.boxes.get(bxi).assume();
+              local_line_box(
+                s_loc, e_loc,
+                lv(bx.min.x, bx.min.y, bx.min.z),
+                lv(bx.max.x, bx.max.y, bx.max.z),
+                bx.surface, false, &acc,
+              );
+              bxi += 1;
+            }
+            let ti = 0;
+            while ti < model.triangles.len() {
+              let t = model.triangles.get(ti).assume();
+              if t.a < model.vertices.len() and t.b < model.vertices.len()
+                and t.c < model.vertices.len() {
+                let va = model.vertices.get(t.a).assume();
+                let vb = model.vertices.get(t.b).assume();
+                let vc = model.vertices.get(t.c).assume();
+                local_line_triangle(
+                  s_loc, e_loc,
+                  lv(va.x, va.y, va.z),
+                  lv(vb.x, vb.y, vb.z),
+                  lv(vc.x, vc.y, vc.z),
+                  t.surface, &acc,
+                );
+              }
+              ti += 1;
+            }
+            if acc.hit and acc.t < mut_best_t {
+              mut_best_t = acc.t;
+              let pw = mat4_transform_point(&inst.transform, acc.point);
+              let nw = local_normal_to_world(&inst.inv, acc.normal);
+              mut_best = CollisionHit({
+                hit: true,
+                distance: acc.t * len,
+                point: pw,
+                normal: nw,
+                surface: acc.surface,
+                model: inst.model,
+              });
+            }
+          }
+        }
+      }
+      None() { }
+    }
+    ii += 1;
+  }
+  mut_best
+}
+
+// ---------------------------------------------------------------------------
+// Queries: sphere / vertical capsule
+// ---------------------------------------------------------------------------
+
+pub fn collision_world_sphere(
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  center: Vec3,
+  radius: F32,
+  height: F32,
+) -> CollisionHit {
+  if radius <= 0.0 { return collision_hit_miss(); }
+  let top = vec3(center.x, center.y, center.z + height);
+  let seg_min_z = min_f32(center.z, top.z) - radius;
+  let seg_max_z = max_f32(center.z, top.z) + radius;
+  let seg_lo = vec3(center.x - radius, center.y - radius, seg_min_z);
+  let seg_hi = vec3(center.x + radius, center.y + radius, seg_max_z);
+  let mut_best = collision_hit_miss();
+  let mut_best_pen = 0.0;
+
+  // Synthetic boxes first.
+  let bi = 0;
+  while bi < w.boxes.len() {
+    let b = w.boxes.get(bi).assume();
+    if aabb_overlap(seg_lo, seg_hi, b.min, b.max) {
+      let (hit, depth, pt, n) = capsule_box_best(center, top, b.min, b.max, radius);
+      if hit and depth > mut_best_pen {
+        mut_best_pen = depth;
+        mut_best = CollisionHit({
+          hit: true,
+          distance: depth,
+          point: pt,
+          normal: n,
+          surface: b.surface,
+          model: -1,
+        });
+      }
+    }
+    bi += 1;
+  }
+
+  // Placed COL models.
+  let ii = 0;
+  while ii < w.instances.len() {
+    let &inst = w.instances.at(ii).assume();
+    match instance_model_index(&db, &inst) {
+      Some(idx) {
+        instance_ensure_aabb(&db, &inst);
+        if aabb_overlap(seg_lo, seg_hi, inst.aabb_min, inst.aabb_max) {
+          let model = db.models.get(idx).assume().model;
+          let scale = if inst.min_scale > EPS { inst.min_scale } else { 1.0 };
+          let r_loc = radius / scale;
+          let a_loc = mat4_transform_point(&inst.inv, center);
+          let b_loc = mat4_transform_point(&inst.inv, top);
+          let (alo, ahi) = aabb_of_segment_radius(a_loc, b_loc, r_loc);
+          let bb = model.bounding_box;
+          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
+          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
+          if aabb_overlap(alo, ahi, blo, bhi) {
+            let best = resolve_new();
+            let si = 0;
+            while si < model.spheres.len() {
+              let s = model.spheres.get(si).assume();
+              resolve_sphere_local(
+                a_loc, b_loc, r_loc,
+                lv(s.center.x, s.center.y, s.center.z),
+                s.radius, s.surface, &best,
+              );
+              si += 1;
+            }
+            let bxi = 0;
+            while bxi < model.boxes.len() {
+              let bx = model.boxes.get(bxi).assume();
+              resolve_box_local(
+                a_loc, b_loc, r_loc,
+                lv(bx.min.x, bx.min.y, bx.min.z),
+                lv(bx.max.x, bx.max.y, bx.max.z),
+                bx.surface, &best,
+              );
+              bxi += 1;
+            }
+            let ti = 0;
+            while ti < model.triangles.len() {
+              let t = model.triangles.get(ti).assume();
+              if t.a < model.vertices.len() and t.b < model.vertices.len()
+                and t.c < model.vertices.len() {
+                let va = model.vertices.get(t.a).assume();
+                let vb = model.vertices.get(t.b).assume();
+                let vc = model.vertices.get(t.c).assume();
+                resolve_triangle_local(
+                  a_loc, b_loc, r_loc,
+                  lv(va.x, va.y, va.z),
+                  lv(vb.x, vb.y, vb.z),
+                  lv(vc.x, vc.y, vc.z),
+                  t.surface, &best,
+                );
+              }
+              ti += 1;
+            }
+            if best.hit {
+              let world_depth = best.depth * scale;
+              if world_depth > mut_best_pen {
+                let pw = mat4_transform_point(&inst.transform, best.point);
+                let nw = local_normal_to_world(&inst.inv, best.normal);
+                mut_best_pen = world_depth;
+                mut_best = CollisionHit({
+                  hit: true,
+                  distance: world_depth,
+                  point: pw,
+                  normal: nw,
+                  surface: best.surface,
+                  model: inst.model,
+                });
+              }
+            }
+          }
+        }
+      }
+      None() { }
+    }
+    ii += 1;
+  }
+  mut_best
+}
+
