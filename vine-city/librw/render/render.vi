@@ -765,16 +765,32 @@ fn addr_index(i: I32, size: N32, mode: N32) -> I32 {
     }
     mode == ADDRESS_MIRROR {
       let period = n * two;
-      let m = i % period;
-      let mm = if m < zero { m + period } else { m };
-      when {
-        mm >= n { period - one - mm }
-        _ { mm }
+      // Power-of-two sizes use an exact two's-complement mask instead of I32
+      // remainder (which is an ExtFn interaction): (i & (2n-1)) == i mod 2n
+      // for all signed I32 i when 2n is a power of two.
+      if (size & (size - 1)) == 0 {
+        let m = (i as N32) & ((period as N32) - 1);
+        when {
+          m >= size { ((period as N32) - 1 - m) as I32 }
+          _ { m as I32 }
+        }
+      } else {
+        let m = i % period;
+        let mm = if m < zero { m + period } else { m };
+        when {
+          mm >= n { period - one - mm }
+          _ { mm }
+        }
       }
     }
     _ {
-      let m = i % n;
-      if m < zero { m + n } else { m }
+      // Power-of-two WRAP: (i & (size-1)) equals the nonnegative remainder.
+      if (size & (size - 1)) == 0 {
+        ((i as N32) & (size - 1)) as I32
+      } else {
+        let m = i % n;
+        if m < zero { m + n } else { m }
+      }
     }
   }
 }
@@ -785,45 +801,334 @@ fn tex_level_dims(&tex: &Texture, level: N32) -> (N32, N32) {
   (w, h)
 }
 
-fn fetch_texel(&tex: &Texture, level: N32, x: I32, y: I32, au: N32, av: N32) -> N32 {
-  let (w, h) = tex_level_dims(&tex, level);
-  let ix = addr_index(x, w, au);
-  let iy = addr_index(y, h, av);
-  if ix < +0 or iy < +0 or ix >= (w as I32) or iy >= (h as I32) {
+fn fetch_texel_level(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  x: I32, y: I32, au: N32, av: N32,
+) -> N32 {
+  if w == 0 or h == 0 {
     return tex.border_color;
   }
+  let ix = addr_index(x, w, au);
+  let iy = addr_index(y, h, av);
+  if au == ADDRESS_BORDER or av == ADDRESS_BORDER {
+    if ix < +0 or iy < +0 or ix >= (w as I32) or iy >= (h as I32) {
+      return tex.border_color;
+    }
+  }
+  tex.data.load_u32(off + (iy as N32) * w + (ix as N32))
+}
+
+fn fetch_texel(&tex: &Texture, level: N32, x: I32, y: I32, au: N32, av: N32) -> N32 {
+  let (w, h) = tex_level_dims(&tex, level);
   let l = min_n32(level, tex.levels - 1);
-  let off = tex.offsets.get(l).or_use(0) + (iy as N32) * w + (ix as N32);
-  tex.data.load_u32(off)
+  let off = tex.offsets.get(l).or_use(0);
+  fetch_texel_level(&tex, off, w, h, x, y, au, av)
 }
 
 fn sample_level(&tex: &Texture, level: N32, u: F32, v: F32, linear: Bool, au: N32, av: N32) -> N32 {
   let (w, h) = tex_level_dims(&tex, level);
+  let l = min_n32(level, tex.levels - 1);
+  let off = tex.offsets.get(l).or_use(0);
   let wf = w as F32;
   let hf = h as F32;
   if !linear {
     let ix = floor_i32(u * wf);
     let iy = floor_i32(v * hf);
-    fetch_texel(&tex, level, ix, iy, au, av)
+    fetch_texel_level(&tex, off, w, h, ix, iy, au, av)
   } else {
-    let fx = u * wf - 0.5;
-    let fy = v * hf - 0.5;
-    let ix0 = floor_i32(fx);
-    let iy0 = floor_i32(fy);
-    let fxr = fx - (ix0 as F32);
-    let fyr = fy - (iy0 as F32);
-    let wx = clamp_u8_f32(fxr * 256.0);
-    let wy = clamp_u8_f32(fyr * 256.0);
-    let c00 = fetch_texel(&tex, level, ix0, iy0, au, av);
-    let c10 = fetch_texel(&tex, level, ix0 + (1 as I32), iy0, au, av);
-    let c01 = fetch_texel(&tex, level, ix0, iy0 + (1 as I32), au, av);
-    let c11 = fetch_texel(&tex, level, ix0 + (1 as I32), iy0 + (1 as I32), au, av);
-    let r = ((rgba_r(c00) * (256 - wx) + rgba_r(c10) * wx) * (256 - wy) + (rgba_r(c01) * (256 - wx) + rgba_r(c11) * wx) * wy) >> 16;
-    let g = ((rgba_g(c00) * (256 - wx) + rgba_g(c10) * wx) * (256 - wy) + (rgba_g(c01) * (256 - wx) + rgba_g(c11) * wx) * wy) >> 16;
-    let b = ((rgba_b(c00) * (256 - wx) + rgba_b(c10) * wx) * (256 - wy) + (rgba_b(c01) * (256 - wx) + rgba_b(c11) * wx) * wy) >> 16;
-    let a = ((rgba_a(c00) * (256 - wx) + rgba_a(c10) * wx) * (256 - wy) + (rgba_a(c01) * (256 - wx) + rgba_a(c11) * wx) * wy) >> 16;
-    rgba(r, g, b, a)
+    sample_linear_addr(&tex, off, w, h, u, v, au, av)
   }
+}
+
+
+fn sample_level_linear_info(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  u: F32, v: F32, au: N32, av: N32,
+) -> N32 {
+  let wf = w as F32;
+  let hf = h as F32;
+  let fx = u * wf - 0.5;
+  let fy = v * hf - 0.5;
+  let ix0 = floor_i32(fx);
+  let iy0 = floor_i32(fy);
+  let fxr = fx - (ix0 as F32);
+  let fyr = fy - (iy0 as F32);
+  let wx = clamp_u8_f32(fxr * 256.0);
+  let wy = clamp_u8_f32(fyr * 256.0);
+  let ix1 = ix0 + (+1 as I32);
+  let iy1 = iy0 + (+1 as I32);
+  let c00 = fetch_texel_level(&tex, off, w, h, ix0, iy0, au, av);
+  let c10 = fetch_texel_level(&tex, off, w, h, ix1, iy0, au, av);
+  let c01 = fetch_texel_level(&tex, off, w, h, ix0, iy1, au, av);
+  let c11 = fetch_texel_level(&tex, off, w, h, ix1, iy1, au, av);
+  let r = ((rgba_r(c00) * (256 - wx) + rgba_r(c10) * wx) * (256 - wy) + (rgba_r(c01) * (256 - wx) + rgba_r(c11) * wx) * wy) >> 16;
+  let g = ((rgba_g(c00) * (256 - wx) + rgba_g(c10) * wx) * (256 - wy) + (rgba_g(c01) * (256 - wx) + rgba_g(c11) * wx) * wy) >> 16;
+  let b = ((rgba_b(c00) * (256 - wx) + rgba_b(c10) * wx) * (256 - wy) + (rgba_b(c01) * (256 - wx) + rgba_b(c11) * wx) * wy) >> 16;
+  let a = ((rgba_a(c00) * (256 - wx) + rgba_a(c10) * wx) * (256 - wy) + (rgba_a(c01) * (256 - wx) + rgba_a(c11) * wx) * wy) >> 16;
+  rgba(r, g, b, a)
+}
+
+fn sample_linear_wrap_pow2_rgb(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  wf: F32, hf: F32, mu: N32, mv: N32,
+  u: F32, v: F32,
+) -> N32 {
+  let fx = u * wf - 0.5;
+  let fy = v * hf - 0.5;
+  let ix0n = fx as I32;
+  let ix0 = if (ix0n as F32) > fx { ix0n - (+1 as I32) } else { ix0n };
+  let iy0n = fy as I32;
+  let iy0 = if (iy0n as F32) > fy { iy0n - (+1 as I32) } else { iy0n };
+  let fxr = fx - (ix0 as F32);
+  let fyr = fy - (iy0 as F32);
+  let wxf = fxr * 256.0;
+  let wyf = fyr * 256.0;
+  let wx = if wxf <= 0.5 { 0 } else { if wxf >= 254.5 { 255 } else { (wxf + 0.5) as N32 } };
+  let wy = if wyf <= 0.5 { 0 } else { if wyf >= 254.5 { 255 } else { (wyf + 0.5) as N32 } };
+  let ix0m = (ix0 as N32) & mu;
+  let ix1m = ((ix0 + (+1 as I32)) as N32) & mu;
+  let iy0m = (iy0 as N32) & mv;
+  let iy1m = ((iy0 + (+1 as I32)) as N32) & mv;
+  let row0 = off + iy0m * w;
+  let row1 = off + iy1m * w;
+  let c00 = tex.data.load_u32(row0 + ix0m);
+  let c10 = tex.data.load_u32(row0 + ix1m);
+  let c01 = tex.data.load_u32(row1 + ix0m);
+  let c11 = tex.data.load_u32(row1 + ix1m);
+  let wx0 = 256 - wx;
+  let wy0 = 256 - wy;
+  let r = (((c00 & 0xFF) * wx0 + (c10 & 0xFF) * wx) * wy0 + ((c01 & 0xFF) * wx0 + (c11 & 0xFF) * wx) * wy) >> 16;
+  let g = ((((c00 >> 8) & 0xFF) * wx0 + ((c10 >> 8) & 0xFF) * wx) * wy0 + (((c01 >> 8) & 0xFF) * wx0 + ((c11 >> 8) & 0xFF) * wx) * wy) >> 16;
+  let b = ((((c00 >> 16) & 0xFF) * wx0 + ((c10 >> 16) & 0xFF) * wx) * wy0 + (((c01 >> 16) & 0xFF) * wx0 + ((c11 >> 16) & 0xFF) * wx) * wy) >> 16;
+  (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
+}
+
+fn sample_nearest_clamp0(
+  &tex: &Texture, off: N32, w: N32, h: N32, u: F32, v: F32,
+) -> N32 {
+  let xu = u * (w as F32);
+  let xn = xu as I32;
+  let ix0 = if (xn as F32) > xu { xn - (+1 as I32) } else { xn };
+  let yv = v * (h as F32);
+  let yn = yv as I32;
+  let iy0 = if (yn as F32) > yv { yn - (+1 as I32) } else { yn };
+  let wi = w as I32;
+  let hi = h as I32;
+  let ixc = if ix0 < +0 { +0 } else { if ix0 >= wi { wi - (+1 as I32) } else { ix0 } };
+  let iyc = if iy0 < +0 { +0 } else { if iy0 >= hi { hi - (+1 as I32) } else { iy0 } };
+  tex.data.load_u32(off + (iyc as N32) * w + (ixc as N32))
+}
+
+fn sample_linear_clamp0(
+  &tex: &Texture, off: N32, w: N32, h: N32, u: F32, v: F32,
+) -> N32 {
+  let fx = u * (w as F32) - 0.5;
+  let fy = v * (h as F32) - 0.5;
+  let ix0n = fx as I32;
+  let ix0 = if (ix0n as F32) > fx { ix0n - (+1 as I32) } else { ix0n };
+  let iy0n = fy as I32;
+  let iy0 = if (iy0n as F32) > fy { iy0n - (+1 as I32) } else { iy0n };
+  let fxr = fx - (ix0 as F32);
+  let fyr = fy - (iy0 as F32);
+  let wxf = fxr * 256.0;
+  let wyf = fyr * 256.0;
+  let wx = if wxf <= 0.0 { 0 } else { if wxf >= 255.0 { 255 } else { (wxf + 0.5) as N32 } };
+  let wy = if wyf <= 0.0 { 0 } else { if wyf >= 255.0 { 255 } else { (wyf + 0.5) as N32 } };
+  let wi = w as I32;
+  let hi = h as I32;
+  let ix0c = if ix0 < +0 { +0 } else { if ix0 >= wi { wi - (+1 as I32) } else { ix0 } };
+  let iy0c = if iy0 < +0 { +0 } else { if iy0 >= hi { hi - (+1 as I32) } else { iy0 } };
+  let ix1 = ix0 + (+1 as I32);
+  let iy1 = iy0 + (+1 as I32);
+  let ix1c = if ix1 < +0 { +0 } else { if ix1 >= wi { wi - (+1 as I32) } else { ix1 } };
+  let iy1c = if iy1 < +0 { +0 } else { if iy1 >= hi { hi - (+1 as I32) } else { iy1 } };
+  let row0 = off + (iy0c as N32) * w;
+  let row1 = off + (iy1c as N32) * w;
+  let c00 = tex.data.load_u32(row0 + (ix0c as N32));
+  let c10 = tex.data.load_u32(row0 + (ix1c as N32));
+  let c01 = tex.data.load_u32(row1 + (ix0c as N32));
+  let c11 = tex.data.load_u32(row1 + (ix1c as N32));
+  let wx0 = 256 - wx;
+  let wy0 = 256 - wy;
+  let r = (((c00 & 0xFF) * wx0 + (c10 & 0xFF) * wx) * wy0 + ((c01 & 0xFF) * wx0 + (c11 & 0xFF) * wx) * wy) >> 16;
+  let g = ((((c00 >> 8) & 0xFF) * wx0 + ((c10 >> 8) & 0xFF) * wx) * wy0 + (((c01 >> 8) & 0xFF) * wx0 + ((c11 >> 8) & 0xFF) * wx) * wy) >> 16;
+  let b = ((((c00 >> 16) & 0xFF) * wx0 + ((c10 >> 16) & 0xFF) * wx) * wy0 + (((c01 >> 16) & 0xFF) * wx0 + ((c11 >> 16) & 0xFF) * wx) * wy) >> 16;
+  let a = ((((c00 >> 24) & 0xFF) * wx0 + ((c10 >> 24) & 0xFF) * wx) * wy0 + (((c01 >> 24) & 0xFF) * wx0 + ((c11 >> 24) & 0xFF) * wx) * wy) >> 16;
+  (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24)
+}
+
+fn sample_linear_wrap_pow2(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  wf: F32, hf: F32, mu: N32, mv: N32,
+  u: F32, v: F32,
+) -> N32 {
+  let fx = u * wf - 0.5;
+  let fy = v * hf - 0.5;
+  let ix0n = fx as I32;
+  let ix0 = if (ix0n as F32) > fx { ix0n - (+1 as I32) } else { ix0n };
+  let iy0n = fy as I32;
+  let iy0 = if (iy0n as F32) > fy { iy0n - (+1 as I32) } else { iy0n };
+  let fxr = fx - (ix0 as F32);
+  let fyr = fy - (iy0 as F32);
+  let wxf = fxr * 256.0;
+  let wyf = fyr * 256.0;
+  let wx = if wxf <= 0.0 { 0 } else { if wxf >= 255.0 { 255 } else { (wxf + 0.5) as N32 } };
+  let wy = if wyf <= 0.0 { 0 } else { if wyf >= 255.0 { 255 } else { (wyf + 0.5) as N32 } };
+  let ix0m = (ix0 as N32) & mu;
+  let ix1m = ((ix0 + (+1 as I32)) as N32) & mu;
+  let iy0m = (iy0 as N32) & mv;
+  let iy1m = ((iy0 + (+1 as I32)) as N32) & mv;
+  let row0 = off + iy0m * w;
+  let row1 = off + iy1m * w;
+  let c00 = tex.data.load_u32(row0 + ix0m);
+  let c10 = tex.data.load_u32(row0 + ix1m);
+  let c01 = tex.data.load_u32(row1 + ix0m);
+  let c11 = tex.data.load_u32(row1 + ix1m);
+  let wx0 = 256 - wx;
+  let wy0 = 256 - wy;
+  let r = (((c00 & 0xFF) * wx0 + (c10 & 0xFF) * wx) * wy0 + ((c01 & 0xFF) * wx0 + (c11 & 0xFF) * wx) * wy) >> 16;
+  let g = ((((c00 >> 8) & 0xFF) * wx0 + ((c10 >> 8) & 0xFF) * wx) * wy0 + (((c01 >> 8) & 0xFF) * wx0 + ((c11 >> 8) & 0xFF) * wx) * wy) >> 16;
+  let b = ((((c00 >> 16) & 0xFF) * wx0 + ((c10 >> 16) & 0xFF) * wx) * wy0 + (((c01 >> 16) & 0xFF) * wx0 + ((c11 >> 16) & 0xFF) * wx) * wy) >> 16;
+  let a = ((((c00 >> 24) & 0xFF) * wx0 + ((c10 >> 24) & 0xFF) * wx) * wy0 + (((c01 >> 24) & 0xFF) * wx0 + ((c11 >> 24) & 0xFF) * wx) * wy) >> 16;
+  (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24)
+}
+
+fn sample_linear_addr(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  u: F32, v: F32, au: N32, av: N32,
+) -> N32 {
+  if au == ADDRESS_WRAP and av == ADDRESS_WRAP
+     and (w & (w - 1)) == 0 and (h & (h - 1)) == 0 {
+    sample_linear_wrap_pow2(
+      &tex, off, w, h, w as F32, h as F32, w - 1, h - 1, u, v,
+    )
+  } else {
+    if au == ADDRESS_CLAMP and av == ADDRESS_CLAMP {
+      sample_linear_clamp0(&tex, off, w, h, u, v)
+    } else {
+      sample_level_linear_info(&tex, off, w, h, u, v, au, av)
+    }
+  }
+}
+
+fn sample_level_fast(
+  &tex: &Texture, level: N32, u: F32, v: F32,
+  linear: Bool, au: N32, av: N32,
+) -> N32 {
+  let (w, h) = tex_level_dims(&tex, level);
+  let l = min_n32(level, tex.levels - 1);
+  let off = tex.offsets.get(l).or_use(0);
+  if !linear {
+    let ix = floor_i32(u * (w as F32));
+    let iy = floor_i32(v * (h as F32));
+    fetch_texel_level(&tex, off, w, h, ix, iy, au, av)
+  } else {
+    sample_linear_addr(&tex, off, w, h, u, v, au, av)
+  }
+}
+
+fn sample_level0_fast(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  u: F32, v: F32, linear: Bool, au: N32, av: N32,
+) -> N32 {
+  if !linear {
+    let ix = floor_i32(u * (w as F32));
+    let iy = floor_i32(v * (h as F32));
+    fetch_texel_level(&tex, off, w, h, ix, iy, au, av)
+  } else {
+    sample_level_linear_info(&tex, off, w, h, u, v, au, av)
+  }
+}
+
+fn sample_miplinear_rgb_cached(
+  &tex: &Texture,
+  off0: N32, w0: N32, h0: N32, w0f: F32, h0f: F32, mu0: N32, mv0: N32, fast_wrap0: Bool,
+  off1: N32, w1: N32, h1: N32, w1f: F32, h1f: F32, mu1: N32, mv1: N32, fast_wrap1: Bool,
+  u: F32, v: F32, au: N32, av: N32, lod: F32,
+) -> N32 {
+  let levels = tex.levels;
+  let l = clamp_lod(lod, levels);
+  let l0 = floor_i32(l) as N32;
+  let l1 = min_n32(l0 + 1, levels - 1);
+  let frac = l - (l0 as F32);
+  let ww = clamp_u8_f32(frac * 256.0);
+  let ww0 = 256 - ww;
+  let c0 = if l0 == 0 {
+    if fast_wrap0 {
+      sample_linear_wrap_pow2_rgb(
+        &tex, off0, w0, h0, w0f, h0f, mu0, mv0, u, v,
+      )
+    } else {
+      sample_linear_addr(&tex, off0, w0, h0, u, v, au, av)
+    }
+  } else {
+    sample_level_fast(&tex, l0, u, v, true, au, av)
+  };
+  let c1 = if l1 == 1 {
+    if fast_wrap1 {
+      sample_linear_wrap_pow2_rgb(
+        &tex, off1, w1, h1, w1f, h1f, mu1, mv1, u, v,
+      )
+    } else {
+      sample_linear_addr(&tex, off1, w1, h1, u, v, au, av)
+    }
+  } else {
+    sample_level_fast(&tex, l1, u, v, true, au, av)
+  };
+  let r = (((c0 & 0xFF) * ww0 + (c1 & 0xFF) * ww) >> 8) & 0xFF;
+  let g = ((((c0 >> 8) & 0xFF) * ww0 + ((c1 >> 8) & 0xFF) * ww) >> 8) & 0xFF;
+  let b = ((((c0 >> 16) & 0xFF) * ww0 + ((c1 >> 16) & 0xFF) * ww) >> 8) & 0xFF;
+  r | (g << 8) | (b << 16)
+}
+
+fn sample_texture_miplinear_cached(
+  &tex: &Texture,
+  off0: N32, w0: N32, h0: N32,
+  off1: N32, w1: N32, h1: N32,
+  u: F32, v: F32, au: N32, av: N32, lod: F32,
+) -> N32 {
+  let levels = tex.levels;
+  let l = clamp_lod(lod, levels);
+  let l0 = floor_i32(l) as N32;
+  let l1 = min_n32(l0 + 1, levels - 1);
+  let frac = l - (l0 as F32);
+  let ww = clamp_u8_f32(frac * 256.0);
+  let ww0 = 256 - ww;
+  let c0 = if l0 == 0 {
+    sample_linear_addr(&tex, off0, w0, h0, u, v, au, av)
+  } else {
+    sample_level_fast(&tex, l0, u, v, true, au, av)
+  };
+  let c1 = if l1 == 1 {
+    sample_linear_addr(&tex, off1, w1, h1, u, v, au, av)
+  } else {
+    sample_level_fast(&tex, l1, u, v, true, au, av)
+  };
+  let r = (rgba_r(c0) * ww0 + rgba_r(c1) * ww) >> 8;
+  let g = (rgba_g(c0) * ww0 + rgba_g(c1) * ww) >> 8;
+  let b = (rgba_b(c0) * ww0 + rgba_b(c1) * ww) >> 8;
+  let a = (rgba_a(c0) * ww0 + rgba_a(c1) * ww) >> 8;
+  rgba(r, g, b, a)
+}
+
+fn sample_texture_miplinear_fast(
+  &tex: &Texture, u: F32, v: F32,
+  au: N32, av: N32, lod: F32,
+) -> N32 {
+  let levels = tex.levels;
+  let l = clamp_lod(lod, levels);
+  let l0 = floor_i32(l) as N32;
+  let l1 = min_n32(l0 + 1, levels - 1);
+  let frac = l - (l0 as F32);
+  let w1 = clamp_u8_f32(frac * 256.0);
+  let w0 = 256 - w1;
+  let c0 = sample_level_fast(&tex, l0, u, v, true, au, av);
+  let c1 = sample_level_fast(&tex, l1, u, v, true, au, av);
+  let r = (rgba_r(c0) * w0 + rgba_r(c1) * w1) >> 8;
+  let g = (rgba_g(c0) * w0 + rgba_g(c1) * w1) >> 8;
+  let b = (rgba_b(c0) * w0 + rgba_b(c1) * w1) >> 8;
+  let a = (rgba_a(c0) * w0 + rgba_a(c1) * w1) >> 8;
+  rgba(r, g, b, a)
 }
 
 /// RenderWare/GL LOD selection: log2 of the major texel footprint per pixel.
@@ -1981,15 +2286,119 @@ pub struct* Geometry(pub {
   vertices: Array[Vertex],
   triangles: Array[Tri],
   materials: Array[Material],
+  vertex_alpha_any: Bool,
+  batch_order: Array[N32],
+  batch_starts: Array[N32],
+  has_blend_tri: Bool,
+  has_opaque_tri: Bool,
 });
 
 pub mod Geometry {
   pub fn new(flags: N32, vertices: Array[Vertex], triangles: Array[Tri], materials: Array[Material]) -> Geometry {
-    Geometry({ flags, vertices, triangles, materials })
+    let vn = vertices.len();
+    let vertex_alpha_any = false;
+    let vi = 0;
+    while vi < vn and !vertex_alpha_any {
+      if rgba_a(vertices.get(vi).assume().color) != 255 {
+        vertex_alpha_any = true;
+      }
+      vi += 1;
+    }
+    let nt = triangles.len();
+    let nm = materials.len();
+    let nbatches = if nm == 0 { 1 } else { nm };
+    let batch_order: Array[N32] = Array::empty;
+    let batch_starts: Array[N32] = Array::empty;
+    if nbatches == 1 {
+      batch_order = Array::new(nt, 0);
+      let oz = 0;
+      while oz < nt {
+        batch_order.at(oz).assume().* = oz;
+        oz += 1;
+      }
+      batch_starts.push_back(0);
+      batch_starts.push_back(nt);
+    } else {
+      let counts: Array[N32] = Array::new(nbatches, 0);
+      let ti = 0;
+      while ti < nt {
+        let m = triangles.get(ti).assume().mat;
+        if m < nbatches {
+          let c = counts.get(m).assume();
+          counts.at(m).assume().* = c + 1;
+        }
+        ti += 1;
+      }
+      let total = 0;
+      let bi = 0;
+      while bi < nbatches {
+        batch_starts.push_back(total);
+        total += counts.get(bi).assume();
+        bi += 1;
+      }
+      batch_starts.push_back(total);
+      let cursors: Array[N32] = Array::empty;
+      let ci = 0;
+      while ci < nbatches {
+        cursors.push_back(batch_starts.get(ci).assume());
+        ci += 1;
+      }
+      batch_order = Array::new(total, 0);
+      ti = 0;
+      while ti < nt {
+        let m = triangles.get(ti).assume().mat;
+        if m < nbatches {
+          let pos = cursors.get(m).assume();
+          batch_order.at(pos).assume().* = ti;
+          cursors.at(m).assume().* = pos + 1;
+        }
+        ti += 1;
+      }
+    }
+    let has_blend_tri = false;
+    let has_opaque_tri = false;
+    let tb = 0;
+    while tb < nt and (!has_blend_tri or !has_opaque_tri) {
+      let tr = triangles.get(tb).assume();
+      let drawn = nm <= 1 or tr.mat < nm;
+      if drawn and tr.a < vn and tr.b < vn and tr.c < vn {
+        let mat = if nm == 0 {
+          Material::white()
+        } else {
+          if nm == 1 { materials.get(0).assume() } else { materials.get(tr.mat).assume() }
+        };
+        let mat_a8 = rgba_a(mat.color);
+        let tex_kind = match mat.texture {
+          Some(t) { t.alpha_kind }
+          None() { 0 }
+        };
+        let tri_blend = mat_a8 < 250 or tex_kind == 2;
+        if (flags & GEOM_PRELIT) != 0 and !tri_blend {
+          let va = vertices.get(tr.a).assume();
+          let vb = vertices.get(tr.b).assume();
+          let vc = vertices.get(tr.c).assume();
+          if rgba_a(va.color) < 250 or rgba_a(vb.color) < 250 or rgba_a(vc.color) < 250 {
+            tri_blend = true;
+          }
+        }
+        if tri_blend { has_blend_tri = true; } else { has_opaque_tri = true; }
+      }
+      tb += 1;
+    }
+    Geometry({
+      flags, vertices, triangles, materials,
+      vertex_alpha_any, batch_order, batch_starts,
+      has_blend_tri, has_opaque_tri,
+    })
   }
 
   pub fn .with_flags(self: Geometry, flags: N32) -> Geometry {
-    Geometry({ flags, vertices: self.vertices, triangles: self.triangles, materials: self.materials })
+    Geometry({
+      flags, vertices: self.vertices, triangles: self.triangles, materials: self.materials,
+      vertex_alpha_any: self.vertex_alpha_any,
+      batch_order: self.batch_order, batch_starts: self.batch_starts,
+      has_blend_tri: self.has_blend_tri, has_opaque_tri: self.has_opaque_tri,
+    })
   }
 
   pub fn .bounds_center_radius(&self: &Geometry) -> (V3, F32) {
@@ -2278,7 +2687,7 @@ fn shade_vertex(
   let lit_r = br; let lit_g = bg; let lit_b = bb;
 
   if (geom_flags & GEOM_LIGHT) != 0 {
-    let n = V3::normalize(world_normal);
+    let n = world_normal;
     let amb_r = lights.ambient.x * material.ambient * 255.0;
     let amb_g = lights.ambient.y * material.ambient * 255.0;
     let amb_b = lights.ambient.z * material.ambient * 255.0;
@@ -2294,9 +2703,10 @@ fn shade_vertex(
       let spec_valid = true;
       when {
         l.kind == LIGHT_DIRECTIONAL {
-          let ndl = V3::dot(n, V3::scale(l.direction, -1.0));
+          let neg_dir = V3::scale(l.direction, -1.0);
+          let ndl = V3::dot(n, neg_dir);
           lr = if ndl > 0.0 { ndl } else { 0.0 };
-          spec_dir = V3::scale(l.direction, -1.0);
+          spec_dir = neg_dir;
         }
         l.kind == LIGHT_POINT or l.kind == LIGHT_SPOT or l.kind == LIGHT_SOFTSPOT {
           let d = V3::sub(world_pos, l.position);
@@ -2306,9 +2716,10 @@ fn shade_vertex(
           }
           if dist > 0.000001 {
             let dirn = V3::scale(d, 1.0 / dist);
-            let ndl = V3::dot(n, V3::scale(dirn, -1.0));
+            let neg_dirn = V3::scale(dirn, -1.0);
+            let ndl = V3::dot(n, neg_dirn);
             lr = if ndl > 0.0 { ndl } else { 0.0 };
-            spec_dir = V3::scale(dirn, -1.0);
+            spec_dir = neg_dirn;
             if l.kind == LIGHT_SPOT or l.kind == LIGHT_SOFTSPOT {
               let pcos = V3::dot(dirn, l.direction);
               let ccos = -l.minus_cos_angle;
@@ -2693,6 +3104,7 @@ struct* PassSetup(pub {
   state: RenderState,
   width: N32,
   height: N32,
+  screen_space: Bool,
   vp_x_f: F32, vp_y_f: F32, vp_w_f: F32, vp_h_f: F32,
   sc_x0: N32, sc_y0: N32, sc_x1: N32, sc_y1: N32,
   has_tex: Bool,
@@ -2831,6 +3243,490 @@ fn sample_env_opt(
   }
 }
 
+fn rasterize_fast_solid_screen(
+  &pass: &PassSetup,
+  &color: &Buffer,
+  p0: ScreenVert, p1: ScreenVert, p2: ScreenVert,
+  py0: N32, py_end: N32,
+  const_r: F32, const_g: F32, const_b: F32, const_a: F32,
+  &stats: &RenderStats,
+) {
+  let blend_on = pass.state.blend_enable;
+  let alpha_test = pass.state.alpha_test_enable;
+  let alpha_ref = pass.state.alpha_test_ref;
+  let r8 = clamp_u8_f32(const_r);
+  let g8 = clamp_u8_f32(const_g);
+  let b8 = clamp_u8_f32(const_b);
+  let a8 = clamp_u8_f32(const_a);
+  let alpha_pass = !alpha_test or a8 >= alpha_ref;
+  let src_out = pack_rgb888(r8, g8, b8);
+  let r8f = r8 as F32;
+  let g8f = g8 as F32;
+  let b8f = b8 as F32;
+  let af = a8 as F32;
+  let sf = af / 255.0;
+  let df = 1.0 - sf;
+  let py = py0;
+  while py < py_end {
+    let cy = py as F32 + 0.5;
+    if p2.y - p0.y > 1.0e-12 {
+      let x_main = p0.x + (p2.x - p0.x) * ((cy - p0.y) / (p2.y - p0.y));
+      let x_other = if cy < p1.y {
+        if p1.y - p0.y > 1.0e-12 {
+          p0.x + (p1.x - p0.x) * ((cy - p0.y) / (p1.y - p0.y))
+        } else {
+          p1.x
+        }
+      } else {
+        if p2.y - p1.y > 1.0e-12 {
+          p1.x + (p2.x - p1.x) * ((cy - p1.y) / (p2.y - p1.y))
+        } else {
+          p1.x
+        }
+      };
+      let xl = min_f32(x_main, x_other);
+      let xr = max_f32(x_main, x_other);
+      if xr > pass.sc_x0 as F32 and xl < pass.sc_x1 as F32 {
+        let raw_first = ceil_i32(xl - 0.5);
+        let raw_last = floor_i32(xr - 0.5);
+        let first_n = if raw_first < +0 { 0 } else { raw_first as N32 };
+        let px0 = max_n32(pass.sc_x0, first_n);
+        let px_last = min_i32(pass.sc_x1 as I32 - +1, raw_last);
+        if px_last >= +0 {
+          let px_end = (px_last as N32) + 1;
+          if px_end > px0 {
+            let count = px_end - px0;
+            stats.fragments += count;
+            if !alpha_pass {
+              stats.fragments_alpha_failed += count;
+            } else {
+              stats.fragments_passed += count;
+              stats.pixels_written += count;
+              if blend_on {
+                stats.blend_fragments += count;
+              }
+              let idx = py * pass.width + px0;
+              if !blend_on or a8 == 255 {
+                color.fill(idx, count, src_out).or_use(());
+              } else {
+                if a8 != 0 {
+                  let idx_end = idx + count;
+                  while idx < idx_end {
+                    let dst = color.load_u32(idx).or_use(0);
+                    let dr = ((dst >> 16) & 0xFF) as F32;
+                    let dg = ((dst >> 8) & 0xFF) as F32;
+                    let db = (dst & 0xFF) as F32;
+                    let br = clamp_u8_f32(r8f * sf + dr * df);
+                    let bg = clamp_u8_f32(g8f * sf + dg * df);
+                    let bb = clamp_u8_f32(b8f * sf + db * df);
+                    color.store_u32(idx, pack_rgb888(br, bg, bb)).or_use(());
+                    idx += 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    py += 1;
+  }
+}
+
+fn rasterize_fast_tex_screen(
+  &pass: &PassSetup,
+  &color: &Buffer,
+  &tex: &Texture,
+  p0: ScreenVert, p1: ScreenVert, p2: ScreenVert,
+  py0: N32, py_end: N32, invdet: F32,
+  const_r: F32, const_g: F32, const_b: F32, const_a: F32,
+  &stats: &RenderStats,
+) {
+  let blend_on = pass.state.blend_enable;
+  let alpha_test = pass.state.alpha_test_enable;
+  let alpha_ref = pass.state.alpha_test_ref;
+  let linear = pass.state.texture_filter == FILTER_LINEAR;
+  let au = pass.state.texture_address_u;
+  let av = pass.state.texture_address_v;
+  let off0 = tex.offsets.get(0).or_use(0);
+  let w0 = tex.widths.get(0).or_use(tex.width);
+  let h0 = tex.heights.get(0).or_use(tex.height);
+  let fast_clamp = au == ADDRESS_CLAMP and av == ADDRESS_CLAMP;
+  let uw_dx = grad_dx(p0.uw, p1.uw, p2.uw, p0.y, p1.y, p2.y, invdet);
+  let uw_dy = grad_dy(p0.uw, p1.uw, p2.uw, p0.x, p1.x, p2.x, invdet);
+  let vw_dx = grad_dx(p0.vw, p1.vw, p2.vw, p0.y, p1.y, p2.y, invdet);
+  let vw_dy = grad_dy(p0.vw, p1.vw, p2.vw, p0.x, p1.x, p2.x, invdet);
+  let total_frags = 0;
+  let passed_frags = 0;
+  let alpha_fails = 0;
+  let written = 0;
+  let blend_count = 0;
+  let py = py0;
+  while py < py_end {
+    let cy = py as F32 + 0.5;
+    if p2.y - p0.y > 1.0e-12 {
+      let x_main = p0.x + (p2.x - p0.x) * ((cy - p0.y) / (p2.y - p0.y));
+      let x_other = if cy < p1.y {
+        if p1.y - p0.y > 1.0e-12 {
+          p0.x + (p1.x - p0.x) * ((cy - p0.y) / (p1.y - p0.y))
+        } else {
+          p1.x
+        }
+      } else {
+        if p2.y - p1.y > 1.0e-12 {
+          p1.x + (p2.x - p1.x) * ((cy - p1.y) / (p2.y - p1.y))
+        } else {
+          p1.x
+        }
+      };
+      let xl = min_f32(x_main, x_other);
+      let xr = max_f32(x_main, x_other);
+      if xr > pass.sc_x0 as F32 and xl < pass.sc_x1 as F32 {
+        let raw_first = ceil_i32(xl - 0.5);
+        let raw_last = floor_i32(xr - 0.5);
+        let first_n = if raw_first < +0 { 0 } else { raw_first as N32 };
+        let px0 = max_n32(pass.sc_x0, first_n);
+        let px_last = min_i32(pass.sc_x1 as I32 - +1, raw_last);
+        if px_last >= +0 {
+          let px_end = (px_last as N32) + 1;
+          if px_end > px0 {
+            let count = px_end - px0;
+            total_frags += count;
+            let bdx = px0 as F32 + 0.5 - p0.x;
+            let bdy = cy - p0.y;
+            let uwc = p0.uw + uw_dx * bdx + uw_dy * bdy;
+            let vwc = p0.vw + vw_dx * bdx + vw_dy * bdy;
+            let idx = py * pass.width + px0;
+            let idx_end = idx + count;
+            while idx < idx_end {
+              let tp = if fast_clamp {
+                if linear {
+                  sample_linear_clamp0(&tex, off0, w0, h0, uwc, vwc)
+                } else {
+                  sample_nearest_clamp0(&tex, off0, w0, h0, uwc, vwc)
+                }
+              } else {
+                sample_level0_fast(&tex, off0, w0, h0, uwc, vwc, linear, au, av)
+              };
+              let a8 = 255;
+              if alpha_test or blend_on {
+                let sa = const_a * (rgba_a(tp) as F32) / 255.0;
+                a8 = clamp_u8_f32(sa);
+              }
+              if !(alpha_test and a8 < alpha_ref) {
+                passed_frags += 1;
+                let sr = const_r * (rgba_r(tp) as F32) / 255.0;
+                let sg = const_g * (rgba_g(tp) as F32) / 255.0;
+                let sb = const_b * (rgba_b(tp) as F32) / 255.0;
+                let r8 = clamp_u8_f32(sr);
+                let g8 = clamp_u8_f32(sg);
+                let b8 = clamp_u8_f32(sb);
+                let mut_out = pack_rgb888(r8, g8, b8);
+                if blend_on {
+                  if a8 == 255 {
+                    color.store_u32(idx, mut_out).or_use(());
+                  } else {
+                    if a8 != 0 {
+                      let dst = color.load_u32(idx).or_use(0);
+                      let dr = ((dst >> 16) & 0xFF) as F32;
+                      let dg = ((dst >> 8) & 0xFF) as F32;
+                      let db = (dst & 0xFF) as F32;
+                      let af = a8 as F32;
+                      let sf = af / 255.0;
+                      let df = 1.0 - sf;
+                      let br = clamp_u8_f32((r8 as F32) * sf + dr * df);
+                      let bg = clamp_u8_f32((g8 as F32) * sf + dg * df);
+                      let bb = clamp_u8_f32((b8 as F32) * sf + db * df);
+                      color.store_u32(idx, pack_rgb888(br, bg, bb)).or_use(());
+                    }
+                  }
+                  blend_count += 1;
+                } else {
+                  color.store_u32(idx, mut_out).or_use(());
+                }
+                written += 1;
+              } else {
+                alpha_fails += 1;
+              }
+              uwc = uwc + uw_dx;
+              vwc = vwc + vw_dx;
+              idx += 1;
+            }
+          }
+        }
+      }
+    }
+    py += 1;
+  }
+  stats.fragments += total_frags;
+  stats.fragments_passed += passed_frags;
+  stats.fragments_alpha_failed += alpha_fails;
+  stats.pixels_written += written;
+  stats.blend_fragments += blend_count;
+}
+
+fn rasterize_fast_world(
+  &pass: &PassSetup,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &tex: &Texture,
+  p0: ScreenVert, p1: ScreenVert, p2: ScreenVert,
+  py0: N32, py_end: N32, invdet: F32,
+  z_dx: F32, z_dy: F32,
+  const_r: F32, const_g: F32, const_b: F32, const_a: F32,
+  varying_color: Bool,
+  &stats: &RenderStats,
+) {
+  let st = pass.state;
+  let alpha_test = st.alpha_test_enable;
+  let alpha_ref = st.alpha_test_ref;
+  let blend_on = st.blend_enable;
+  let do_zwrite = st.zwrite_enable;
+  let depth_less = st.depth_func == DEPTH_LESS;
+  let au = st.texture_address_u;
+  let av = st.texture_address_v;
+  let levels = tex.levels;
+  let need_mip = levels > 1;
+  let off0 = tex.offsets.get(0).or_use(0);
+  let w0 = tex.widths.get(0).or_use(tex.width);
+  let h0 = tex.heights.get(0).or_use(tex.height);
+  let w0f = w0 as F32;
+  let h0f = h0 as F32;
+  let wrapwrap = au == ADDRESS_WRAP and av == ADDRESS_WRAP;
+  let fast_wrap0 = wrapwrap
+    and (w0 & (w0 - 1)) == 0 and (h0 & (h0 - 1)) == 0;
+  let mu0 = w0 - 1;
+  let mv0 = h0 - 1;
+  let vert_a255 = p0.aw == p0.iw * 255.0
+    and p1.aw == p1.iw * 255.0
+    and p2.aw == p2.iw * 255.0;
+  let opaque_pass = tex.alpha_kind == 0 and vert_a255
+    and (!alpha_test or alpha_ref <= 255);
+  let off1 = if need_mip { tex.offsets.get(1).or_use(0) } else { 0 };
+  let w1 = if need_mip { tex.widths.get(1).or_use(tex.width) } else { 1 };
+  let h1 = if need_mip { tex.heights.get(1).or_use(tex.height) } else { 1 };
+  let w1f = w1 as F32;
+  let h1f = h1 as F32;
+  let mu1 = w1 - 1;
+  let mv1 = h1 - 1;
+  let fast_wrap1 = need_mip and wrapwrap
+    and (w1 & (w1 - 1)) == 0 and (h1 & (h1 - 1)) == 0;
+  let tw_f = tex.width as F32;
+  let th_f = tex.height as F32;
+  let iw_dx = grad_dx(p0.iw, p1.iw, p2.iw, p0.y, p1.y, p2.y, invdet);
+  let iw_dy = grad_dy(p0.iw, p1.iw, p2.iw, p0.x, p1.x, p2.x, invdet);
+  let uw_dx = grad_dx(p0.uw, p1.uw, p2.uw, p0.y, p1.y, p2.y, invdet);
+  let uw_dy = grad_dy(p0.uw, p1.uw, p2.uw, p0.x, p1.x, p2.x, invdet);
+  let vw_dx = grad_dx(p0.vw, p1.vw, p2.vw, p0.y, p1.y, p2.y, invdet);
+  let vw_dy = grad_dy(p0.vw, p1.vw, p2.vw, p0.x, p1.x, p2.x, invdet);
+  let rw_dx = 0.0; let rw_dy = 0.0;
+  let gw_dx = 0.0; let gw_dy = 0.0;
+  let bw_dx = 0.0; let bw_dy = 0.0;
+  let aw_dx = 0.0; let aw_dy = 0.0;
+  if varying_color {
+    rw_dx = grad_dx(p0.rw, p1.rw, p2.rw, p0.y, p1.y, p2.y, invdet);
+    rw_dy = grad_dy(p0.rw, p1.rw, p2.rw, p0.x, p1.x, p2.x, invdet);
+    gw_dx = grad_dx(p0.gw, p1.gw, p2.gw, p0.y, p1.y, p2.y, invdet);
+    gw_dy = grad_dy(p0.gw, p1.gw, p2.gw, p0.x, p1.x, p2.x, invdet);
+    bw_dx = grad_dx(p0.bw, p1.bw, p2.bw, p0.y, p1.y, p2.y, invdet);
+    bw_dy = grad_dy(p0.bw, p1.bw, p2.bw, p0.x, p1.x, p2.x, invdet);
+    aw_dx = grad_dx(p0.aw, p1.aw, p2.aw, p0.y, p1.y, p2.y, invdet);
+    aw_dy = grad_dy(p0.aw, p1.aw, p2.aw, p0.x, p1.x, p2.x, invdet);
+  }
+  let total_frags = 0;
+  let passed_frags = 0;
+  let depth_fails = 0;
+  let alpha_fails = 0;
+  let written = 0;
+  let blend_count = 0;
+  let py = py0;
+  while py < py_end {
+    let cy = py as F32 + 0.5;
+    if p2.y - p0.y > 1.0e-12 {
+      let x_main = p0.x + (p2.x - p0.x) * ((cy - p0.y) / (p2.y - p0.y));
+      let x_other = if cy < p1.y {
+        if p1.y - p0.y > 1.0e-12 {
+          p0.x + (p1.x - p0.x) * ((cy - p0.y) / (p1.y - p0.y))
+        } else {
+          p1.x
+        }
+      } else {
+        if p2.y - p1.y > 1.0e-12 {
+          p1.x + (p2.x - p1.x) * ((cy - p1.y) / (p2.y - p1.y))
+        } else {
+          p1.x
+        }
+      };
+      let xl = min_f32(x_main, x_other);
+      let xr = max_f32(x_main, x_other);
+      if xr > pass.sc_x0 as F32 and xl < pass.sc_x1 as F32 {
+        let raw_first = ceil_i32(xl - 0.5);
+        let raw_last = floor_i32(xr - 0.5);
+        let first_n = if raw_first < +0 { 0 } else { raw_first as N32 };
+        let px0 = max_n32(pass.sc_x0, first_n);
+        let px_last = min_i32(pass.sc_x1 as I32 - +1, raw_last);
+        if px_last >= +0 {
+          let px_end = (px_last as N32) + 1;
+          if px_end > px0 {
+            let count = px_end - px0;
+            total_frags += count;
+            let bdx = px0 as F32 + 0.5 - p0.x;
+            let bdy = cy - p0.y;
+            let zc = p0.z + z_dx * bdx + z_dy * bdy;
+            let iwc = p0.iw + iw_dx * bdx + iw_dy * bdy;
+            let uwc = p0.uw + uw_dx * bdx + uw_dy * bdy;
+            let vwc = p0.vw + vw_dx * bdx + vw_dy * bdy;
+            let rwc = 0.0; let gwc = 0.0; let bwc = 0.0; let awc = 0.0;
+            if varying_color {
+              rwc = p0.rw + rw_dx * bdx + rw_dy * bdy;
+              gwc = p0.gw + gw_dx * bdx + gw_dy * bdy;
+              bwc = p0.bw + bw_dx * bdx + bw_dy * bdy;
+              awc = p0.aw + aw_dx * bdx + aw_dy * bdy;
+            }
+            let mut_zc = zc;
+            let mut_iwc = iwc;
+            let mut_uwc = uwc;
+            let mut_vwc = vwc;
+            let mut_rwc = rwc;
+            let mut_gwc = gwc;
+            let mut_bwc = bwc;
+            let mut_awc = awc;
+            let idx = py * pass.width + px0;
+            let idx_end = idx + count;
+            while idx < idx_end {
+              let invw = 1.0 / mut_iwc;
+              let vr = if varying_color { mut_rwc * invw } else { const_r };
+              let vg = if varying_color { mut_gwc * invw } else { const_g };
+              let vb = if varying_color { mut_bwc * invw } else { const_b };
+              let raw_u = mut_uwc / mut_iwc;
+              let raw_v = mut_vwc / mut_iwc;
+              let tp = if need_mip {
+                let du_dx = (uw_dx - raw_u * iw_dx) * invw;
+                let dv_dx = (vw_dx - raw_v * iw_dx) * invw;
+                let du_dy = (uw_dy - raw_u * iw_dy) * invw;
+                let dv_dy = (vw_dy - raw_v * iw_dy) * invw;
+                let lod = compute_lod(du_dx, dv_dx, du_dy, dv_dy, tw_f, th_f);
+                if opaque_pass {
+                  sample_miplinear_rgb_cached(
+                    &tex, off0, w0, h0, w0f, h0f, mu0, mv0, fast_wrap0,
+                    off1, w1, h1, w1f, h1f, mu1, mv1, fast_wrap1,
+                    raw_u, raw_v, au, av, lod,
+                  )
+                } else {
+                  sample_texture_miplinear_cached(
+                    &tex, off0, w0, h0, off1, w1, h1,
+                    raw_u, raw_v, au, av, lod,
+                  )
+                }
+              } else {
+                if fast_wrap0 {
+                  if opaque_pass {
+                    sample_linear_wrap_pow2_rgb(
+                      &tex, off0, w0, h0, w0f, h0f, mu0, mv0, raw_u, raw_v,
+                    )
+                  } else {
+                    sample_linear_wrap_pow2(
+                      &tex, off0, w0, h0, w0f, h0f, mu0, mv0, raw_u, raw_v,
+                    )
+                  }
+                } else {
+                  sample_linear_addr(&tex, off0, w0, h0, raw_u, raw_v, au, av)
+                }
+              };
+              let sr = vr * (rgba_r(tp) as F32) / 255.0;
+              let sg = vg * (rgba_g(tp) as F32) / 255.0;
+              let sb = vb * (rgba_b(tp) as F32) / 255.0;
+              if opaque_pass {
+                let ze = if mut_zc < 0.0 { 0.0 } else { if mut_zc > 1.0 { 1.0 } else { mut_zc } };
+                let zq = (ze * 16777215.0) as N32;
+                let old_z = depth.load_u32(idx).or_use(0xFFFFFFFF);
+                let z_ok = if depth_less { zq < old_z } else { zq <= old_z };
+                if !z_ok {
+                  depth_fails += 1;
+                } else {
+                  passed_frags += 1;
+                  let r8 = if sr <= 0.0 { 0 } else { if sr >= 255.0 { 255 } else { (sr + 0.5) as N32 } };
+                  let g8 = if sg <= 0.0 { 0 } else { if sg >= 255.0 { 255 } else { (sg + 0.5) as N32 } };
+                  let b8 = if sb <= 0.0 { 0 } else { if sb >= 255.0 { 255 } else { (sb + 0.5) as N32 } };
+                  color.store_u32(idx, ((r8 & 0xFF) << 16) | ((g8 & 0xFF) << 8) | (b8 & 0xFF)).or_use(());
+                  if blend_on { blend_count += 1; }
+                  if do_zwrite { depth.store_u32(idx, zq).or_use(()); }
+                  written += 1;
+                }
+              } else {
+                let va = if varying_color { mut_awc * invw } else { const_a };
+                let sa = va * (rgba_a(tp) as F32) / 255.0;
+                let a8 = clamp_u8_f32(sa);
+                if alpha_test and a8 < alpha_ref {
+                  alpha_fails += 1;
+                } else {
+                  let ze = if mut_zc < 0.0 { 0.0 } else { if mut_zc > 1.0 { 1.0 } else { mut_zc } };
+                  let zq = (ze * 16777215.0) as N32;
+                  let old_z = depth.load_u32(idx).or_use(0xFFFFFFFF);
+                  let z_ok = if depth_less { zq < old_z } else { zq <= old_z };
+                  if !z_ok {
+                    depth_fails += 1;
+                  } else {
+                    passed_frags += 1;
+                    let r8 = clamp_u8_f32(sr);
+                    let g8 = clamp_u8_f32(sg);
+                    let b8 = clamp_u8_f32(sb);
+                    let mut_out = pack_rgb888(r8, g8, b8);
+                    if blend_on {
+                      if a8 == 255 {
+                        color.store_u32(idx, mut_out).or_use(());
+                      } else {
+                        if a8 != 0 {
+                          let dst = color.load_u32(idx).or_use(0);
+                          let dr = ((dst >> 16) & 0xFF) as F32;
+                          let dg = ((dst >> 8) & 0xFF) as F32;
+                          let db = (dst & 0xFF) as F32;
+                          let af = a8 as F32;
+                          let sf = af / 255.0;
+                          let df = 1.0 - sf;
+                          let br = clamp_u8_f32((r8 as F32) * sf + dr * df);
+                          let bg = clamp_u8_f32((g8 as F32) * sf + dg * df);
+                          let bb = clamp_u8_f32((b8 as F32) * sf + db * df);
+                          color.store_u32(idx, pack_rgb888(br, bg, bb)).or_use(());
+                        }
+                      }
+                      blend_count += 1;
+                    } else {
+                      color.store_u32(idx, mut_out).or_use(());
+                    }
+                    if do_zwrite { depth.store_u32(idx, zq).or_use(()); }
+                    written += 1;
+                  }
+                }
+              }
+              mut_zc = mut_zc + z_dx;
+              mut_iwc = mut_iwc + iw_dx;
+              mut_uwc = mut_uwc + uw_dx;
+              mut_vwc = mut_vwc + vw_dx;
+              if varying_color {
+                mut_rwc = mut_rwc + rw_dx;
+                mut_gwc = mut_gwc + gw_dx;
+                mut_bwc = mut_bwc + bw_dx;
+                if !opaque_pass {
+                  mut_awc = mut_awc + aw_dx;
+                }
+              }
+              idx += 1;
+            }
+          }
+        }
+      }
+    }
+    py += 1;
+  }
+  stats.fragments += total_frags;
+  stats.fragments_passed += passed_frags;
+  stats.fragments_depth_failed += depth_fails;
+  stats.fragments_alpha_failed += alpha_fails;
+  stats.pixels_written += written;
+  stats.blend_fragments += blend_count;
+}
+
 fn rasterize_screen_triangle(
   &pass: &PassSetup,
   &color: &Buffer,
@@ -2894,7 +3790,65 @@ fn rasterize_screen_triangle(
   let z_bias = st.z_bias;
   let depth_func = st.depth_func;
   let use_attrs = has_tex or fx or dual or varying_color or fog_on;
-  let need_deriv = has_tex and (st.texture_filter >= FILTER_MIPNEAREST);
+  let tex_levels = match st.texture.as_ref() {
+    Some(t) { t.*.levels }
+    None() { 1 }
+  };
+  let tex_aniso = match st.texture.as_ref() {
+    Some(t) { t.*.anisotropy }
+    None() { 1 }
+  };
+  // Only textures with more than one mip level (or anisotropic sampling) use
+  // per-pixel derivatives/LOD; sample_texture ignores LOD for single-level
+  // textures.
+  let need_deriv = has_tex and (
+    tex_aniso > 1 or (st.texture_filter >= FILTER_MIPNEAREST and tex_levels > 1)
+  );
+  let fast_blend = blend_on
+    and st.src_blend == BLEND_SRCALPHA
+    and st.dest_blend == BLEND_INVSRCALPHA;
+  if pass.screen_space and !fog_on and !fx and !dual and !uvx and !rgba_target
+     and !stencil_on and !ztest_on and !zwrite_on and !varying_color
+     and !gs_alpha and tex_aniso <= 1 and (!blend_on or fast_blend)
+     and (!alpha_test or alpha_func == ALPHA_GREATEREQUAL) {
+    if has_tex {
+      match st.texture.as_ref() {
+        Some(t) {
+          if st.texture_filter == FILTER_NEAREST or st.texture_filter == FILTER_LINEAR {
+            rasterize_fast_tex_screen(
+              &pass, &color, t, p0, p1, p2, py0, py_end, invdet,
+              const_r, const_g, const_b, const_a, &stats,
+            );
+            return;
+          }
+        }
+        None() {}
+      }
+    } else {
+      rasterize_fast_solid_screen(
+        &pass, &color, p0, p1, p2, py0, py_end,
+        const_r, const_g, const_b, const_a, &stats,
+      );
+      return;
+    }
+  }
+  if !pass.screen_space and has_tex and !fx and !dual and !uvx and !fog_on
+     and !stencil_on and !rgba_target and ztest_on and !gs_alpha
+     and z_bias == 0.0 and tex_aniso <= 1 and (!blend_on or fast_blend)
+     and (!alpha_test or alpha_func == ALPHA_GREATEREQUAL)
+     and (depth_func == DEPTH_LESS or depth_func == DEPTH_LEQUAL)
+     and st.texture_filter == FILTER_LINEARMIPLINEAR {
+    match st.texture.as_ref() {
+      Some(t) {
+        rasterize_fast_world(
+          &pass, &color, &depth, t, p0, p1, p2, py0, py_end, invdet,
+          z_dx, z_dy, const_r, const_g, const_b, const_a, varying_color, &stats,
+        );
+        return;
+      }
+      None() {}
+    }
+  }
 
   let iw_dx = 0.0; let iw_dy = 0.0;
   let uw_dx = 0.0; let uw_dy = 0.0;
@@ -2959,15 +3913,12 @@ fn rasterize_screen_triangle(
   let tex_filter = st.texture_filter;
   let tex_au = st.texture_address_u;
   let tex_av = st.texture_address_v;
-  let tex_aniso = match st.texture.as_ref() {
-    Some(t) { t.*.anisotropy }
-    None() { 1 }
-  };
   let fog_r = pass.fog_r;
   let fog_g = pass.fog_g;
   let fog_b = pass.fog_b;
   let fx_coeff = pass.fx_coeff;
   let fx_fba = if pass.fx_fb_alpha { 0.0 } else { 1.0 };
+  let need_sa = alpha_test or blend_on or rgba_target or dual or fx;
 
   let total_frags = 0;
   let passed_frags = 0;
@@ -3057,27 +4008,30 @@ fn rasterize_screen_triangle(
             while px < px_end {
               let idx = row_base + px;
               total_frags += 1;
+              // Single reciprocal per fragment reused by perspective-correct
+              // color, texture, MatFX env and dual stages (same 1/iw value).
+              let invw_px = if varying_color or has_tex or fx or dual { 1.0 / iwc } else { 0.0 };
               // Base vertex colour.
               let vr = const_r; let vg = const_g; let vb = const_b; let va = const_a;
               if varying_color {
-                let invw_c = 1.0 / iwc;
-                vr = rwc * invw_c;
-                vg = gwc * invw_c;
-                vb = bwc * invw_c;
-                va = awc * invw_c;
+                vr = rwc * invw_px;
+                vg = gwc * invw_px;
+                vb = bwc * invw_px;
+                va = awc * invw_px;
               }
               // Texture modulation.
-              let raw_u = if use_attrs { uwc / iwc } else { 0.0 };
-              let raw_v = if use_attrs { vwc / iwc } else { 0.0 };
+              let uv_needed = has_tex or fx or dual;
+              let raw_u = if uv_needed { uwc / iwc } else { 0.0 };
+              let raw_v = if uv_needed { vwc / iwc } else { 0.0 };
               let sr = vr; let sg = vg; let sb = vb; let sa = va;
               if has_tex {
-                let invw_t = 1.0 / iwc;
+                let invw_t = invw_px;
                 let mut_u = raw_u;
                 let mut_v = raw_v;
                 let mut_du_dx = 0.0; let mut_dv_dx = 0.0;
                 let mut_du_dy = 0.0; let mut_dv_dy = 0.0;
                 let mut_lod = 0.0;
-                if need_deriv or tex_aniso > 1 {
+                if need_deriv {
                   mut_du_dx = (uw_dx - raw_u * iw_dx) * invw_t;
                   mut_dv_dx = (vw_dx - raw_v * iw_dx) * invw_t;
                   mut_du_dy = (uw_dy - raw_u * iw_dy) * invw_t;
@@ -3094,7 +4048,7 @@ fn rasterize_screen_triangle(
                 if need_deriv {
                   mut_lod = compute_lod(mut_du_dx, mut_dv_dx, mut_du_dy, mut_dv_dy, tw_f, th_f);
                 }
-                let tp = if tex_aniso > 1 and (need_deriv or tex_aniso > 1) {
+                let tp = if tex_aniso > 1 {
                   match st.texture.as_ref() {
                     Some(t) {
                       sample_texture_derivs(
@@ -3110,12 +4064,14 @@ fn rasterize_screen_triangle(
                 sr = vr * (rgba_r(tp) as F32) / 255.0;
                 sg = vg * (rgba_g(tp) as F32) / 255.0;
                 sb = vb * (rgba_b(tp) as F32) / 255.0;
-                sa = va * (rgba_a(tp) as F32) / 255.0;
+                if need_sa {
+                  sa = va * (rgba_a(tp) as F32) / 255.0;
+                }
               }
               let out_a = sa;
               if fx {
                 // MatFX gl3 env-map shader semantics.
-                let invw_f = 1.0 / iwc;
+                let invw_f = invw_px;
                 let eu = euwc * invw_f;
                 let ev = evwc * invw_f;
                 let er = erwc * invw_f;
@@ -3161,7 +4117,7 @@ fn rasterize_screen_triangle(
               if dual {
                 // MatFX::DUAL second texture stage: dual color blended with
                 // the base using RenderWare source/dest blend factors.
-                let invw_d = 1.0 / iwc;
+                let invw_d = invw_px;
                 let raw_du = uwc * invw_d;
                 let raw_dv = vwc * invw_d;
                 let mut_ddu = raw_du; let mut_ddv = raw_dv;
@@ -3248,37 +4204,56 @@ fn rasterize_screen_triangle(
                 let b8 = clamp_u8_f32(sb);
                 let mut_out = if rgba_target { rgba(r8, g8, b8, a8) } else { pack_rgb888(r8, g8, b8) };
                 if blend_on {
-                  let dst = color.load_u32(idx).or_use(0);
-                  let mut_dr = 0.0; let mut_dg = 0.0; let mut_db = 0.0; let mut_da = 255.0;
-                  if rgba_target {
-                    mut_dr = rgba_r(dst) as F32;
-                    mut_dg = rgba_g(dst) as F32;
-                    mut_db = rgba_b(dst) as F32;
-                    mut_da = rgba_a(dst) as F32;
-                  } else {
-                    mut_dr = ((dst >> 16) & 0xFF) as F32;
-                    mut_dg = ((dst >> 8) & 0xFF) as F32;
-                    mut_db = (dst & 0xFF) as F32;
-                    mut_da = 255.0;
-                  }
-                  let dr = mut_dr; let dg = mut_dg; let db = mut_db; let da = mut_da;
-                  let af = a8 as F32;
-                  let sf_r = blend_factor(st.src_blend, r8 as F32, dr, af, da);
-                  let sf_g = blend_factor(st.src_blend, g8 as F32, dg, af, da);
-                  let sf_b = blend_factor(st.src_blend, b8 as F32, db, af, da);
-                  let df_r = blend_factor(st.dest_blend, r8 as F32, dr, af, da);
-                  let df_g = blend_factor(st.dest_blend, g8 as F32, dg, af, da);
-                  let df_b = blend_factor(st.dest_blend, b8 as F32, db, af, da);
-                  let br = clamp_u8_f32((r8 as F32) * sf_r + dr * df_r);
-                  let bg = clamp_u8_f32((g8 as F32) * sf_g + dg * df_g);
-                  let bb = clamp_u8_f32((b8 as F32) * sf_b + db * df_b);
-                  if rgba_target {
-                    let sf_a = blend_factor_alpha(st.src_blend, af, da);
-                    let df_a = blend_factor_alpha(st.dest_blend, af, da);
-                    let ba = clamp_u8_f32(af * sf_a + da * df_a);
-                    mut_out = rgba(br, bg, bb, ba);
-                  } else {
-                    mut_out = pack_rgb888(br, bg, bb);
+                  // Fast path for the standard SRCALPHA/INVSRCALPHA blend:
+                  // an opaque source fragment (a8==255) blends to itself
+                  // exactly, avoiding destination load and factor work.
+                  if !(fast_blend and a8 == 255) {
+                    let dst = color.load_u32(idx).or_use(0);
+                    let mut_dr = 0.0; let mut_dg = 0.0; let mut_db = 0.0; let mut_da = 255.0;
+                    if rgba_target {
+                      mut_dr = rgba_r(dst) as F32;
+                      mut_dg = rgba_g(dst) as F32;
+                      mut_db = rgba_b(dst) as F32;
+                      mut_da = rgba_a(dst) as F32;
+                    } else {
+                      mut_dr = ((dst >> 16) & 0xFF) as F32;
+                      mut_dg = ((dst >> 8) & 0xFF) as F32;
+                      mut_db = (dst & 0xFF) as F32;
+                      mut_da = 255.0;
+                    }
+                    let dr = mut_dr; let dg = mut_dg; let db = mut_db; let da = mut_da;
+                    let af = a8 as F32;
+                    if fast_blend {
+                      let sf = af / 255.0;
+                      let df = 1.0 - sf;
+                      let br = clamp_u8_f32((r8 as F32) * sf + dr * df);
+                      let bg = clamp_u8_f32((g8 as F32) * sf + dg * df);
+                      let bb = clamp_u8_f32((b8 as F32) * sf + db * df);
+                      if rgba_target {
+                        let ba = clamp_u8_f32(af * sf + da * df);
+                        mut_out = rgba(br, bg, bb, ba);
+                      } else {
+                        mut_out = pack_rgb888(br, bg, bb);
+                      }
+                    } else {
+                      let sf_r = blend_factor(st.src_blend, r8 as F32, dr, af, da);
+                      let sf_g = blend_factor(st.src_blend, g8 as F32, dg, af, da);
+                      let sf_b = blend_factor(st.src_blend, b8 as F32, db, af, da);
+                      let df_r = blend_factor(st.dest_blend, r8 as F32, dr, af, da);
+                      let df_g = blend_factor(st.dest_blend, g8 as F32, dg, af, da);
+                      let df_b = blend_factor(st.dest_blend, b8 as F32, db, af, da);
+                      let br = clamp_u8_f32((r8 as F32) * sf_r + dr * df_r);
+                      let bg = clamp_u8_f32((g8 as F32) * sf_g + dg * df_g);
+                      let bb = clamp_u8_f32((b8 as F32) * sf_b + db * df_b);
+                      if rgba_target {
+                        let sf_a = blend_factor_alpha(st.src_blend, af, da);
+                        let df_a = blend_factor_alpha(st.dest_blend, af, da);
+                        let ba = clamp_u8_f32(af * sf_a + da * df_a);
+                        mut_out = rgba(br, bg, bb, ba);
+                      } else {
+                        mut_out = pack_rgb888(br, bg, bb);
+                      }
+                    }
                   }
                   blend_count += 1;
                 }
@@ -3381,6 +4356,28 @@ fn skin_vertex(v: Vertex, &skin: &Skin) -> Vertex {
 // 3D geometry / pipeline drawing
 // ---------------------------------------------------------------------------
 
+fn v4_plane_in(c: V4, plane: N32) -> Bool {
+  when {
+    plane == 0 { c.x + c.w >= 0.0 }
+    plane == 1 { c.w - c.x >= 0.0 }
+    plane == 2 { c.y + c.w >= 0.0 }
+    plane == 3 { c.w - c.y >= 0.0 }
+    plane == 4 { c.z + c.w >= 0.0 }
+    _ { c.w - c.z >= 0.0 }
+  }
+}
+
+fn project_pos(c: V4, vp_x_f: F32, vp_y_f: F32, vp_w_f: F32, vp_h_f: F32) -> (F32, F32, F32, F32) {
+  let invw = 1.0 / c.w;
+  let ndcx = c.x * invw;
+  let ndcy = c.y * invw;
+  let ndcz = c.z * invw;
+  let sx = vp_x_f + (ndcx * 0.5 + 0.5) * vp_w_f;
+  let sy = vp_y_f + (0.5 - ndcy * 0.5) * vp_h_f;
+  let sz = ndcz * 0.5 + 0.5;
+  (sx, sy, sz, invw)
+}
+
 fn clip_vertex_plane_in(&c: &ClipVertex, plane: N32) -> Bool {
   plane_dist(&c, plane) >= 0.0
 }
@@ -3397,44 +4394,28 @@ fn draw_into_setup_triangle(
   varying_color: Bool,
   &stats: &RenderStats,
 ) {
-  // Quickly classify whole triangle against the clip volume.
-  let all_in = true;
-  let reject = false;
-  let planes = 0;
-  while planes < 6 {
-    let i0 = clip_vertex_plane_in(&c0, planes);
-    let i1 = clip_vertex_plane_in(&c1, planes);
-    let i2 = clip_vertex_plane_in(&c2, planes);
-    if !i0 or !i1 or !i2 {
-      all_in = false;
-      if !i0 and !i1 and !i2 {
-        reject = true;
-      }
-    }
-    planes += 1;
-  }
-  if reject {
-    return;
-  }
-  if all_in {
-    let s0 = project_clip(c0, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-    let s1 = project_clip(c1, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-    let s2 = project_clip(c2, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-    rasterize_screen_triangle(
-      &pass, &color, &depth, &stencil, s0, s1, s2,
-      const_r, const_g, const_b, const_a, varying_color, &stats,
-    );
-    return;
-  }
   let poly: Array[ClipVertex] = Array::empty;
   poly.push_back(c0);
   poly.push_back(c1);
   poly.push_back(c2);
   let plane = 0;
   while plane < 6 {
-    poly = clip_poly_plane(&poly, plane);
-    if poly.len() < 3 {
-      return;
+    // Skip planes the whole polygon is already inside: clip_poly_plane would
+    // allocate and copy a fresh Array only to reproduce the same vertices.
+    let pn = poly.len();
+    let any_out = false;
+    let pi = 0;
+    while pi < pn and !any_out {
+      if !clip_vertex_plane_in(poly.at(pi).assume(), plane) {
+        any_out = true;
+      }
+      pi += 1;
+    }
+    if any_out {
+      poly = clip_poly_plane(&poly, plane);
+      if poly.len() < 3 {
+        return;
+      }
     }
     plane += 1;
   }
@@ -3473,6 +4454,29 @@ fn render_copy_matfx(&m: &MatFX) -> MatFX {
   })
 }
 
+fn shade_vertex_simple_prelit(
+  &mat: &Material,
+  &v: &Vertex,
+  amb_r: F32, amb_g: F32, amb_b: F32,
+  dyn_r: F32, dyn_g: F32, dyn_b: F32,
+) -> ShadedColor {
+  let br = rgba_r(v.color) as F32;
+  let bg = rgba_g(v.color) as F32;
+  let bb = rgba_b(v.color) as F32;
+  let ba = rgba_a(v.color) as F32;
+  let lit_r = clamp_f32(br + amb_r + dyn_r + 0.0, 0.0, 255.0);
+  let lit_g = clamp_f32(bg + amb_g + dyn_g + 0.0, 0.0, 255.0);
+  let lit_b = clamp_f32(bb + amb_b + dyn_b + 0.0, 0.0, 255.0);
+  let pr = lit_r; let pg = lit_g; let pb = lit_b;
+  ShadedColor({
+    r: lit_r * 255.0 / 255.0,
+    g: lit_g * 255.0 / 255.0,
+    b: lit_b * 255.0 / 255.0,
+    a: ba * 255.0 / 255.0,
+    pr, pg, pb,
+  })
+}
+
 fn draw_geometry_into(
   &device: &Device,
   &color: &Buffer,
@@ -3505,18 +4509,25 @@ fn draw_geometry_into(
   if ntris == 0 or nverts == 0 {
     return;
   }
-  let flags = geometry.flags;
-  let geom_vertex_alpha = false;
-  if (flags & GEOM_PRELIT) != 0 {
-    let vi = 0;
-    while vi < nverts and !geom_vertex_alpha {
-      if rgba_a(geometry.vertices.get(vi).assume().color) != 255 {
-        geom_vertex_alpha = true;
-      }
-      vi += 1;
-    }
+  if pass_filter == PASS_BLEND and !geometry.has_blend_tri {
+    return;
   }
+  if pass_filter == PASS_OPAQUE and !geometry.has_opaque_tri {
+    return;
+  }
+  let flags = geometry.flags;
+  let geom_vertex_alpha = if (flags & GEOM_PRELIT) != 0 {
+    geometry.vertex_alpha_any
+  } else { false };
   let nbatches = if nmats == 0 { 1 } else { nmats };
+  let lights_dir_only = true;
+  let lci = 0;
+  while lci < lights.lights.len() and lights_dir_only {
+    if lights.lights.get(lci).assume().kind != LIGHT_DIRECTIONAL {
+      lights_dir_only = false;
+    }
+    lci += 1;
+  }
   let bi = 0;
   while bi < nbatches {
     let mat = if nmats == 0 { Material::white() } else { geometry.materials.get(bi).assume() };
@@ -3584,6 +4595,7 @@ fn draw_geometry_into(
     let pass = PassSetup({
       state: local,
       width, height,
+      screen_space: false,
       vp_x_f: device.vp_x as F32, vp_y_f: device.vp_y as F32,
       vp_w_f: device.vp_w as F32, vp_h_f: device.vp_h as F32,
       sc_x0, sc_y0, sc_x1, sc_y1,
@@ -3613,12 +4625,18 @@ fn draw_geometry_into(
     let matfx_apply_light = eff_mfx.apply_light;
     let env_matrix = eff_mfx.env_matrix;
     let flat_mode = local.shade_mode == SHADE_FLAT;
+    let simple_world_lit = !fx_active and !flat_mode
+      and (flags & (GEOM_PRELIT | GEOM_LIGHT)) == (GEOM_PRELIT | GEOM_LIGHT)
+      and (flags & (GEOM_NORMALS | GEOM_MODULATE)) == 0
+      and !local.specular_enable and lights_dir_only;
 
-    let ti = 0;
-    while ti < ntris {
+    let bstart = geometry.batch_starts.get(bi).or_use(0);
+    let bend = geometry.batch_starts.get(bi + 1).or_use(0);
+    let bj = bstart;
+    while bj < bend {
+      let ti = geometry.batch_order.get(bj).or_use(0);
       let tri = geometry.triangles.get(ti).assume();
-      let in_batch = if nmats <= 1 { true } else { tri.mat == bi };
-      if in_batch and tri.a < nverts and tri.b < nverts and tri.c < nverts {
+      if tri.a < nverts and tri.b < nverts and tri.c < nverts {
         let va = geometry.vertices.get(tri.a).assume();
         let vb = geometry.vertices.get(tri.b).assume();
         let vc = geometry.vertices.get(tri.c).assume();
@@ -3637,126 +4655,242 @@ fn draw_geometry_into(
             sb = skin_vertex(vb, &skin);
             sc = skin_vertex(vc, &skin);
           }
-          let wp0 = M4::mul_vec3(world, sa.pos);
-          let wp1 = M4::mul_vec3(world, sb.pos);
-          let wp2 = M4::mul_vec3(world, sc.pos);
-          let face_n_raw = V3::cross(V3::sub(wp1, wp0), V3::sub(wp2, wp0));
-          let face_n = V3::normalize(face_n_raw);
-          let n0 = if (flags & GEOM_NORMALS) != 0 { V3::normalize(M4::mul_dir(world, sa.normal)) } else { face_n };
-          let n1 = if (flags & GEOM_NORMALS) != 0 { V3::normalize(M4::mul_dir(world, sb.normal)) } else { face_n };
-          let n2 = if (flags & GEOM_NORMALS) != 0 { V3::normalize(M4::mul_dir(world, sc.normal)) } else { face_n };
-
-          // Per-vertex shading (flat mode uses face normal/shaded vertex 0).
-          let sh_flat = if flat_mode {
-            shade_vertex(&pass.state, flags, &mat, &sa, wp0, face_n, &lights, eye)
-          } else {
-            shade_vertex(&pass.state, flags, &mat, &sa, wp0, n0, &lights, eye)
-          };
-          let sh0 = sh_flat;
-          let sh1 = if flat_mode { sh_flat } else { shade_vertex(&pass.state, flags, &mat, &sb, wp1, n1, &lights, eye) };
-          let sh2 = if flat_mode { sh_flat } else { shade_vertex(&pass.state, flags, &mat, &sc, wp2, n2, &lights, eye) };
-
-          let cr = 0.0; let cg = 0.0; let cb = 0.0; let ca = 0.0;
-          let varying_color = false;
-          let sr0 = sh0.r; let sg0 = sh0.g; let sb0 = sh0.b; let sa0 = sh0.a;
-          let sr1 = sh1.r; let sg1 = sh1.g; let sb1 = sh1.b; let sa1 = sh1.a;
-          let sr2 = sh2.r; let sg2 = sh2.g; let sb2 = sh2.b; let sa2 = sh2.a;
-          if flat_mode {
-            let b0 = clamp_u8_f32(sh0.r);
-            let b1 = clamp_u8_f32(sh0.g);
-            let b2 = clamp_u8_f32(sh0.b);
-            let b3 = clamp_u8_f32(sh0.a);
-            cr = b0 as F32; cg = b1 as F32; cb = b2 as F32; ca = b3 as F32;
-            sr0 = cr; sg0 = cg; sb0 = cb; sa0 = ca;
-            sr1 = cr; sg1 = cg; sb1 = cb; sa1 = ca;
-            sr2 = cr; sg2 = cg; sb2 = cb; sa2 = ca;
-          } else {
-            let r0 = clamp_u8_f32(sh0.r); let g0 = clamp_u8_f32(sh0.g);
-            let b0 = clamp_u8_f32(sh0.b); let a0 = clamp_u8_f32(sh0.a);
-            let r1 = clamp_u8_f32(sh1.r); let g1 = clamp_u8_f32(sh1.g);
-            let b1 = clamp_u8_f32(sh1.b); let a1 = clamp_u8_f32(sh1.a);
-            let r2 = clamp_u8_f32(sh2.r); let g2 = clamp_u8_f32(sh2.g);
-            let b2 = clamp_u8_f32(sh2.b); let a2 = clamp_u8_f32(sh2.a);
-            if r0 == r1 and r0 == r2 and g0 == g1 and g0 == g2 and b0 == b1 and b0 == b2 and a0 == a1 and a0 == a2 {
-              cr = r0 as F32; cg = g0 as F32; cb = b0 as F32; ca = a0 as F32;
-            } else {
-              varying_color = true;
-            }
-          }
-
-          // Clip-space positions from local (already skinned) vertices; mvp
-          // includes the world matrix.  Lighting used world positions above.
           let cp0 = M4::mul_vec4(mvp, V4({ x: sa.pos.x, y: sa.pos.y, z: sa.pos.z, w: 1.0 }));
           let cp1 = M4::mul_vec4(mvp, V4({ x: sb.pos.x, y: sb.pos.y, z: sb.pos.z, w: 1.0 }));
           let cp2 = M4::mul_vec4(mvp, V4({ x: sc.pos.x, y: sc.pos.y, z: sc.pos.z, w: 1.0 }));
-          let fog0 = fog_visibility(&pass.state, cp0.w);
-          let fog1 = fog_visibility(&pass.state, cp1.w);
-          let fog2 = fog_visibility(&pass.state, cp2.w);
-
-          let eu0 = 0.0; let ev0 = 0.0; let eu1 = 0.0; let ev1 = 0.0; let eu2 = 0.0; let ev2 = 0.0;
-          let er0 = 0.0; let eg0 = 0.0; let eb0 = 0.0;
-          let er1 = 0.0; let eg1 = 0.0; let eb1 = 0.0;
-          let er2 = 0.0; let eg2 = 0.0; let eb2 = 0.0;
-          if fx_active {
-            let envcol = if matfx_use_col { mat.color } else { matfx_env_color };
-            let clampmin = if matfx_apply_light { 0.0 } else { 255.0 };
-            let ecr = rgba_r(envcol) as F32;
-            let ecg = rgba_g(envcol) as F32;
-            let ecb = rgba_b(envcol) as F32;
-            let e0 = M4::mul_vec4(env_matrix, V4({ x: n0.x, y: n0.y, z: n0.z, w: 1.0 }));
-            let e1 = M4::mul_vec4(env_matrix, V4({ x: n1.x, y: n1.y, z: n1.z, w: 1.0 }));
-            let e2 = M4::mul_vec4(env_matrix, V4({ x: n2.x, y: n2.y, z: n2.z, w: 1.0 }));
-            eu0 = e0.x; ev0 = e0.y; eu1 = e1.x; ev1 = e1.y; eu2 = e2.x; ev2 = e2.y;
-            // gl3 matfx_env.vert: v_envColor = max(v_color, u_colorClamp) *
-            // u_envColor, where v_color is the pre-material-color lit color and
-            // u_envColor is either the material color or MatFX::envMapColor.
-            er0 = max_f32(sh0.pr, clampmin) * ecr / 255.0;
-            eg0 = max_f32(sh0.pg, clampmin) * ecg / 255.0;
-            eb0 = max_f32(sh0.pb, clampmin) * ecb / 255.0;
-            er1 = max_f32(sh1.pr, clampmin) * ecr / 255.0;
-            eg1 = max_f32(sh1.pg, clampmin) * ecg / 255.0;
-            eb1 = max_f32(sh1.pb, clampmin) * ecb / 255.0;
-            er2 = max_f32(sh2.pr, clampmin) * ecr / 255.0;
-            eg2 = max_f32(sh2.pg, clampmin) * ecg / 255.0;
-            eb2 = max_f32(sh2.pb, clampmin) * ecb / 255.0;
+          let mut_allin = true;
+          let mut_reject = false;
+          let planes = 0;
+          while planes < 6 {
+            let i0 = v4_plane_in(cp0, planes);
+            let i1 = v4_plane_in(cp1, planes);
+            let i2 = v4_plane_in(cp2, planes);
+            if !i0 or !i1 or !i2 {
+              mut_allin = false;
+              if !i0 and !i1 and !i2 {
+                mut_reject = true;
+              }
+            }
+            planes += 1;
           }
-
-          let cv0 = ClipVertex({
-            clip: cp0, u: sa.u, v: sa.v,
-            r: sr0, g: sg0, b: sb0, a: sa0, fog: fog0,
-            eu: eu0, ev: ev0, er: er0, eg: eg0, eb: eb0,
-          });
-          let cv1 = ClipVertex({
-            clip: cp1, u: sb.u, v: sb.v,
-            r: sr1, g: sg1, b: sb1, a: sa1, fog: fog1,
-            eu: eu1, ev: ev1, er: er1, eg: eg1, eb: eb1,
-          });
-          let cv2 = ClipVertex({
-            clip: cp2, u: sc.u, v: sc.v,
-            r: sr2, g: sg2, b: sb2, a: sa2, fog: fog2,
-            eu: eu2, ev: ev2, er: er2, eg: eg2, eb: eb2,
-          });
-          let allin = clip_vertex_plane_in(&cv0, 0) and clip_vertex_plane_in(&cv0, 1) and clip_vertex_plane_in(&cv0, 2) and clip_vertex_plane_in(&cv0, 3) and clip_vertex_plane_in(&cv0, 4) and clip_vertex_plane_in(&cv0, 5)
-            and clip_vertex_plane_in(&cv1, 0) and clip_vertex_plane_in(&cv1, 1) and clip_vertex_plane_in(&cv1, 2) and clip_vertex_plane_in(&cv1, 3) and clip_vertex_plane_in(&cv1, 4) and clip_vertex_plane_in(&cv1, 5)
-            and clip_vertex_plane_in(&cv2, 0) and clip_vertex_plane_in(&cv2, 1) and clip_vertex_plane_in(&cv2, 2) and clip_vertex_plane_in(&cv2, 3) and clip_vertex_plane_in(&cv2, 4) and clip_vertex_plane_in(&cv2, 5);
-          if allin {
-            let s0 = project_clip(cv0, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-            let s1 = project_clip(cv1, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-            let s2 = project_clip(cv2, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
-            rasterize_screen_triangle(
-              &pass, &color, &depth, &stencil, s0, s1, s2,
-              cr, cg, cb, ca, varying_color, &stats,
-            );
-          } else {
+          if mut_reject {
             stats.triangles_clipped += 1;
-            draw_into_setup_triangle(
-              &pass, &color, &depth, &stencil,
-              cv0, cv1, cv2, cr, cg, cb, ca, varying_color, &stats,
-            );
+          } else {
+            let mut_skip = false;
+            if mut_allin {
+              let pj0 = project_pos(cp0, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+              let pj1 = project_pos(cp1, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+              let pj2 = project_pos(cp2, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+              let sx0 = pj0.0; let sy0 = pj0.1;
+              let sx1 = pj1.0; let sy1 = pj1.1;
+              let sx2 = pj2.0; let sy2 = pj2.1;
+              let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+              if area > -1.0e-12 and area < 1.0e-12 {
+                stats.triangles_rejected += 1;
+                mut_skip = true;
+              } else {
+                let cull = pass.state.cull_mode;
+                if (cull == CULL_BACK and area > 0.0) or (cull == CULL_FRONT and area < 0.0) {
+                  stats.triangles_culled += 1;
+                  mut_skip = true;
+                }
+              }
+              if !mut_skip {
+                let ymin = min_f32(sy0, min_f32(sy1, sy2));
+                let ymax = max_f32(sy0, max_f32(sy1, sy2));
+                let py_raw0 = ceil_i32(ymin - 0.5);
+                let py_raw1 = floor_i32(ymax - 0.5);
+                if py_raw1 < +0 {
+                  mut_skip = true;
+                } else {
+                  let py0_n = if py_raw0 < +0 { 0 } else { py_raw0 as N32 };
+                  let py0 = max_n32(pass.sc_y0, py0_n);
+                  let py_last = min_i32(pass.sc_y1 as I32 - +1, py_raw1);
+                  if py_last < +0 {
+                    mut_skip = true;
+                  } else {
+                    if (py_last as N32) + 1 <= py0 {
+                      mut_skip = true;
+                    }
+                  }
+                }
+              }
+              if !mut_skip {
+                let xmin = min_f32(sx0, min_f32(sx1, sx2));
+                let xmax = max_f32(sx0, max_f32(sx1, sx2));
+                if xmax <= pass.sc_x0 as F32 or xmin >= pass.sc_x1 as F32 {
+                  mut_skip = true;
+                }
+              }
+            }
+            if !mut_skip {
+              let need_light = (flags & GEOM_LIGHT) != 0;
+              let need_normals = (flags & GEOM_NORMALS) != 0;
+              let n_used = fx_active or (need_light and !flat_mode);
+              let face_needed = (flat_mode and need_light)
+                or ((need_light or fx_active) and !need_normals);
+              let wp_needed = need_light or face_needed;
+              let wp0 = if wp_needed { M4::mul_vec3(world, sa.pos) } else { V3::zero() };
+              let wp1 = if wp_needed { M4::mul_vec3(world, sb.pos) } else { V3::zero() };
+              let wp2 = if wp_needed { M4::mul_vec3(world, sc.pos) } else { V3::zero() };
+              let face_n = if face_needed {
+                let face_n_raw = V3::cross(V3::sub(wp1, wp0), V3::sub(wp2, wp0));
+                V3::normalize(face_n_raw)
+              } else { V3::zero() };
+              let n0 = if n_used {
+                if need_normals { V3::normalize(M4::mul_dir(world, sa.normal)) } else { face_n }
+              } else { V3::zero() };
+              let n1 = if n_used {
+                if need_normals { V3::normalize(M4::mul_dir(world, sb.normal)) } else { face_n }
+              } else { V3::zero() };
+              let n2 = if n_used {
+                if need_normals { V3::normalize(M4::mul_dir(world, sc.normal)) } else { face_n }
+              } else { V3::zero() };
+
+              // Per-vertex shading (flat mode uses face normal/shaded vertex 0).
+              let s_amb_r = 0.0; let s_amb_g = 0.0; let s_amb_b = 0.0;
+              let s_dyn_r = 0.0; let s_dyn_g = 0.0; let s_dyn_b = 0.0;
+              if simple_world_lit {
+                s_amb_r = lights.ambient.x * mat.ambient * 255.0;
+                s_amb_g = lights.ambient.y * mat.ambient * 255.0;
+                s_amb_b = lights.ambient.z * mat.ambient * 255.0;
+                let acc_r = 0.0; let acc_g = 0.0; let acc_b = 0.0;
+                let sli = 0;
+                while sli < lights.lights.len() {
+                  let l = lights.lights.get(sli).assume();
+                  let neg_dir = V3::scale(l.direction, -1.0);
+                  let ndl = V3::dot(face_n, neg_dir);
+                  let lr = if ndl > 0.0 { ndl } else { 0.0 };
+                  if lr > 0.0 {
+                    acc_r += lr * l.color.x;
+                    acc_g += lr * l.color.y;
+                    acc_b += lr * l.color.z;
+                  }
+                  sli += 1;
+                }
+                s_dyn_r = acc_r * mat.diffuse * 255.0;
+                s_dyn_g = acc_g * mat.diffuse * 255.0;
+                s_dyn_b = acc_b * mat.diffuse * 255.0;
+              }
+              let sh0 = if simple_world_lit {
+                shade_vertex_simple_prelit(
+                  &mat, &sa, s_amb_r, s_amb_g, s_amb_b, s_dyn_r, s_dyn_g, s_dyn_b,
+                )
+              } else {
+                if flat_mode {
+                  shade_vertex(&pass.state, flags, &mat, &sa, wp0, face_n, &lights, eye)
+                } else {
+                  shade_vertex(&pass.state, flags, &mat, &sa, wp0, n0, &lights, eye)
+                }
+              };
+              let sh_flat = sh0;
+              let sh1 = if simple_world_lit {
+                shade_vertex_simple_prelit(
+                  &mat, &sb, s_amb_r, s_amb_g, s_amb_b, s_dyn_r, s_dyn_g, s_dyn_b,
+                )
+              } else {
+                if flat_mode { sh_flat } else { shade_vertex(&pass.state, flags, &mat, &sb, wp1, n1, &lights, eye) }
+              };
+              let sh2 = if simple_world_lit {
+                shade_vertex_simple_prelit(
+                  &mat, &sc, s_amb_r, s_amb_g, s_amb_b, s_dyn_r, s_dyn_g, s_dyn_b,
+                )
+              } else {
+                if flat_mode { sh_flat } else { shade_vertex(&pass.state, flags, &mat, &sc, wp2, n2, &lights, eye) }
+              };
+
+              let cr = 0.0; let cg = 0.0; let cb = 0.0; let ca = 0.0;
+              let varying_color = false;
+              let sr0 = sh0.r; let sg0 = sh0.g; let sb0 = sh0.b; let sa0 = sh0.a;
+              let sr1 = sh1.r; let sg1 = sh1.g; let sb1 = sh1.b; let sa1 = sh1.a;
+              let sr2 = sh2.r; let sg2 = sh2.g; let sb2 = sh2.b; let sa2 = sh2.a;
+              if flat_mode {
+                let b0 = clamp_u8_f32(sh0.r);
+                let b1 = clamp_u8_f32(sh0.g);
+                let b2 = clamp_u8_f32(sh0.b);
+                let b3 = clamp_u8_f32(sh0.a);
+                cr = b0 as F32; cg = b1 as F32; cb = b2 as F32; ca = b3 as F32;
+                sr0 = cr; sg0 = cg; sb0 = cb; sa0 = ca;
+                sr1 = cr; sg1 = cg; sb1 = cb; sa1 = ca;
+                sr2 = cr; sg2 = cg; sb2 = cb; sa2 = ca;
+              } else {
+                let r0 = clamp_u8_f32(sh0.r); let g0 = clamp_u8_f32(sh0.g);
+                let b0 = clamp_u8_f32(sh0.b); let a0 = clamp_u8_f32(sh0.a);
+                let r1 = clamp_u8_f32(sh1.r); let g1 = clamp_u8_f32(sh1.g);
+                let b1 = clamp_u8_f32(sh1.b); let a1 = clamp_u8_f32(sh1.a);
+                let r2 = clamp_u8_f32(sh2.r); let g2 = clamp_u8_f32(sh2.g);
+                let b2 = clamp_u8_f32(sh2.b); let a2 = clamp_u8_f32(sh2.a);
+                if r0 == r1 and r0 == r2 and g0 == g1 and g0 == g2 and b0 == b1 and b0 == b2 and a0 == a1 and a0 == a2 {
+                  cr = r0 as F32; cg = g0 as F32; cb = b0 as F32; ca = a0 as F32;
+                } else {
+                  varying_color = true;
+                }
+              }
+
+              let fog0 = if pass.state.fog_enable { fog_visibility(&pass.state, cp0.w) } else { 1.0 };
+              let fog1 = if pass.state.fog_enable { fog_visibility(&pass.state, cp1.w) } else { 1.0 };
+              let fog2 = if pass.state.fog_enable { fog_visibility(&pass.state, cp2.w) } else { 1.0 };
+
+              let eu0 = 0.0; let ev0 = 0.0; let eu1 = 0.0; let ev1 = 0.0; let eu2 = 0.0; let ev2 = 0.0;
+              let er0 = 0.0; let eg0 = 0.0; let eb0 = 0.0;
+              let er1 = 0.0; let eg1 = 0.0; let eb1 = 0.0;
+              let er2 = 0.0; let eg2 = 0.0; let eb2 = 0.0;
+              if fx_active {
+                let envcol = if matfx_use_col { mat.color } else { matfx_env_color };
+                let clampmin = if matfx_apply_light { 0.0 } else { 255.0 };
+                let ecr = rgba_r(envcol) as F32;
+                let ecg = rgba_g(envcol) as F32;
+                let ecb = rgba_b(envcol) as F32;
+                let e0 = M4::mul_vec4(env_matrix, V4({ x: n0.x, y: n0.y, z: n0.z, w: 1.0 }));
+                let e1 = M4::mul_vec4(env_matrix, V4({ x: n1.x, y: n1.y, z: n1.z, w: 1.0 }));
+                let e2 = M4::mul_vec4(env_matrix, V4({ x: n2.x, y: n2.y, z: n2.z, w: 1.0 }));
+                eu0 = e0.x; ev0 = e0.y; eu1 = e1.x; ev1 = e1.y; eu2 = e2.x; ev2 = e2.y;
+                er0 = max_f32(sh0.pr, clampmin) * ecr / 255.0;
+                eg0 = max_f32(sh0.pg, clampmin) * ecg / 255.0;
+                eb0 = max_f32(sh0.pb, clampmin) * ecb / 255.0;
+                er1 = max_f32(sh1.pr, clampmin) * ecr / 255.0;
+                eg1 = max_f32(sh1.pg, clampmin) * ecg / 255.0;
+                eb1 = max_f32(sh1.pb, clampmin) * ecb / 255.0;
+                er2 = max_f32(sh2.pr, clampmin) * ecr / 255.0;
+                eg2 = max_f32(sh2.pg, clampmin) * ecg / 255.0;
+                eb2 = max_f32(sh2.pb, clampmin) * ecb / 255.0;
+              }
+
+              let cv0 = ClipVertex({
+                clip: cp0, u: sa.u, v: sa.v,
+                r: sr0, g: sg0, b: sb0, a: sa0, fog: fog0,
+                eu: eu0, ev: ev0, er: er0, eg: eg0, eb: eb0,
+              });
+              let cv1 = ClipVertex({
+                clip: cp1, u: sb.u, v: sb.v,
+                r: sr1, g: sg1, b: sb1, a: sa1, fog: fog1,
+                eu: eu1, ev: ev1, er: er1, eg: eg1, eb: eb1,
+              });
+              let cv2 = ClipVertex({
+                clip: cp2, u: sc.u, v: sc.v,
+                r: sr2, g: sg2, b: sb2, a: sa2, fog: fog2,
+                eu: eu2, ev: ev2, er: er2, eg: eg2, eb: eb2,
+              });
+              if mut_allin {
+                let s0 = project_clip(cv0, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+                let s1 = project_clip(cv1, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+                let s2 = project_clip(cv2, pass.vp_x_f, pass.vp_y_f, pass.vp_w_f, pass.vp_h_f);
+                rasterize_screen_triangle(
+                  &pass, &color, &depth, &stencil, s0, s1, s2,
+                  cr, cg, cb, ca, varying_color, &stats,
+                );
+              } else {
+                stats.triangles_clipped += 1;
+                draw_into_setup_triangle(
+                  &pass, &color, &depth, &stencil,
+                  cv0, cv1, cv2, cr, cg, cb, ca, varying_color, &stats,
+                );
+              }
+            }
           }
         }
       }
-      ti += 1;
+      bj += 1;
     }
     bi += 1;
   }
@@ -3868,7 +5002,7 @@ pub fn draw_indexed_triangles(
   }
   let mats: Array[Material] = Array::empty;
   mats.push_back(material);
-  let geo = Geometry({ flags: geom_flags, vertices, triangles: tris, materials: mats });
+  let geo = Geometry::new(geom_flags, vertices, tris, mats);
   draw_geometry(&device, &color, &depth, &stencil, &geo, world, &lights)
 }
 
@@ -4220,6 +5354,7 @@ fn make_screen_pass(&device: &Device, state: RenderState) -> PassSetup {
     state,
     width: device.width,
     height: device.height,
+    screen_space: true,
     vp_x_f: device.vp_x as F32,
     vp_y_f: device.vp_y as F32,
     vp_w_f: device.vp_w as F32,
