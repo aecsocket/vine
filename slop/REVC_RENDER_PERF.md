@@ -125,3 +125,34 @@ Estimated combined effect (not yet measured): runtime 1.8x * raster ~2.9x on
 frames plus assets startup/tick reductions could bring the 446s scenario to
 roughly ~120-160s (and further with tiled 16w + parallel prep), but only
 measure after merging.
+
+## Memory measurement workstream (FPGA 256 MB DDR3 target)
+
+User wants eventual FPGA deployment with only **256 MB DDR3**; spawned a
+dedicated memory-profiling subagent/worktree to produce per-phase and
+per-subsystem peak/live/churn/RSS tables (IVM interaction heap vs host
+Buffer/assets), tick sub-phase and frame sub-phase breakdown, retained
+full-city/streaming/scene/HUD/collision memory, and a 256 MB budget analysis
+with reduction levers.
+
+- Worktree: `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-memory`
+- Branch: `exp/revc-perf-memory` (based on `exp/revc-perf-profile` @ `174659d5`)
+- Session: `ses_d4ce5aa9cffeBKt6ktgcdZxcF4`
+- Note to be written: `slop/REVC_RENDER_PERF_MEMORY.md`
+
+### Memory measurement result (`exp/revc-perf-memory` @ `cee4847e`)
+
+Full note: `slop/REVC_RENDER_PERF_MEMORY.md`. 320x180 run: IVM heap peak
+**1.915 GB (1.784 GiB)**; host Buffer peak active **7.4 MB** (8.2 MB incl.
+frozen blobs, 4.76 MB retained); RSS **2.782 GB** = ~824 MB host program
+baseline + 1.915 GB IVM heap. Peak growth happens entirely in startup/stream:
+HUD/font TXD decode **+850.8 MB (44.4%)**, IPL parse **+521.6 MB (27.2%;
+paths.ipl +281.2 MB)**, Player TXD decode **+194.3 MB (10.1%)**, initial
+streaming **+179.9 MB (9.4%)**, COL parse +99.0 MB, IDE +59.1 MB. Ticks and
+frames add **0 B** to peak; steady-state live IVM heap is **~130 MB**
+(ticks 129-135 MB, frames 131-137 MB, frame sub-markers up to 184.2 MB).
+Churn: ticks 72.1 GB (vehicle_physics 61.7 GB / 85.6%), frames 34.2 GB
+(world_opaque 22.4 GB); framebuffers 691,200 B/frame. 256 MB target: current
+peak does not fit (7.5x), but live ~130 MB + buffers + ~5 MB blobs is
+plausible once decode-parse transient peaks are fixed; <64 MB needs compact
+static/HIVM memory layout/streaming as well.
