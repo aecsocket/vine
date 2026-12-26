@@ -2,6 +2,9 @@
 
 Branch: `exp/librw-caps` (based on `9f7f34a9`).
 Status: **implemented and verified** for the host/HIVM simulation layer.
+Integration follow-up (`exp/librw-caps2`, base `d7c283bc`): **RenderWare
+capability adapters + core-parser→renderer→Display scene path implemented and
+verified** (see "Integration with RenderWare / Vine City" below).
 Related notes: `slop/HANDOFF.md` (authoritative architecture decisions),
 `slop/DISPLAY.md` (Surface/Display capability split), `slop/MEMORY.md`
 (Buffer/Blob/Shared lifetime history).
@@ -298,3 +301,255 @@ The experiment `run_tests.sh` builds release `hivm`, runs `cargo test -p hivm
   compile-time `Fork` rejection and the direct IVM `ext_copy` unit test.
 - `unresolved.vi` reports `no_io` plus `vicious` from the incomplete net; this
   is expected for a deliberately unresolved test, not a capability failure.
+
+---
+
+# Integration with RenderWare / Vine City (`exp/librw-caps2`, base `d7c283bc`)
+
+Status: **implemented and verified**. This closes the library-side part of
+gap #6 in `slop/LIBRW_INTEGRATION.md`: RenderWare / Vine City consumers now
+receive kernel-minted capabilities (`Asset`, `Display`/`Surface`, `Input`
+keyboard/mouse, `Clock`, `Promise`) and never raw `&IO`; an end-to-end scene
+runs asset cap → core DFF/TXD parser → renderer → Display present.
+
+## New integration files (minimal diffs)
+
+New library-side adapters under `vine-city/librw/caps/` (only root
+`vine-city/librw/librw.vi` adds `pub mod caps;`; no existing librw render/
+stream/geometry/etc. module was modified):
+
+- `asset.vi` — generic `Asset` capability byte-source adapter:
+  - `byte_len(&Asset)`, `read_span(&Asset, offset, len)` (bounded streaming
+    window), `read_into(&Asset, &Buffer, total_len)` (chunks of `CHUNK_BYTES =
+    65536`, packs little-endian u32 words with `Buffer::write_u32s`),
+    `read_all(&Asset) -> Result[Buffer, N32]`,
+    `read_all_and_release(Asset)`.
+  - Validates `total_len <= asset.len()` / buffer word capacity, maps asset
+    errors through (`ERR_STALE=2`, bounds `ERR_BAD_PARAMS=3`, `ERR_NOT_FOUND=4`,
+    `ERR_IO=5`, `ERR_DENIED=8`) and adapter-local `ERR_ALLOC=100` /
+    `ERR_WRITE=101`. Buffer `byte_len()` is word-rounded; callers pass the
+    exact `Asset::len()` to stream parsers.
+  - No `&IO` and no host path parameter; asset root/policy remains in
+    `hivm/src/caps.rs` `ensure_root_clean` (`VINE_ASSET_ROOT` or default
+    `vine-city/references/gtavc`; lexical + canonical containment).
+- `present.vi` — capability based Display/present:
+  - `upload_buffer(&Buffer, &Surface, w, h, format)` validates surface
+    dimensions/format (`Surface::format_rgb888`), buffer word count, then
+    uploads rows via coarse 16-pixel `Surface::write_span` calls using
+    `Buffer::read_u32s` (one span per 16 pixels). Supports
+    `FORMAT_RGB888 = 0` (`0x00RRGGBB`, renderer target layout) and
+    `FORMAT_RGBA8888 = 1` (RenderWare RGBA word `0xAABBGGRR`, converted to
+    RGB888).
+  - `present_buffer(&Display, &Surface, &Buffer, w, h, format)` uploads then
+    calls `Display::present(&surface)`; `present_surface` presents an existing
+    Surface. Reuses the existing kernel-minted `Display` + linear `Surface`
+    capabilities; no new host display table or duplicate authority.
+- `frame.vi` — `await_next_frame(&Clock) -> Result[N32, N32]`:
+  `Clock::next_frame()` → `PromiseAwaiter::wait()` (leaves result wire
+  dangling) → `Clock::tick()` (links the stored wire) → consume resolved
+  frame. Draw/present work after this call is gated on the resolved frame
+  value; no blocking host frame loop, Condvar, thread, or VM atomic.
+  `current_frame(&Clock)` reads the counter.
+- `input.vi` — `InputState { yaw, events, turns, last_code, overruns,
+  dropped }`, `poll_key(&Keyboard, &InputState)` consumes at most one queued
+  timestamped event per frame via abstract `Keyboard::pop()`, maps Left/Right
+  keys to yaw changes, and reads overruns/dropped counters.
+  `drain_keys` is a bounded drain helper. The ring's storage/capacity policy
+  is not assumed by the library.
+- `vine-city/kernel/kernel.vi` — existing mints plus fallible
+  `try_take_display`, `try_create_surface(io, w, h, format)`,
+  `try_take_input`, `try_take_clock`, `try_new_promise` helpers. Only kernel
+  code accepts `&IO`.
+- `hivm/src/caps.rs` — added host test
+  `asset_policy_bounds_and_stale_rejection`: deterministic temp-file asset
+  bounds/read errors, release → stale reads/release, and root policy checks
+  (`../Cargo.toml`, absolute path denied; missing asset not found) when the
+  default root exists. No capability production semantics changed.
+
+Experiment `vine-city/experiments/librw-caps-scene/`:
+
+- `main.vi` — kernel entry point (only `&IO` in the experiment). Checks
+  parent traversal / absolute / missing asset policy, opens `extracted/
+  infernus.dff` and `extracted/infernus.txd` as `Asset` caps, mints
+  `Display` + `Surface` sized 320×240 from display params, `Input` split into
+  capacity-2 `Keyboard`/`Mouse` rings, injects 3 right-arrow key events (1
+  overrun/dropped observed), mints `Clock` and `Promise`, calls
+  `consumer::run(caps...)`.
+- `consumer.vi` — library with **no `&IO` parameter**. Splits `Promise`, calls
+  `awaiter.wait()` to leave a pending wire, reads both assets through `Asset`
+  caps into linear `Buffer`s, resolves the promise with total bytes read to
+  link/wake it, releases the asset caps, parses via `core_scene`, runs two
+  frames: each frame `frame::await_next_frame(&clock)` gates draw, consumes
+  one key via `input::poll_key` (yaw animation), renders 320×240 through
+  `#librw::render::Device`/`draw_world_two_pass`, uploads/presents via
+  `present::present_buffer` (Formats `FORMAT_RGB888`), records surface
+  checksum, then releases color/depth/stencil buffers and keyboard/mouse/
+  clock/surface/display caps.
+- `core_scene.vi` — experiment-local minimal core→render bridge: core
+  `#librw::texture::parse_txd/decode_level`, `#librw::clump::parse_clump/
+  filter_visible_atomics/frame_ltm/compute_bounds`, geometry/material
+  conversion into `#librw::render::{Texture, Geometry, Material, Atomic}`.
+- `negative_missing.vi` — kernel policy negative (`missing=4`, `parent=8`,
+  `absolute=8`).
+- `fork_cap.vi` — compile-negative test:
+  `error: cannot find impl of trait \`Fork[Asset]\``.
+- `run_tests.py` — builds release hivm, runs 16-worker scene run with
+  `--headless --width 320 --height 240 --screenshot out/frame.ppm --bench-raw
+  out/raw.json`, validates stdout fields, recomputes FNV-1a over screenshot
+  `0x00RRGGBB` words and requires it to equal reported surface checksum,
+  checks non-empty render/dimensions, runs both negatives, strips comments
+  and asserts `&IO` and `from_file` do not occur in library-side files
+  (`librw/caps/*.vi`, `consumer.vi`, `core_scene.vi`), then runs host
+  `cargo test -q -p hivm -p ivm --release`.
+
+## Integration verification evidence (workers=16)
+
+Command:
+
+```sh
+python3 vine-city/experiments/librw-caps-scene/run_tests.py --workers 16
+```
+
+Positive run (also in `experiments/librw-caps-scene/out/run.log`):
+
+```
+librw-caps-scene: parent_denied=true abs_denied=true missing_err=4 ok=true
+display=320x240 asset_bytes=176128 ready_bytes=176128 textures=5 geometries=12
+atomics=6 source_frames=27 verts=2429 tris=1915 mats=41 frames=2 ticks=2
+first_tick=1 last_tick=2 input_events=2 input_turns=2 overruns=1 dropped=1
+render_tris=3236 render_pixels=44056 present_ok=true checksum=3097176948
+```
+
+Evidence artifacts committed under
+`vine-city/experiments/librw-caps-scene/out/`:
+
+- `frame.ppm` — headless Display screenshot of final presented frame,
+  320×240 P6, 230415 bytes; FNV-1a over `0x00RRGGBB` words = `3097176948`
+  (exactly matches reported `Surface::checksum`), 11494 non-clear pixels,
+  1104 unique colors (Infernus DFF/TXD from core parser rendered textured and
+  rotated by the queued input events).
+- `run.log` — positive run, negative policy output, fork compile error.
+- `raw.json` — host stats from `--workers 16`: 16 spawned/16 used workers,
+  407,274,471 interactions / 105,270,786 extrinsic, heap peak 297,815,584
+  bytes, setup/compile 990 ms, normalize wall 7531 ms, process wall 8534 ms.
+- `verification.json` — all checks (`17/17` including host cargo tests)
+  `ok=true`, report fields, PPM stats/checksum.
+
+Negative checks observed:
+
+- `negative_missing.vi`: `librw-caps-scene-negative: missing=4 parent=8 absolute=8`.
+- `fork_cap.vi`: exit 1 with ``cannot find impl of trait `Fork[Asset]` ``.
+- Host unit tests: `cargo test -q -p hivm -p ivm --release` 12 tests pass
+  (including new asset bounds/policy/stale test and existing linear `ext_copy`
+  IVM rejection).
+- Existing `./vine-city/experiments/librw-caps/run_tests.sh` still passes
+  (asset/display/input/ring/clock/promise + unresolved/fork negatives).
+
+## Integration alternatives considered
+
+### Asset boundary
+- **Chunked Asset cap → linear Buffer adapter (selected)**: reuses existing
+  RenderWare stream/core parsers unchanged; reads bounded 64 KiB windows and
+  honors bounds/stale/policy; no raw path in library. For current GTA fixture
+  (DFF 122880 B, TXD 53248 B) one contiguous buffer is simple and sufficient.
+- **Streaming `Asset` callback/Ring consumer directly in stream layer
+  (deferred)**: would avoid whole-file buffers for large assets (e.g. IMG) and
+  let `Ring` carry byte windows, but requires changing core stream readers
+  (owned by core subsystem) and a chunk-cache abstraction. Adapter already
+  exposes `read_span`/`read_into` as the building block.
+- **Host `Buffer::from_file` or kernel path string (rejected)**: bypasses
+  capability policy and violates "no host filesystem path/&IO to library";
+  boundary test rejects `from_file` in library files.
+- **Host preloads assets into Blob before consumer (rejected for now)**:
+  would keep library pure but moves parse/asset authority into host/kernel and
+  loses explicit `Asset` capability read ownership tests; future immutable
+  `AssetBlob` capability could be explored for shared read-only fan-out.
+
+### Display/present
+- **Reuse `Display` + linear `Surface`; upload Buffer via `write_span` spans
+  then present (selected)**: no new display authority/state; no edits to
+  `display.rs`; keeps renderer output generic linear RGB888 Buffer and
+  surface layout behind capability ops; supports RGB888/RGBA8888 conversion in
+  one adapter.
+- **New host `surface:upload_buffer` / `caps::Display` table (deferred)**:
+  could cut 4800 `read_u32s` + 4800 `write_span` interactions/frame to one
+  bulk op, but touches host display/buffer owned elsewhere and bakes a
+  row-major linear upload primitive rather than keeping coarse surface ops
+  swappable for tiled/page-flip scanout. Good follow-up if display upload
+  becomes hot; keep behind capability API.
+- **Renderer writes directly into Surface via write_span (rejected)**: would
+  couple `#librw::render` to Surface capability and prevent offline Buffer
+  export/testing; current Buffer→adapter→Surface keeps RenderWare generic and
+  surface abstract.
+- **New `Display` wrapper / async present promise (deferred)**: existing
+  `display.present_async` still uses legacy host token/Condvar completion;
+  replacing with promise wire requires IVM external wakeup/event-loop work
+  (already listed as open in original caps layer).
+
+### Clock / Promise / Input loop
+- **Clock `next_frame` pending wire + tick helper, promise gate for asset
+  ready, abstract keyboard ring poll per frame (selected)**: demonstrates all
+  four async/IO capabilities end-to-end; only in-net extrinsic links resolve
+  wires, no blocking host loop or threads. Input ring capacity/overrun policy
+  is a kernel mint parameter (`split(2)`), consumer only pops.
+- **Explicit consumer call to `clock.next_frame().wait()` separated from tick
+  (considered)**: helper keeps contract in one documented place and
+  preserves same wire ordering; existing `librw-caps/unresolved.vi` covers the
+  no-tick hanging-wire negative at raw caps level.
+- **Host blocking frame loop/Condvar (rejected)**: violates authoritative
+  inet-async-runtime decision.
+- **Generic Ring capability in demo (not added)**: input device ring already
+  uses generic `Ring<T>` internally; generic `Ring` capability remains tested
+  in original `librw-caps` experiment. Adding another ring here would not
+  exercise a new path.
+- **Real OS event source / interrupt cap (deferred)**: kernel entry injects
+  simulated events; actual host/silicon event integration would need an
+  IVM idle/wakeup event source.
+
+### Scene/core integration
+- **Experiment-local `core_scene.vi` bridge using core `#librw::clump`/
+  `texture`/`raster`/`geometry`/`material` → `render` (selected)**: proves real
+  core parser output feeds renderer via caps without duplicating W2 shared
+  `librw/scene` or reusing old `mesh_lib`; only experiment-owned file.
+- **Use old `mesh_lib` path from `librw-render/infernus.vi` (rejected)**:
+  would bypass the new core parser and not demonstrate core→renderer caps
+  integration.
+- **Wait for shared `librw/scene` / Infernus+wheels preprocessing (deferred)**:
+  full W2 scene module owns wheels merge, real mip chains, BinMesh/plugins;
+  this experiment intentionally keeps minimal adapter (Infernus only) to
+  isolate capability plumbing. Canonical synthetic scene was fallback only if
+  core parser failed; core Infernus parse/render worked so not needed.
+- **One frame vs two frames (selected two)**: two clock ticks and two queued
+  input events demonstrate state change across frames and ring overrun/drop;
+  rendered pixel stats/checksum differ in state (final rotated view).
+
+## Integration limitations / open questions
+
+- `core_scene.vi` decodes level 0 and generates box mip chains
+  (`render::texture_with_mipmaps`) rather than decoding every core TXD mip
+  level; no wheel pair/preprocessing, no plugin/MatFX/skin/BinMesh native
+  conversion, no DFF lights/cameras from core clump. Infernus-only visual
+  differs from corrected wheels screenshot; shared `librw/scene` (W2) remains
+  owner of full scene parity.
+- Present adapter uses synchronous `Display::present` (existing legacy host
+  token wait inside display.rs, untouched/owned elsewhere). Frame timing itself
+  is pure inet promise wires; no host frame loop. Present completion is not
+  yet wired to a Promise capability.
+- Buffer→Surface upload cost is 2 interface calls per 16-pixel span (4800
+  `read_u32s` + 4800 `write_span` per 320×240 frame); render wall time
+  dominates but a coarse bulk upload cap is the obvious optimization.
+- Asset capability reads remain synchronous host file IO under the caps table
+  mutex; no async read-completion wire/promise. Whole asset is buffered into a
+  `Buffer` before parsing; `read_span`/`read_into` enable future partial
+  streaming adapters and ring-backed IO.
+- Keyboard events are kernel-injected simulation; no real OS/keyboard source
+  or mouse state animation is wired (mouse cap is threaded through and
+  released only).
+- Stale capability handles cannot be forged in safe Vine (linear consume),
+  so stale asset rejection is covered by deterministic Rust host test; compile
+  negative covers linear fork rejection; runtime missing/policy denial covers
+  kernel path policy.
+- Two frames render sequentially in one Vine task; `--workers 16` is host
+  scheduling only and this demo does not tile/parallelize frame rendering.
+- Headless `--screenshot` writes each presented frame to the same path
+  (final frame evidence); display/CLI path policy stays outside library code.

@@ -1146,6 +1146,41 @@ mod tests {
   }
 
   #[test]
+  fn asset_policy_bounds_and_stale_rejection() {
+    let mut caps = CapsTable::default();
+    let path = std::env::temp_dir()
+      .join(format!("vine-caps-asset-bounds-{}.bin", std::process::id()));
+    std::fs::write(&path, b"ABCDEFGHIJ").unwrap();
+    let file = File::open(&path).unwrap();
+    let handle = caps.assets.insert(AssetState { file, len: 10 }).unwrap();
+    assert_eq!(caps.asset_len(handle), Ok(10));
+    assert_eq!(caps.asset_read(handle, 2, 4), Ok(vec![67, 68, 69, 70]));
+    assert_eq!(caps.asset_read(handle, 8, 2), Ok(vec![73, 74]));
+    assert_eq!(caps.asset_read(handle, 9, 2).err(), Some(ERR_BAD_PARAMS));
+    assert_eq!(caps.asset_read(handle, 10, 1).err(), Some(ERR_BAD_PARAMS));
+    assert_eq!(
+      caps.asset_read(handle, 0, MAX_ASSET_READ + 1).err(),
+      Some(ERR_BAD_PARAMS)
+    );
+    assert_eq!(caps.asset_release(handle), ERR_OK);
+    assert_eq!(caps.asset_len(handle).err(), Some(ERR_STALE));
+    assert_eq!(caps.asset_read(handle, 0, 1).err(), Some(ERR_STALE));
+    assert_eq!(caps.asset_release(handle), ERR_STALE);
+    let _ = std::fs::remove_file(&path);
+
+    // Root policy checks when the workspace's default asset root is present.
+    let root = std::env::current_dir().unwrap().join("vine-city/references/gtavc");
+    if root.exists() {
+      assert_eq!(caps.asset_open("../Cargo.toml").err(), Some(ERR_DENIED));
+      assert_eq!(caps.asset_open("/etc/passwd").err(), Some(ERR_DENIED));
+      assert_eq!(
+        caps.asset_open("extracted/definitely_missing_xyz.dff").err(),
+        Some(ERR_NOT_FOUND)
+      );
+    }
+  }
+
+  #[test]
   fn capability_generation_stale_ops_fail() {
     let mut caps = CapsTable::default();
     let asset = caps.asset_open("extracted/infernus.dff");
