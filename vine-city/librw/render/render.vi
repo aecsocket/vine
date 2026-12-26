@@ -3023,6 +3023,7 @@ pub struct* Device(pub {
   camera: Camera,
   active: Bool,
   target_rgba: Bool,
+  fast_raster: Bool,
   pipelines: PipelineRegistry,
   vp_x: N32,
   vp_y: N32,
@@ -3052,6 +3053,7 @@ pub mod Device {
       camera: cam,
       active: false,
       target_rgba: false,
+      fast_raster: false,
       pipelines: PipelineRegistry::new(),
       vp_x: 0, vp_y: 0, vp_w: width, vp_h: height,
       sc_x: 0, sc_y: 0, sc_w: width, sc_h: height,
@@ -3065,11 +3067,36 @@ pub mod Device {
     Device({
       width: self.width, height: self.height, state: self.state,
       camera: self.camera, active: self.active,
-      target_rgba: enabled, pipelines: self.pipelines,
+      target_rgba: enabled, fast_raster: self.fast_raster,
+      pipelines: self.pipelines,
       vp_x: self.vp_x, vp_y: self.vp_y, vp_w: self.vp_w, vp_h: self.vp_h,
       sc_x: self.sc_x, sc_y: self.sc_y, sc_w: self.sc_w, sc_h: self.sc_h,
       stats: self.stats,
     })
+  }
+
+  /// Opt-in experimental fast software rasterizer mode: per-triangle mip-LOD
+  /// selection + nearest texel sampling + chunked perspective-correct UV
+  /// stepping + early-Z + integer/SWAR color modulation/blend.  Default false
+  /// keeps the canonical reference/parity rasterizer unchanged.
+  pub fn .with_fast_raster(self: Device, enabled: Bool) -> Device {
+    Device({
+      width: self.width, height: self.height, state: self.state,
+      camera: self.camera, active: self.active,
+      target_rgba: self.target_rgba, fast_raster: enabled,
+      pipelines: self.pipelines,
+      vp_x: self.vp_x, vp_y: self.vp_y, vp_w: self.vp_w, vp_h: self.vp_h,
+      sc_x: self.sc_x, sc_y: self.sc_y, sc_w: self.sc_w, sc_h: self.sc_h,
+      stats: self.stats,
+    })
+  }
+
+  pub fn .set_fast_raster(&self: &Device, enabled: Bool) {
+    self.fast_raster = enabled;
+  }
+
+  pub fn .is_fast_raster(&self: &Device) -> Bool {
+    self.fast_raster
   }
 
   pub fn .set_rgba_target(&self: &Device, enabled: Bool) {
@@ -3448,6 +3475,7 @@ struct* PassSetup(pub {
   width: N32,
   height: N32,
   screen_space: Bool,
+  fast_raster: Bool,
   vp_x_f: F32, vp_y_f: F32, vp_w_f: F32, vp_h_f: F32,
   sc_x0: N32, sc_y0: N32, sc_x1: N32, sc_y1: N32,
   has_tex: Bool,
@@ -3808,6 +3836,306 @@ fn rasterize_fast_tex_screen(
   stats.blend_fragments += blend_count;
 }
 
+/// Fast-mode integer multiply by 255 with round-to-nearest: approximates
+/// `round(a * b / 255)` for 0..255 inputs without an F32 divide.
+fn mul255_round(a: N32, b: N32) -> N32 {
+  let v = a * b + 127;
+  (v + (v >> 8) + 1) >> 8
+}
+
+/// SWAR alpha blend for two packed `0x00RRGGBB` colors (R high, G mid, B low).
+/// Blends R/B as two 16-bit lanes in one packed multiply-add and G in a second
+/// lane, then divides each lane by 255 with integer shifts (no F32 math).
+fn swar_blend_rgb(src: N32, dst: N32, a: N32) -> N32 {
+  let ia = 255 - a;
+  let m = 0x00FF00FF;
+  let rb = (src & m) * a + (dst & m) * ia + 0x007F007F;
+  let g = ((src >> 8) & m) * a + ((dst >> 8) & m) * ia + 0x0000007F;
+  let rbq = ((rb + ((rb >> 8) & m) + 0x00010001) >> 8) & m;
+  let gq = ((g + ((g >> 8) & m) + 0x00000001) >> 8) & 0xFF;
+  (rbq & m) | (gq << 8)
+}
+
+/// Single-texel nearest fetch from a pre-selected mip level.  Power-of-two
+/// WRAP uses a bitmask; other address modes fall back to the shared exact
+/// addressing helper (CLAMP/MIRROR/BORDER semantics preserved).
+fn sample_nearest_level_cached(
+  &tex: &Texture, off: N32, w: N32, h: N32,
+  wf: F32, hf: F32, mu: N32, mv: N32, wrap_pow2: Bool,
+  u: F32, v: F32, au: N32, av: N32,
+) -> N32 {
+  let ix = floor_i32(u * wf);
+  let iy = floor_i32(v * hf);
+  if wrap_pow2 {
+    let ixm = (ix as N32) & mu;
+    let iym = (iy as N32) & mv;
+    tex.data.load_u32(off + iym * w + ixm)
+  } else {
+    fetch_texel_level(&tex, off, w, h, ix, iy, au, av)
+  }
+}
+
+/// Opt-in fast-mode world rasterizer (`Device::with_fast_raster(true)`):
+/// - one perspective-correct LOD evaluation per triangle (centroid derivative),
+///   then nearest-mip selection;
+/// - single nearest texel fetch per fragment (no bilinear 4-tap / mip blend);
+/// - per-8-pixel chunk UV/color derivative stepping: one reciprocal per chunk
+///   instead of 1/iw + two UV divides per pixel;
+/// - early-Z before texture fetch/color modulation/alpha test where possible;
+/// - integer RGB modulate and SWAR packed RGB blend.
+/// Intentional quality deltas vs canonical trilinear bilinear mode: nearest
+/// texel aliasing at magnification, constant mip choice across a triangle, and
+/// affine UV/color tangent approximation inside 8-pixel chunks.  Format,
+/// depth quantization, alpha test, address modes and coverage are preserved.
+fn rasterize_fast_world_fast(
+  &pass: &PassSetup,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &tex: &Texture,
+  p0: ScreenVert, p1: ScreenVert, p2: ScreenVert,
+  py0: N32, py_end: N32, invdet: F32,
+  z_dx: F32, z_dy: F32,
+  const_r: F32, const_g: F32, const_b: F32, const_a: F32,
+  varying_color: Bool,
+  &stats: &RenderStats,
+) {
+  let st = pass.state;
+  let alpha_test = st.alpha_test_enable;
+  let alpha_ref = st.alpha_test_ref;
+  let blend_on = st.blend_enable;
+  let do_zwrite = st.zwrite_enable;
+  let depth_less = st.depth_func == DEPTH_LESS;
+  let au = st.texture_address_u;
+  let av = st.texture_address_v;
+  let levels = tex.levels;
+  let vert_a255 = p0.aw == p0.iw * 255.0
+    and p1.aw == p1.iw * 255.0
+    and p2.aw == p2.iw * 255.0;
+  let opaque_pass = tex.alpha_kind == 0 and vert_a255
+    and (!alpha_test or alpha_ref <= 255);
+  let const_r8 = clamp_u8_f32(const_r);
+  let const_g8 = clamp_u8_f32(const_g);
+  let const_b8 = clamp_u8_f32(const_b);
+  let const_a8 = clamp_u8_f32(const_a);
+
+  let iw_dx = grad_dx(p0.iw, p1.iw, p2.iw, p0.y, p1.y, p2.y, invdet);
+  let iw_dy = grad_dy(p0.iw, p1.iw, p2.iw, p0.x, p1.x, p2.x, invdet);
+  let uw_dx = grad_dx(p0.uw, p1.uw, p2.uw, p0.y, p1.y, p2.y, invdet);
+  let uw_dy = grad_dy(p0.uw, p1.uw, p2.uw, p0.x, p1.x, p2.x, invdet);
+  let vw_dx = grad_dx(p0.vw, p1.vw, p2.vw, p0.y, p1.y, p2.y, invdet);
+  let vw_dy = grad_dy(p0.vw, p1.vw, p2.vw, p0.x, p1.x, p2.x, invdet);
+  let rw_dx = 0.0; let rw_dy = 0.0;
+  let gw_dx = 0.0; let gw_dy = 0.0;
+  let bw_dx = 0.0; let bw_dy = 0.0;
+  let aw_dx = 0.0; let aw_dy = 0.0;
+  if varying_color {
+    rw_dx = grad_dx(p0.rw, p1.rw, p2.rw, p0.y, p1.y, p2.y, invdet);
+    rw_dy = grad_dy(p0.rw, p1.rw, p2.rw, p0.x, p1.x, p2.x, invdet);
+    gw_dx = grad_dx(p0.gw, p1.gw, p2.gw, p0.y, p1.y, p2.y, invdet);
+    gw_dy = grad_dy(p0.gw, p1.gw, p2.gw, p0.x, p1.x, p2.x, invdet);
+    bw_dx = grad_dx(p0.bw, p1.bw, p2.bw, p0.y, p1.y, p2.y, invdet);
+    bw_dy = grad_dy(p0.bw, p1.bw, p2.bw, p0.x, p1.x, p2.x, invdet);
+    aw_dx = grad_dx(p0.aw, p1.aw, p2.aw, p0.y, p1.y, p2.y, invdet);
+    aw_dy = grad_dy(p0.aw, p1.aw, p2.aw, p0.x, p1.x, p2.x, invdet);
+  }
+
+  // One LOD evaluation per triangle, at the screen-space centroid.
+  let sel_off = tex.offsets.get(0).or_use(0);
+  let sel_w = tex.widths.get(0).or_use(tex.width);
+  let sel_h = tex.heights.get(0).or_use(tex.height);
+  if levels > 1 {
+    let cx = (p0.x + p1.x + p2.x) * 0.3333333333;
+    let cy = (p0.y + p1.y + p2.y) * 0.3333333333;
+    let bdx = cx - p0.x;
+    let bdy = cy - p0.y;
+    let iwc = p0.iw + iw_dx * bdx + iw_dy * bdy;
+    let uwc = p0.uw + uw_dx * bdx + uw_dy * bdy;
+    let vwc = p0.vw + vw_dx * bdx + vw_dy * bdy;
+    let invw = 1.0 / iwc;
+    let cu = uwc * invw;
+    let cv = vwc * invw;
+    let du_dx = (uw_dx - cu * iw_dx) * invw;
+    let dv_dx = (vw_dx - cv * iw_dx) * invw;
+    let du_dy = (uw_dy - cu * iw_dy) * invw;
+    let dv_dy = (vw_dy - cv * iw_dy) * invw;
+    let lod = compute_lod(du_dx, dv_dx, du_dy, dv_dy, tex.width as F32, tex.height as F32);
+    let lvl = select_mip_level(lod, levels);
+    let (lw, lh) = tex_level_dims(&tex, lvl);
+    sel_w = lw;
+    sel_h = lh;
+    sel_off = tex.offsets.get(lvl).or_use(0);
+  }
+  let sel_wf = sel_w as F32;
+  let sel_hf = sel_h as F32;
+  let wrap_pow2 = au == ADDRESS_WRAP and av == ADDRESS_WRAP
+    and sel_w > 0 and sel_h > 0
+    and (sel_w & (sel_w - 1)) == 0 and (sel_h & (sel_h - 1)) == 0;
+  let mu = sel_w - 1;
+  let mv = sel_h - 1;
+
+  let total_frags = 0;
+  let passed_frags = 0;
+  let depth_fails = 0;
+  let alpha_fails = 0;
+  let written = 0;
+  let blend_count = 0;
+  let py = py0;
+  while py < py_end {
+    let cy = py as F32 + 0.5;
+    if p2.y - p0.y > 1.0e-12 {
+      let x_main = p0.x + (p2.x - p0.x) * ((cy - p0.y) / (p2.y - p0.y));
+      let x_other = if cy < p1.y {
+        if p1.y - p0.y > 1.0e-12 {
+          p0.x + (p1.x - p0.x) * ((cy - p0.y) / (p1.y - p0.y))
+        } else {
+          p1.x
+        }
+      } else {
+        if p2.y - p1.y > 1.0e-12 {
+          p1.x + (p2.x - p1.x) * ((cy - p1.y) / (p2.y - p1.y))
+        } else {
+          p1.x
+        }
+      };
+      let xl = min_f32(x_main, x_other);
+      let xr = max_f32(x_main, x_other);
+      if xr > pass.sc_x0 as F32 and xl < pass.sc_x1 as F32 {
+        let raw_first = ceil_i32(xl - 0.5);
+        let raw_last = floor_i32(xr - 0.5);
+        let first_n = if raw_first < +0 { 0 } else { raw_first as N32 };
+        let px0 = max_n32(pass.sc_x0, first_n);
+        let px_last = min_i32(pass.sc_x1 as I32 - +1, raw_last);
+        if px_last >= +0 {
+          let px_end = (px_last as N32) + 1;
+          if px_end > px0 {
+            let count = px_end - px0;
+            total_frags += count;
+            let bdx = px0 as F32 + 0.5 - p0.x;
+            let bdy = cy - p0.y;
+            let mut_zc = p0.z + z_dx * bdx + z_dy * bdy;
+            let mut_iwc = p0.iw + iw_dx * bdx + iw_dy * bdy;
+            let mut_uwc = p0.uw + uw_dx * bdx + uw_dy * bdy;
+            let mut_vwc = p0.vw + vw_dx * bdx + vw_dy * bdy;
+            let mut_rwc = 0.0; let mut_gwc = 0.0; let mut_bwc = 0.0; let mut_awc = 0.0;
+            if varying_color {
+              mut_rwc = p0.rw + rw_dx * bdx + rw_dy * bdy;
+              mut_gwc = p0.gw + gw_dx * bdx + gw_dy * bdy;
+              mut_bwc = p0.bw + bw_dx * bdx + bw_dy * bdy;
+              mut_awc = p0.aw + aw_dx * bdx + aw_dy * bdy;
+            }
+            let mut_idx = py * pass.width + px0;
+            let px = px0;
+            while px < px_end {
+              let remain = px_end - px;
+              let chunk = if remain > 8 { 8 } else { remain };
+              let invw = 1.0 / mut_iwc;
+              let mut_u = mut_uwc * invw;
+              let mut_v = mut_vwc * invw;
+              let du = (uw_dx - mut_u * iw_dx) * invw;
+              let dv = (vw_dx - mut_v * iw_dx) * invw;
+              let mut_cr = 0.0; let mut_cg = 0.0; let mut_cb = 0.0; let mut_ca = 0.0;
+              let dcr = 0.0; let dcg = 0.0; let dcb = 0.0; let dca = 0.0;
+              if varying_color {
+                mut_cr = mut_rwc * invw;
+                mut_cg = mut_gwc * invw;
+                mut_cb = mut_bwc * invw;
+                mut_ca = mut_awc * invw;
+                dcr = (rw_dx - mut_cr * iw_dx) * invw;
+                dcg = (gw_dx - mut_cg * iw_dx) * invw;
+                dcb = (bw_dx - mut_cb * iw_dx) * invw;
+                dca = (aw_dx - mut_ca * iw_dx) * invw;
+              }
+              let k = 0;
+              while k < chunk {
+                let zc = mut_zc;
+                let ze = if zc < 0.0 { 0.0 } else { if zc > 1.0 { 1.0 } else { zc } };
+                let zq = (ze * 16777215.0) as N32;
+                let old_z = depth.load_u32(mut_idx).or_use(0xFFFFFFFF);
+                let z_ok = if depth_less { zq < old_z } else { zq <= old_z };
+                if !z_ok {
+                  depth_fails += 1;
+                } else {
+                  let tp = sample_nearest_level_cached(
+                    &tex, sel_off, sel_w, sel_h, sel_wf, sel_hf,
+                    mu, mv, wrap_pow2, mut_u, mut_v, au, av,
+                  );
+                  let tr = tp & 0xFF;
+                  let tg = (tp >> 8) & 0xFF;
+                  let tb = (tp >> 16) & 0xFF;
+                  let r8 = if varying_color { clamp_u8_f32(mut_cr) } else { const_r8 };
+                  let g8 = if varying_color { clamp_u8_f32(mut_cg) } else { const_g8 };
+                  let b8 = if varying_color { clamp_u8_f32(mut_cb) } else { const_b8 };
+                  let sr = mul255_round(r8, tr);
+                  let sg = mul255_round(g8, tg);
+                  let sb = mul255_round(b8, tb);
+                  let mut_out = pack_rgb888(sr, sg, sb);
+                  if opaque_pass {
+                    passed_frags += 1;
+                    color.store_u32(mut_idx, mut_out).or_use(());
+                    if blend_on { blend_count += 1; }
+                    if do_zwrite { depth.store_u32(mut_idx, zq).or_use(()); }
+                    written += 1;
+                  } else {
+                    let a_src = if varying_color { clamp_u8_f32(mut_ca) } else { const_a8 };
+                    let ta = (tp >> 24) & 0xFF;
+                    let a8 = mul255_round(a_src, ta);
+                    if alpha_test and a8 < alpha_ref {
+                      alpha_fails += 1;
+                    } else {
+                      if blend_on {
+                        blend_count += 1;
+                        if a8 == 255 {
+                          color.store_u32(mut_idx, mut_out).or_use(());
+                        } else {
+                          if a8 != 0 {
+                            let dst = color.load_u32(mut_idx).or_use(0);
+                            color.store_u32(mut_idx, swar_blend_rgb(mut_out, dst, a8)).or_use(());
+                          }
+                        }
+                      } else {
+                        color.store_u32(mut_idx, mut_out).or_use(());
+                      }
+                      passed_frags += 1;
+                      written += 1;
+                      if do_zwrite { depth.store_u32(mut_idx, zq).or_use(()); }
+                    }
+                  }
+                }
+                mut_zc += z_dx;
+                mut_u += du;
+                mut_v += dv;
+                if varying_color {
+                  mut_cr += dcr; mut_cg += dcg; mut_cb += dcb; mut_ca += dca;
+                }
+                mut_idx += 1;
+                k += 1;
+              }
+              let cf = chunk as F32;
+              mut_iwc += iw_dx * cf;
+              mut_uwc += uw_dx * cf;
+              mut_vwc += vw_dx * cf;
+              if varying_color {
+                mut_rwc += rw_dx * cf;
+                mut_gwc += gw_dx * cf;
+                mut_bwc += bw_dx * cf;
+                mut_awc += aw_dx * cf;
+              }
+              px += chunk;
+            }
+          }
+        }
+      }
+    }
+    py += 1;
+  }
+  stats.fragments += total_frags;
+  stats.fragments_passed += passed_frags;
+  stats.fragments_depth_failed += depth_fails;
+  stats.fragments_alpha_failed += alpha_fails;
+  stats.pixels_written += written;
+  stats.blend_fragments += blend_count;
+}
+
 fn rasterize_fast_world(
   &pass: &PassSetup,
   &color: &Buffer,
@@ -3820,6 +4148,13 @@ fn rasterize_fast_world(
   varying_color: Bool,
   &stats: &RenderStats,
 ) {
+  if pass.fast_raster {
+    rasterize_fast_world_fast(
+      &pass, &color, &depth, &tex, p0, p1, p2, py0, py_end, invdet,
+      z_dx, z_dy, const_r, const_g, const_b, const_a, varying_color, &stats,
+    );
+    return;
+  }
   let st = pass.state;
   let alpha_test = st.alpha_test_enable;
   let alpha_ref = st.alpha_test_ref;
@@ -4939,6 +5274,7 @@ fn draw_geometry_into(
       state: local,
       width, height,
       screen_space: false,
+      fast_raster: device.fast_raster,
       vp_x_f: device.vp_x as F32, vp_y_f: device.vp_y as F32,
       vp_w_f: device.vp_w as F32, vp_h_f: device.vp_h as F32,
       sc_x0, sc_y0, sc_x1, sc_y1,
@@ -5698,6 +6034,7 @@ fn make_screen_pass(&device: &Device, state: RenderState) -> PassSetup {
     width: device.width,
     height: device.height,
     screen_space: true,
+    fast_raster: device.fast_raster,
     vp_x_f: device.vp_x as F32,
     vp_y_f: device.vp_y as F32,
     vp_w_f: device.vp_w as F32,
