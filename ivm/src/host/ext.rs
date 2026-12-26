@@ -7,6 +7,7 @@ use core::{
 use ivy::name::{NameId, Table};
 use vine_util::register::{Register, Registry};
 
+mod builtin;
 pub mod common;
 #[cfg(feature = "std")]
 pub mod platform;
@@ -62,6 +63,9 @@ impl<'ivm> Host<'ivm> {
     let f = f.register(self, table);
     let pair = self.register_ext_ty::<Pair>();
     let ref_ = self.register_ext_ty::<Ref>();
+    if self.register_builtin(name, path, I, O) {
+      return;
+    }
     match (I, O) {
       (0, _) => unreachable!(),
       (2, 1) => {

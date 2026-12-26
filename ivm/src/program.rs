@@ -48,6 +48,7 @@ use ivy::{
 };
 
 use crate::{
+  fuse,
   host::{
     Host,
     ext::{
@@ -76,12 +77,52 @@ impl<'ivm> Program<'ivm> {
     program
   }
 
+  /// Like [`Program::new`], additionally enabling strict pure-arithmetic
+  /// subgraph fusion (requires mutable host access to register fused fns).
+  pub fn new_fused(
+    host: &mut Host<'ivm>,
+    table: &mut Table,
+    nets: &HashMap<NameId, FlatNet>,
+  ) -> Self {
+    let mut program = Program::default();
+    program.build_fused(host, table, nets);
+    program
+  }
+
   pub fn graft(&self, name: NameId) -> Option<&'ivm Graft<'ivm>> {
     Some(unsafe { &**self.grafts.get(&name)? })
   }
 
   pub fn build(&mut self, host: &Host<'ivm>, table: &mut Table, nets: &HashMap<NameId, FlatNet>) {
-    let guide = &Guide::build(table);
+    self.build_with_fused(host, table, nets, &HashMap::default());
+  }
+
+  pub fn build_fused(
+    &mut self,
+    host: &mut Host<'ivm>,
+    table: &mut Table,
+    nets: &HashMap<NameId, FlatNet>,
+  ) {
+    let guide = Guide::build(table);
+    let mut next_fused = 0u32;
+    let mut fused_nets: HashMap<NameId, FlatNet> = HashMap::default();
+    for (&name, net) in nets.iter() {
+      if let Some(fused) = fuse::fuse_net(host, table, &guide, net, &mut next_fused) {
+        fused_nets.insert(name, fused);
+      }
+    }
+    let host: &Host<'ivm> = host;
+    self.build_with_fused(host, table, nets, &fused_nets);
+  }
+
+  fn build_with_fused(
+    &mut self,
+    host: &Host<'ivm>,
+    table: &mut Table,
+    nets: &HashMap<NameId, FlatNet>,
+    fused_nets: &HashMap<NameId, FlatNet>,
+  ) {
+    let guide = Guide::build(table);
 
     let names = BTreeSet::from_iter(nets.keys().copied());
 
@@ -101,7 +142,7 @@ impl<'ivm> Program<'ivm> {
     let mut encoder = Encoder {
       host,
       table,
-      guide,
+      guide: &guide,
       grafts: &self.grafts,
       graft: &mut _graft,
       registers: Default::default(),
@@ -110,7 +151,7 @@ impl<'ivm> Program<'ivm> {
     };
 
     for (&name, graft) in names.iter().zip(grafts) {
-      let net = &nets[&name];
+      let net = fused_nets.get(&name).unwrap_or(&nets[&name]);
       let mut net = TreeNet::from_flat(net);
       for (_, node) in &mut net.links {
         if let TreeNode::Node(name, children) = node

@@ -62,6 +62,9 @@ struct Cli {
   /// Message shown on the loading screen while startup runs.
   #[arg(long, default_value_t = loading::DEFAULT_MESSAGE.to_string())]
   loading_message: String,
+  /// Disable strict pure-arithmetic ext-chain fusion (for A/B benchmarks).
+  #[arg(long)]
+  no_fuse_alu: bool,
   /// Arguments forwarded to the Vine program (after `--`).
   #[arg(last = true)]
   prog_args: Vec<String>,
@@ -140,6 +143,7 @@ fn run_headless(
   compile_ms: Option<f64>,
   process_start: Instant,
   workers: usize,
+  fuse_alu: bool,
   prog_args: Vec<String>,
 ) -> Result<()> {
   let args: &'static [String] = Box::leak(prog_args.into_boxed_slice());
@@ -167,7 +171,11 @@ fn run_headless(
     buffers.extrinsics(),
     caps::extrinsics_with_buffers(&buffers),
   );
-  let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
+  let runner = if fuse_alu {
+    Runner::new_fused(&mut heap, &mut host, extrinsics, table, nets)
+  } else {
+    Runner::new(&mut heap, &mut host, extrinsics, table, nets)
+  };
   let normalize_start = Instant::now();
   let (stats, flags) = runner.normalize(false, workers, StdHooks);
   let normalize_wall_ms = normalize_start.elapsed().as_secs_f64() * 1000.0;
@@ -200,12 +208,13 @@ fn main() -> Result<()> {
 
   let (width, height) = (cli.width, cli.height);
   let workers = cli.workers;
+  let fuse_alu = !cli.no_fuse_alu;
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone())
     .with_max_presents(cli.max_presents);
 
   let prog_args = cli.prog_args;
   if cli.headless {
-    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers, prog_args)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers, fuse_alu, prog_args)?;
     return Ok(());
   }
 
@@ -258,7 +267,11 @@ fn main() -> Result<()> {
       buffers.extrinsics(),
       caps::extrinsics_with_feed_and_buffers(worker_feed, &buffers),
     );
-    let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
+    let runner = if fuse_alu {
+      Runner::new_fused(&mut heap, &mut host, extrinsics, &mut table, &nets)
+    } else {
+      Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets)
+    };
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);
     if !flags.success() {
       eprintln!("{}", flags.error_message(false));

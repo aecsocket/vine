@@ -7,6 +7,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod alu;
+mod fuse;
 pub mod host;
 #[cfg(feature = "std")]
 pub mod program;

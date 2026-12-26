@@ -34,7 +34,7 @@ impl<'ivm> IVM<'ivm> {
 
 pub struct Host<'ivm> {
   pub(crate) ivm: &'ivm IVM<'ivm>,
-  extrinsics: Extrinsics<'ivm>,
+  pub(crate) extrinsics: Extrinsics<'ivm>,
   pub(crate) ext_merge_lookup: HashMap<NameId, ExtFnId<'ivm>>,
   pub(crate) ext_split_lookup: HashMap<NameId, ExtFnId<'ivm>>,
   pub(crate) ext_types_lookup: HashMap<TypeId, ExtTyId<'ivm>>,

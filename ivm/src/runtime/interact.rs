@@ -191,10 +191,14 @@ impl<'ivm> Runtime<'ivm, '_> {
         return;
       }
 
-      let new_fn = unsafe { self.new_node(Tag::ExtFn, ext_fn.swapped().bits()) };
-      self.link_wire(rhs_wire, new_fn.0);
-      self.link_wire(new_fn.1, lhs);
-      self.link_wire_wire(new_fn.2, out);
+      // Partial application of a merge extrinsic: directly initialize the
+      // fresh swapped `ExtFn` node's auxiliary targets with the first argument
+      // and output link, avoiding three generic `link_wire` calls.
+      let out_port = self.follow(Port::new_wire(out));
+      let new_fn = unsafe {
+        self.new_node_with(Tag::ExtFn, ext_fn.swapped().bits(), lhs.bits(), out_port.bits())
+      };
+      self.link_wire(rhs_wire, new_fn);
     } else {
       self.stats.extrinsic += 1;
       let func = self.extrinsics.get_ext_fn_split(ext_fn);

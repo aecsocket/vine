@@ -45,6 +45,28 @@ impl<'ivm> Runtime<'ivm, '_> {
     }
   }
 
+  /// Allocates a binary node whose two auxiliary wire targets are already
+  /// initialized.  Used by specialized runtime fast paths (e.g. curried merge
+  /// extrinsics) to avoid three generic `link_wire` calls per node.
+  ///
+  /// ## Safety
+  /// `word0`/`word1` must be valid port encodings (or zero for no target).
+  #[inline(always)]
+  pub(crate) unsafe fn new_node_with(
+    &mut self,
+    tag: Tag,
+    label: u16,
+    word0: Word,
+    word1: Word,
+  ) -> Port<'ivm> {
+    let addr = self.alloc_node();
+    unsafe {
+      addr.as_word().store(word0);
+      addr.other_half().as_word().store(word1);
+    }
+    unsafe { Port::new(tag, label, addr) }
+  }
+
   /// Allocates a new wire, returning both of its ends.
   pub fn new_wire(&mut self) -> (Wire<'ivm>, Wire<'ivm>) {
     unsafe {

@@ -11,7 +11,10 @@ use core::{
 
 use alloc::{boxed::Box, vec::Vec};
 
-use crate::runtime::{Runtime, port::Tag, wire::Wire, word::Word};
+use crate::{
+  alu::AluBinOp,
+  runtime::{Runtime, port::Tag, wire::Wire, word::Word},
+};
 
 macro_rules! trait_alias {
   ($($(#[$attr:meta])* $vis:vis trait $name:ident = ($($trait:tt)*);)*) => {$(
@@ -36,6 +39,7 @@ trait_alias! {
 pub struct Extrinsics<'ivm> {
   split: Vec<Box<dyn ExtFnSplit<'ivm>>>,
   merge: Vec<Box<dyn ExtFnMerge<'ivm>>>,
+  merge_alu: Vec<Option<AluBinOp>>,
 
   /// Number of registered extrinsic types.
   tys: u16,
@@ -48,7 +52,13 @@ impl<'ivm> Extrinsics<'ivm> {
   ///
   /// Only one `Extrinsics` may be constructed for a given `'ivm`.
   pub(crate) unsafe fn new() -> Self {
-    Extrinsics { split: Vec::new(), merge: Vec::new(), tys: 0, invariant: PhantomData }
+    Extrinsics {
+      split: Vec::new(),
+      merge: Vec::new(),
+      merge_alu: Vec::new(),
+      tys: 0,
+      invariant: PhantomData,
+    }
   }
 
   pub const MAX_EXT_FN_COUNT: usize = 0x3FFF;
@@ -67,6 +77,7 @@ impl<'ivm> Extrinsics<'ivm> {
 
     let ext_fn = ExtFnId::new_merge(self.merge.len());
     self.merge.push(Box::new(f));
+    self.merge_alu.push(None);
     ext_fn
   }
 
@@ -83,6 +94,15 @@ impl<'ivm> Extrinsics<'ivm> {
 
   pub fn get_ext_fn_merge(&self, ext_fn: ExtFnId<'ivm>) -> &dyn ExtFnMerge<'ivm> {
     unsafe { self.merge.get_unchecked(ext_fn.index()) }
+  }
+
+  pub(crate) fn set_merge_alu(&mut self, ext_fn: ExtFnId<'ivm>, op: AluBinOp) {
+    debug_assert!(ext_fn.is_merge() && !ext_fn.is_swapped());
+    self.merge_alu[ext_fn.index()] = Some(op);
+  }
+
+  pub(crate) fn get_merge_alu(&self, ext_fn: ExtFnId<'ivm>) -> Option<AluBinOp> {
+    self.merge_alu.get(ext_fn.index()).copied().flatten()
   }
 }
 
@@ -149,6 +169,18 @@ impl<'ivm> ExtVal<'ivm> {
   #[inline(always)]
   fn payload(&self) -> Word {
     self.0.map_bits(|bits| bits & Self::PAYLOAD_MASK)
+  }
+
+  /// Raw `u32` payload access for builtin fast paths (after type checking).
+  #[inline(always)]
+  pub(crate) fn payload_u32(&self) -> u32 {
+    ((self.0.bits() & Self::PAYLOAD_MASK) >> 3) as u32
+  }
+
+  /// Construct an `ExtVal` with a raw `u32` payload and pre-resolved type id.
+  #[inline(always)]
+  pub(crate) fn from_payload_u32(ty_id: u16, value: u32) -> Self {
+    unsafe { Self::new(ExtTyId::from_bits(ty_id), Word::from_bits((value as u64) << 3)) }
   }
 }
 
@@ -353,7 +385,7 @@ impl<'ivm> ExtTyId<'ivm> {
   }
 
   #[inline(always)]
-  fn bits(self) -> u16 {
+  pub(crate) fn bits(self) -> u16 {
     self.0
   }
 

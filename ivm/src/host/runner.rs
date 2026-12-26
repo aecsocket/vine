@@ -39,11 +39,37 @@ impl<'ivm, 'ext> Runner<'ivm, 'ext> {
     table: &mut Table,
     nets: &HashMap<NameId, FlatNet>,
   ) -> Self {
+    Self::new_with_fusion(heap, host, extrinsics, table, nets, false)
+  }
+
+  /// Construct a runner with strict pure-arithmetic fusion enabled.
+  pub fn new_fused(
+    heap: &'ivm mut Heap,
+    host: &'ext mut Host<'ivm>,
+    extrinsics: impl Register<Host<'ivm>>,
+    table: &mut Table,
+    nets: &HashMap<NameId, FlatNet>,
+  ) -> Self {
+    Self::new_with_fusion(heap, host, extrinsics, table, nets, true)
+  }
+
+  fn new_with_fusion(
+    heap: &'ivm mut Heap,
+    host: &'ext mut Host<'ivm>,
+    extrinsics: impl Register<Host<'ivm>>,
+    table: &mut Table,
+    nets: &HashMap<NameId, FlatNet>,
+    fuse_alu: bool,
+  ) -> Self {
     let io = host.register_ext_ty::<ext::platform::IO>();
 
     host.register(table, extrinsics);
 
-    let program = Program::new(host, table, nets);
+    let program = if fuse_alu {
+      Program::new_fused(&mut *host, table, nets)
+    } else {
+      Program::new(&*host, table, nets)
+    };
     let main = table.add_path_name("iv:main");
     let main = program.graft(main).expect("missing main");
 
