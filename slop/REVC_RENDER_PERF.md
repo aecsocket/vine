@@ -70,4 +70,58 @@ optimizing the right bottleneck.
 
 ## Status
 
-- Worktrees/spawns pending after committing the screenshot/pose/TXD fix pass.
+Worktrees created from `exp/revc-port` commit `ec2ce4cb` (screenshot/pose/TXD
+fix pass) and 5 experiment subagents launched in parallel (2026-12-26):
+
+| Workstream | Worktree | Branch | Session |
+|---|---|---|---|
+| PROFILE | `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-profile` | `exp/revc-perf-profile` | `ses_d4d5505bbffeOuf5Bv34u4q9wZ` |
+| RASTER | `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-raster` | `exp/revc-perf-raster` | `ses_d4d5505b7ffexEpuMpC1QFa1zq` |
+| TILED | `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-tiled` | `exp/revc-perf-tiled` | `ses_d4d5505b7ffdJJQPRoryMFmWPH` |
+| ASSETS | `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-assets` | `exp/revc-perf-assets` | `ses_d4d5505b6ffe6ogjgEdzJ3x5Bj` |
+| RUNTIME | `/var/home/boris/Projects/worktrees/vine-city/exp-revc-perf-runtime` | `exp/revc-perf-runtime` | `ses_d4d5505b4ffegiMbua3U2NCGu5` |
+
+All five have `vine-city/references/*` symlinks set up; PROFILE/RASTER/TILED/
+ASSETS share the prebuilt `target` symlink for Vine-only runs, RUNTIME builds a
+private `target` because it may modify `hivm/` Rust. Each commits its own
+branch and writes `slop/REVC_RENDER_PERF_<AREA>.md`; no agent pushes. Optional
+#6 (quality/LOD/HUD caching/frame pipeline) deferred until these report.
+
+
+## Experiment results (all 5 branches completed)
+
+All branches are local (not pushed) commits on top of `ec2ce4cb`; none are
+merged into `exp/revc-port` yet. Exact notes live in each branch's
+`slop/REVC_RENDER_PERF_<AREA>.md` and worktree experiment dirs.
+
+| Area | Branch / commit | Main result | Parity / tests | Key limits |
+|---|---|---|---|---|
+| PROFILE | `exp/revc-perf-profile` `174659d5` | Free-roam 320x180 wall ~446s: fixed startup 199s (load_city 138s incl sector_grid_build 82s, placement_db 36.5s, COL 17.7s; HUD decode 11.1s; initial stream 37.2s), ticks 157.7s, 4 frames 86.5s = 21.63s/frame (world_opaque 14.65s, car 4.49s, blend 1.05s, player 0.92s, HUD 0.45s) | Byte-identical PPM SHA256s, state hash 249653925 | phase interaction counts estimated; tick sub-phases not split |
+| RUNTIME | `exp/revc-perf-runtime` `1d3f7daa` | Single-thread non-atomic wire/pair fast path, raw Blob 1-ext reads, raw Buffer load/store API, worker fixes. Full `run_freeroam.py` 60/60 in ~5:48 vs ~10.5min (1.8x); freeroam 402.4->224.0s; tests_assets 12.1->6.9s; tests_hud 42.2->26.4s; flat 320x240 1w 17.1->11.0s norm | 60/60 PASS, state hash 249653925, exact heap balance 1w | JIT/AOT/native arithmetic fast path still big lever; parallel scaling workload dependent; raw Buffer API needs adoption |
+| RASTER | `exp/revc-perf-raster` `777bbe21` | Single-thread fast paths in `librw/render/render.vi` + immediate HUD: bench_scene 13.93->4.80s/frame (2.90x), bench_actors 8.21->3.66s (2.25x), bench_hud 352->94.7ms (3.72x), bench_quick 617->280ms (2.21x); V0 slice wall 188.2->124.5s (1.51x) | Byte-identical all benchmark/parity PPMs; librw-render 64/64, render2 40/40, scene 84/84, V0 45/45, slice hashes unchanged | Big fast path covers default LINEARMIPLINEAR; MatFX/dual/UV/fog/stencil/anisotropic fall back to improved general path; MatFX car fast path next |
+| TILED | `exp/revc-perf-tiled` `360ffe8a` | Vine-native TiledBatch + immutable Blob triangle/atlas packing + per-tile linear Buffers + Array::map_unordered: real Littleha+Infernus 320x180 3 frames render flat1 62.25s -> tiled16 15.49s (4.02x), wall 106.6->33.5s (3.26x); 480x270 flat16 44.62s -> tiled64 28.54s (1.56x) | Byte-identical PPMs flat1 vs tiled16 at 320x180 and 480x270; full V0 45/45; freeroam 60/60 on branch | Prep ~42% of 16w render and mostly serial; not wired into freeroam/HUD; atlas not cached across frames; hivm Blob.id addition + private local build |
+| ASSETS | `exp/revc-perf-assets` `0a10ff97` | O(1) sector bucket index, byte-cursor fast IDE/IPL/text parse (verified 69,193 unique F32 tokens bit-exact), bulk IMG dir parse, lazy palette texture_fast, damaged atomic filter, local-cell streaming candidate sort: load_city full 146.1->31.6s (new provider)/37.4s (old), sector_grid_build 82.4->0.73s, parse_ipl 33.6->14.3s, full freeroam 402.38->254.78s (-36.7%); full run_freeroam 386.51s all PASS | Strict verify 60/60, all 4 freeroam PPM SHA256 byte-identical, state hash 249653925, stats JSON 0 diffs | Needs new 4-byte pop_front adapter in experiments/revc-perf-assets/asset_source.vi (or backport); HUD TXD decode ~11.1s & ifp ~5.3s remain; remaining IPL tokenization 12-16s |
+
+## Recommended integration order (next pass)
+
+1. **RUNTIME** first: broad 1.8x across startup/ticks/frames, clean tests;
+   includes hivm/ivm/buffer changes. (Commit also has extra raw Buffer/Blob
+   APIs used by later fast paths.)
+2. **ASSETS**: huge fixed-load win (load_city 146->32s, sector_grid 82->0.7s,
+   e2e 402->255s standalone); bring the optimized `asset_source.vi` packer
+   into `experiments/librw-world/asset_source.vi` or point run_freeroam at it.
+3. **RASTER**: independent single-thread wins on render.vi/immediate with
+   byte-identical outputs; easiest gameplay speedup (scene 2.9x, HUD 3.7x).
+4. **TILED**: highest render ceiling (~4x at 16w) but conflicts with RASTER in
+   render.vi and adds hivm Blob.id + prep costs; integrate after raster as an
+   optional/parallel path, wire into freeroam world+car+player+HUD, cache atlas.
+   Consider combining raster fast paths with tiled tile tasks; measure RSS.
+5. Follow-ups: lazy/selective HUD TXD decode (7/50 textures used), faster IFP
+   parse, MatFX env car fast path, parallel prep/atlas caching, JIT/native
+   arithmetic ceiling work; then rerun full `run_freeroam.py`, V0 `run.py`,
+   and regenerate free-roam evidence (and a multi-district streaming demo).
+
+Estimated combined effect (not yet measured): runtime 1.8x * raster ~2.9x on
+frames plus assets startup/tick reductions could bring the 446s scenario to
+roughly ~120-160s (and further with tiled 16w + parallel prep), but only
+measure after merging.
