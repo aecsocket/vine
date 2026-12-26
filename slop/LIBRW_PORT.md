@@ -82,10 +82,26 @@ and topic notes.
       with no `&IO`. Evidence: `librw-caps/run_tests.sh` all checks pass;
       11 host tests pass. Open: Asset reads/legacy `present_async` remain
       sync/old path; optional future split of Clock ticker/frame caps.
-- [ ] **Oracle/parity evidence**: NULL-platform librw dump & automated compare
-      on Infernus+wheels and VC corpus; GL3/offscreen render oracle if deps
-      available (or documented build recipe); canonical 192x144 scene compare;
-      feature tests; regression runner in `vine-city/testbench/librw`.
+- [x] **Oracle harness brought up** (merged `b458a59a`, from
+      `exp/librw-oracle` `e9cd247f`):
+      - NULL-platform librw C++ `librw_dump` (frames/local+LTM hashes, atomics,
+        geometry arrays/hashes, mesh splits, materials, plugins, raw extension
+        chunks, TXD metadata/mip data/decoded hashes);
+      - `compare.py` + fixtures: Infernus+wheels structural checks all match
+        existing Vine parser; TXD metadata/mips match; DXT3 pixel hashes match;
+        DXT1 pixel hashes differ max 1 channel because librw uses
+        `v*255/(31|63)` expansion vs Vine bit replication (action: adopt
+        librw formula for parity);
+      - GL3 offscreen render oracle works headless via SDL2 offscreen + Mesa
+        llvmpipe (`render_capture`; Infernus front34 320x240 fixture;
+        deterministic) — agent found vendored reVC SDL2 headers/lib;
+      - borrows existing parser dump harness; latent Vine vicious-circle
+        warning in dump harness noted in `slop/ORACLE.md`.
+- [ ] **Full parity evidence** remaining: run oracle compares against the new
+      Vine librw port modules (not only old mesh parser) across Infernus +
+      wheels + extracted VC corpus; add GL3 render comparisons/scenarios for
+      states/lighting/alpha/MatFX/skin/world/im2d; canonical 192x144 scene
+      compare; regression runner in `vine-city/testbench/librw`.
 
 ## Known oracle notes
 
