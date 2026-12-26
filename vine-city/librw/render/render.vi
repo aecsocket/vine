@@ -179,6 +179,19 @@ pub const PIPELINE_DEFAULT: N32 = 0;
 pub const PIPELINE_SKIN: N32 = 1;
 pub const PIPELINE_MATFX: N32 = 2;
 
+// Texture/raster kinds (RenderWare Texture/Raster type tags)
+pub const TEX_2D: N32 = 0;
+pub const TEX_CUBE: N32 = 1;
+pub const TEX_VOLUME: N32 = 2;
+pub const TEX_RENDER_TARGET: N32 = 3;
+
+// Platform raster formats that remain owned by the texture/raster decode
+// module rather than the renderer (documented in LIBRW_RENDER.md):
+// D3D8/D3D9 DXT1/2/3/4/5 and uncompressed formats are decoded to RGBA8
+// Blobs before rendering; PS2 PSMCT/PSMZ/PSMT and Xbox swizzled native
+// rasters are not sampled directly.
+pub const RS_TARGETRGBA_FORMAT: N32 = 1;
+
 // Draw pass filter
 pub const PASS_OPAQUE: N32 = 0;
 pub const PASS_BLEND: N32 = 1;
@@ -205,6 +218,32 @@ pub fn rgba_to_rgb888(c: N32) -> N32 {
 /// Convert a target RGB888 word to opaque RenderWare RGBA.
 pub fn rgb888_to_rgba(c: N32) -> N32 {
   rgba((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, 0xFF)
+}
+
+/// RGBA render-target word layout (`0xAABBGGRR`, native RenderWare RGBA).
+/// RGBA targets store all four channels in one word; RGB888 targets keep
+/// `0x00RRGGBB`.  Use `export_rgba_target_to_rgb888` before exporting an RGBA
+/// target through the legacy `Buffer.export_ppm` / `Surface.write_span` path.
+pub fn rgba_target_word(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  rgba(r, g, b, a)
+}
+
+/// Convert an RGBA target word to the legacy RGB888 target layout.
+pub fn rgba_target_to_rgb888(c: N32) -> N32 {
+  rgba_to_rgb888(c)
+}
+
+/// Convert an RGBA render-target Buffer in place to RGB888 for PPM export.
+/// `color` must contain width*height native RGBA target words.
+pub fn export_rgba_target_to_rgb888(&color: &Buffer, width: N32, height: N32) -> N32 {
+  let n = width * height;
+  let i = 0;
+  while i < n {
+    let c = color.load_u32(i).or_use(0);
+    color.store_u32(i, rgba_to_rgb888(c)).or_use(());
+    i += 1;
+  }
+  0
 }
 
 pub const RGBA_WHITE: N32 = 0xFFFFFFFF;
@@ -431,6 +470,7 @@ fn clamp_f32(v: F32, lo: F32, hi: F32) -> F32 {
 
 fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
 fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn abs_f32(a: F32) -> F32 { if a < 0.0 { -a } else { a } }
 fn min_n32(a: N32, b: N32) -> N32 { if a < b { a } else { b } }
 fn min_i32(a: I32, b: I32) -> I32 { if a < b { a } else { b } }
 fn max_n32(a: N32, b: N32) -> N32 { if a > b { a } else { b } }
@@ -459,6 +499,10 @@ pub struct* Texture(pub {
   filter: N32,
   address_u: N32,
   address_v: N32,
+  kind: N32, // TEX_2D, TEX_CUBE, TEX_VOLUME, TEX_RENDER_TARGET
+  depth: N32, // volume depth (1 for 2D/cube)
+  border_color: N32, // RW RGBA used by ADDRESS_BORDER
+  anisotropy: N32, // max anisotropy taps (1 = isotropic)
 });
 
 pub mod Texture {
@@ -474,6 +518,10 @@ pub mod Texture {
       filter: FILTER_NEAREST,
       address_u: ADDRESS_WRAP,
       address_v: ADDRESS_WRAP,
+      kind: TEX_2D,
+      depth: 1,
+      border_color: 0,
+      anisotropy: 1,
     })
   }
 
@@ -490,7 +538,21 @@ pub mod Texture {
       filter: FILTER_NEAREST,
       address_u: ADDRESS_WRAP,
       address_v: ADDRESS_WRAP,
+      kind: TEX_2D,
+      depth: 1,
+      border_color: 0,
+      anisotropy: 1,
     })
+  }
+
+  /// Freeze an RGBA render-target Buffer (native RGBA word layout, e.g. a
+  /// Device with `with_rgba_target(true)`) into an immutable texture. This is
+  /// the render-to-texture path: draw into the target, then freeze it.
+  pub fn from_rgba_target(width: N32, height: N32, target: Buffer, has_alpha: Bool) -> Texture {
+    let blob = Blob::freeze(target).assume();
+    Texture::from_rgba_blob(width, height, blob, has_alpha)
+      .with_kind(TEX_RENDER_TARGET)
+      .with_alpha_kind(if has_alpha { 2 } else { 0 })
   }
 
   pub fn .with_filter(self: Texture, f: N32) -> Texture {
@@ -499,6 +561,8 @@ pub mod Texture {
       data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
       has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
       filter: f, address_u: self.address_u, address_v: self.address_v,
+      kind: self.kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
     })
   }
 
@@ -508,6 +572,8 @@ pub mod Texture {
       data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
       has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
       filter: self.filter, address_u: u, address_v: v,
+      kind: self.kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
     })
   }
 
@@ -517,6 +583,8 @@ pub mod Texture {
       data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
       has_alpha: self.has_alpha or kind != 0, alpha_kind: kind,
       filter: self.filter, address_u: self.address_u, address_v: self.address_v,
+      kind: self.kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
     })
   }
 
@@ -526,6 +594,53 @@ pub mod Texture {
       data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
       has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
       filter: f, address_u: u, address_v: v,
+      kind: self.kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
+    })
+  }
+
+  pub fn .with_kind(self: Texture, kind: N32) -> Texture {
+    Texture({
+      width: self.width, height: self.height, levels: self.levels,
+      data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
+      has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
+      filter: self.filter, address_u: self.address_u, address_v: self.address_v,
+      kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
+    })
+  }
+
+  pub fn .with_depth(self: Texture, depth: N32) -> Texture {
+    Texture({
+      width: self.width, height: self.height, levels: self.levels,
+      data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
+      has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
+      filter: self.filter, address_u: self.address_u, address_v: self.address_v,
+      kind: self.kind, depth,
+      border_color: self.border_color, anisotropy: self.anisotropy,
+    })
+  }
+
+  pub fn .with_border_color(self: Texture, color: N32) -> Texture {
+    Texture({
+      width: self.width, height: self.height, levels: self.levels,
+      data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
+      has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
+      filter: self.filter, address_u: self.address_u, address_v: self.address_v,
+      kind: self.kind, depth: self.depth,
+      border_color: color, anisotropy: self.anisotropy,
+    })
+  }
+
+  pub fn .with_anisotropy(self: Texture, max_aniso: N32) -> Texture {
+    let a = if max_aniso < 1 { 1 } else { if max_aniso > 16 { 16 } else { max_aniso } };
+    Texture({
+      width: self.width, height: self.height, levels: self.levels,
+      data: self.data, offsets: self.offsets, widths: self.widths, heights: self.heights,
+      has_alpha: self.has_alpha, alpha_kind: self.alpha_kind,
+      filter: self.filter, address_u: self.address_u, address_v: self.address_v,
+      kind: self.kind, depth: self.depth,
+      border_color: self.border_color, anisotropy: a,
     })
   }
 }
@@ -621,6 +736,8 @@ pub fn texture_with_mipmaps(&base: &Texture) -> Texture {
     offsets, widths, heights,
     has_alpha: base.has_alpha, alpha_kind: base.alpha_kind,
     filter: base.filter, address_u: base.address_u, address_v: base.address_v,
+    kind: base.kind, depth: base.depth,
+    border_color: base.border_color, anisotropy: base.anisotropy,
   });
   out_tex
 }
@@ -673,7 +790,7 @@ fn fetch_texel(&tex: &Texture, level: N32, x: I32, y: I32, au: N32, av: N32) -> 
   let ix = addr_index(x, w, au);
   let iy = addr_index(y, h, av);
   if ix < +0 or iy < +0 or ix >= (w as I32) or iy >= (h as I32) {
-    return 0;
+    return tex.border_color;
   }
   let l = min_n32(level, tex.levels - 1);
   let off = tex.offsets.get(l).or_use(0) + (iy as N32) * w + (ix as N32);
@@ -709,6 +826,38 @@ fn sample_level(&tex: &Texture, level: N32, u: F32, v: F32, linear: Bool, au: N3
   }
 }
 
+/// RenderWare/GL LOD selection: log2 of the major texel footprint per pixel.
+/// `du_dx` etc are UV derivatives per screen pixel (UV units, not texels).
+pub fn compute_lod(
+  du_dx: F32, dv_dx: F32,
+  du_dy: F32, dv_dy: F32,
+  tex_width: F32, tex_height: F32,
+) -> F32 {
+  let tdx_u = du_dx * tex_width;
+  let tdx_v = dv_dx * tex_height;
+  let tdy_u = du_dy * tex_width;
+  let tdy_v = dv_dy * tex_height;
+  let rx = tdx_u * tdx_u + tdx_v * tdx_v;
+  let ry = tdy_u * tdy_u + tdy_v * tdy_v;
+  let r2 = max_f32(max_f32(rx, ry), 1.0e-12);
+  r2.sqrt().ln() * 1.4426950408889634
+}
+
+/// Clamp a LOD value into the valid mip range (librw/GL min/max LOD clamp).
+pub fn clamp_lod(lod: F32, levels: N32) -> F32 {
+  let maxl = if levels > 1 { (levels - 1) as F32 } else { 0.0 };
+  clamp_f32(lod, 0.0, maxl)
+}
+
+/// Nearest mip level selected from `lod` (round-to-nearest, GL convention).
+pub fn select_mip_level(lod: F32, levels: N32) -> N32 {
+  if levels <= 1 { return 0; }
+  let l = clamp_lod(lod, levels);
+  let lf = floor_i32(l + 0.5);
+  let idx = if lf < +0 { 0 } else { lf as N32 };
+  min_n32(idx, levels - 1)
+}
+
 /// Sample texture with RW addressing and filter modes. `lod` is log2 of the
 /// texel footprint per pixel (derivatives); only used by mip filters 3..6.
 pub fn sample_texture(
@@ -721,11 +870,10 @@ pub fn sample_texture(
   if !mip {
     return sample_level(&tex, 0, u, v, linear, au, av);
   }
-  let maxl = (levels - 1) as F32;
-  let l = clamp_f32(lod, 0.0, maxl);
+  let l = clamp_lod(lod, levels);
   if filter == FILTER_MIPNEAREST or filter == FILTER_MIPLINEAR {
-    let lf = floor_i32(l + 0.5) as N32;
-    sample_level(&tex, min_n32(lf, levels - 1), u, v, linear, au, av)
+    let lf = select_mip_level(l, levels);
+    sample_level(&tex, lf, u, v, linear, au, av)
   } else {
     let l0 = floor_i32(l) as N32;
     let l1 = min_n32(l0 + 1, levels - 1);
@@ -742,9 +890,269 @@ pub fn sample_texture(
   }
 }
 
+/// Sample with derivative-based LOD and optional anisotropic filtering.
+/// Texture `anisotropy` 1 uses the exact isotropic GL/raster path; values
+/// 2..16 take ceil(ratio) taps along the major footprint axis (trilinear-like
+/// weighted average) with LOD based on the minor axis. This is pure software
+/// semantics in Vine over the immutable texture Blob.
+pub fn sample_texture_derivs(
+  &tex: &Texture, u: F32, v: F32,
+  filter: N32, au: N32, av: N32,
+  du_dx: F32, dv_dx: F32, du_dy: F32, dv_dy: F32,
+) -> N32 {
+  let tw = tex.width as F32;
+  let th = tex.height as F32;
+  let tdx_u = du_dx * tw;
+  let tdx_v = dv_dx * th;
+  let tdy_u = du_dy * tw;
+  let tdy_v = dv_dy * th;
+  let rx = tdx_u * tdx_u + tdx_v * tdx_v;
+  let ry = tdy_u * tdy_u + tdy_v * tdy_v;
+  let long2 = max_f32(rx, ry);
+  let short2 = min_f32(rx, ry);
+  let long_len = max_f32(long2, 1.0e-12).sqrt();
+  let short_len = max_f32(short2, 1.0e-12).sqrt();
+  let an_n = if tex.anisotropy < 1 { 1 } else { tex.anisotropy };
+  let maxa = an_n as F32;
+  let ratio = long_len / short_len;
+  let aniso = clamp_f32(ratio, 1.0, maxa);
+  if aniso <= 1.0001 {
+    let lod = compute_lod(du_dx, dv_dx, du_dy, dv_dy, tw, th);
+    return sample_texture(&tex, u, v, filter, au, av, lod);
+  }
+  let tap_floor = floor_i32(aniso);
+  let tap_ceil = if (tap_floor as F32) < aniso { tap_floor + (+1 as I32) } else { tap_floor };
+  let taps_i = if tap_ceil < (+2 as I32) { +2 } else { tap_ceil };
+  let taps_n = taps_i as N32;
+  // Major axis direction in top-level texel units.
+  let mut_major_u = if rx >= ry { tdx_u } else { tdy_u };
+  let mut_major_v = if rx >= ry { tdx_v } else { tdy_v };
+  let major_len = max_f32((mut_major_u * mut_major_u + mut_major_v * mut_major_v).sqrt(), 1.0e-12);
+  let dir_u = mut_major_u / major_len;
+  let dir_v = mut_major_v / major_len;
+  let lod = clamp_lod((max_f32(long_len / aniso, short_len) as F32).ln() * 1.4426950408889634, tex.levels);
+  let mut_sr = 0;
+  let mut_sg = 0;
+  let mut_sb = 0;
+  let mut_sa = 0;
+  let i = 0;
+  while i < taps_n {
+    let off = (((i as F32) + 0.5) / (taps_n as F32) - 0.5) * major_len;
+    let su = u + (dir_u * off) / tw;
+    let sv = v + (dir_v * off) / th;
+    let c = sample_texture(&tex, su, sv, filter, au, av, lod);
+    mut_sr += rgba_r(c);
+    mut_sg += rgba_g(c);
+    mut_sb += rgba_b(c);
+    mut_sa += rgba_a(c);
+    i += 1;
+  }
+  let half = taps_n / 2;
+  rgba((mut_sr + half) / taps_n, (mut_sg + half) / taps_n, (mut_sb + half) / taps_n, (mut_sa + half) / taps_n)
+}
+
 /// Convenience: sample using the texture's own filter/addressing, no mip LOD.
 pub fn sample_texture_plain(&tex: &Texture, u: F32, v: F32) -> N32 {
   sample_texture(&tex, u, v, tex.filter, tex.address_u, tex.address_v, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Volume / cube textures and render targets (software representations)
+// ---------------------------------------------------------------------------
+
+/// Immutable 3D texture in RGBA8 words, slices stored z-major. Supports
+/// nearest/linear trilinear sampling; upload/format conversion stays in the
+/// raster module. Bindable on `RenderState` for custom pipelines.
+pub struct* VolumeTexture(pub {
+  width: N32,
+  height: N32,
+  depth: N32,
+  data: Blob,
+  has_alpha: Bool,
+  filter: N32,
+  address_u: N32,
+  address_v: N32,
+  address_w: N32,
+  border_color: N32,
+});
+
+pub mod VolumeTexture {
+  pub fn from_rgba_blob(
+    width: N32, height: N32, depth: N32, data: Blob, has_alpha: Bool,
+  ) -> VolumeTexture {
+    VolumeTexture({
+      width, height, depth, data, has_alpha,
+      filter: FILTER_NEAREST,
+      address_u: ADDRESS_WRAP, address_v: ADDRESS_WRAP, address_w: ADDRESS_CLAMP,
+      border_color: 0,
+    })
+  }
+  pub fn .with_filter(self: VolumeTexture, f: N32) -> VolumeTexture {
+    VolumeTexture({
+      width: self.width, height: self.height, depth: self.depth,
+      data: self.data, has_alpha: self.has_alpha, filter: f,
+      address_u: self.address_u, address_v: self.address_v, address_w: self.address_w,
+      border_color: self.border_color,
+    })
+  }
+  pub fn .with_address(self: VolumeTexture, u: N32, v: N32, w: N32) -> VolumeTexture {
+    VolumeTexture({
+      width: self.width, height: self.height, depth: self.depth,
+      data: self.data, has_alpha: self.has_alpha, filter: self.filter,
+      address_u: u, address_v: v, address_w: w,
+      border_color: self.border_color,
+    })
+  }
+  pub fn .with_border_color(self: VolumeTexture, c: N32) -> VolumeTexture {
+    VolumeTexture({
+      width: self.width, height: self.height, depth: self.depth,
+      data: self.data, has_alpha: self.has_alpha, filter: self.filter,
+      address_u: self.address_u, address_v: self.address_v, address_w: self.address_w,
+      border_color: c,
+    })
+  }
+}
+
+fn fetch_volume(&vol: &VolumeTexture, x: I32, y: I32, z: I32) -> N32 {
+  let ix = addr_index(x, vol.width, vol.address_u);
+  let iy = addr_index(y, vol.height, vol.address_v);
+  let iz = addr_index(z, vol.depth, vol.address_w);
+  if ix < +0 or iy < +0 or iz < +0 or ix >= (vol.width as I32)
+     or iy >= (vol.height as I32) or iz >= (vol.depth as I32) {
+    return vol.border_color;
+  }
+  let off = (iz as N32) * vol.width * vol.height + (iy as N32) * vol.width + (ix as N32);
+  vol.data.load_u32(off)
+}
+
+fn fetch_vol_addressed(
+  &vol: &VolumeTexture, x: I32, y: I32, z: I32,
+  au: N32, av: N32, aw: N32,
+) -> N32 {
+  let ix = addr_index(x, vol.width, au);
+  let iy = addr_index(y, vol.height, av);
+  let iz = addr_index(z, vol.depth, aw);
+  if ix < +0 or iy < +0 or iz < +0 or ix >= (vol.width as I32)
+     or iy >= (vol.height as I32) or iz >= (vol.depth as I32) {
+    return vol.border_color;
+  }
+  let off = (iz as N32) * vol.width * vol.height + (iy as N32) * vol.width + (ix as N32);
+  vol.data.load_u32(off)
+}
+
+fn lerp_rgba(c0: N32, c1: N32, w1: N32) -> N32 {
+  let w0 = 256 - w1;
+  let r = (rgba_r(c0) * w0 + rgba_r(c1) * w1) >> 8;
+  let g = (rgba_g(c0) * w0 + rgba_g(c1) * w1) >> 8;
+  let b = (rgba_b(c0) * w0 + rgba_b(c1) * w1) >> 8;
+  let a = (rgba_a(c0) * w0 + rgba_a(c1) * w1) >> 8;
+  rgba(r, g, b, a)
+}
+
+/// Trilinear (or nearest) volume sampling with RW addressing.
+pub fn sample_volume(
+  &vol: &VolumeTexture, u: F32, v: F32, w: F32,
+  filter: N32, au: N32, av: N32, aw: N32,
+) -> N32 {
+  let linear = filter == FILTER_LINEAR or filter == FILTER_MIPLINEAR or filter == FILTER_LINEARMIPLINEAR;
+  let wf = vol.width as F32; let hf = vol.height as F32; let df = vol.depth as F32;
+  if !linear {
+    return fetch_volume(&vol, floor_i32(u * wf), floor_i32(v * hf), floor_i32(w * df));
+  }
+  let fx = u * wf - 0.5; let fy = v * hf - 0.5; let fz = w * df - 0.5;
+  let ix0 = floor_i32(fx); let iy0 = floor_i32(fy); let iz0 = floor_i32(fz);
+  let wx = clamp_u8_f32((fx - (ix0 as F32)) * 256.0);
+  let wy = clamp_u8_f32((fy - (iy0 as F32)) * 256.0);
+  let wz = clamp_u8_f32((fz - (iz0 as F32)) * 256.0);
+  let x1 = ix0 + (+1 as I32); let y1 = iy0 + (+1 as I32); let z1 = iz0 + (+1 as I32);
+  // Trilinear: bilinear in x/y on the two z planes, then lerp in z.
+  let c000 = fetch_vol_addressed(&vol, ix0, iy0, iz0, au, av, aw);
+  let c100 = fetch_vol_addressed(&vol, x1, iy0, iz0, au, av, aw);
+  let c010 = fetch_vol_addressed(&vol, ix0, y1, iz0, au, av, aw);
+  let c110 = fetch_vol_addressed(&vol, x1, y1, iz0, au, av, aw);
+  let c001 = fetch_vol_addressed(&vol, ix0, iy0, z1, au, av, aw);
+  let c101 = fetch_vol_addressed(&vol, x1, iy0, z1, au, av, aw);
+  let c011 = fetch_vol_addressed(&vol, ix0, y1, z1, au, av, aw);
+  let c111 = fetch_vol_addressed(&vol, x1, y1, z1, au, av, aw);
+  let b000 = lerp_rgba(c000, c100, wx);
+  let b010 = lerp_rgba(c010, c110, wx);
+  let b001 = lerp_rgba(c001, c101, wx);
+  let b011 = lerp_rgba(c011, c111, wx);
+  let p0 = lerp_rgba(b000, b010, wy);
+  let p1 = lerp_rgba(b001, b011, wy);
+  lerp_rgba(p0, p1, wz)
+
+}
+
+/// Immutable cube texture: 6 face textures in +X,-X,+Y,-Y,+Z,-Z order.
+pub struct* CubeTexture(pub {
+  size: N32,
+  faces: Array[Texture],
+  filter: N32,
+  address_u: N32,
+  address_v: N32,
+  border_color: N32,
+});
+
+pub mod CubeTexture {
+  pub fn from_faces(faces: Array[Texture]) -> CubeTexture {
+    let sz = if faces.len() > 0 { faces.get(0).assume().width } else { 0 };
+    CubeTexture({
+      size: sz, faces,
+      filter: FILTER_LINEAR,
+      address_u: ADDRESS_CLAMP, address_v: ADDRESS_CLAMP,
+      border_color: 0,
+    })
+  }
+  pub fn .with_filter(self: CubeTexture, f: N32) -> CubeTexture {
+    CubeTexture({
+      size: self.size, faces: self.faces, filter: f,
+      address_u: self.address_u, address_v: self.address_v,
+      border_color: self.border_color,
+    })
+  }
+  pub fn .with_address(self: CubeTexture, u: N32, v: N32) -> CubeTexture {
+    CubeTexture({
+      size: self.size, faces: self.faces, filter: self.filter,
+      address_u: u, address_v: v, border_color: self.border_color,
+    })
+  }
+  pub fn .with_border_color(self: CubeTexture, c: N32) -> CubeTexture {
+    CubeTexture({
+      size: self.size, faces: self.faces, filter: self.filter,
+      address_u: self.address_u, address_v: self.address_v, border_color: c,
+    })
+  }
+}
+
+/// Sample a cube map by direction (OpenGL cube face selection and major-axis
+/// projection; face textures use the cube filter/addressing).
+pub fn sample_cube(&cube: &CubeTexture, dir: V3, lod: F32) -> N32 {
+  if cube.faces.len() < 6 { return cube.border_color; }
+  let ax = abs_f32(dir.x); let ay = abs_f32(dir.y); let az = abs_f32(dir.z);
+  let mut_face = 0; let mut_sc = 0.0; let mut_tc = 0.0; let mut_ma = 1.0;
+  if ax >= ay and ax >= az {
+    let ma = if ax <= 0.0 { 1.0 } else { ax };
+    mut_ma = ma;
+    if dir.x >= 0.0 { mut_face = 0; mut_sc = -dir.z; mut_tc = -dir.y; }
+    else { mut_face = 1; mut_sc = dir.z; mut_tc = -dir.y; }
+  } else {
+    if ay >= ax and ay >= az {
+      let ma = if ay <= 0.0 { 1.0 } else { ay };
+      mut_ma = ma;
+      if dir.y >= 0.0 { mut_face = 2; mut_sc = dir.x; mut_tc = dir.z; }
+      else { mut_face = 3; mut_sc = dir.x; mut_tc = -dir.z; }
+    } else {
+      let ma = if az <= 0.0 { 1.0 } else { az };
+      mut_ma = ma;
+      if dir.z >= 0.0 { mut_face = 4; mut_sc = dir.x; mut_tc = -dir.y; }
+      else { mut_face = 5; mut_sc = -dir.x; mut_tc = -dir.y; }
+    }
+  }
+  let u = 0.5 * (mut_sc / mut_ma + 1.0);
+  let v = 0.5 * (mut_tc / mut_ma + 1.0);
+  let face = cube.faces.get(mut_face).assume();
+  sample_texture(&face, u, v, cube.filter, cube.address_u, cube.address_v, lod)
 }
 
 // ---------------------------------------------------------------------------
@@ -757,6 +1165,8 @@ pub struct* RenderState(pub {
   texture_address_u: N32,
   texture_address_v: N32,
   texture_filter: N32,
+  cube: Option[CubeTexture],
+  volume: Option[VolumeTexture],
   vertex_alpha: Bool,
   blend_enable: Bool,
   src_blend: N32,
@@ -799,6 +1209,8 @@ pub mod RenderState {
       texture_address_u: ADDRESS_WRAP,
       texture_address_v: ADDRESS_WRAP,
       texture_filter: FILTER_NEAREST,
+      cube: None(),
+      volume: None(),
       vertex_alpha: false,
       blend_enable: false,
       src_blend: BLEND_SRCALPHA,
@@ -862,6 +1274,17 @@ pub mod RenderState {
         self.texture = None();
       }
     }
+  }
+
+  /// Bind a cube texture for cube-aware/custom pipelines (stage 0 companion
+  /// to `texture`; software raster keeps 2D texture for primitives).
+  pub fn .bind_cube(&self: &RenderState, cube: Option[CubeTexture]) {
+    self.cube = cube;
+  }
+
+  /// Bind a volume texture for volume-aware/custom pipelines.
+  pub fn .bind_volume(&self: &RenderState, vol: Option[VolumeTexture]) {
+    self.volume = vol;
   }
 
   /// Mirror of rw::SetRenderState (scalar states). TEXTURERASTER is a typed
@@ -1386,6 +1809,9 @@ pub mod Geometry {
 }
 
 /// Skin pipeline data: bone matrices applied with per-vertex weights/indices.
+/// Parity note: exactly four weights/indices per vertex, matching librw GL3
+/// `skin.vert` (`for i < 4`) and the plugin Skin arrays; `max_weights` is
+/// metadata, not a >4-weight extension.
 pub struct* Skin(pub {
   bones: Array[M4],
   max_weights: N32,
@@ -1404,6 +1830,12 @@ pub struct* MatFX(pub {
   apply_light: Bool,    // envMapApplyLight: colorClamp 0 if true else 1
   use_mat_color: Bool,  // envMapUseMatColor
   env_matrix: M4,       // normal -> env uv matrix (normal2texcoord by default)
+  dual_texture: Option[Texture], // MatFX::DUAL second texture
+  dual_src_blend: N32,  // RW blend factor for dual src (second stage)
+  dual_dst_blend: N32,  // RW blend factor for dual dst (base stage)
+  uv_transform: Bool,   // MatFX::UVTRANSFORM / DUALUVTRANSFORM hook enabled
+  uv_base: M4,          // base texture UV transform (u,v,0,1) -> (u',v')
+  uv_dual: M4,          // dual texture UV transform
 });
 
 pub mod MatFX {
@@ -1421,6 +1853,12 @@ pub mod MatFX {
         V4({ x: 0.0, y: 0.0, z: 1.0, w: 0.0 }),
         V4({ x: 0.5, y: 0.5, z: 0.0, w: 1.0 }),
       )),
+      dual_texture: None(),
+      dual_src_blend: BLEND_SRCALPHA,
+      dual_dst_blend: BLEND_INVSRCALPHA,
+      uv_transform: false,
+      uv_base: M4::identity(),
+      uv_dual: M4::identity(),
     })
   }
 
@@ -1434,7 +1872,168 @@ pub mod MatFX {
       apply_light: m.apply_light,
       use_mat_color: m.use_mat_color,
       env_matrix: m.env_matrix,
+      dual_texture: m.dual_texture,
+      dual_src_blend: m.dual_src_blend,
+      dual_dst_blend: m.dual_dst_blend,
+      uv_transform: m.uv_transform,
+      uv_base: m.uv_base,
+      uv_dual: m.uv_dual,
     })
+  }
+
+  /// MatFX::DUAL second texture stage with RenderWare blend factors.
+  pub fn dual(tex: Texture, src_blend: N32, dst_blend: N32) -> MatFX {
+    let m = MatFX::none();
+    MatFX({
+      env_texture: m.env_texture,
+      env_color: m.env_color,
+      coefficient: m.coefficient,
+      fb_alpha: m.fb_alpha,
+      apply_light: m.apply_light,
+      use_mat_color: m.use_mat_color,
+      env_matrix: m.env_matrix,
+      dual_texture: Some(tex),
+      dual_src_blend: src_blend,
+      dual_dst_blend: dst_blend,
+      uv_transform: m.uv_transform,
+      uv_base: m.uv_base,
+      uv_dual: m.uv_dual,
+    })
+  }
+
+  /// MatFX::UVTRANSFORM / DUALUVTRANSFORM hooks: base/dual UV matrices.
+  pub fn uv_transform(base: M4, dual: M4) -> MatFX {
+    let m = MatFX::none();
+    MatFX({
+      env_texture: m.env_texture,
+      env_color: m.env_color,
+      coefficient: m.coefficient,
+      fb_alpha: m.fb_alpha,
+      apply_light: m.apply_light,
+      use_mat_color: m.use_mat_color,
+      env_matrix: m.env_matrix,
+      dual_texture: m.dual_texture,
+      dual_src_blend: m.dual_src_blend,
+      dual_dst_blend: m.dual_dst_blend,
+      uv_transform: true,
+      uv_base: base,
+      uv_dual: dual,
+    })
+  }
+
+  pub fn .with_dual(self: MatFX, tex: Texture, src_blend: N32, dst_blend: N32) -> MatFX {
+    MatFX({
+      env_texture: self.env_texture, env_color: self.env_color,
+      coefficient: self.coefficient, fb_alpha: self.fb_alpha,
+      apply_light: self.apply_light, use_mat_color: self.use_mat_color,
+      env_matrix: self.env_matrix,
+      dual_texture: Some(tex), dual_src_blend: src_blend, dual_dst_blend: dst_blend,
+      uv_transform: self.uv_transform, uv_base: self.uv_base, uv_dual: self.uv_dual,
+    })
+  }
+
+  pub fn .with_uv_transform(self: MatFX, base: M4, dual: M4) -> MatFX {
+    MatFX({
+      env_texture: self.env_texture, env_color: self.env_color,
+      coefficient: self.coefficient, fb_alpha: self.fb_alpha,
+      apply_light: self.apply_light, use_mat_color: self.use_mat_color,
+      env_matrix: self.env_matrix,
+      dual_texture: self.dual_texture, dual_src_blend: self.dual_src_blend,
+      dual_dst_blend: self.dual_dst_blend,
+      uv_transform: true, uv_base: base, uv_dual: dual,
+    })
+  }
+
+  pub fn .with_env_matrix(self: MatFX, env_matrix: M4) -> MatFX {
+    MatFX({
+      env_texture: self.env_texture, env_color: self.env_color,
+      coefficient: self.coefficient, fb_alpha: self.fb_alpha,
+      apply_light: self.apply_light, use_mat_color: self.use_mat_color,
+      env_matrix,
+      dual_texture: self.dual_texture, dual_src_blend: self.dual_src_blend,
+      dual_dst_blend: self.dual_dst_blend,
+      uv_transform: self.uv_transform, uv_base: self.uv_base, uv_dual: self.uv_dual,
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline / plugin callback registry
+// ---------------------------------------------------------------------------
+
+/// Registered pipeline descriptor (librw ObjPipeline pluginID/pluginData +
+/// implementation kind).  Built-ins cover default/skin/matfx; callers can
+/// register additional IDs mapping to one of the implemented software
+/// pipeline kinds without changing draw dispatch.
+pub const PIPELINE_PLUGINID_SKIN: N32 = 0x116;
+pub const PIPELINE_PLUGINID_MATFX: N32 = 0x120;
+
+pub struct* Pipeline(pub {
+  id: N32,
+  kind: N32,
+  plugin_id: N32,
+  plugin_data: N32,
+});
+
+pub struct* PipelineRegistry(pub {
+  entries: Array[Pipeline],
+});
+
+pub mod PipelineRegistry {
+  pub fn new() -> PipelineRegistry {
+    let entries: Array[Pipeline] = Array::empty;
+    entries.push_back(Pipeline({ id: PIPELINE_DEFAULT, kind: PIPELINE_DEFAULT, plugin_id: 0, plugin_data: 0 }));
+    entries.push_back(Pipeline({ id: PIPELINE_SKIN, kind: PIPELINE_SKIN, plugin_id: PIPELINE_PLUGINID_SKIN, plugin_data: 0 }));
+    entries.push_back(Pipeline({ id: PIPELINE_MATFX, kind: PIPELINE_MATFX, plugin_id: PIPELINE_PLUGINID_MATFX, plugin_data: 0 }));
+    PipelineRegistry({ entries })
+  }
+
+  /// Register a pipeline under the next free ID; returns the new ID.
+  pub fn .register(&self: &PipelineRegistry, kind: N32, plugin_id: N32, plugin_data: N32) -> N32 {
+    let id = self.entries.len();
+    self.entries.push_back(Pipeline({ id, kind, plugin_id, plugin_data }));
+    id
+  }
+
+  pub fn .register_id(&self: &PipelineRegistry, id: N32, kind: N32, plugin_id: N32, plugin_data: N32) -> N32 {
+    let i = 0;
+    let found = false;
+    while i < self.entries.len() and !found {
+      if self.entries.get(i).assume().id == id {
+        let old = self.entries.get(i).assume();
+        self.entries.at(i).assume().* = Pipeline({
+          id, kind, plugin_id, plugin_data,
+        });
+        found = true;
+      }
+      i += 1;
+    }
+    if !found {
+      self.entries.push_back(Pipeline({ id, kind, plugin_id, plugin_data }));
+    }
+    id
+  }
+
+  pub fn .lookup(&self: &PipelineRegistry, id: N32) -> Option[Pipeline] {
+    let i = 0;
+    let out: Option[Pipeline] = None();
+    while i < self.entries.len() {
+      let e = self.entries.get(i).assume();
+      if e.id == id { out = Some(e); }
+      i += 1;
+    }
+    out
+  }
+
+  /// Resolve a pipeline ID to the software pipeline kind, defaulting unknown
+  /// IDs to the default pipeline (matching librw dummy pipeline behavior).
+  pub fn .kind_of(&self: &PipelineRegistry, id: N32) -> N32 {
+    match self.lookup(id) {
+      Some(e) {
+        if e.kind == PIPELINE_SKIN or e.kind == PIPELINE_MATFX { e.kind } else { PIPELINE_DEFAULT }
+      }
+      None() { PIPELINE_DEFAULT }
+    }
   }
 }
 
@@ -1701,6 +2300,8 @@ pub struct* Device(pub {
   state: RenderState,
   camera: Camera,
   active: Bool,
+  target_rgba: Bool,
+  pipelines: PipelineRegistry,
   vp_x: N32,
   vp_y: N32,
   vp_w: N32,
@@ -1723,10 +2324,49 @@ pub mod Device {
       state: RenderState::new(),
       camera: cam,
       active: false,
+      target_rgba: false,
+      pipelines: PipelineRegistry::new(),
       vp_x: 0, vp_y: 0, vp_w: width, vp_h: height,
       sc_x: 0, sc_y: 0, sc_w: width, sc_h: height,
       stats: RenderStats::zero(),
     })
+  }
+
+  /// Enable/disable RGBA target word layout (`0xAABBGGRR`, alpha preserved).
+  /// Default is false (legacy RGB888 target, high byte zero).
+  pub fn .with_rgba_target(self: Device, enabled: Bool) -> Device {
+    Device({
+      width: self.width, height: self.height, state: self.state,
+      camera: self.camera, active: self.active,
+      target_rgba: enabled, pipelines: self.pipelines,
+      vp_x: self.vp_x, vp_y: self.vp_y, vp_w: self.vp_w, vp_h: self.vp_h,
+      sc_x: self.sc_x, sc_y: self.sc_y, sc_w: self.sc_w, sc_h: self.sc_h,
+      stats: self.stats,
+    })
+  }
+
+  pub fn .set_rgba_target(&self: &Device, enabled: Bool) {
+    self.target_rgba = enabled;
+  }
+
+  pub fn .is_rgba_target(&self: &Device) -> Bool {
+    self.target_rgba
+  }
+
+  pub fn .register_pipeline(&self: &Device, kind: N32, plugin_id: N32, plugin_data: N32) -> N32 {
+    self.pipelines.register(kind, plugin_id, plugin_data)
+  }
+
+  pub fn .register_pipeline_id(&self: &Device, id: N32, kind: N32, plugin_id: N32, plugin_data: N32) -> N32 {
+    self.pipelines.register_id(id, kind, plugin_id, plugin_data)
+  }
+
+  pub fn .pipeline(&self: &Device, id: N32) -> Option[Pipeline] {
+    self.pipelines.lookup(id)
+  }
+
+  pub fn .pipeline_kind(&self: &Device, id: N32) -> N32 {
+    self.pipelines.kind_of(id)
   }
 
   pub fn .set_render_state(&self: &Device, state: N32, value: N32) -> N32 {
@@ -1747,6 +2387,22 @@ pub mod Device {
 
   pub fn .texture(&self: &Device) -> Option[Texture] {
     self.state.texture
+  }
+
+  pub fn .bind_cube(&self: &Device, cube: Option[CubeTexture]) {
+    self.state.bind_cube(cube);
+  }
+
+  pub fn .bind_volume(&self: &Device, vol: Option[VolumeTexture]) {
+    self.state.bind_volume(vol);
+  }
+
+  pub fn .cube(&self: &Device) -> Option[CubeTexture] {
+    self.state.cube
+  }
+
+  pub fn .volume(&self: &Device) -> Option[VolumeTexture] {
+    self.state.volume
   }
 
   pub fn .begin_camera(&self: &Device, cam: Camera) {
@@ -1805,7 +2461,7 @@ pub mod Device {
     let cw = sx1 - sx0;
     let ch = sy1 - sy0;
     if (mode & CLEAR_IMAGE) != 0 {
-      let cc = rgba_to_rgb888(color_rgba);
+      let cc = if self.target_rgba { color_rgba } else { rgba_to_rgb888(color_rgba) };
       if sx0 == 0 and cw == self.width {
         color.fill(sy0 * self.width, cw * ch, cc).or_use(());
       } else {
@@ -1957,10 +2613,18 @@ struct* PassSetup(pub {
   vp_x_f: F32, vp_y_f: F32, vp_w_f: F32, vp_h_f: F32,
   sc_x0: N32, sc_y0: N32, sc_x1: N32, sc_y1: N32,
   has_tex: Bool,
+  rgba_target: Bool,
   matfx_active: Bool,
   fx_coeff: F32,
   fx_fb_alpha: Bool,
   env_tex: Option[Texture],
+  fx_dual_active: Bool,
+  dual_tex: Option[Texture],
+  dual_src_blend: N32,
+  dual_dst_blend: N32,
+  fx_uv_enable: Bool,
+  fx_uv_base: M4,
+  fx_uv_dual: M4,
   fog_r: F32, fog_g: F32, fog_b: F32,
 });
 
@@ -2039,6 +2703,18 @@ fn blend_factor(factor: N32, src_c: F32, dst_c: F32, src_a: F32, dst_a: F32) -> 
   }
 }
 
+/// Alpha-channel counterpart of `blend_factor`: OpenGL evaluates SRC_COLOR /
+/// DST_COLOR factors in the alpha channel using the source/destination alpha.
+fn blend_factor_alpha(factor: N32, src_a: F32, dst_a: F32) -> F32 {
+  when {
+    factor == BLEND_SRCCOLOR { src_a / 255.0 }
+    factor == BLEND_INVSRCCOLOR { 1.0 - src_a / 255.0 }
+    factor == BLEND_DESTCOLOR { dst_a / 255.0 }
+    factor == BLEND_INVDESTCOLOR { 1.0 - dst_a / 255.0 }
+    _ { blend_factor(factor, src_a, dst_a, src_a, dst_a) }
+  }
+}
+
 
 fn sample_bound(&tex_opt: &Option[Texture], u: F32, v: F32, filter: N32, au: N32, av: N32, lod: F32) -> N32 {
   match tex_opt.as_ref() {
@@ -2106,6 +2782,9 @@ fn rasterize_screen_triangle(
   let st = pass.state;
   let has_tex = pass.has_tex;
   let fx = pass.matfx_active;
+  let dual = pass.fx_dual_active;
+  let uvx = pass.fx_uv_enable;
+  let rgba_target = pass.rgba_target;
   let fog_on = st.fog_enable;
   let alpha_test = st.alpha_test_enable;
   let blend_on = st.blend_enable;
@@ -2118,7 +2797,7 @@ fn rasterize_screen_triangle(
   let gs_ref = st.gs_alpha_ref;
   let z_bias = st.z_bias;
   let depth_func = st.depth_func;
-  let use_attrs = has_tex or fx or varying_color or fog_on;
+  let use_attrs = has_tex or fx or dual or varying_color or fog_on;
   let need_deriv = has_tex and (st.texture_filter >= FILTER_MIPNEAREST);
 
   let iw_dx = 0.0; let iw_dy = 0.0;
@@ -2137,7 +2816,7 @@ fn rasterize_screen_triangle(
   if use_attrs {
     iw_dx = grad_dx(p0.iw, p1.iw, p2.iw, p0.y, p1.y, p2.y, invdet);
     iw_dy = grad_dy(p0.iw, p1.iw, p2.iw, p0.x, p1.x, p2.x, invdet);
-    if has_tex or fx {
+    if has_tex or fx or dual {
       uw_dx = grad_dx(p0.uw, p1.uw, p2.uw, p0.y, p1.y, p2.y, invdet);
       uw_dy = grad_dy(p0.uw, p1.uw, p2.uw, p0.x, p1.x, p2.x, invdet);
       vw_dx = grad_dx(p0.vw, p1.vw, p2.vw, p0.y, p1.y, p2.y, invdet);
@@ -2184,6 +2863,10 @@ fn rasterize_screen_triangle(
   let tex_filter = st.texture_filter;
   let tex_au = st.texture_address_u;
   let tex_av = st.texture_address_v;
+  let tex_aniso = match st.texture.as_ref() {
+    Some(t) { t.*.anisotropy }
+    None() { 1 }
+  };
   let fog_r = pass.fog_r;
   let fog_g = pass.fog_g;
   let fog_b = pass.fog_b;
@@ -2238,7 +2921,7 @@ fn rasterize_screen_triangle(
             let erw_row = 0.0; let egw_row = 0.0; let ebw_row = 0.0;
             if use_attrs {
               iw_row = p0.iw + iw_dx * bdx + iw_dy * bdy;
-              if has_tex or fx {
+              if has_tex or fx or dual {
                 uw_row = p0.uw + uw_dx * bdx + uw_dy * bdy;
                 vw_row = p0.vw + vw_dx * bdx + vw_dy * bdy;
               }
@@ -2288,23 +2971,46 @@ fn rasterize_screen_triangle(
                 va = awc * invw_c;
               }
               // Texture modulation.
+              let raw_u = if use_attrs { uwc / iwc } else { 0.0 };
+              let raw_v = if use_attrs { vwc / iwc } else { 0.0 };
               let sr = vr; let sg = vg; let sb = vb; let sa = va;
               if has_tex {
                 let invw_t = 1.0 / iwc;
-                let u = uwc * invw_t;
-                let v = vwc * invw_t;
-                let lod = 0.0;
-                if need_deriv {
-                  let du_dx = (uw_dx - u * iw_dx) * invw_t;
-                  let dv_dx = (vw_dx - v * iw_dx) * invw_t;
-                  let du_dy = (uw_dy - u * iw_dy) * invw_t;
-                  let dv_dy = (vw_dy - v * iw_dy) * invw_t;
-                  let rx = (du_dx * tw_f) * (du_dx * tw_f) + (dv_dx * th_f) * (dv_dx * th_f);
-                  let ry = (du_dy * tw_f) * (du_dy * tw_f) + (dv_dy * th_f) * (dv_dy * th_f);
-                  let r2 = max_f32(max_f32(rx, ry), 1.0e-12);
-                  lod = r2.sqrt().ln() * 1.4426950408889634;
+                let mut_u = raw_u;
+                let mut_v = raw_v;
+                let mut_du_dx = 0.0; let mut_dv_dx = 0.0;
+                let mut_du_dy = 0.0; let mut_dv_dy = 0.0;
+                let mut_lod = 0.0;
+                if need_deriv or tex_aniso > 1 {
+                  mut_du_dx = (uw_dx - raw_u * iw_dx) * invw_t;
+                  mut_dv_dx = (vw_dx - raw_v * iw_dx) * invw_t;
+                  mut_du_dy = (uw_dy - raw_u * iw_dy) * invw_t;
+                  mut_dv_dy = (vw_dy - raw_v * iw_dy) * invw_t;
                 }
-                let tp = sample_bound(&st.texture, u, v, tex_filter, tex_au, tex_av, lod);
+                if uvx {
+                  let qt = M4::mul_vec4(pass.fx_uv_base, V4({ x: mut_u, y: mut_v, z: 0.0, w: 1.0 }));
+                  mut_u = qt.x; mut_v = qt.y;
+                  let qdx = M4::mul_vec4(pass.fx_uv_base, V4({ x: mut_du_dx, y: mut_dv_dx, z: 0.0, w: 0.0 }));
+                  let qdy = M4::mul_vec4(pass.fx_uv_base, V4({ x: mut_du_dy, y: mut_dv_dy, z: 0.0, w: 0.0 }));
+                  mut_du_dx = qdx.x; mut_dv_dx = qdx.y;
+                  mut_du_dy = qdy.x; mut_dv_dy = qdy.y;
+                }
+                if need_deriv {
+                  mut_lod = compute_lod(mut_du_dx, mut_dv_dx, mut_du_dy, mut_dv_dy, tw_f, th_f);
+                }
+                let tp = if tex_aniso > 1 and (need_deriv or tex_aniso > 1) {
+                  match st.texture.as_ref() {
+                    Some(t) {
+                      sample_texture_derivs(
+                        t, mut_u, mut_v, tex_filter, tex_au, tex_av,
+                        mut_du_dx, mut_dv_dx, mut_du_dy, mut_dv_dy,
+                      )
+                    }
+                    None() { RGBA_WHITE }
+                  }
+                } else {
+                  sample_bound(&st.texture, mut_u, mut_v, tex_filter, tex_au, tex_av, mut_lod)
+                };
                 sr = vr * (rgba_r(tp) as F32) / 255.0;
                 sg = vg * (rgba_g(tp) as F32) / 255.0;
                 sb = vb * (rgba_b(tp) as F32) / 255.0;
@@ -2340,7 +3046,6 @@ fn rasterize_screen_triangle(
                 sr = p1r * a1 + p2r * fba;
                 sg = p1g * a1 + p2g * fba;
                 sb = p1b * a1 + p2b * fba;
-                out_a = sa;
               } else {
                 if fog_on {
                   let vis = clamp_f32(if use_attrs { fogc / iwc } else { 1.0 }, 0.0, 1.0);
@@ -2349,6 +3054,37 @@ fn rasterize_screen_triangle(
                   sg = fog_g * inv + sg * vis;
                   sb = fog_b * inv + sb * vis;
                 }
+              }
+              if dual {
+                // MatFX::DUAL second texture stage: dual color blended with
+                // the base using RenderWare source/dest blend factors.
+                let invw_d = 1.0 / iwc;
+                let raw_du = uwc * invw_d;
+                let raw_dv = vwc * invw_d;
+                let mut_ddu = raw_du; let mut_ddv = raw_dv;
+                if uvx {
+                  let qd = M4::mul_vec4(pass.fx_uv_dual, V4({ x: raw_du, y: raw_dv, z: 0.0, w: 1.0 }));
+                  mut_ddu = qd.x; mut_ddv = qd.y;
+                }
+                let dc = match pass.dual_tex.as_ref() {
+                  Some(t) {
+                    let f = t.*.filter; let au = t.*.address_u; let av = t.*.address_v;
+                    sample_texture(t, mut_ddu, mut_ddv, f, au, av, 0.0)
+                  }
+                  None() { RGBA_WHITE }
+                };
+                let dcr = rgba_r(dc) as F32; let dcg = rgba_g(dc) as F32;
+                let dcb = rgba_b(dc) as F32; let dca = rgba_a(dc) as F32;
+                let base_a = clamp_u8_f32(out_a) as F32;
+                let sfr = blend_factor(pass.dual_src_blend, dcr, sr, dca, base_a);
+                let sfg = blend_factor(pass.dual_src_blend, dcg, sg, dca, base_a);
+                let sfb = blend_factor(pass.dual_src_blend, dcb, sb, dca, base_a);
+                let dfr = blend_factor(pass.dual_dst_blend, dcr, sr, dca, base_a);
+                let dfg = blend_factor(pass.dual_dst_blend, dcg, sg, dca, base_a);
+                let dfb = blend_factor(pass.dual_dst_blend, dcb, sb, dca, base_a);
+                sr = clamp_f32(dcr * sfr + sr * dfr, 0.0, 255.0);
+                sg = clamp_f32(dcg * sfg + sg * dfg, 0.0, 255.0);
+                sb = clamp_f32(dcb * sfb + sb * dfb, 0.0, 255.0);
               }
               // Alpha test.
               let a8 = clamp_u8_f32(out_a);
@@ -2407,26 +3143,43 @@ fn rasterize_screen_triangle(
                 let r8 = clamp_u8_f32(sr);
                 let g8 = clamp_u8_f32(sg);
                 let b8 = clamp_u8_f32(sb);
-                let out_rgb = pack_rgb888(r8, g8, b8);
+                let mut_out = if rgba_target { rgba(r8, g8, b8, a8) } else { pack_rgb888(r8, g8, b8) };
                 if blend_on {
                   let dst = color.load_u32(idx).or_use(0);
-                  let dr = ((dst >> 16) & 0xFF) as F32;
-                  let dg = ((dst >> 8) & 0xFF) as F32;
-                  let db = (dst & 0xFF) as F32;
+                  let mut_dr = 0.0; let mut_dg = 0.0; let mut_db = 0.0; let mut_da = 255.0;
+                  if rgba_target {
+                    mut_dr = rgba_r(dst) as F32;
+                    mut_dg = rgba_g(dst) as F32;
+                    mut_db = rgba_b(dst) as F32;
+                    mut_da = rgba_a(dst) as F32;
+                  } else {
+                    mut_dr = ((dst >> 16) & 0xFF) as F32;
+                    mut_dg = ((dst >> 8) & 0xFF) as F32;
+                    mut_db = (dst & 0xFF) as F32;
+                    mut_da = 255.0;
+                  }
+                  let dr = mut_dr; let dg = mut_dg; let db = mut_db; let da = mut_da;
                   let af = a8 as F32;
-                  let sf_r = blend_factor(st.src_blend, r8 as F32, dr, af, 255.0);
-                  let sf_g = blend_factor(st.src_blend, g8 as F32, dg, af, 255.0);
-                  let sf_b = blend_factor(st.src_blend, b8 as F32, db, af, 255.0);
-                  let df_r = blend_factor(st.dest_blend, r8 as F32, dr, af, 255.0);
-                  let df_g = blend_factor(st.dest_blend, g8 as F32, dg, af, 255.0);
-                  let df_b = blend_factor(st.dest_blend, b8 as F32, db, af, 255.0);
+                  let sf_r = blend_factor(st.src_blend, r8 as F32, dr, af, da);
+                  let sf_g = blend_factor(st.src_blend, g8 as F32, dg, af, da);
+                  let sf_b = blend_factor(st.src_blend, b8 as F32, db, af, da);
+                  let df_r = blend_factor(st.dest_blend, r8 as F32, dr, af, da);
+                  let df_g = blend_factor(st.dest_blend, g8 as F32, dg, af, da);
+                  let df_b = blend_factor(st.dest_blend, b8 as F32, db, af, da);
                   let br = clamp_u8_f32((r8 as F32) * sf_r + dr * df_r);
                   let bg = clamp_u8_f32((g8 as F32) * sf_g + dg * df_g);
                   let bb = clamp_u8_f32((b8 as F32) * sf_b + db * df_b);
-                  out_rgb = pack_rgb888(br, bg, bb);
+                  if rgba_target {
+                    let sf_a = blend_factor_alpha(st.src_blend, af, da);
+                    let df_a = blend_factor_alpha(st.dest_blend, af, da);
+                    let ba = clamp_u8_f32(af * sf_a + da * df_a);
+                    mut_out = rgba(br, bg, bb, ba);
+                  } else {
+                    mut_out = pack_rgb888(br, bg, bb);
+                  }
                   blend_count += 1;
                 }
-                color.store_u32(idx, out_rgb).or_use(());
+                color.store_u32(idx, mut_out).or_use(());
                 written += 1;
                 let gs_suppress = gs_alpha and a8 < gs_ref;
                 if zwrite_on and !gs_suppress {
@@ -2688,6 +3441,8 @@ fn draw_geometry_into(
       None() { matfx.env_texture }
     };
     let fx_active = pipeline == PIPELINE_MATFX and fx_tex is Some(_) and matfx.coefficient != 0.0;
+    let dual_active = pipeline == PIPELINE_MATFX and matfx.dual_texture is Some(_);
+    let uv_enable = pipeline == PIPELINE_MATFX and matfx.uv_transform;
     let fog_col = local.fog_color;
     let pass = PassSetup({
       state: local,
@@ -2696,10 +3451,18 @@ fn draw_geometry_into(
       vp_w_f: device.vp_w as F32, vp_h_f: device.vp_h as F32,
       sc_x0, sc_y0, sc_x1, sc_y1,
       has_tex,
+      rgba_target: device.target_rgba,
       matfx_active: fx_active,
       fx_coeff: matfx.coefficient,
       fx_fb_alpha: matfx.fb_alpha,
       env_tex: fx_tex,
+      fx_dual_active: dual_active,
+      dual_tex: matfx.dual_texture,
+      dual_src_blend: matfx.dual_src_blend,
+      dual_dst_blend: matfx.dual_dst_blend,
+      fx_uv_enable: uv_enable,
+      fx_uv_base: matfx.uv_base,
+      fx_uv_dual: matfx.uv_dual,
       fog_r: rgba_r(fog_col) as F32,
       fog_g: rgba_g(fog_col) as F32,
       fog_b: rgba_b(fog_col) as F32,
@@ -2803,19 +3566,24 @@ fn draw_geometry_into(
             let ecr = rgba_r(envcol) as F32;
             let ecg = rgba_g(envcol) as F32;
             let ecb = rgba_b(envcol) as F32;
+            let mcr = rgba_r(mat.color) as F32;
+            let mcg = rgba_g(mat.color) as F32;
+            let mcb = rgba_b(mat.color) as F32;
             let e0 = M4::mul_vec4(env_matrix, V4({ x: n0.x, y: n0.y, z: n0.z, w: 1.0 }));
             let e1 = M4::mul_vec4(env_matrix, V4({ x: n1.x, y: n1.y, z: n1.z, w: 1.0 }));
             let e2 = M4::mul_vec4(env_matrix, V4({ x: n2.x, y: n2.y, z: n2.z, w: 1.0 }));
             eu0 = e0.x; ev0 = e0.y; eu1 = e1.x; ev1 = e1.y; eu2 = e2.x; ev2 = e2.y;
-            er0 = max_f32(sh0.pr, clampmin) * ecr / 255.0;
-            eg0 = max_f32(sh0.pg, clampmin) * ecg / 255.0;
-            eb0 = max_f32(sh0.pb, clampmin) * ecb / 255.0;
-            er1 = max_f32(sh1.pr, clampmin) * ecr / 255.0;
-            eg1 = max_f32(sh1.pg, clampmin) * ecg / 255.0;
-            eb1 = max_f32(sh1.pb, clampmin) * ecb / 255.0;
-            er2 = max_f32(sh2.pr, clampmin) * ecr / 255.0;
-            eg2 = max_f32(sh2.pg, clampmin) * ecg / 255.0;
-            eb2 = max_f32(sh2.pb, clampmin) * ecb / 255.0;
+            // gl3 matfx_env.vert: v_color already includes u_matColor; then
+            // v_envColor = max(v_color, u_colorClamp) * u_envColor.
+            er0 = max_f32(sh0.pr * mcr / 255.0, clampmin) * ecr / 255.0;
+            eg0 = max_f32(sh0.pg * mcg / 255.0, clampmin) * ecg / 255.0;
+            eb0 = max_f32(sh0.pb * mcb / 255.0, clampmin) * ecb / 255.0;
+            er1 = max_f32(sh1.pr * mcr / 255.0, clampmin) * ecr / 255.0;
+            eg1 = max_f32(sh1.pg * mcg / 255.0, clampmin) * ecg / 255.0;
+            eb1 = max_f32(sh1.pb * mcb / 255.0, clampmin) * ecb / 255.0;
+            er2 = max_f32(sh2.pr * mcr / 255.0, clampmin) * ecr / 255.0;
+            eg2 = max_f32(sh2.pg * mcg / 255.0, clampmin) * ecg / 255.0;
+            eb2 = max_f32(sh2.pb * mcb / 255.0, clampmin) * ecb / 255.0;
           }
 
           let cv0 = ClipVertex({
@@ -2951,9 +3719,10 @@ pub fn draw_atomic(
   &lights: &LightSet,
 ) -> N32 {
   let stats = device.stats;
+  let kind = device.pipelines.kind_of(atomic.pipeline);
   draw_geometry_into(
     &device, &color, &depth, &stencil, &atomic.geometry, atomic.world, &lights,
-    PASS_ALL, atomic.pipeline, &atomic.skin, &atomic.matfx, &stats,
+    PASS_ALL, kind, &atomic.skin, &atomic.matfx, &stats,
   );
   device.stats = stats;
   0
@@ -2969,9 +3738,10 @@ pub fn draw_atomic_pass(
   pass_filter: N32,
 ) -> N32 {
   let stats = device.stats;
+  let kind = device.pipelines.kind_of(atomic.pipeline);
   draw_geometry_into(
     &device, &color, &depth, &stencil, &atomic.geometry, atomic.world, &lights,
-    pass_filter, atomic.pipeline, &atomic.skin, &atomic.matfx, &stats,
+    pass_filter, kind, &atomic.skin, &atomic.matfx, &stats,
   );
   device.stats = stats;
   0
@@ -3013,6 +3783,255 @@ pub fn draw_world_two_pass(
 }
 
 // ---------------------------------------------------------------------------
+// World visibility / LOD / culling hooks
+// ---------------------------------------------------------------------------
+
+/// Visibility filter for `draw_world_visible`.  `visible_atomic_indices`
+/// (when non-empty) is a caller-supplied subset of render-world atomic
+/// indices, e.g. mapped from `#librw::world::world_visibility_cull`'s
+/// `visible_atomics` / `render_items` results.  `max_distance` 0 disables
+/// distance culling.  A camera frustum test uses the atomic world bounding
+/// sphere derived from `Geometry::bounds_center_radius`.
+pub struct* VisibilityFilter(pub {
+  cull_frustum: Bool,
+  max_distance: F32,
+  visible_atomic_indices: Array[N32],
+  order_by_distance: Bool,
+});
+
+pub mod VisibilityFilter {
+  pub fn new() -> VisibilityFilter {
+    VisibilityFilter({
+      cull_frustum: true,
+      max_distance: 0.0,
+      visible_atomic_indices: Array::empty,
+      order_by_distance: false,
+    })
+  }
+  pub fn .with_frustum(self: VisibilityFilter, enabled: Bool) -> VisibilityFilter {
+    VisibilityFilter({
+      cull_frustum: enabled,
+      max_distance: self.max_distance,
+      visible_atomic_indices: self.visible_atomic_indices,
+      order_by_distance: self.order_by_distance,
+    })
+  }
+  pub fn .with_max_distance(self: VisibilityFilter, dist: F32) -> VisibilityFilter {
+    VisibilityFilter({
+      cull_frustum: self.cull_frustum,
+      max_distance: dist,
+      visible_atomic_indices: self.visible_atomic_indices,
+      order_by_distance: self.order_by_distance,
+    })
+  }
+  pub fn .with_visible_indices(self: VisibilityFilter, idx: Array[N32]) -> VisibilityFilter {
+    VisibilityFilter({
+      cull_frustum: self.cull_frustum,
+      max_distance: self.max_distance,
+      visible_atomic_indices: idx,
+      order_by_distance: self.order_by_distance,
+    })
+  }
+  pub fn .with_order_by_distance(self: VisibilityFilter, enabled: Bool) -> VisibilityFilter {
+    VisibilityFilter({
+      cull_frustum: self.cull_frustum,
+      max_distance: self.max_distance,
+      visible_atomic_indices: self.visible_atomic_indices,
+      order_by_distance: enabled,
+    })
+  }
+}
+
+/// Optional LOD entry for one world atomic index; when the camera is farther
+/// than `distance` the renderer draws `geometry` instead of the base atomic
+/// geometry.  `sector_id`/`order_bucket` mirror world-plugin draw metadata for
+/// filtering/ordering without altering the core `Atomic` layout.
+pub struct* WorldLod(pub {
+  atomic_index: N32,
+  geometry: Geometry,
+  distance: F32,
+  sector_id: N32,
+  order_bucket: N32,
+});
+
+pub mod WorldLod {
+  pub fn new(atomic_index: N32, geometry: Geometry, distance: F32) -> WorldLod {
+    WorldLod({
+      atomic_index, geometry, distance,
+      sector_id: 0xFFFFFFFF,
+      order_bucket: 0,
+    })
+  }
+  pub fn .with_sector(self: WorldLod, sector_id: N32) -> WorldLod {
+    WorldLod({
+      atomic_index: self.atomic_index, geometry: self.geometry,
+      distance: self.distance, sector_id, order_bucket: self.order_bucket,
+    })
+  }
+  pub fn .with_order(self: WorldLod, bucket: N32) -> WorldLod {
+    WorldLod({
+      atomic_index: self.atomic_index, geometry: self.geometry,
+      distance: self.distance, sector_id: self.sector_id, order_bucket: bucket,
+    })
+  }
+}
+
+pub struct* VisibilityStats(pub {
+  tested: N32,
+  drawn: N32,
+  frustum_culled: N32,
+  distance_culled: N32,
+  list_culled: N32,
+  lod_switched: N32,
+});
+
+pub mod VisibilityStats {
+  pub fn zero() -> VisibilityStats {
+    VisibilityStats({
+      tested: 0, drawn: 0, frustum_culled: 0,
+      distance_culled: 0, list_culled: 0, lod_switched: 0,
+    })
+  }
+}
+
+fn atomic_world_sphere(&atomic: &Atomic) -> (V3, F32) {
+  let (center, radius) = atomic.geometry.bounds_center_radius();
+  let wc = M4::mul_vec3(atomic.world, center);
+  // Conservative world radius: max column scale * local radius.
+  let M4((c0, c1, c2, c3)) = atomic.world;
+  let s0 = (c0.x * c0.x + c0.y * c0.y + c0.z * c0.z).sqrt();
+  let s1 = (c1.x * c1.x + c1.y * c1.y + c1.z * c1.z).sqrt();
+  let s2 = (c2.x * c2.x + c2.y * c2.y + c2.z * c2.z).sqrt();
+  let maxs = max_f32(max_f32(s0, s1), s2);
+  (wc, radius * maxs)
+}
+
+fn index_in_list(&list: &Array[N32], v: N32) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < list.len() and !found {
+    if list.get(i).assume() == v { found = true; }
+    i += 1;
+  }
+  found
+}
+
+fn lod_for_atomic(&lods: &Array[WorldLod], idx: N32) -> Option[WorldLod] {
+  let i = 0;
+  let found: Option[WorldLod] = None();
+  while i < lods.len() {
+    let l = lods.get(i).assume();
+    if l.atomic_index == idx { found = Some(l); }
+    i += 1;
+  }
+  found
+}
+
+/// Draw a World with frustum/distance/list culling and optional LOD selection.
+/// Returns visibility counters.  `&lights` overrides/uses world lights?  The
+/// world's own `lights` are used to build the LightSet (same as draw_world).
+pub fn draw_world_visible(
+  &device: &Device,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &world: &World,
+  pass_filter: N32,
+  &filter: &VisibilityFilter,
+  &lods: &Array[WorldLod],
+) -> VisibilityStats {
+  let stats = VisibilityStats::zero();
+  let lights = LightSet::from_lights(&world.lights);
+  let cam = device.camera;
+  let eye = cam.eye();
+  let n = world.atomics.len();
+  // Simple near-to-far ordering for opaque when requested; alpha buckets can
+  // be ordered by the caller via world_order_render_items before building.
+  let mut_order: Array[N32] = Array::empty;
+  let i = 0;
+  while i < n {
+    mut_order.push_back(i);
+    i += 1;
+  }
+  if filter.order_by_distance {
+    // insertion sort indices by eye distance
+    let j = 1;
+    while j < n {
+      let cur = mut_order.get(j).assume();
+      let ca = world.atomics.get(cur).assume();
+      let (cc, _cr) = atomic_world_sphere(&ca);
+      let cd = V3::length(V3::sub(cc, eye));
+      let mut_p = j;
+      while mut_p > 0 {
+        let left_i = mut_order.get(mut_p - 1).assume();
+        let la = world.atomics.get(left_i).assume();
+        let (lc, _lr) = atomic_world_sphere(&la);
+        let ld = V3::length(V3::sub(lc, eye));
+        if cd < ld {
+          mut_order.at(mut_p).assume().* = left_i;
+          mut_order.at(mut_p - 1).assume().* = cur;
+          mut_p -= 1;
+        } else {
+          mut_p = 0;
+        }
+      }
+      j += 1;
+    }
+  }
+  let oi = 0;
+  while oi < n {
+    let idx = mut_order.get(oi).assume();
+    let a = world.atomics.get(idx).assume();
+    stats.tested += 1;
+    if (a.flags & ATOMIC_RENDER) != 0 {
+      let mut_visible = true;
+      if filter.visible_atomic_indices.len() > 0 and !index_in_list(&filter.visible_atomic_indices, idx) {
+        stats.list_culled += 1;
+        mut_visible = false;
+      }
+      let (wc, wr) = atomic_world_sphere(&a);
+      if mut_visible and filter.cull_frustum {
+        if cam.frustum_test_sphere(wc, wr) == 0 {
+          stats.frustum_culled += 1;
+          mut_visible = false;
+        }
+      }
+      let dist = V3::length(V3::sub(wc, eye));
+      if mut_visible and filter.max_distance > 0.0 and dist > filter.max_distance {
+        stats.distance_culled += 1;
+        mut_visible = false;
+      }
+      if mut_visible {
+        let mut_geo = a.geometry;
+        if lods.len() > 0 {
+          let lodf = match lod_for_atomic(&lods, idx) {
+            Some(l) { Some(l) }
+            None() { None() }
+          };
+          match lodf {
+            Some(l) {
+              if l.distance > 0.0 and dist > l.distance {
+                mut_geo = l.geometry;
+                stats.lod_switched += 1;
+              }
+            }
+            None() {}
+          }
+        }
+        let local_atomic = Atomic({
+          geometry: mut_geo, world: a.world, pipeline: a.pipeline,
+          flags: a.flags, skin: a.skin, matfx: a.matfx,
+        });
+        draw_atomic_pass(&device, &color, &depth, &stencil, &local_atomic, &lights, pass_filter);
+        stats.drawn += 1;
+      }
+    }
+    oi += 1;
+  }
+  stats
+}
+
+// ---------------------------------------------------------------------------
 // Public screen-space (im2d / immediate) bridge
 // ---------------------------------------------------------------------------
 
@@ -3044,10 +4063,18 @@ fn make_screen_pass(&device: &Device, state: RenderState) -> PassSetup {
     vp_h_f: device.vp_h as F32,
     sc_x0, sc_y0, sc_x1, sc_y1,
     has_tex,
+    rgba_target: device.target_rgba,
     matfx_active: false,
     fx_coeff: 0.0,
     fx_fb_alpha: true,
     env_tex: None(),
+    fx_dual_active: false,
+    dual_tex: None(),
+    dual_src_blend: BLEND_SRCALPHA,
+    dual_dst_blend: BLEND_INVSRCALPHA,
+    fx_uv_enable: false,
+    fx_uv_base: M4::identity(),
+    fx_uv_dual: M4::identity(),
     fog_r: rgba_r(fc) as F32,
     fog_g: rgba_g(fc) as F32,
     fog_b: rgba_b(fc) as F32,

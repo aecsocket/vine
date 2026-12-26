@@ -1,21 +1,31 @@
 # LIBRW_RENDER — RenderWare rendering Device, pipeline, immediate mode
 
 Status: **implemented, tested, benchmarked** on branch `exp/librw-render`
-(based on skeleton `9f7f34a9`).  Cross-links: `slop/HANDOFF.md`,
-`slop/DISPLAY.md`, `slop/VINE_TILED.md`, `slop/MEMORY.md`.
+(base skeleton `9f7f34a9`), then extended on branch `exp/librw-render2`
+(base `d7c283bc`, all subsystems merged).  Cross-links: `slop/HANDOFF.md`,
+`slop/DISPLAY.md`, `slop/VINE_TILED.md`, `slop/MEMORY.md`,
+`slop/LIBRW_INTEGRATION.md`.
 
 Owned files added/changed (no edits to other librw subsystems or references):
 
 - `vine-city/librw/render/render.vi` — RenderWare-compatible state/Device,
-  cameras/lights, textures/mipmaps, clipping, lighting, software rasterizer,
-  default/Skin/MatFX pipelines, world loops, public screen-space bridge.
-- `vine-city/librw/immediate/immediate.vi` — im2d, im3d, Charset/VGA font,
-  `BBox` (prim.cpp parity) and procedural primitive meshes.
+  cameras/lights, textures/mipmaps/anisotropy/border/cube/volume/RTT,
+  clipping, lighting, software rasterizer with RGBA target/destination alpha,
+  default/Skin/MatFX (env + dual + UV transform) pipelines, pipeline/plugin
+  registry, world visibility/LOD loops, public screen-space bridge.
+- `vine-city/librw/immediate/immediate.vi` — im2d (widths/points/two-sided/
+  textured binding), im3d (widths/points/two-sided/textured binding),
+  Charset/VGA font (all 256 glyphs), `BBox` (prim.cpp parity) and procedural
+  primitive meshes.
 - `vine-city/librw/immediate/vgafont.vi` — compact librw VGA font rows
-  (ASCII 0..127, 128×16 9-bit row masks derived from librw `vgafont.inc`).
+  (full 256 glyphs, 4096 rows of 9-bit masks derived from librw `vgafont.inc`).
 - `vine-city/experiments/librw-render/` — canonical benchmark, state/lighting/
   alpha/fog/mipmap/immediate/font/pipeline tests, corrected Infernus+wheels
   renderer and comparison/oracle scripts + artifacts.
+- `vine-city/experiments/librw-render2/` — second-wave parity tests/evidence
+  for RGBA target/destination alpha, anisotropy/border/LOD, cube/volume/RTT,
+  MatFX dual/UV-transform, pipeline registry, visibility/LOD culling and
+  immediate/font extensions.
 
 ## Architecture requirements (as implemented)
 
@@ -50,8 +60,11 @@ Owned files added/changed (no edits to other librw subsystems or references):
   clear color, texture texels) use RenderWare's native RGBA memory order:
   bytes R,G,B,A == `0xAABBGGRR` (`R | G<<8 | B<<16 | A<<24`). Helpers:
   `rgba(r,g,b,a)`, `rgba_r/g/b/a`, `rgba_to_rgb888`, `rgb888_to_rgba`.
-- Color target words are `0x00RRGGBB` so `Buffer.export_ppm` and
-  `Surface::write_span` consume them directly.
+- Legacy color target words are `0x00RRGGBB` so `Buffer.export_ppm` and
+  `Surface::write_span` consume them directly.  `Device::with_rgba_target(true)`
+  opts into an RGBA target using RenderWare-native `0xAABBGGRR` words (alpha
+  preserved); `export_rgba_target_to_rgb888`/`rgba_target_to_rgb888` convert
+  to the RGB888 path for PPM/presentation.
 - Depth words are 24-bit fixed point (`(z*16777215) as N32`; clear
   `0xFFFFFFFF`).  Stencil target words use the low 8 bits (clear `0`).
 - Note: the legacy `mesh-tiled/mesh_lib.vi` renderer treated the DFF material
@@ -140,19 +153,63 @@ Methods: `.with_viewport`, `.with_scissor`, `.with_fog`, `.eye()`, `.vp()`,
 `.frustum_test_sphere(center, radius) -> 0/1/2` (outside/boundary/inside).
 Camera `M4` is column-major; `projection` view space has `at` forward.
 
-### Textures / mipmaps
+### Textures / mipmaps / rasters
 `Texture` fields: `width,height,levels,data: Blob, offsets:Array[N32],
 widths:Array[N32], heights:Array[N32], has_alpha, alpha_kind (0 opaque,
-1 cutout, 2 smooth), filter, address_u, address_v`.
+1 cutout, 2 smooth), filter, address_u, address_v, kind (TEX_2D/TEX_CUBE/
+TEX_VOLUME/TEX_RENDER_TARGET), depth, border_color (RW RGBA), anisotropy (1..16)`.
 Constructors/helpers:
 `Texture::from_rgba_blob(w,h,Blob,has_alpha)`,
 `Texture::from_levels(w,h,data,offsets,widths,heights,has_alpha,kind)`,
-`.with_filter`, `.with_address`, `.with_alpha_kind`,
-`.with_filter_address`.
+`Texture::from_rgba_target(w,h,Buffer,has_alpha)` (freezes an RGBA target
+Buffer into a render-target texture), `.with_filter`, `.with_address`,
+`.with_alpha_kind`, `.with_filter_address`, `.with_kind`, `.with_depth`,
+`.with_border_color`, `.with_anisotropy`.
 `texture_with_mipmaps(&base)` builds a box-filtered mip chain in Vine into a
-new Buffer and freezes it into a new immutable Texture (preserves filter/
-address/alpha flags).  `sample_texture(&tex,u,v,filter,au,av,lod)` and
-`sample_texture_plain(&tex,u,v)` are public sampler primitives.
+new Buffer and freezes it into a new immutable Texture (preserves all fields,
+including border/anisotropy/kind).  `sample_texture(&tex,u,v,filter,au,av,lod)`,
+`sample_texture_plain`, `sample_texture_derivs(...derivatives...)` (LOD +
+anisotropic footprint taps) and helpers `compute_lod`, `clamp_lod`,
+`select_mip_level` are public.  `VolumeTexture::from_rgba_blob(w,h,d,Blob,
+has_alpha).with_filter/...with_address(u,v,w)/with_border_color` and
+`sample_volume(&vol,u,v,w,filter,au,av,aw)` provide trilinear software volume
+sampling; `CubeTexture::from_faces(Array[Texture]).with_filter/with_address/
+with_border_color` and `sample_cube(&cube,dir,lod)` select GL cube faces.
+`Device::bind_cube/bind_volume` and `Device.cube()/volume()` store/bind these
+on `RenderState`.  ADDRESS_BORDER returns `Texture.border_color` (default
+transparent black).  Mip LOD rounding matches GL/librw: nearest uses
+`floor(lod+0.5)`, linear blends `floor(lod)`/`floor(lod)+1` with 8-bit weights,
+and texture derivatives are per-pixel UV derivatives scaled by top-level size.
+
+### Device / pipeline / visibility extensions (render2)
+- `Device::with_rgba_target(enabled)`, `.set_rgba_target`, `.is_rgba_target`;
+  `Device::clear` writes RGBA words in RGBA mode and RGB888 words otherwise.
+  `render::export_rgba_target_to_rgb888(&buffer,w,h)` converts in place;
+  `rgba_target_to_rgb888` converts one word.
+- `PipelineRegistry`/`Pipeline {id, kind, plugin_id, plugin_data}` with
+  built-ins 0 default, 1 skin, 2 matfx; `Device.register_pipeline`,
+  `.register_pipeline_id`, `.pipeline(id)`, `.pipeline_kind(id)` resolve IDs
+  to implemented software kinds (unknown falls back to default).
+- `MatFX` env fields plus `dual_texture`, `dual_src_blend`, `dual_dst_blend`,
+  `uv_transform`, `uv_base`, `uv_dual`; constructors `MatFX::env`,
+  `MatFX::dual(tex,src,dst)`, `MatFX::uv_transform(base,dual)` and
+  `.with_dual`, `.with_uv_transform`, `.with_env_matrix`.  Dual second stage
+  samples its texture (transformed by `uv_dual`) and combines fixed-function
+  style `dual * factor(srcBlend) + base * factor(dstBlend)`; base UV uses
+  `uv_base` when the transform is enabled.
+- `VisibilityFilter { cull_frustum, max_distance, visible_atomic_indices,
+  order_by_distance }` with builders `.with_frustum`, `.with_max_distance`,
+  `.with_visible_indices`, `.with_order_by_distance`; `WorldLod
+  { atomic_index, geometry, distance, sector_id, order_bucket }` with
+  `.with_sector/.with_order`; `VisibilityStats` counters; public
+  `draw_world_visible(&device,...,&world,pass,&filter,&lods)` performs frustum,
+  distance and caller-list culling (lists can be mapped from
+  `#librw::world::world_visibility_cull` results), optional near-to-far
+  ordering, and LOD geometry switch, returning stats. `draw_world`/two-pass
+  remain unchanged for compatibility.
+- `Skin` remains fixed 4 weights/vertex to match librw GL3 `skin.vert` loop
+  (`i<4`) and plugin `Skin` arrays (4 indices/weights per vertex);
+  `Skin.max_weights` is metadata, not an 8-weight extension.  See limitations.
 
 ### Geometry / lighting / materials / pipelines
 - `V3`, `Vertex` (`pos,normal,color,u,v,u2,v2,skin_weights,skin_indices`;
@@ -192,16 +249,23 @@ Draw functions (all take `&Device, &color/&depth/&stencil Buffers`):
 
 ### Immediate (`#librw::immediate`)
 - `Im2DVertex {x,y,z,w,color,u,v}` (`new`, `at`, `.with_uv`, `.with_z`).
-- `im2d::{render_line, render_triangle, render_primitive,
-  render_indexed_primitive, render_rect, render_sprite, get_near_z,
-  get_far_z}`; `render_sprite` temporarily binds a Texture and restores state.
-- `Im3DVertex::new(pos,normal,color,u,v)`, `Im3DAttrib`,
-  `Im3D_*` flags (`IM3D_VERTEXUV/ALLOPAQUE/NOCLIP/VERTEXXYZ/VERTEXRGBA/
-  LIGHTING`), `im3d::{transform, render_primitive, render_indexed_primitive,
-  render_line, render_triangle, end}`.
+- `im2d::{render_line, render_line_width, render_point, render_point_size,
+  render_triangle, render_triangle_two_sided, render_primitive,
+  render_primitive_sized, render_primitive_textured,
+  render_indexed_primitive, render_indexed_primitive_textured, render_rect,
+  render_sprite, get_near_z, get_far_z}`; `render_sprite`/textured helpers
+  temporarily bind a Texture and restore state.  Lines/points are two-sided
+  GL-style primitives (ignore CULLMODE), width/size are screen pixels.
+- `Im3DVertex::new(pos,normal,color,u,v)`, `Im3DAttrib` (texture, line_width,
+  point_size), `Im3D_*` flags (`IM3D_VERTEXUV/ALLOPAQUE/NOCLIP/VERTEXXYZ/
+  VERTEXRGBA/LIGHTING`), `im3d::{transform, render_primitive,
+  render_indexed_primitive, render_line, render_line_width, render_triangle,
+  render_triangle_two_sided, end}`, `Im3DAttrib::{with_texture,
+  with_line_width, with_point_size}`.
 - `Charset` + `Charset::{create(fg,bg), .with_colors, .raster, .print_char,
   .print, .print_buffered, .flush}`; VGA font 9×16 glyphs in 28×10 tile grid
-  256×256 texture; ASCII 0..127 embedded, 128..255 blank.
+  256×256 texture; all 256 glyphs (0..127 + extended 128..255) embedded from
+  librw `vgafont.inc`.
 - `BBox` + `BBox::{new, initialize, add_point, calculate, contains_point}`
   (prim.cpp parity).
 - `Primitives::{box_mesh, sphere_mesh, plane_mesh, cylinder_mesh}` producing
@@ -234,15 +298,26 @@ Draw functions (all take `&Device, &color/&depth/&stencil Buffers`):
 ## Known limitations / deferred work
 
 - Texture pixel data is pre-decoded RGBA8 (`Texture` receives immutable Blob).
-  DXT1/3/5 decoding, TXD parsing and mip level extraction remain in the
-  texture/raster/parser modules; the experiment adapter currently decodes
-  level 0 via `mesh_lib` and generates a box mip chain.  No compressed GPU
-  formats, palette upload, cube/volume textures, render-target textures,
-  anisotropic filtering or border color (BORDER returns transparent black).
-- Blend formula uses destination alpha = 1.0 because targets are RGB888 with no
-  alpha channel; destination alpha channel / separate alpha blend / color
-  masks are not modeled.  Blending is only performed when `blend_enable` is
-  set (explicit `RS_BLENDENABLE` or auto alpha rules).
+  DXT1/2/3/4/5 decoding, TXD parsing and mip level extraction remain in the
+  texture/raster/parser modules; the legacy experiment adapter decodes level 0
+  via `mesh_lib` and generates a box mip chain.  No compressed GPU upload,
+  palette upload, PS2 PSMCT/PSMZ or Xbox swizzled native raster sampling;
+  platform raster format conversion is documented in `#librw::raster` and
+  decoded before `render`.  Cube/volume/RTT support is software
+  representation/sampling (not hardware texture uploads); RGBA targets and
+  `Texture::from_rgba_target` provide the render-to-texture freeze path.
+- **Fixed in render2:** RGBA target + real destination alpha blending
+  (`DESTALPHA`/`INVDESTALPHA`, alpha writes/preservation) via
+  `Device::with_rgba_target(true)`; RGB888 remains default and is converted at
+  export with `export_rgba_target_to_rgb888`.  Color masks and separate
+  alpha/color target formats are still not modeled.  Blending is only
+  performed when `blend_enable` is set (explicit `RS_BLENDENABLE` or auto alpha
+  rules).
+- **Fixed in render2:** border color (`ADDRESS_BORDER` returns
+  `Texture.border_color`), anisotropy (2..16 taps along major footprint in
+  `sample_texture_derivs`/rasterizer), LOD helper functions and cube/volume/
+  render-target texture schemas.  Texture V coordinate remains caller's
+  convention (gl3 shader's `1-v` flip is not implicit).
 - GS alpha emulation is per-fragment (bypass alpha test for blend + suppress
   depth write for alpha < gs_ref) rather than literally re-drawing geometry.
 - Rasterizer rules: center-sampled, top/bottom span inclusive, no anti-
@@ -256,17 +331,28 @@ Draw functions (all take `&Device, &color/&depth/&stencil Buffers`):
   Blinn-Phong extension disabled by default because librw GL3 shader ignores
   `surfaceProps.specular`; no per-fragment lighting, no lightmap/vertex color
   clamp variants, no texture coordinate transforms/UV animation.
-- Pipelines are dispatched by `pipeline: N32` with data hooks (`Skin`,
-  `MatFX`) rather than C-style function-pointer callback objects/plugin
-  registration; no pipeline plugin IDs/data registry.  World has no sector
-  visibility culling/LOD/sorting; caller controls ordering / two-pass.
-- Immediate lines/points are screen-space 1px quads through the triangle
-  pipeline (no GL line rasterization/line width/blending differences).  im2d
-  `z` is NDC z converted to window depth; `GetNearZ` returns -1.0 (our
-  convention) rather than librw's zero-initialized device field.
-- Charset embeds ASCII 0..127 only; glyphs 128..255 are blank.  No global
-  batched Charset buffer (each print renders immediately; `print_buffered` and
-  `flush` exist for API compatibility).
+- **Extended in render2:** pipelines resolve through `Device.pipelines`
+  (`PipelineRegistry`) with generic IDs and `plugin_id`/`plugin_data`
+  metadata; built-ins still map to software kinds default/skin/matfx, and
+  custom IDs can map to those kinds.  There are still no arbitrary C-style
+  function-pointer closures in the pipeline table (hooks are data descriptors
+  + built-in software stages); `MatFX` now covers env map, dual texture/blend
+  factors and base/dual UV transform matrices beyond env map, while bump map/
+  bump-env/UV animation playback remain caller/decode hooks.
+- **Extended in render2:** `draw_world_visible` provides frustum, max-distance
+  and caller visibility-list culling plus per-atomic LOD geometry selection
+  (`VisibilityFilter`, `WorldLod`, `VisibilityStats`); lists/orders can be
+  derived from `#librw::world::world_visibility_cull`/`RenderOrderItem`.  No
+  direct dependency from `render` on the world plugin module; two-pass remains
+  caller/order explicit, no per-sector streaming/camera masks inside render.
+- **Extended in render2:** im2d/im3d lines/points accept explicit widths and
+  point sizes, are always two-sided under face culling, and textured binding
+  helpers/`with_texture` exist.  Lines/points remain screen-space quads (no
+  GL round caps/antialiasing); im2d `z` is NDC converted to window depth.
+- **Fixed in render2:** Charset embeds all 256 VGA glyphs (extended bytes
+  128..255 included) and is verified bit-exact against librw `vgafont.inc`;
+  no global batched Charset buffer (each print renders immediately;
+  `print_buffered`/`flush` exist for API compatibility).
 - Procedural primitive builders cover box/sphere/plane/cylinder; cone/torus
   are not yet added.
 - `Camera::from_rw` matches gl3 beginUpdate view/projection formulas; RW
@@ -397,6 +483,113 @@ python3 vine-city/experiments/librw-render/compare_infernus.py
   expansion (max 1), generated vs TXD mip levels, GL3 llvmpipe vs Vine
   rasterizer/fill rules and filtered atomics.  Oracle camera target/radius
   differs slightly because oracle clump bounds include raw atomics.
+
+## Render2 parity extension (branch `exp/librw-render2`)
+
+### Selected designs
+- **RGBA target via Device format bit** (`target_rgba`: word layout
+  `0xAABBGGRR`) rather than an alpha plane or changing `Buffer`/raster API.
+  Blending reads true dst alpha and blends alpha with
+  `blend_factor_alpha`; `clear` stores RGBA words in RGBA mode; RGB888 default
+  retains zero high byte and PPM export compatibility via
+  `export_rgba_target_to_rgb888`.  Alternatives considered: (a) separate alpha
+  `Buffer` plane — rejected because every draw signature would need an extra
+  buffer and clear/export split; (b) always store RGBA and convert every draw
+  in RGB mode — rejected (regression/default compatibility); (c) host surface
+  format switch — rejected (no host semantics/per-process state).
+- **Anisotropy in software sampler** (`sample_texture_derivs`, max 1..16 taps
+  along major footprint, LOD clamped minor/major) selected over host/GL
+  anisotropy (forbidden) and nearest/linear only (incomplete parity); mip LOD
+  selection extracted to `compute_lod`/`clamp_lod`/`select_mip_level`, keeping
+  exact old formulas when anisotropy=1.  Border color stored on Texture and
+  returned by `fetch_texel`; default transparent black.
+- **Cube/volume/RTT representations** are immutable Blob recipes
+  (`CubeTexture` 6 faces, `VolumeTexture` z-major slices, `Texture::
+  from_rgba_target` consumes an RGBA target Buffer).  Chosen over extending
+  `Texture` with all face/slice layouts: keeps existing 2D mip table and
+  sampler math untouched; bind hooks exist on `RenderState`/`Device` for
+  custom pipelines.  Rejected: physical platform texture objects/GPU uploads
+  (architecture), PS2/Xbox swizzle decode (belongs to raster/texture modules,
+  documented unsupported).
+- **MatFX dual + UV transform** added as `MatFX` fields/builders and fragment
+  stage combination (`dual * factor(srcBlend) + base * factor(dstBlend)` with
+  transformed base/dual UVs).  Chosen because GL3 librw only has env shader;
+  fixed-function dual blend is represented as documented hook semantics rather
+  than a full fixed-function texture stage apparatus.  Rejected: D3D9 shader
+  cloning (not available on Vine host), bump map lighting (deferred; data
+  fields in plugins exist).
+- **Pipeline registry as data descriptors** (`Pipeline {id,kind,plugin_id,
+  plugin_data}`) rather than function pointers/closures: fits value/linear
+  architecture and still resolves custom IDs from plugins without host state.
+  Alternative closures/function-pointer table rejected (Vine closure lifetimes
+  and shared nesting; not needed for current software stages).
+- **Visibility/LOD in render API** (`draw_world_visible` + `VisibilityFilter`
+  + `WorldLod`) rather than importing world plugin structures or adding fields
+  to `render::Atomic`/`World` (would break existing experiment literals and
+  couple modules).  Caller maps `#librw::world::world_visibility_cull`
+  visible atomics/render order into the filter’s index list; bounds are derived
+  from `Geometry::bounds_center_radius` + world matrix max scale.
+- **Skin 4-weight limit retained/documented** instead of inventing >4 weight
+  vertex layout: librw GL3 `skin.vert` loops 4 weights and Skin plugin stores
+  4 per vertex; any 8-weight extension would diverge from oracle and require
+  changing `Vertex` packing.
+- **Immediate extensions**: explicit `render_line_width`/`render_point_size`/
+  `render_primitive_sized`/`textured` helpers instead of new Device state, so
+  existing 1px default behavior and canonical scene remain unchanged.  Lines/
+  points force CULL_NONE for two-sided GL semantics; triangles respect cull
+  unless `render_triangle_two_sided`.  Extended VGA glyphs regenerated from
+  librw `vgafont.inc` into the same 4096-row blob layout (buffer enlarged from
+  2048 to 4096 words; texture builder loops 256).
+- **Alternatives not taken / deferred:** host GPU rasterization or hardware
+  texture units (forbidden); alpha plane target; direct DXT/cube/volume native
+  decoding in renderer (belongs to raster/texture modules; no compressed
+  upload path); per-pixel lighting/specular (librw GL3 default is per-vertex;
+  optional extension exists); global tiled/parallel render target integration
+  (future Device backend concern; all targets still linear Buffer API);
+  batched Charset VBO-style buffer (real rendering is immediate quads; API
+  `print_buffered` matches librw semantics without global mutable state).
+
+### Verification (render2)
+Commands run on `/var/home/boris/Projects/worktrees/vine-city/exp-librw-render2`
+with release `hivm`:
+```sh
+cd /var/home/boris/Projects/worktrees/vine-city/exp-librw-render2
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build -q --release --bin hivm
+python3 vine-city/experiments/librw-render2/run_tests.py   # 40/40 PASS, out/test_report.json ok=true
+python3 vine-city/experiments/librw-render/run_tests.py    # 64/64 PASS (existing suite)
+python3 vine-city/experiments/librw-render/run_bench.py    # byte-identical golden (verification=True)
+python3 vine-city/experiments/librw-render/compare_infernus.py # existing Infernus/wheels checks
+```
+Render2 test evidence: `out/rgba_target.ppm` panels
+`p1_a=128/p2_a=127/p3_a=114/p4_a=255` with RGB destination-alpha results
+`(100,0,0)`, `(0,100,0)`, `(150,50,50)`, `(40,0,100)`; legacy RGB target word
+`0x00C80000`.  Texture extras: border `(10,20,30)` outside / white inside;
+LOD `compute_lod` 0/1 + nearest rounding; anisotropy direct `(191,0,64)` vs
+isotropic `(255,0,0)` and rasterizer panel `left=(255,0,0)` vs `right=(223,0,32)`;
+volume nearest/trilinear, cube 6-face selection, bind hooks, and RTT sample
+alpha 200/128.  MatFX dual `(0,128,128)` additive and `(10,10,10)`
+SRCCOLOR/ZERO; UV transform quadrant rendering; custom pipeline ID 3 resolves
+MATFX with plugin id/data and renders `(0,128,128)`.  Visibility stats
+`3/2/1/0`, `3/1/1/1`, `3/1/list2`; LOD switch green `(0,200,0)` at distance 5
+threshold 4 and no switch at threshold 10; PPMs `visibility*.ppm`/`lod.ppm`.
+Immediate: wide lines survive CULL_BACK/CULL_FRONT, sized points, winding cull
+vs two-sided, im2d/im3d textured binding; font_ext exact 0 differing pixels vs
+librw `vgafont.inc` for glyphs 128/200/254.  Existing canonical bench after
+extension: golden byte-identical (`verification.ok=true`); latest run median
+**226.6 ms/frame** (prior 189.4 ms), interactions_total 86.3M (prior 78.7M),
+heap peak 126.3 MB — per-fragment added RGBA/MatFX/UV/aniso feature branches
+cost ~20% in the cold canonical scene; a specialized fast-path for plain RGB
+unt textured opaque draws is a next optimization (semantics unchanged).
+
+### Open / next
+- Add fast path (or pass-level specialized loops) for plain RGB/no-tex/no-blend
+  draws to recover canonical bench overhead; optionally vector/batch immediate
+  quads.
+- Wire `#librw::scene`/core plugin data (MatFX dual/UVAnim/Collision/2dfx) into
+  renderer pipeline registry; test on real TXD mip levels and cube/volume RTT
+  scenarios; extend oracle corpus for skin >4 weights if a platform/format
+  appears (currently not in librw GL3 PC path).
 
 ## Reproduce
 
