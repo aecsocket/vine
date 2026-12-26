@@ -25,6 +25,7 @@ use #librw::render::backend::RenderBackend;
 
 use #root::data::Array;
 use #hivm::buffer::{Buffer, Blob};
+use #root::debug;
 
 // ---------------------------------------------------------------------------
 // RenderWare enums (numeric values match librw rwrender.h / rwbase.h / rwobjects.h)
@@ -6137,9 +6138,11 @@ pub const TILED_TRI_WORDS: N32 = 58;
 
 pub struct* TiledBatch(pub {
   tri_words: List[N32],
-  tri_bounds: Array[N32],
+  tri_bounds: List[N32],
+  tri_passes: List[N32],
   tri_count: N32,
   pass_words: List[N32],
+  pass_fixups: Array[N32],
   pass_count: N32,
   texes: Array[Texture],
   prep_stats: RenderStats,
@@ -6166,9 +6169,11 @@ pub struct* TiledStats(pub {
 pub fn tiled_batch_new(&device: &Device) -> TiledBatch {
   TiledBatch({
     tri_words: [],
-    tri_bounds: Array::empty,
+    tri_bounds: [],
+    tri_passes: [],
     tri_count: 0,
     pass_words: [],
+    pass_fixups: Array::empty,
     pass_count: 0,
     texes: Array::empty,
     prep_stats: RenderStats::zero(),
@@ -6179,7 +6184,7 @@ pub fn tiled_batch_new(&device: &Device) -> TiledBatch {
 }
 
 pub fn tiled_batch_sync(&batch: &TiledBatch) -> N32 {
-  batch.tri_words.len() ^ batch.pass_words.len() ^ batch.tri_bounds.len() ^ batch.pass_count ^ batch.tri_count
+  batch.tri_words.len() ^ batch.pass_words.len() ^ batch.tri_bounds.len() ^ batch.tri_passes.len() ^ batch.pass_count ^ batch.tri_count
 }
 
 fn tiled_intern_texture(&batch: &TiledBatch, t: Texture) -> N32 {
@@ -6443,10 +6448,11 @@ fn tiled_emit_tri(
   batch.tri_words.push_back(egw_dx.to_bits()); batch.tri_words.push_back(egw_dy.to_bits());
   batch.tri_words.push_back(ebw_dx.to_bits()); batch.tri_words.push_back(ebw_dy.to_bits());
   batch.tri_words.push_back(minx); batch.tri_words.push_back(maxx); batch.tri_words.push_back(py0); batch.tri_words.push_back(py_end);
-  batch.tri_words.push_back(pass_id);
+  batch.tri_words.push_back(0);
   batch.tri_words.push_back(const_r.to_bits()); batch.tri_words.push_back(const_g.to_bits());
   batch.tri_words.push_back(const_b.to_bits()); batch.tri_words.push_back(const_a.to_bits());
   batch.tri_words.push_back(if varying_color { 1 } else { 0 });
+  batch.tri_passes.push_back(pass_id);
   batch.tri_bounds.push_back(minx);
   batch.tri_bounds.push_back(maxx);
   batch.tri_bounds.push_back(py0);
@@ -7014,25 +7020,33 @@ fn tiled_sample_env(
 
 // --- per-tile raster task (owns one disjoint linear Buffer) ---
 
-fn tiled_render_tile(
-  tile: N32,
+fn tiled_render_tile_into(
+  tile: N32, buf: Buffer, fixed_layout: Bool,
   width: N32, height: N32, tiles_x: N32, ts: N32,
   clear_pixel: N32, has_stencil: Bool,
-  tri_blob: Blob, offsets_blob: Blob, indices_blob: Blob,
+  tri_blob: Blob, pass_ids_blob: Blob, offsets_blob: Blob, indices_blob: Blob,
   pass_blob: Blob, meta_blob: Blob, atlas_blob: Blob,
 ) -> Buffer {
   let b0 = offsets_blob.load_u32(tile);
   let b1 = offsets_blob.load_u32(tile + 1);
-  if b1 <= b0 { return Buffer::alloc(0).assume(); }
   let area = ts * ts;
   let depth_off = area;
   let stencil_off = area * 2;
-  let stats_off = if has_stencil { area * 3 } else { area * 2 };
-  let total_words = stats_off + 12;
-  let buf = Buffer::alloc(total_words).assume();
+  let stats_off = if fixed_layout or has_stencil { area * 3 } else { area * 2 };
   buf.fill(0, area, clear_pixel).or_use(());
   buf.fill(depth_off, area, 0xFFFFFFFF).or_use(());
-  if has_stencil { buf.fill(stencil_off, area, 0).or_use(()); }
+  if has_stencil or fixed_layout { buf.fill(stencil_off, area, 0).or_use(()); }
+  if b1 <= b0 {
+    buf.store_u32(stats_off + 0, 0).or_use(());
+    buf.store_u32(stats_off + 1, 0).or_use(());
+    buf.store_u32(stats_off + 2, 0).or_use(());
+    buf.store_u32(stats_off + 3, 0).or_use(());
+    buf.store_u32(stats_off + 4, 0).or_use(());
+    buf.store_u32(stats_off + 5, 0).or_use(());
+    buf.store_u32(stats_off + 6, 0).or_use(());
+    buf.store_u32(stats_off + 7, 0).or_use(());
+    return buf;
+  }
 
   let tx = tile % tiles_x;
   let ty = tile / tiles_x;
@@ -7131,7 +7145,7 @@ fn tiled_render_tile(
     let z_dy = tiled_bf(&tri_blob, tbase + 21);
     let miny = tiled_bi(&tri_blob, tbase + 50);
     let maxy = tiled_bi(&tri_blob, tbase + 51);
-    let pass_id = tiled_bi(&tri_blob, tbase + 52);
+    let pass_id = pass_ids_blob.load_u32(tri_idx);
     let const_r = tiled_bf(&tri_blob, tbase + 53);
     let const_g = tiled_bf(&tri_blob, tbase + 54);
     let const_b = tiled_bf(&tri_blob, tbase + 55);
@@ -7646,6 +7660,25 @@ fn tiled_render_tile(
   buf
 }
 
+fn tiled_render_tile(
+  tile: N32,
+  width: N32, height: N32, tiles_x: N32, ts: N32,
+  clear_pixel: N32, has_stencil: Bool,
+  tri_blob: Blob, pass_ids_blob: Blob, offsets_blob: Blob, indices_blob: Blob,
+  pass_blob: Blob, meta_blob: Blob, atlas_blob: Blob,
+) -> Buffer {
+  let b0 = offsets_blob.load_u32(tile);
+  let b1 = offsets_blob.load_u32(tile + 1);
+  if b1 <= b0 { return Buffer::alloc(0).assume(); }
+  let area = ts * ts;
+  let stats_off = if has_stencil { area * 3 } else { area * 2 };
+  let buf = Buffer::alloc(stats_off + 12).assume();
+  tiled_render_tile_into(
+    tile, buf, false, width, height, tiles_x, ts, clear_pixel, has_stencil,
+    tri_blob, pass_ids_blob, offsets_blob, indices_blob, pass_blob, meta_blob, atlas_blob,
+  )
+}
+
 // --- batch finish: pack blobs, bin triangles, parallel tile raster, composite ---
 
 pub fn tiled_batch_finish(
@@ -7672,13 +7705,18 @@ pub fn tiled_batch_finish(
   let pass_len = batch.pass_words.len();
   let pass_buf = Buffer::alloc(pass_len).assume();
   pass_buf.write_u32s(0, batch.pass_words).or_use(());
+  tiled_apply_pass_fixups(&batch.pass_fixups, &pass_buf);
   let pass_blob = Blob::freeze(pass_buf).assume();
 
-  // Pack triangles + binary bin bounds.
+  // Pack triangles (+ parallel per-triangle pass ids).
   let tri_len = batch.tri_words.len();
   let tri_buf = Buffer::alloc(tri_len).assume();
   tri_buf.write_u32s(0, batch.tri_words).or_use(());
   let tri_blob = Blob::freeze(tri_buf).assume();
+  let pid_len = batch.tri_passes.len();
+  let pid_buf = Buffer::alloc(pid_len).assume();
+  pid_buf.write_u32s(0, batch.tri_passes).or_use(());
+  let pass_ids_blob = Blob::freeze(pid_buf).assume();
 
   // Pack textures into one immutable atlas Blob + metadata table Blob.
   let ntex = batch.texes.len();
@@ -7749,11 +7787,11 @@ pub fn tiled_batch_finish(
     let count = 0;
     let j = 0;
     while j < nprep {
-      let bi4 = j * 4;
-      let tminx = batch.tri_bounds.get(bi4).assume();
-      let tmaxx = batch.tri_bounds.get(bi4 + 1).assume();
-      let tminy = batch.tri_bounds.get(bi4 + 2).assume();
-      let tmaxy = batch.tri_bounds.get(bi4 + 3).assume();
+      let tbase = j * TILED_TRI_WORDS;
+      let tminx = tri_blob.load_u32(tbase + 48);
+      let tmaxx = tri_blob.load_u32(tbase + 49);
+      let tminy = tri_blob.load_u32(tbase + 50);
+      let tmaxy = tri_blob.load_u32(tbase + 51);
       if tmaxx > tx0 and tminx < tx1 and tmaxy > ty0 and tminy < ty1 {
         bin_indices.push_back(j);
         total_bins += 1;
@@ -7781,6 +7819,7 @@ pub fn tiled_batch_finish(
   });
 
   let tri_local = tri_blob.fork();
+  let pid_local = pass_ids_blob.fork();
   let off_local = offsets_blob.fork();
   let idx_local = indices_blob.fork();
   let pass_local = pass_blob.fork();
@@ -7789,7 +7828,7 @@ pub fn tiled_batch_finish(
   let tile_bufs: Array[Buffer] = ids.map_unordered(fn* (tile_id: N32) -> Buffer {
     tiled_render_tile(
       tile_id, width, height, tiles_x, ts, clear_pixel, has_stencil,
-      tri_local, off_local, idx_local, pass_local, meta_local, atlas_local,
+      tri_local, pid_local, off_local, idx_local, pass_local, meta_local, atlas_local,
     )
   });
 
@@ -7870,4 +7909,537 @@ pub fn tiled_batch_finish(
     fragments_rejected: depth_fails + alpha_fails + stencil_fails,
   });
   (mut_rs, ts_stats)
+}
+
+// --- parallel geometry prep, persistent atlas cache, tile-major targets ---
+//
+// Experiment additions on top of the initial tiled renderer:
+//  * Independent per-draw geometry prep chunks recorded across IVM workers
+//    (`Array::map_unordered` by the caller) and merged in deterministic draw
+//    order (`tiled_batch_merge_prep`); chunks own no shared mutable state.
+//  * `TiledBatch` merge concatenates triangle streams in O(1) list concat and
+//    remaps local pass ids/texture slots into the batch's append-only tables.
+//  * `TiledCache` persists the immutable atlas + metadata `Blob`s across frames
+//    keyed by texture identity; misses bulk-copy with `Buffer.copy_from_blob`.
+//  * `TiledTarget` preallocates one tile-major framebuffer and splits it into
+//    disjoint linear tile regions (`Buffer.split`); workers write directly to
+//    their tile region each frame (no per-frame tile alloc/free or composite).
+
+fn tiled_texture_same(&a: &Texture, &b: &Texture) -> Bool {
+  a.data.id() == b.data.id()
+    and a.width == b.width and a.height == b.height
+    and a.levels == b.levels
+    and a.filter == b.filter
+    and a.address_u == b.address_u and a.address_v == b.address_v
+    and a.has_alpha == b.has_alpha and a.alpha_kind == b.alpha_kind
+    and a.border_color == b.border_color
+    and a.anisotropy == b.anisotropy
+    and a.kind == b.kind and a.depth == b.depth
+}
+
+pub fn tiled_batch_merge_prep(&batch: &TiledBatch, chunk: TiledBatch) {
+  // Remap local texture indices into the batch's deduped texture table.
+  let tex_map: Array[N32] = Array::empty;
+  let lt = 0;
+  while lt < chunk.texes.len() {
+    let tref = chunk.texes.at(lt).assume();
+    let found: I32 = -1;
+    let j = 0;
+    while j < batch.texes.len() and found < +0 {
+      let ex = batch.texes.at(j).assume();
+      if tiled_texture_same(ex, tref) { found = j as I32; }
+      j += 1;
+    }
+    if found >= +0 {
+      tex_map.push_back(found as N32);
+    } else {
+      let t = chunk.texes.get(lt).assume();
+      batch.texes.push_back(t);
+      tex_map.push_back((batch.texes.len() - 1) as N32);
+    }
+    lt += 1;
+  }
+  // Append local pass descriptors in O(1); record compact texture-slot
+  // fixups to apply in bulk on the final pass Buffer at finish.
+  let pass_base = batch.pass_count;
+  batch.pass_words ++= chunk.pass_words;
+  if chunk.pass_count > 0 and tex_map.len() > 0 {
+    batch.pass_fixups.push_back(pass_base);
+    batch.pass_fixups.push_back(chunk.pass_count);
+    batch.pass_fixups.push_back(tex_map.len());
+    let mi = 0;
+    while mi < tex_map.len() {
+      batch.pass_fixups.push_back(tex_map.get(mi).assume());
+      mi += 1;
+    }
+  }
+  batch.pass_count += chunk.pass_count;
+  // Remap per-triangle pass ids from local to global indices.
+  for lp in chunk.tri_passes {
+    batch.tri_passes.push_back(pass_base + lp);
+  }
+  // Triangle words/bounds append in O(1) via List::concat.
+  batch.tri_words ++= chunk.tri_words;
+  batch.tri_bounds ++= chunk.tri_bounds;
+  batch.tri_count += chunk.tri_count;
+  let st = batch.prep_stats;
+  let cs = chunk.prep_stats;
+  st.triangles += cs.triangles;
+  st.triangles_clipped += cs.triangles_clipped;
+  st.triangles_culled += cs.triangles_culled;
+  st.triangles_rejected += cs.triangles_rejected;
+  st.fragments += cs.fragments;
+  st.fragments_passed += cs.fragments_passed;
+  st.fragments_depth_failed += cs.fragments_depth_failed;
+  st.fragments_alpha_failed += cs.fragments_alpha_failed;
+  st.fragments_stencil_failed += cs.fragments_stencil_failed;
+  st.pixels_written += cs.pixels_written;
+  st.blend_fragments += cs.blend_fragments;
+  batch.prep_stats = st;
+  if chunk.has_stencil { batch.has_stencil = true; }
+}
+
+pub fn tiled_batch_merge_preps(&batch: &TiledBatch, chunks: Array[TiledBatch]) {
+  while chunks.len() > 0 {
+    let chunk = chunks.pop_front().assume();
+    tiled_batch_merge_prep(&batch, chunk);
+  }
+}
+
+fn tiled_apply_pass_fixups(&fixups: &Array[N32], &pass_buf: &Buffer) {
+  let n = fixups.len();
+  let fi = 0;
+  while fi < n {
+    let pass_base = fixups.get(fi).assume();
+    let pass_count = fixups.get(fi + 1).assume();
+    let ntex = fixups.get(fi + 2).assume();
+    let map_base = fi + 3;
+    let p = 0;
+    while p < pass_count {
+      let pb = (pass_base + p) * TILED_PASS_WORDS;
+      let s0 = pass_buf.load_u32(pb + 2).or_use(0xFFFFFFFF);
+      if s0 != 0xFFFFFFFF and s0 < ntex {
+        pass_buf.store_u32(pb + 2, fixups.get(map_base + s0).assume()).or_use(());
+      }
+      let s1 = pass_buf.load_u32(pb + 3).or_use(0xFFFFFFFF);
+      if s1 != 0xFFFFFFFF and s1 < ntex {
+        pass_buf.store_u32(pb + 3, fixups.get(map_base + s1).assume()).or_use(());
+      }
+      let s2 = pass_buf.load_u32(pb + 23).or_use(0xFFFFFFFF);
+      if s2 != 0xFFFFFFFF and s2 < ntex {
+        pass_buf.store_u32(pb + 23, fixups.get(map_base + s2).assume()).or_use(());
+      }
+      p += 1;
+    }
+    fi = map_base + ntex;
+  }
+}
+
+// --- persistent immutable atlas cache ---
+
+pub struct* TiledCache(pub {
+  valid: Bool,
+  tex_count: N32,
+  sig: Array[N32],
+  meta_blob: Blob,
+  atlas_blob: Blob,
+  atlas_words: N32,
+  builds: N32,
+  hits: N32,
+});
+
+pub fn tiled_cache_new() -> TiledCache {
+  let mb = Blob::freeze(Buffer::alloc(0).assume()).assume();
+  let ab = Blob::freeze(Buffer::alloc(0).assume()).assume();
+  TiledCache({
+    valid: false,
+    tex_count: 0,
+    sig: Array::empty,
+    meta_blob: mb,
+    atlas_blob: ab,
+    atlas_words: 0,
+    builds: 0,
+    hits: 0,
+  })
+}
+
+fn tiled_cache_matches(&cache: &TiledCache, &batch: &TiledBatch) -> Bool {
+  if !cache.valid or cache.tex_count != batch.texes.len() { return false; }
+  let i = 0;
+  while i < cache.tex_count {
+    let t = batch.texes.at(i).assume();
+    let b = i * 13;
+    if cache.sig.get(b + 0).assume() != t.*.data.id() { return false; }
+    if cache.sig.get(b + 1).assume() != t.*.width { return false; }
+    if cache.sig.get(b + 2).assume() != t.*.height { return false; }
+    if cache.sig.get(b + 3).assume() != t.*.levels { return false; }
+    if cache.sig.get(b + 4).assume() != t.*.filter { return false; }
+    if cache.sig.get(b + 5).assume() != t.*.address_u { return false; }
+    if cache.sig.get(b + 6).assume() != t.*.address_v { return false; }
+    if cache.sig.get(b + 7).assume() != (if t.*.has_alpha { 1 } else { 0 }) { return false; }
+    if cache.sig.get(b + 8).assume() != t.*.alpha_kind { return false; }
+    if cache.sig.get(b + 9).assume() != t.*.border_color { return false; }
+    if cache.sig.get(b + 10).assume() != t.*.anisotropy { return false; }
+    if cache.sig.get(b + 11).assume() != t.*.kind { return false; }
+    if cache.sig.get(b + 12).assume() != t.*.depth { return false; }
+    i += 1;
+  }
+  true
+}
+
+fn tiled_cache_atlas(
+  &batch: &TiledBatch,
+  &cache: &TiledCache,
+) -> (Blob, Blob, N32, Bool) {
+  if tiled_cache_matches(&cache, &batch) {
+    cache.hits += 1;
+    return (cache.meta_blob.fork(), cache.atlas_blob.fork(), cache.atlas_words, true);
+  }
+  let ntex = batch.texes.len();
+  let atlas_total = 0;
+  let ti0 = 0;
+  while ti0 < ntex {
+    let t = batch.texes.at(ti0).assume();
+    atlas_total += t.*.data.len();
+    ti0 += 1;
+  }
+  let atlas_buf = Buffer::alloc(atlas_total).assume();
+  let meta_buf = Buffer::alloc(ntex * TILED_TEX_WORDS).assume();
+  let sig: Array[N32] = Array::empty;
+  let cur = 0;
+  let ti = 0;
+  while ti < ntex {
+    let t = batch.texes.at(ti).assume();
+    sig.push_back(t.*.data.id());
+    sig.push_back(t.*.width);
+    sig.push_back(t.*.height);
+    sig.push_back(t.*.levels);
+    sig.push_back(t.*.filter);
+    sig.push_back(t.*.address_u);
+    sig.push_back(t.*.address_v);
+    sig.push_back(if t.*.has_alpha { 1 } else { 0 });
+    sig.push_back(t.*.alpha_kind);
+    sig.push_back(t.*.border_color);
+    sig.push_back(t.*.anisotropy);
+    sig.push_back(t.*.kind);
+    sig.push_back(t.*.depth);
+    let base = ti * TILED_TEX_WORDS;
+    meta_buf.store_u32(base + 0, t.*.width).or_use(());
+    meta_buf.store_u32(base + 1, t.*.height).or_use(());
+    let nlev = if t.*.levels > TILED_TEX_MAX_LEVELS { TILED_TEX_MAX_LEVELS } else { t.*.levels };
+    meta_buf.store_u32(base + 2, nlev).or_use(());
+    meta_buf.store_u32(base + 3, t.*.filter).or_use(());
+    meta_buf.store_u32(base + 4, t.*.address_u).or_use(());
+    meta_buf.store_u32(base + 5, t.*.address_v).or_use(());
+    meta_buf.store_u32(base + 6, t.*.border_color).or_use(());
+    meta_buf.store_u32(base + 7, t.*.anisotropy).or_use(());
+    meta_buf.store_u32(base + 8, t.*.alpha_kind).or_use(());
+    meta_buf.store_u32(base + 9, if t.*.has_alpha { 1 } else { 0 }).or_use(());
+    let l = 0;
+    while l < nlev {
+      let off = t.*.offsets.get(l).or_use(0);
+      let lw = t.*.widths.get(l).or_use(t.*.width);
+      let lh = t.*.heights.get(l).or_use(t.*.height);
+      meta_buf.store_u32(base + 12 + l, cur + off).or_use(());
+      meta_buf.store_u32(base + 24 + l, lw).or_use(());
+      meta_buf.store_u32(base + 36 + l, lh).or_use(());
+      l += 1;
+    }
+    let nwords = t.*.data.len();
+    atlas_buf.copy_from_blob(cur, &t.*.data, 0, nwords).or_use(());
+    cur += nwords;
+    ti += 1;
+  }
+  let meta_blob = Blob::freeze(meta_buf).assume();
+  let atlas_blob = Blob::freeze(atlas_buf).assume();
+  cache.valid = true;
+  cache.tex_count = ntex;
+  cache.sig = sig;
+  cache.meta_blob = meta_blob;
+  cache.atlas_blob = atlas_blob;
+  cache.atlas_words = atlas_total;
+  cache.builds += 1;
+  (meta_blob.fork(), atlas_blob.fork(), atlas_total, false)
+}
+
+// --- persistent tile-major target over split Buffer regions ---
+
+pub struct TiledTile({
+  id: N32,
+  buf: Buffer,
+});
+
+pub struct TiledTarget(pub {
+  width: N32,
+  height: N32,
+  ts: N32,
+  tiles_x: N32,
+  tiles_y: N32,
+  total_tiles: N32,
+  tile_words: N32,
+  tiles: Array[TiledTile],
+});
+
+/// Allocate one tile-major framebuffer and split it into disjoint linear tile
+/// regions. Layout per tile: color(ts*ts), depth(ts*ts), stencil(ts*ts),
+/// stats(12).  The target is reusable across frames; all tiles are split
+/// once here (no per-frame allocation or aliasing).
+pub fn tiled_target_new(width: N32, height: N32, tile_size: N32) -> TiledTarget {
+  let ts = if tile_size < 4 { 4 } else { tile_size };
+  let tiles_x = (width + ts - 1) / ts;
+  let tiles_y = (height + ts - 1) / ts;
+  let total_tiles = tiles_x * tiles_y;
+  let area = ts * ts;
+  let tile_words = area * 3 + 12;
+  let framebuffer = Buffer::alloc(total_tiles * tile_words).assume();
+  let tiles: Array[TiledTile] = Array::empty;
+  if total_tiles == 0 {
+    framebuffer.free().or_use(());
+  } else {
+    let rem = framebuffer;
+    let i = 0;
+    while i + 1 < total_tiles {
+      let (head, tail) = match rem.split(tile_words) {
+        Ok(pair) { pair }
+        Err(orig) {
+          orig.free().or_use(());
+          (Buffer::alloc(0).assume(), Buffer::alloc(0).assume())
+        }
+      };
+      tiles.push_back(TiledTile({ id: i, buf: head }));
+      rem = tail;
+      i += 1;
+    }
+    tiles.push_back(TiledTile({ id: total_tiles - 1, buf: rem }));
+  }
+  TiledTarget({ width, height, ts, tiles_x, tiles_y, total_tiles, tile_words, tiles })
+}
+
+pub fn tiled_target_free(target: TiledTarget) {
+  let TiledTarget({
+    width: _, height: _, ts: _, tiles_x: _, tiles_y: _,
+    total_tiles: _, tile_words: _, tiles,
+  }) = target;
+  tiles.for_each(fn* (slot: TiledTile) {
+    let TiledTile({ id: _, buf }) = slot;
+    buf.free().or_use(());
+  });
+}
+
+pub fn tiled_target_sync(&target: &TiledTarget) -> N32 {
+  let acc: N32 = target.total_tiles;
+  let i = 0;
+  while i < target.tiles.len() {
+    let slot = target.tiles.at(i).assume();
+    acc ^= slot.*.buf.load_u32(0).or_use(0);
+    i += 1;
+  }
+  acc
+}
+
+/// Copy the tile-major target into row-major color/depth/stencil buffers
+/// (verification / present / non-tile-major backends).  Not part of the
+/// zero-composite frame path.
+pub fn tiled_target_composite(
+  &target: &TiledTarget,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+) {
+  let width = target.width;
+  let height = target.height;
+  let ts = target.ts;
+  let tiles_x = target.tiles_x;
+  let area = ts * ts;
+  let depth_off = area;
+  let stencil_off = area * 2;
+  let i = 0;
+  while i < target.total_tiles {
+    let slot = target.tiles.at(i).assume();
+    let tx = i % tiles_x;
+    let ty = i / tiles_x;
+    let tx0 = tx * ts;
+    let ty0 = ty * ts;
+    let tx1 = min_n32(tx0 + ts, width);
+    let ty1 = min_n32(ty0 + ts, height);
+    let ly = 0;
+    while ly < ty1 - ty0 {
+      let lx = 0;
+      while lx < tx1 - tx0 {
+        let tidx = ly * ts + lx;
+        let gidx = (ty0 + ly) * width + tx0 + lx;
+        color.store_u32(gidx, slot.*.buf.load_u32(tidx).or_use(0)).or_use(());
+        depth.store_u32(gidx, slot.*.buf.load_u32(depth_off + tidx).or_use(0xFFFFFFFF)).or_use(());
+        stencil.store_u32(gidx, slot.*.buf.load_u32(stencil_off + tidx).or_use(0)).or_use(());
+        lx += 1;
+      }
+      ly += 1;
+    }
+    i += 1;
+  }
+}
+
+/// Cached, persistent-target finish.  Packs the batch blobs, bins triangles,
+/// rasterizes all tile regions directly into `target` (disjoint preallocated
+/// slices) and optionally composites to row-major buffers when `composite`.
+pub fn tiled_batch_finish_target(
+  batch: TiledBatch,
+  &device: &Device,
+  target: TiledTarget,
+  clear_rgba: N32,
+  clear_mode: N32,
+  &cache: &TiledCache,
+  composite: Bool,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+) -> (TiledTarget, RenderStats, TiledStats) {
+  let width = batch.width;
+  let height = batch.height;
+  let TiledTarget({
+    width: tw, height: th, ts, tiles_x, tiles_y,
+    total_tiles, tile_words: tile_words_t, tiles: tiles_in,
+  }) = target;
+  let tile_words = tile_words_t;
+  let clear_pixel = if device.target_rgba { clear_rgba } else { rgba_to_rgb888(clear_rgba) };
+  if composite { device.clear(&color, &depth, &stencil, clear_rgba, clear_mode); }
+  let prep = batch.prep_stats;
+  let has_stencil = batch.has_stencil;
+  let nprep = batch.tri_count;
+
+  let pass_len = batch.pass_words.len();
+  let pass_buf = Buffer::alloc(pass_len).assume();
+  pass_buf.write_u32s(0, batch.pass_words).or_use(());
+  tiled_apply_pass_fixups(&batch.pass_fixups, &pass_buf);
+  let pass_blob = Blob::freeze(pass_buf).assume();
+
+  let tri_len = batch.tri_words.len();
+  let tri_buf = Buffer::alloc(tri_len).assume();
+  tri_buf.write_u32s(0, batch.tri_words).or_use(());
+  let tri_blob = Blob::freeze(tri_buf).assume();
+  let pid_len = batch.tri_passes.len();
+  let pid_buf = Buffer::alloc(pid_len).assume();
+  pid_buf.write_u32s(0, batch.tri_passes).or_use(());
+  let pass_ids_blob = Blob::freeze(pid_buf).assume();
+
+  let atlas_res = tiled_cache_atlas(&batch, &cache);
+  let meta_blob = atlas_res.0;
+  let atlas_blob = atlas_res.1;
+  let atlas_total = atlas_res.2;
+
+  let bin_offsets: List[N32] = [];
+  let bin_indices: List[N32] = [];
+  let total_bins = 0;
+  let bin_nonempty = 0;
+  let tile = 0;
+  while tile < total_tiles {
+    let tx = tile % tiles_x;
+    let ty = tile / tiles_x;
+    let tx0 = tx * ts;
+    let ty0 = ty * ts;
+    let tx1 = min_n32(tx0 + ts, width);
+    let ty1 = min_n32(ty0 + ts, height);
+    bin_offsets.push_back(total_bins);
+    let count = 0;
+    let j = 0;
+    while j < nprep {
+      let tbase = j * TILED_TRI_WORDS;
+      let tminx = tri_blob.load_u32(tbase + 48);
+      let tmaxx = tri_blob.load_u32(tbase + 49);
+      let tminy = tri_blob.load_u32(tbase + 50);
+      let tmaxy = tri_blob.load_u32(tbase + 51);
+      if tmaxx > tx0 and tminx < tx1 and tmaxy > ty0 and tminy < ty1 {
+        bin_indices.push_back(j);
+        total_bins += 1;
+        count += 1;
+      }
+      j += 1;
+    }
+    if count > 0 { bin_nonempty += 1; }
+    tile += 1;
+  }
+  bin_offsets.push_back(total_bins);
+  let off_buf = Buffer::alloc(total_tiles + 1).assume();
+  off_buf.write_u32s(0, bin_offsets).or_use(());
+  let offsets_blob = Blob::freeze(off_buf).assume();
+  let idx_buf = Buffer::alloc(total_bins).assume();
+  idx_buf.write_u32s(0, bin_indices).or_use(());
+  let indices_blob = Blob::freeze(idx_buf).assume();
+
+  let tri_local = tri_blob.fork();
+  let pid_local = pass_ids_blob.fork();
+  let off_local = offsets_blob.fork();
+  let idx_local = indices_blob.fork();
+  let pass_local = pass_blob.fork();
+  let meta_local = meta_blob.fork();
+  let atlas_local = atlas_blob.fork();
+  let tiles_out: Array[TiledTile] = tiles_in.map_unordered(fn* (slot: TiledTile) -> TiledTile {
+    let TiledTile({ id: tid, buf }) = slot;
+    let b = tiled_render_tile_into(
+      tid, buf, true, width, height, tiles_x, ts, clear_pixel, has_stencil,
+      tri_local, pid_local, off_local, idx_local, pass_local, meta_local, atlas_local,
+    );
+    TiledTile({ id: tid, buf: b })
+  });
+  let new_target = TiledTarget({
+    width: tw, height: th, ts, tiles_x, tiles_y, total_tiles,
+    tile_words, tiles: tiles_out,
+  });
+
+  let tested = 0;
+  let passed = 0;
+  let depth_fails = 0;
+  let alpha_fails = 0;
+  let stencil_fails = 0;
+  let written = 0;
+  let blend_count = 0;
+  let rows = 0;
+  let nonempty = 0;
+  let area = ts * ts;
+  let stats_off = area * 3;
+  let current_tile = 0;
+  while current_tile < total_tiles {
+    let b0 = offsets_blob.load_u32(current_tile);
+    let b1 = offsets_blob.load_u32(current_tile + 1);
+    if b1 > b0 {
+      nonempty += 1;
+      let slot = new_target.tiles.at(current_tile).assume();
+      tested += slot.*.buf.load_u32(stats_off + 0).or_use(0);
+      passed += slot.*.buf.load_u32(stats_off + 1).or_use(0);
+      depth_fails += slot.*.buf.load_u32(stats_off + 2).or_use(0);
+      alpha_fails += slot.*.buf.load_u32(stats_off + 3).or_use(0);
+      stencil_fails += slot.*.buf.load_u32(stats_off + 4).or_use(0);
+      written += slot.*.buf.load_u32(stats_off + 5).or_use(0);
+      blend_count += slot.*.buf.load_u32(stats_off + 6).or_use(0);
+      rows += slot.*.buf.load_u32(stats_off + 7).or_use(0);
+    }
+    current_tile += 1;
+  }
+  if composite {
+    tiled_target_composite(&new_target, &color, &depth, &stencil);
+  }
+
+  let mut_rs = prep;
+  mut_rs.fragments += tested;
+  mut_rs.fragments_passed += passed;
+  mut_rs.fragments_depth_failed += depth_fails;
+  mut_rs.fragments_alpha_failed += alpha_fails;
+  mut_rs.fragments_stencil_failed += stencil_fails;
+  mut_rs.pixels_written += written;
+  mut_rs.blend_fragments += blend_count;
+  let ts_stats = TiledStats({
+    tri_count: nprep,
+    pass_count: batch.pass_count,
+    tex_count: batch.texes.len(),
+    atlas_words: atlas_total,
+    tiles_x,
+    tiles_y,
+    tile_count: total_tiles,
+    bin_entries: total_bins,
+    nonempty_tiles: nonempty,
+    fragments_tested: tested,
+    fragments_passed: passed,
+    fragments_rejected: depth_fails + alpha_fails + stencil_fails,
+  });
+  (new_target, mut_rs, ts_stats)
 }

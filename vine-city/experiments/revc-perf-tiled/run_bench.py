@@ -38,8 +38,13 @@ CONFIGS = [
     ("tiled_w16_ts48", "tiled_ts48.vi", 320, 180, 16),
     ("tiled_w16_ts64", "tiled.vi", 320, 180, 16),
     ("tiled_w16_ts128", "tiled_ts128.vi", 320, 180, 16),
+    ("tiled_fast_serial_w16_ts64", "tiled_fast_serial.vi", 320, 180, 16),
+    ("tiled_fast_nocache_w16_ts64", "tiled_fast_nocache.vi", 320, 180, 16),
+    ("tiled_fast_comp_w16_ts64", "tiled_fast_comp.vi", 320, 180, 16),
+    ("tiled_fast_w16_ts64", "tiled_fast.vi", 320, 180, 16),
     ("flat_w16_480", "flat.vi", 480, 270, 16),
     ("tiled_w16_ts64_480", "tiled.vi", 480, 270, 16),
+    ("tiled_fast_w16_ts64_480", "tiled_fast.vi", 480, 270, 16),
 ]
 
 ONLY = sys.argv[1:] or None

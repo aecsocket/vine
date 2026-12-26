@@ -54,18 +54,21 @@ def main() -> int:
     ap.add_argument("--flat-workers", type=int, default=1)
     ap.add_argument("--tiled-workers", type=int, default=16)
     ap.add_argument("--tile-size", type=int, default=64)
+    ap.add_argument("--tiled-script", default="verify_tiled.vi",
+                    help="tiled verify script (verify_tiled.vi or verify_tiled_fast.vi)")
     ap.add_argument("--remove-ppm", action="store_true")
     args = ap.parse_args()
     RES.mkdir(parents=True, exist_ok=True)
 
     flat_out = run("verify_flat.vi", args.flat_workers, args.width, args.height)
-    tiled_out = run("verify_tiled.vi", args.tiled_workers, args.width, args.height)
+    tiled_out = run(args.tiled_script, args.tiled_workers, args.width, args.height)
 
     views = []
     all_ok = True
     for tick in (0, 60, 120):
         f = RES / f"verify_flat_tick{tick}.ppm"
-        t = RES / f"verify_tiled_tick{tick}.ppm"
+        tprefix = "verify_tiled_fast" if "fast" in args.tiled_script else "verify_tiled"
+        t = RES / f"{tprefix}_tick{tick}.ppm"
         fb, tb = f.read_bytes(), t.read_bytes()
         identical = fb == tb
         all_ok = all_ok and identical
@@ -84,6 +87,8 @@ def main() -> int:
         views.append(entry)
 
     key = f"{args.width}x{args.height}"
+    if args.tiled_script != "verify_tiled.vi":
+        key = key + ":" + args.tiled_script.removesuffix(".vi")
     res_path = RES / "verification.json"
     data = json.loads(res_path.read_text()) if res_path.exists() else {"resolutions": {}}
     data["resolutions"][key] = {
@@ -92,6 +97,7 @@ def main() -> int:
         "flat_workers": args.flat_workers,
         "tiled_workers": args.tiled_workers,
         "tile_size": args.tile_size,
+        "tiled_script": args.tiled_script,
         "flat_log": flat_out.strip().splitlines(),
         "tiled_log": tiled_out.strip().splitlines(),
         "views": views,

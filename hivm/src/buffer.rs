@@ -18,7 +18,7 @@ use std::{
   io::{BufWriter, Write},
   ops::Range,
   sync::{
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU32, Ordering},
   },
 };
@@ -259,13 +259,104 @@ pub struct BufferStats {
   pub cursor_seeks: u64,
 }
 
+/// Shared backing for disjoint linear regions created by `Buffer::split`.
+/// Regions prove disjointness through linear ownership; each child accesses
+/// only its own `[offset, offset+len)` subrange.  `UnsafeCell` permits
+/// concurrent disjoint mutable access across child slots (no global lock).
+struct RegionBacking {
+  words: Box<[UnsafeCell<u32>]>,
+}
+unsafe impl Sync for RegionBacking {}
+unsafe impl Send for RegionBacking {}
+
+enum BufferData {
+  Owned(Vec<u32>),
+  Region { backing: Arc<RegionBacking>, offset: usize, len: usize },
+}
+
+impl BufferData {
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      BufferData::Owned(v) => v.len(),
+      BufferData::Region { len, .. } => *len,
+    }
+  }
+
+}
+
 struct SlotData {
   active: bool,
   generation: u16,
-  data: Vec<u32>,
+  data: BufferData,
   byte_len: usize,
   cursor_owned: bool,
   stats: BufferStats,
+  /// Cached base pointer and word length for the hot load/store path.
+  /// Valid while `active`; refreshed whenever `data` is installed/changed.
+  ptr: *mut u32,
+  words: usize,
+}
+
+impl SlotData {
+  fn refresh_ptr(&mut self) {
+    let len = self.data.len();
+    self.words = len;
+    self.ptr = match &mut self.data {
+      BufferData::Owned(v) => v.as_mut_ptr(),
+      BufferData::Region { backing, offset, .. } => {
+        // SAFETY: offset <= backing.len; pointer arithmetic within backing.
+        unsafe { backing.words.as_ptr().add(*offset) as *mut u32 }
+      }
+    };
+  }
+
+  #[inline]
+  unsafe fn load(&self, index: usize) -> u32 {
+    unsafe { *self.ptr.add(index) }
+  }
+
+  #[inline]
+  unsafe fn store(&mut self, index: usize, value: u32) {
+    unsafe { *self.ptr.add(index) = value; }
+  }
+
+  #[inline]
+  fn capacity(&self) -> usize {
+    match &self.data {
+      BufferData::Owned(v) => v.capacity(),
+      BufferData::Region { len, .. } => *len,
+    }
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u32] {
+    if self.words == 0 {
+      &[]
+    } else {
+      // SAFETY: active slot's `ptr`/`words` describe its disjoint logical range.
+      unsafe { std::slice::from_raw_parts(self.ptr, self.words) }
+    }
+  }
+
+  #[inline]
+  fn as_slice_mut(&mut self) -> &mut [u32] {
+    if self.words == 0 {
+      &mut []
+    } else {
+      // SAFETY: linear handle ownership guarantees exclusive access to this
+      // slot's disjoint range (split siblings touch disjoint ranges).
+      unsafe { std::slice::from_raw_parts_mut(self.ptr, self.words) }
+    }
+  }
+
+  #[inline]
+  fn owned_mut(&mut self) -> Result<&mut Vec<u32>, u32> {
+    match &mut self.data {
+      BufferData::Owned(v) => Ok(v),
+      BufferData::Region { .. } => Err(ERR_LEN),
+    }
+  }
 }
 
 struct BufferSlot {
@@ -385,10 +476,12 @@ impl BufferRuntime {
         data: UnsafeCell::new(SlotData {
           active: false,
           generation: 1,
-          data: Vec::new(),
+          data: BufferData::Owned(Vec::new()),
           byte_len: 0,
           cursor_owned: false,
           stats: BufferStats::default(),
+          ptr: std::ptr::null_mut(),
+          words: 0,
         }),
       })
       .collect::<Vec<_>>()
@@ -511,14 +604,20 @@ impl BufferRuntime {
   /// using the configured GrowthPolicy.  Counts capacity growth in memory stats.
   fn ensure_capacity(&self, d: &mut SlotData, needed: usize) -> Result<(), u32> {
     if needed > MAX_WORDS as usize { return Err(ERR_LEN); }
-    let old_cap = d.data.capacity();
+    let (old_cap, old_len) = match &d.data {
+      BufferData::Owned(v) => (v.capacity(), v.len()),
+      BufferData::Region { .. } => return Err(ERR_LEN),
+    };
     if needed <= old_cap { return Ok(()); }
     let target = self.growth.next_capacity(old_cap, needed);
     if target > MAX_WORDS as usize { return Err(ERR_LEN); }
-    let old_len = d.data.len();
     let additional = target.saturating_sub(old_len);
-    d.data.try_reserve_exact(additional).map_err(|_| ERR_LEN)?;
-    let new_cap = d.data.capacity();
+    let new_cap = {
+      let vec = d.owned_mut()?;
+      vec.try_reserve_exact(additional).map_err(|_| ERR_LEN)?;
+      vec.capacity()
+    };
+    d.refresh_ptr();
     if new_cap > old_cap {
       d.stats.reallocs += 1;
       d.stats.realloc_copy_words += old_len as u64;
@@ -530,10 +629,11 @@ impl BufferRuntime {
 
   fn clear_partial_word_padding(d: &mut SlotData) {
     let rem = d.byte_len % 4;
-    if rem != 0 && !d.data.is_empty() {
-      let last = d.data.len() - 1;
+    if rem != 0 && d.words > 0 {
+      let last = d.words - 1;
       let mask = (1u32 << (rem * 8)) - 1;
-      d.data[last] &= mask;
+      let word = unsafe { d.load(last) };
+      unsafe { d.store(last, word & mask); }
     }
   }
 
@@ -541,18 +641,34 @@ impl BufferRuntime {
     if capacity > MAX_WORDS { return Err(ERR_LEN); }
     let mut data: Vec<u32> = Vec::new();
     data.try_reserve_exact(capacity as usize).map_err(|_| ERR_LEN)?;
-    let cap = data.capacity() as u64;
     let mut st = self.alloc.lock().unwrap();
-    let slot = if let Some(slot) = st.free.pop() { slot } else {
-      if st.next_slot as usize >= MAX_SLOTS { return Err(ERR_LEN); }
-      let slot = st.next_slot; st.next_slot += 1; slot
+    self.install_locked(&mut st, BufferData::Owned(data), 0)
+  }
+
+  /// Install a prepared backing into a free slot.  Caller holds `alloc`.
+  fn install_locked(&self, st: &mut AllocState, data: BufferData, byte_len: usize) -> Result<BufferHandle, u32> {
+    let cap = match &data {
+      BufferData::Owned(v) => v.capacity() as u64,
+      BufferData::Region { len, .. } => *len as u64,
     };
+    let slot = if let Some(slot) = st.free.pop() {
+      slot
+    } else {
+      if st.next_slot as usize >= MAX_SLOTS {
+        return Err(ERR_LEN);
+      }
+      let slot = st.next_slot;
+      st.next_slot += 1;
+      slot
+    };
+    // SAFETY: lock held; slot is not in free list and has no live handle.
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
     d.cursor_owned = false;
     d.data = data;
-    d.byte_len = 0;
+    d.refresh_ptr();
+    d.byte_len = byte_len;
     d.stats = BufferStats::default();
     d.stats.ext_calls += 1;
     d.stats.allocs += 1;
@@ -568,29 +684,7 @@ impl BufferRuntime {
     vec.try_reserve_exact(len as usize).map_err(|_| ERR_LEN)?;
     vec.resize(len as usize, 0);
     let mut st = self.alloc.lock().unwrap();
-    let slot = if let Some(slot) = st.free.pop() {
-      slot
-    } else {
-      if st.next_slot as usize >= MAX_SLOTS {
-        return Err(ERR_LEN);
-      }
-      let slot = st.next_slot;
-      st.next_slot += 1;
-      slot
-    };
-    // SAFETY: slot is not in the free list and no live handle refers to it.
-    let d = unsafe { &mut *self.slots[slot as usize].data.get() };
-    debug_assert!(!d.active);
-    d.active = true;
-    d.cursor_owned = false;
-    let cap = vec.capacity() as u64;
-    d.data = vec;
-    d.byte_len = (len as usize).saturating_mul(4);
-    d.stats = BufferStats::default();
-    d.stats.ext_calls += 1;
-    d.stats.allocs += 1;
-    st.note_alloc(cap);
-    Ok(BufferHandle::new(slot, d.generation))
+    self.install_locked(&mut st, BufferData::Owned(vec), (len as usize).saturating_mul(4))
   }
 
   fn alloc_bytes_impl(&self, bytes: &[u8]) -> Result<BufferHandle, u32> {
@@ -605,36 +699,16 @@ impl BufferRuntime {
       data[index / 4] |= (byte as u32) << ((index % 4) * 8);
     }
     let mut st = self.alloc.lock().unwrap();
-    let slot = if let Some(slot) = st.free.pop() {
-      slot
-    } else {
-      if st.next_slot as usize >= MAX_SLOTS {
-        return Err(ERR_LEN);
-      }
-      let slot = st.next_slot;
-      st.next_slot += 1;
-      slot
-    };
-    let d = unsafe { &mut *self.slots[slot as usize].data.get() };
-    debug_assert!(!d.active);
-    d.active = true;
-    d.cursor_owned = false;
-    let cap = data.capacity() as u64;
-    d.data = data;
-    d.byte_len = bytes.len();
-    d.stats = BufferStats::default();
-    d.stats.ext_calls += 1;
-    d.stats.allocs += 1;
-    st.note_alloc(cap);
-    Ok(BufferHandle::new(slot, d.generation))
+    self.install_locked(&mut st, BufferData::Owned(data), bytes.len())
   }
 
   fn free_buffer_locked(&self, st: &mut AllocState, handle: BufferHandle) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let words = d.data.capacity() as u64;
+    let words = d.capacity() as u64;
     d.active = false;
     d.cursor_owned = false;
-    d.data = Vec::new();
+    d.data = BufferData::Owned(Vec::new());
+    d.refresh_ptr();
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
     d.stats.ext_calls += 1;
@@ -657,17 +731,30 @@ impl BufferRuntime {
     let blob_slot = st.blob_next;
     st.blob_next += 1;
     let d = unsafe { self.slot_mut(handle)? };
-    let data = std::mem::take(&mut d.data);
+    if d.cursor_owned { return Err(ERR_STALE); }
+    let old_cap = d.capacity() as u64;
     let byte_len = d.byte_len;
-    let old_cap = data.capacity() as u64;
+    let data = std::mem::replace(&mut d.data, BufferData::Owned(Vec::new()));
+    let vec: Vec<u32> = match data {
+      BufferData::Owned(v) => v,
+      BufferData::Region { backing, offset, len } => {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+          out.push(unsafe { *backing.words[offset + i].get() });
+        }
+        out
+      }
+    };
     d.active = false;
     d.cursor_owned = false;
+    d.data = BufferData::Owned(Vec::new());
+    d.refresh_ptr();
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
     d.stats.ext_calls += 1;
     d.stats.frees += 1;
     st.free.push(handle.slot() as u16);
-    let boxed = data.into_boxed_slice();
+    let boxed = vec.into_boxed_slice();
     let words = boxed.len() as u64;
     if old_cap > words { st.note_free(old_cap - words); }
     st.note_freeze(words);
@@ -700,7 +787,7 @@ impl BufferRuntime {
   /// Copy a live linear Buffer's words (used by isolated native-backend uploads).
   pub(crate) fn buffer_words_clone(&self, handle: BufferHandle) -> Result<Vec<u32>, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    Ok(d.data.clone())
+    Ok(d.as_slice().to_vec())
   }
 
   /// Borrow a live linear Buffer's words for a host-side bulk operation.
@@ -710,16 +797,16 @@ impl BufferRuntime {
     f: impl FnOnce(&[u32]) -> R,
   ) -> Result<R, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    Ok(f(&d.data))
+    Ok(f(d.as_slice()))
   }
 
   /// Overwrite a live linear Buffer's words from native output.
   pub(crate) fn buffer_words_write(&self, handle: BufferHandle, src: &[u32]) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    if src.len() != d.data.len() {
+    if src.len() != d.words {
       return Err(ERR_LEN);
     }
-    d.data.copy_from_slice(src);
+    d.as_slice_mut().copy_from_slice(src);
     d.stats.ext_calls += 1;
     d.stats.words_written += src.len() as u64;
     Ok(())
@@ -734,12 +821,12 @@ impl BufferRuntime {
 
   fn capacity_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    Ok(d.data.capacity().min(u32::MAX as usize) as u32)
+    Ok(d.capacity().min(u32::MAX as usize) as u32)
   }
 
   fn reserve_impl(&self, handle: BufferHandle, additional: u32) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let needed = d.data.len().checked_add(additional as usize).ok_or(ERR_LEN)?;
+    let needed = d.words.checked_add(additional as usize).ok_or(ERR_LEN)?;
     if needed > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, needed)?;
     d.stats.ext_calls += 1;
@@ -752,13 +839,17 @@ impl BufferRuntime {
     let d = unsafe { self.slot_mut(handle)? };
     let new_len = len as usize;
     self.ensure_capacity(d, new_len)?;
-    let old_len = d.data.len();
+    let old_len = d.words;
     if new_len > old_len {
       Self::clear_partial_word_padding(d);
-      d.data.resize(new_len, value);
+      let vec = d.owned_mut()?;
+      vec.resize(new_len, value);
+      d.refresh_ptr();
       d.stats.words_written += (new_len - old_len) as u64;
     } else if new_len < old_len {
-      d.data.truncate(new_len);
+      let vec = d.owned_mut()?;
+      vec.truncate(new_len);
+      d.refresh_ptr();
     }
     d.byte_len = new_len.saturating_mul(4);
     d.stats.ext_calls += 1;
@@ -768,16 +859,28 @@ impl BufferRuntime {
 
   fn truncate_impl(&self, handle: BufferHandle, len: u32) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let old_len = d.data.len();
+    let old_len = d.words;
     let new_len = (len as usize).min(old_len);
-    if new_len < old_len { d.data.truncate(new_len); }
+    if new_len < old_len {
+      match &mut d.data {
+        BufferData::Owned(vec) => {
+          vec.truncate(new_len);
+          d.refresh_ptr();
+        }
+        BufferData::Region { len, .. } => {
+          *len = new_len;
+          d.words = new_len;
+        }
+      }
+    }
     let old_byte_len = d.byte_len;
     let new_byte_len = old_byte_len.min(new_len.saturating_mul(4));
     if new_byte_len < old_byte_len && new_byte_len % 4 != 0 && new_len > 0 {
       let idx = new_len - 1;
       let rem = new_byte_len % 4;
       let mask = (1u32 << (rem * 8)) - 1;
-      d.data[idx] &= mask;
+      let word = unsafe { d.load(idx) };
+      unsafe { d.store(idx, word & mask); }
     }
     d.byte_len = new_byte_len;
     d.stats.ext_calls += 1;
@@ -787,10 +890,16 @@ impl BufferRuntime {
 
   fn shrink_to_fit_impl(&self, handle: BufferHandle) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let len = d.data.len();
-    let old_cap = d.data.capacity();
-    d.data.shrink_to_fit();
-    let new_cap = d.data.capacity();
+    let len = d.words;
+    let old_cap = d.capacity();
+    match &mut d.data {
+      BufferData::Owned(vec) => {
+        vec.shrink_to_fit();
+        d.refresh_ptr();
+      }
+      BufferData::Region { .. } => {}
+    }
+    let new_cap = d.capacity();
     if new_cap < old_cap {
       let removed = (old_cap - new_cap) as u64;
       d.stats.realloc_copy_words += len as u64;
@@ -804,12 +913,16 @@ impl BufferRuntime {
 
   fn append_u32_impl(&self, handle: BufferHandle, value: u32) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let old_len = d.data.len();
+    let old_len = d.words;
     let new_len = old_len.checked_add(1).ok_or(ERR_LEN)?;
     if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, new_len)?;
     Self::clear_partial_word_padding(d);
-    d.data.push(value);
+    {
+      let vec = d.owned_mut()?;
+      vec.push(value);
+    }
+    d.refresh_ptr();
     d.byte_len = new_len * 4;
     d.stats.ext_calls += 1;
     d.stats.appends += 1;
@@ -820,13 +933,17 @@ impl BufferRuntime {
 
   fn append_words_impl(&self, handle: BufferHandle, values: &[u32]) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
-    let old_len = d.data.len();
+    let old_len = d.words;
     let add = values.len();
     let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
     if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, new_len)?;
     Self::clear_partial_word_padding(d);
-    d.data.extend_from_slice(values);
+    {
+      let vec = d.owned_mut()?;
+      vec.extend_from_slice(values);
+    }
+    d.refresh_ptr();
     d.byte_len = new_len * 4;
     d.stats.ext_calls += 1;
     d.stats.appends += 1;
@@ -844,12 +961,17 @@ impl BufferRuntime {
     let needed_words = end.div_ceil(4);
     if needed_words > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, needed_words)?;
-    if needed_words > d.data.len() { d.data.resize(needed_words, 0); }
+    if needed_words > d.words {
+      let vec = d.owned_mut()?;
+      vec.resize(needed_words, 0);
+      d.refresh_ptr();
+    }
     for (i, &b) in bytes.iter().enumerate() {
       let pos = start + i;
       let idx = pos / 4;
       let shift = (pos % 4) * 8;
-      d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((b & 0xFF) << shift);
+      let word = unsafe { d.load(idx) };
+      unsafe { d.store(idx, (word & !(0xFFu32 << shift)) | ((b & 0xFF) << shift)); }
     }
     d.byte_len = end;
     d.stats.ext_calls += 1;
@@ -866,23 +988,29 @@ impl BufferRuntime {
     src_len: u32,
   ) -> Result<(), u32> {
     if dst.slot() == src.slot() { return Err(ERR_INVALID); }
-    let src_ptr: *const SlotData = {
+    let src_words = {
       let src_data = unsafe { self.slot_shared(src)? };
-      let _ = Self::check_range(&src_data.data, src_off, src_len)?;
-      src_data as *const SlotData
+      let slice = src_data.as_slice();
+      let range = Self::check_range(slice, src_off, src_len)?;
+      let mut out = Vec::with_capacity(range.len());
+      // Snapshot source to avoid aliasing/borrow interactions with dst growth.
+      out.extend_from_slice(&slice[range]);
+      out
     };
     let add = src_len as usize;
     let d = unsafe { self.slot_mut(dst)? };
-    let old_len = d.data.len();
+    let old_len = d.words;
     let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
     if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, new_len)?;
     Self::clear_partial_word_padding(d);
     if add > 0 {
-      d.data.resize(new_len, 0);
-      let src_data = unsafe { &(*src_ptr).data };
-      let start = src_off as usize;
-      d.data[old_len..new_len].copy_from_slice(&src_data[start..start + add]);
+      {
+        let vec = d.owned_mut()?;
+        vec.resize(new_len, 0);
+      }
+      d.refresh_ptr();
+      d.as_slice_mut()[old_len..new_len].copy_from_slice(&src_words);
     }
     d.byte_len = new_len * 4;
     d.stats.ext_calls += 1;
@@ -904,14 +1032,18 @@ impl BufferRuntime {
     let range = Self::check_range(&frozen.words, src_off, src_len)?;
     let add = range.len();
     let d = unsafe { self.slot_mut(handle)? };
-    let old_len = d.data.len();
+    let old_len = d.words;
     let new_len = old_len.checked_add(add).ok_or(ERR_LEN)?;
     if new_len > MAX_WORDS as usize { return Err(ERR_LEN); }
     self.ensure_capacity(d, new_len)?;
     Self::clear_partial_word_padding(d);
     if add > 0 {
-      d.data.resize(new_len, 0);
-      d.data[old_len..new_len].copy_from_slice(&frozen.words[range]);
+      {
+        let vec = d.owned_mut()?;
+        vec.resize(new_len, 0);
+      }
+      d.refresh_ptr();
+      d.as_slice_mut()[old_len..new_len].copy_from_slice(&frozen.words[range]);
     }
     d.byte_len = new_len * 4;
     d.stats.ext_calls += 1;
@@ -928,7 +1060,8 @@ impl BufferRuntime {
     let mut out = Vec::new();
     out.try_reserve_exact(range.len()).map_err(|_| ERR_LEN)?;
     for at in range {
-      out.push((d.data[at / 4] >> ((at % 4) * 8)) & 0xFF);
+      let word = unsafe { d.load(at / 4) };
+      out.push((word >> ((at % 4) * 8)) & 0xFF);
     }
     Ok(out)
   }
@@ -941,7 +1074,8 @@ impl BufferRuntime {
       let pos = range.start + i;
       let idx = pos / 4;
       let shift = (pos % 4) * 8;
-      d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((b & 0xFF) << shift);
+      let word = unsafe { d.load(idx) };
+      unsafe { d.store(idx, (word & !(0xFFu32 << shift)) | ((b & 0xFF) << shift)); }
     }
     d.stats.ext_calls += 1;
     d.stats.bytes_written += bytes.len() as u64;
@@ -984,7 +1118,7 @@ impl BufferRuntime {
 
   pub(crate) fn len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    Ok(d.data.len() as u32)
+    Ok(d.words as u32)
   }
 
   pub(crate) fn byte_len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
@@ -994,15 +1128,22 @@ impl BufferRuntime {
 
   pub(crate) fn load_u32_impl(&self, handle: BufferHandle, index: u32) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    d.data.get(index as usize).copied().ok_or(ERR_BOUNDS)
+    let idx = index as usize;
+    if idx >= d.words {
+      return Err(ERR_BOUNDS);
+    }
+    Ok(unsafe { d.load(idx) })
   }
 
   fn store_u32_impl(&self, handle: BufferHandle, index: u32, value: u32) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
     d.stats.ext_calls += 1;
     d.stats.store_u32 += 1;
-    let slot = d.data.get_mut(index as usize).ok_or(ERR_BOUNDS)?;
-    *slot = value;
+    let idx = index as usize;
+    if idx >= d.words {
+      return Err(ERR_BOUNDS);
+    }
+    unsafe { d.store(idx, value); }
     d.stats.words_written += 1;
     Ok(())
   }
@@ -1011,9 +1152,19 @@ impl BufferRuntime {
     let d = unsafe { self.slot_mut(handle)? };
     d.stats.ext_calls += 1;
     d.stats.fills += 1;
-    let range = Self::check_range(&d.data, offset, len)?;
-    let n = range.len() as u64;
-    d.data[range].fill(value);
+    let start = offset as usize;
+    let end = start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if end > d.words {
+      return Err(ERR_BOUNDS);
+    }
+    let n = (end - start) as u64;
+    if len != 0 {
+      // SAFETY: linear ownership of this slot; disjoint split children have
+      // disjoint ranges; slab is alive while slot is active.
+      unsafe {
+        std::slice::from_raw_parts_mut(d.ptr.add(start), end - start).fill(value);
+      }
+    }
     d.stats.words_written += n;
     Ok(())
   }
@@ -1022,17 +1173,17 @@ impl BufferRuntime {
     let d = unsafe { self.slot_mut(handle)? };
     d.stats.ext_calls += 1;
     d.stats.copies += 1;
-    let src_range = Self::check_range(&d.data, src, len)?;
-    let dst_range = Self::check_range(&d.data, dst, len)?;
+    let src_start = src as usize;
+    let src_end = src_start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    let dst_start = dst as usize;
+    let dst_end = dst_start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if src_end > d.words || dst_end > d.words {
+      return Err(ERR_BOUNDS);
+    }
     let n = len as usize;
-    if dst_range.start > src_range.start {
-      for i in (0..n).rev() {
-        d.data[dst_range.start + i] = d.data[src_range.start + i];
-      }
-    } else {
-      for i in 0..n {
-        d.data[dst_range.start + i] = d.data[src_range.start + i];
-      }
+    if n != 0 {
+      // SAFETY: within this uniquely owned region; ptr::copy is memmove-like.
+      unsafe { std::ptr::copy(d.ptr.add(src_start), d.ptr.add(dst_start), n); }
     }
     d.stats.words_read += n as u64;
     d.stats.words_written += n as u64;
@@ -1041,8 +1192,16 @@ impl BufferRuntime {
 
   fn read_u32s_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<Vec<u32>, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    let range = Self::check_range(&d.data, offset, len)?;
-    Ok(d.data[range].to_vec())
+    let start = offset as usize;
+    let end = start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if end > d.words {
+      return Err(ERR_BOUNDS);
+    }
+    if len == 0 {
+      return Ok(Vec::new());
+    }
+    // SAFETY: bounds checked; immutable shared access for this linear handle.
+    Ok(unsafe { std::slice::from_raw_parts(d.ptr.add(start), len as usize).to_vec() })
   }
 
   fn write_u32s_impl(&self, handle: BufferHandle, offset: u32, values: Vec<u32>) -> Result<(), u32> {
@@ -1050,8 +1209,17 @@ impl BufferRuntime {
     d.stats.ext_calls += 1;
     d.stats.write_u32s += 1;
     let len = u32::try_from(values.len()).unwrap_or(u32::MAX);
-    let range = Self::check_range(&d.data, offset, len)?;
-    d.data[range].copy_from_slice(&values);
+    let start = offset as usize;
+    let end = start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if end > d.words {
+      return Err(ERR_BOUNDS);
+    }
+    if len != 0 {
+      // SAFETY: bounds checked; linear ownership gives unique mutable access.
+      unsafe {
+        std::slice::from_raw_parts_mut(d.ptr.add(start), len as usize).copy_from_slice(&values);
+      }
+    }
     d.stats.words_written += len as u64;
     Ok(())
   }
@@ -1076,16 +1244,16 @@ impl BufferRuntime {
   {
     let d = unsafe { self.slot_mut(handle)? };
     let range = Self::check_byte_range(d.byte_len, byte_off, len)?;
-    if range.end > d.data.len().saturating_mul(4) {
+    if range.end > d.words.saturating_mul(4) {
       return Err(ERR_BOUNDS);
     }
     let written = len as usize;
     if written > 0 {
       #[cfg(target_endian = "little")]
       {
-        let base = d.data.as_mut_ptr() as *mut u8;
-        // SAFETY: `range` is in bounds of the owned `Vec<u32>` byte span and
-        // no other reference to `d.data` is used while `slice` is live.  On
+        let base = d.ptr as *mut u8;
+        // SAFETY: `range` is in bounds of this slot's word span and no other
+        // reference to the slot data is used while `slice` is live.  On
         // little-endian targets the raw bytes are already little-endian packed
         // words (the buffer's documented byte layout).
         let slice = unsafe { std::slice::from_raw_parts_mut(base.add(range.start), written) };
@@ -1101,7 +1269,8 @@ impl BufferRuntime {
           let pos = range.start + i;
           let idx = pos / 4;
           let shift = (pos % 4) * 8;
-          d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((byte as u32) << shift);
+          let word = unsafe { d.load(idx) };
+          unsafe { d.store(idx, (word & !(0xFFu32 << shift)) | ((byte as u32) << shift)); }
         }
       }
     }
@@ -1118,10 +1287,10 @@ impl BufferRuntime {
       if d.cursor_owned {
         return Err(ERR_STALE);
       }
-      if d.data.len() > MAX_CURSOR_OFF as usize {
+      if d.words > MAX_CURSOR_OFF as usize {
         return Err(ERR_LEN);
       }
-      d.data.len() as u32
+      d.words as u32
     };
     if word_off > len || word_off > MAX_CURSOR_OFF {
       return Err(ERR_BOUNDS);
@@ -1209,7 +1378,7 @@ impl BufferRuntime {
       Err(_) => return 0,
     };
     match unsafe { self.slot_raw_shared(buffer) } {
-      Ok(d) if d.cursor_owned => d.data.len() as u32,
+      Ok(d) if d.cursor_owned => d.words as u32,
       _ => 0,
     }
   }
@@ -1224,13 +1393,13 @@ impl BufferRuntime {
         return Err(ERR_STALE);
       }
       let index = off as usize;
-      if index >= d.data.len() {
+      if index >= d.words {
         return Err(ERR_BOUNDS);
       }
       if off == MAX_CURSOR_OFF {
         return Err(ERR_BOUNDS);
       }
-      let value = d.data[index];
+      let value = unsafe { d.load(index) };
       d.stats.cursor_reads += 1;
       d.stats.words_read += 1;
       Ok((value, cursor.with_offset(off + 1)))
@@ -1271,13 +1440,13 @@ impl BufferRuntime {
         return Err(ERR_STALE);
       }
       let index = off as usize;
-      if index >= d.data.len() {
+      if index >= d.words {
         return Err(ERR_BOUNDS);
       }
       if off == MAX_CURSOR_OFF {
         return Err(ERR_BOUNDS);
       }
-      d.data[index] = value;
+      unsafe { d.store(index, value); }
       d.stats.cursor_writes += 1;
       d.stats.words_written += 1;
       Ok(cursor.with_offset(off + 1))
@@ -1311,7 +1480,7 @@ impl BufferRuntime {
       if !d.cursor_owned {
         return Err(ERR_STALE);
       }
-      if word_off as usize > d.data.len() || word_off > MAX_CURSOR_OFF {
+      if word_off as usize > d.words || word_off > MAX_CURSOR_OFF {
         return Err(ERR_BOUNDS);
       }
       d.stats.cursor_seeks += 1;
@@ -1338,9 +1507,9 @@ impl BufferRuntime {
 
   fn hash_fnv1a32_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    let range = Self::check_range(&d.data, offset, len)?;
+    let range = Self::check_range(d.as_slice(), offset, len)?;
     let mut h: u32 = 0x811C9DC5;
-    for &word in &d.data[range] {
+    for &word in &d.as_slice()[range] {
       for byte in word.to_le_bytes() {
         h = (h ^ byte as u32).wrapping_mul(0x01000193);
       }
@@ -1350,9 +1519,9 @@ impl BufferRuntime {
 
   fn hash_fnv1a64_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<Vec<u32>, u32> {
     let d = unsafe { self.slot_shared(handle)? };
-    let range = Self::check_range(&d.data, offset, len)?;
+    let range = Self::check_range(d.as_slice(), offset, len)?;
     let mut h: u64 = 1469598103934665603;
-    for &word in &d.data[range] {
+    for &word in &d.as_slice()[range] {
       for byte in word.to_le_bytes() {
         h = (h ^ byte as u64).wrapping_mul(1099511628211);
       }
@@ -1368,7 +1537,7 @@ impl BufferRuntime {
       return Err(ERR_BOUNDS);
     }
     let needle = needle as u8;
-    let data = &d.data;
+    let data = d.as_slice();
     for at in start..end {
       let byte = ((data[at / 4] >> ((at % 4) * 8)) & 0xFF) as u8;
       if byte == needle {
@@ -1384,7 +1553,7 @@ impl BufferRuntime {
     if off >= d.byte_len {
       return Err(ERR_BOUNDS);
     }
-    let word = *d.data.get(off / 4).unwrap();
+    let word = unsafe { d.load(off / 4) };
     Ok((word >> ((off % 4) * 8)) & 0xFF)
   }
 
@@ -1394,8 +1563,7 @@ impl BufferRuntime {
     if off.checked_add(2).is_none_or(|end| end > d.byte_len) {
       return Err(ERR_BOUNDS);
     }
-    let data = &d.data;
-    let byte = |at: usize| (data[at / 4] >> ((at % 4) * 8)) & 0xFF;
+    let byte = |at: usize| (unsafe { d.load(at / 4) } >> ((at % 4) * 8)) & 0xFF;
     Ok(byte(off) | (byte(off + 1) << 8))
   }
 
@@ -1406,12 +1574,143 @@ impl BufferRuntime {
       return Err(ERR_BOUNDS);
     }
     if off % 4 == 0 {
-      Ok(d.data[off / 4])
+      Ok(unsafe { d.load(off / 4) })
     } else {
-      let data = &d.data;
-      let byte = |at: usize| (data[at / 4] >> ((at % 4) * 8)) & 0xFF;
+      let byte = |at: usize| (unsafe { d.load(at / 4) } >> ((at % 4) * 8)) & 0xFF;
       Ok(byte(off) | (byte(off + 1) << 8) | (byte(off + 2) << 16) | (byte(off + 3) << 24))
     }
+  }
+
+  /// Split a linear buffer at word offset `at` into two disjoint linear
+  /// regions.  Out-of-range `at` is clamped to `[0, len]`.  Both children
+  /// share one backing allocation (freed when the last region is freed) but
+  /// own disjoint ranges and may be mutated concurrently by workers.
+  fn split_impl(&self, handle: BufferHandle, at: u32) -> Result<(BufferHandle, BufferHandle), u32> {
+    let mut st = self.alloc.lock().unwrap();
+    let (l_data, r_data, l_bytes, r_bytes) = {
+      let d = unsafe { self.slot_mut(handle)? };
+      // Need two slots; freeing `handle` returns one slot itself.
+      let free_now = st.free.len() + 1;
+      let fresh = MAX_SLOTS.saturating_sub(st.next_slot as usize);
+      if free_now + fresh < 2 {
+        return Err(ERR_LEN);
+      }
+      let total = d.words;
+      let old_cap = d.capacity() as u64;
+      let byte_len = d.byte_len;
+      let cut = (at as usize).min(total);
+      let old = std::mem::replace(&mut d.data, BufferData::Owned(Vec::new()));
+      let (l_data, r_data) = match old {
+        BufferData::Owned(vec) => {
+          let words: Box<[UnsafeCell<u32>]> =
+            vec.into_iter().map(UnsafeCell::new).collect();
+          let backing = Arc::new(RegionBacking { words });
+          (
+            BufferData::Region { backing: backing.clone(), offset: 0, len: cut },
+            BufferData::Region { backing, offset: cut, len: total - cut },
+          )
+        }
+        BufferData::Region { backing, offset, len } => (
+          BufferData::Region { backing: backing.clone(), offset, len: cut },
+          BufferData::Region { backing, offset: offset + cut, len: len - cut },
+        ),
+      };
+      d.active = false;
+      d.data = BufferData::Owned(Vec::new());
+      d.refresh_ptr();
+      d.byte_len = 0;
+      d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
+      d.stats.ext_calls += 1;
+      d.stats.frees += 1;
+      st.free.push(handle.slot() as u16);
+      st.note_free(old_cap);
+      let l_bytes = byte_len.min(cut.saturating_mul(4));
+      let r_bytes = byte_len.saturating_sub(cut.saturating_mul(4));
+      (l_data, r_data, l_bytes, r_bytes)
+    };
+    let left = self.install_locked(&mut st, l_data, l_bytes)?;
+    let right = self.install_locked(&mut st, r_data, r_bytes)?;
+    Ok((left, right))
+  }
+
+  /// Join two adjacent regions from the same `split` allocation.  On error
+  /// both inputs are freed (linearity preserved) and an error code returned.
+  fn join_impl(&self, left: BufferHandle, right: BufferHandle) -> Result<BufferHandle, u32> {
+    let mut st = self.alloc.lock().unwrap();
+    if left.slot() == right.slot() {
+      return Err(ERR_INVALID);
+    }
+    let joined = {
+      let dl = unsafe { self.slot_mut(left)? };
+      let dr = unsafe { self.slot_mut(right)? };
+      let dl_cap = dl.capacity() as u64;
+      let dr_cap = dr.capacity() as u64;
+      let ok = match (&dl.data, &dr.data) {
+        (
+          BufferData::Region { backing: bl, offset: ol, len: ll },
+          BufferData::Region { backing: br, offset: or, len: lr },
+        ) => Arc::ptr_eq(bl, br) && *ol + *ll == *or && *or + *lr <= bl.words.len(),
+        _ => false,
+      };
+      let joined = if ok {
+        match (
+          std::mem::replace(&mut dl.data, BufferData::Owned(Vec::new())),
+          std::mem::replace(&mut dr.data, BufferData::Owned(Vec::new())),
+        ) {
+          (
+            BufferData::Region { backing: bl, offset: ol, len: ll },
+            BufferData::Region { backing: _br, offset: _or, len: lr },
+          ) => Some((bl, ol, ll + lr)),
+          _ => unreachable!(),
+        }
+      } else {
+        None
+      };
+      // Consume/free both inputs on both success and failure.
+      for d in [&mut *dl, &mut *dr] {
+        d.data = BufferData::Owned(Vec::new());
+        d.active = false;
+        d.cursor_owned = false;
+        d.refresh_ptr();
+        d.byte_len = 0;
+        d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
+        d.stats.ext_calls += 1;
+        d.stats.frees += 1;
+      }
+      st.note_free(dl_cap + dr_cap);
+      joined
+    };
+    st.free.push(left.slot() as u16);
+    st.free.push(right.slot() as u16);
+    match joined {
+      Some((backing, offset, len)) => {
+        self.install_locked(&mut st, BufferData::Region { backing, offset, len }, len * 4)
+      }
+      None => Err(ERR_INVALID),
+    }
+  }
+
+  fn copy_from_blob_impl(
+    &self,
+    handle: BufferHandle,
+    dst: u32,
+    blob: BlobHandle,
+    src: u32,
+    len: u32,
+  ) -> Result<(), u32> {
+    let source = self.blob_data(blob).ok_or(ERR_INVALID)?;
+    let src_start = src as usize;
+    let src_end = src_start.checked_add(len as usize).ok_or(ERR_BOUNDS)?;
+    if src_end > source.words.len() {
+      return Err(ERR_BOUNDS);
+    }
+    let d = unsafe { self.slot_mut(handle)? };
+    d.stats.ext_calls += 1;
+    let range = Self::check_range(d.as_slice(), dst, len)?;
+    d.as_slice_mut()[range].copy_from_slice(&source.words[src_start..src_end]);
+    d.stats.words_read += len as u64;
+    d.stats.words_written += len as u64;
+    Ok(())
   }
 
   fn export_ppm_impl(
@@ -1423,13 +1722,14 @@ impl BufferRuntime {
   ) -> Result<(), u32> {
     let d = unsafe { self.slot_shared(handle)? };
     let expected = width.checked_mul(height).ok_or(ERR_BOUNDS)?;
-    if expected != d.data.len() as u32 {
+    if expected != d.words as u32 {
       return Err(ERR_BOUNDS);
     }
     let file = std::fs::File::create(path).map_err(|_| ERR_IO)?;
     let mut out = BufWriter::new(file);
     write!(out, "P6\n{} {}\n255\n", width, height).map_err(|_| ERR_IO)?;
-    for &pixel in &d.data {
+    for index in 0..d.words {
+      let pixel = unsafe { d.load(index) };
       out
         .write_all(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8])
         .map_err(|_| ERR_IO)?;
@@ -1475,8 +1775,8 @@ impl BufferRuntime {
       total.cursor_seeks += d.stats.cursor_seeks;
       if d.active {
         total.live_buffers += 1;
-        total.live_words += d.data.capacity() as u64;
-        total.live_logical_words += d.data.len() as u64;
+        total.live_words += d.capacity() as u64;
+        total.live_logical_words += d.words as u64;
       }
     }
     let st = self.alloc.lock().unwrap();
@@ -1638,6 +1938,30 @@ impl BufferRuntime {
       ExtFn("hivm:buffer:freeze_flat", move |handle: BufferHandle| -> Result<BlobHandle, u32> {
         self.freeze_impl(handle)
       }),
+      ExtFn(
+        "hivm:buffer:copy_from_blob",
+        move |(handle, dst, blob, src, len): (BufferHandle, u32, BlobHandle, u32, u32)| -> (Result<Nil, u32>, BufferHandle) {
+          (self.copy_from_blob_impl(handle, dst, blob, src, len).map(|()| Nil), handle)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:split",
+        move |(handle, at): (BufferHandle, u32)| -> (u32, BufferHandle, BufferHandle) {
+          match self.split_impl(handle, at) {
+            Ok((a, b)) => (0, a, b),
+            Err(code) => (code, handle, BufferHandle(0)),
+          }
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:join",
+        move |(left, right): (BufferHandle, BufferHandle)| -> (Result<BufferHandle, u32>, BufferHandle) {
+          match self.join_impl(left, right) {
+            Ok(h) => (Ok(h), h),
+            Err(code) => (Err(code), BufferHandle(0)),
+          }
+        },
+      ),
       // Immutable readonly Blob operations.  `freeze` consumes the linear Buffer.
       ExtFn("hivm:buffer:freeze", move |handle: BufferHandle| -> Result<BlobHandle, u32> {
         self.freeze_impl(handle)
@@ -1795,6 +2119,56 @@ mod tests {
     let pair = rt.hash_fnv1a64_impl(h, 0, 2).unwrap();
     assert_eq!(pair, vec![h64 as u32, (h64 >> 32) as u32]);
     rt.free_impl(h).unwrap();
+  }
+
+  #[test]
+  fn split_regions_are_disjoint_and_joinable() {
+    let rt = BufferRuntime::new();
+    let h = rt.alloc_impl(6).unwrap();
+    for i in 0..6 { rt.store_u32_impl(h, i, 10 + i).unwrap(); }
+    let (a, b) = rt.split_impl(h, 2).unwrap();
+    assert_eq!(rt.len_impl(a).unwrap(), 2);
+    assert_eq!(rt.len_impl(b).unwrap(), 4);
+    assert_eq!(rt.load_u32_impl(a, 1).unwrap(), 11);
+    assert_eq!(rt.load_u32_impl(b, 0).unwrap(), 12);
+    assert_eq!(rt.load_u32_impl(b, 4).unwrap_err(), ERR_BOUNDS);
+    // disjoint mutation does not affect sibling.
+    rt.store_u32_impl(a, 0, 99).unwrap();
+    assert_eq!(rt.load_u32_impl(a, 0).unwrap(), 99);
+    assert_eq!(rt.load_u32_impl(b, 0).unwrap(), 12);
+    // copy_from_blob works on region and supports overlap-safe bulk copy.
+    let (c, d) = rt.split_impl(b, 2).unwrap();
+    rt.fill_impl(d, 0, 2, 7).unwrap();
+    rt.copy_impl(c, 1, 0, 1).unwrap();
+    assert_eq!(rt.load_u32_impl(c, 0).unwrap(), 12);
+    assert_eq!(rt.load_u32_impl(d, 1).unwrap(), 7);
+    let joined = rt.join_impl(c, d).unwrap();
+    assert_eq!(rt.len_impl(joined).unwrap(), 4);
+    assert_eq!(rt.load_u32_impl(joined, 3).unwrap(), 7);
+    // bulk blob -> buffer copy works into a split region.
+    let src = rt.alloc_impl(3).unwrap();
+    for i in 0..3 { rt.store_u32_impl(src, i, 30 + i).unwrap(); }
+    let blob = rt.freeze_impl(src).unwrap();
+    let (r1, r2) = rt.split_impl(rt.alloc_impl(4).unwrap(), 1).unwrap();
+    rt.copy_from_blob_impl(r2, 1, blob, 0, 2).unwrap();
+    assert_eq!(rt.load_u32_impl(r1, 0).unwrap(), 0);
+    assert_eq!(rt.load_u32_impl(r2, 1).unwrap(), 30);
+    assert_eq!(rt.load_u32_impl(r2, 2).unwrap(), 31);
+    assert_eq!(rt.copy_from_blob_impl(r2, 2, blob, 0, 2).unwrap_err(), ERR_BOUNDS);
+    rt.free_impl(r1).unwrap();
+    rt.free_impl(r2).unwrap();
+    // invalid join frees both and errors.
+    let h2 = rt.alloc_impl(2).unwrap();
+    let (e, f) = rt.split_impl(h2, 1).unwrap();
+    let g = rt.alloc_impl(1).unwrap();
+    assert_eq!(rt.join_impl(e, g).unwrap_err(), ERR_INVALID);
+    assert_eq!(rt.load_u32_impl(f, 0).unwrap(), 0);
+    rt.free_impl(f).unwrap();
+    rt.free_impl(a).unwrap();
+    rt.free_impl(joined).unwrap();
+    let st = rt.stats();
+    assert_eq!(st.live_buffers, 0);
+    assert_eq!(st.live_words, 0);
   }
 
   #[test]

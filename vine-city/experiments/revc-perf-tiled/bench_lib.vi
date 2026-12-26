@@ -287,7 +287,192 @@ fn tiled_render_frame(
   end_dep
 }
 
-fn run_scene(&io: &IO, tiled: Bool, ts: N32, verify: Bool, prefix: String) -> N32 {
+
+pub const TILED_OPT_PARALLEL: N32 = 1;
+pub const TILED_OPT_CACHE: N32 = 2;
+pub const TILED_OPT_TILES: N32 = 4;
+
+pub struct* TiledJobDesc(pub {
+  kind: N32, // 0 = world instance, 1 = car atomic
+  pass_filter: N32,
+  index: N32,
+});
+
+fn tiled_draw_desc(
+  &batch: &render::TiledBatch,
+  &dev: &render::Device,
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &car_scene: &scene::Scene,
+  car_xf: render::M4,
+  &lights: &render::LightSet,
+  &car_lights: &render::LightSet,
+  env_matrix: render::M4,
+  &d: &TiledJobDesc,
+) {
+  if d.kind == 0 {
+    let inst = iworld.instances.at(d.index).assume();
+    let lm = cache.models.at(inst.*.model_index).assume();
+    let ma = lm.*.model_atomics.at(inst.*.atomic_index).assume();
+    let geo = lm.*.geometries.at(ma.*.geometry_index).assume();
+    if ma.*.pipeline == render::PIPELINE_MATFX {
+      let mfx = ma.*.matfx.with_env_matrix(env_matrix);
+      render::tiled_batch_draw_geometry_instance_pass(
+        &batch, &dev, geo, inst.*.world, &lights, d.pass_filter,
+        ma.*.pipeline, &ma.*.skin, &mfx,
+      );
+    } else {
+      render::tiled_batch_draw_geometry_instance_pass(
+        &batch, &dev, geo, inst.*.world, &lights, d.pass_filter,
+        ma.*.pipeline, &ma.*.skin, &ma.*.matfx,
+      );
+    }
+  } else {
+    let a = car_scene.atomics.at(d.index).assume();
+    let world = render::M4::mul(car_xf, a.*.world);
+    if a.*.pipeline == render::PIPELINE_MATFX {
+      let mfx = a.*.matfx.with_env_matrix(env_matrix);
+      render::tiled_batch_draw_geometry_instance_pass(
+        &batch, &dev, &a.*.geometry, world, &car_lights, d.pass_filter,
+        a.*.pipeline, &a.*.skin, &mfx,
+      );
+    } else {
+      render::tiled_batch_draw_geometry_instance_pass(
+        &batch, &dev, &a.*.geometry, world, &car_lights, d.pass_filter,
+        a.*.pipeline, &a.*.skin, &a.*.matfx,
+      );
+    }
+  }
+}
+
+fn tiled_render_frame_fast(
+  &io: &IO,
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &car_scene: &scene::Scene,
+  car_pos: render::V3,
+  car_heading: F32,
+  width: N32, height: N32,
+  ts: N32,
+  frame_id: N32, dep_in: N32,
+  &tiled_cache: &render::TiledCache,
+  target: render::TiledTarget,
+  flags: N32,
+  verify: Bool, out_path: String,
+) -> (N32, render::TiledTarget) {
+  let gate0 = bench_begin_dep(frame_id, dep_in);
+  let gate = bench_begin_dep(frame_id + 100, gate0);
+  let zero = dep_zero(gate);
+  let w = width ^ zero;
+  let h = height ^ zero;
+  let opts = scene::default_render_options(width, height, scene::clear_rgba_from_rgb24(0x9FC5E8));
+  let clear_rgba = opts.clear_rgba ^ zero;
+  let dev = render::Device::new(width, height);
+  scene::configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  let cam = chase_camera(car_pos, car_heading, w, h);
+  dev.begin_camera(cam);
+  let batch = render::tiled_batch_new(&dev);
+  let lights = render::LightSet::from_lights(&iworld.lights);
+  let env_matrix = scene::matfx_env_matrix_for_camera(&cam);
+  let descs: Array[TiledJobDesc] = Array::empty;
+  let pass = 0;
+  while pass < 2 {
+    let pass_filter = if pass == 0 { render::PASS_OPAQUE } else { render::PASS_BLEND };
+    let i = 0;
+    while i < iworld.instances.len() {
+      let inst = iworld.instances.at(i).assume();
+      let lm = cache.models.at(inst.*.model_index).assume();
+      let ma = lm.*.model_atomics.at(inst.*.atomic_index).assume();
+      if (ma.*.flags & render::ATOMIC_RENDER) != 0 {
+        if pass == 0 or ma.*.has_blend {
+          descs.push_back(TiledJobDesc({ kind: 0, pass_filter, index: i }));
+        }
+      }
+      i += 1;
+    }
+    pass += 1;
+  }
+  let cpos = #revc::math::vec3(car_pos.x, car_pos.y, car_pos.z);
+  let car_xf = mats_from_revc(&#revc::math::mat4_from_pos_rot_z(cpos, car_heading));
+  let car_lights = render::LightSet::from_lights(&car_scene.lights);
+  let ci = 0;
+  while ci < car_scene.atomics.len() {
+    let a = car_scene.atomics.at(ci).assume();
+    if (a.*.flags & render::ATOMIC_RENDER) != 0 {
+      descs.push_back(TiledJobDesc({ kind: 1, pass_filter: render::PASS_OPAQUE, index: ci }));
+      descs.push_back(TiledJobDesc({ kind: 1, pass_filter: render::PASS_BLEND, index: ci }));
+    }
+    ci += 1;
+  }
+  if (flags & TILED_OPT_PARALLEL) != 0 {
+    let dev_ref = &dev;
+    let cache_ref = &cache;
+    let iworld_ref = &iworld;
+    let car_ref = &car_scene;
+    let lights_ref = &lights;
+    let car_lights_ref = &car_lights;
+    let chunks = descs.map_unordered(fn* (d: TiledJobDesc) -> render::TiledBatch {
+      let chunk = render::tiled_batch_new(dev_ref);
+      tiled_draw_desc(
+        &chunk, dev_ref, cache_ref, iworld_ref, car_ref, car_xf,
+        lights_ref, car_lights_ref, env_matrix, &d,
+      );
+      chunk
+    });
+    render::tiled_batch_merge_preps(&batch, chunks);
+  } else {
+    let di = 0;
+    while di < descs.len() {
+      let d = descs.at(di).assume();
+      tiled_draw_desc(
+        &batch, &dev, &cache, &iworld, &car_scene, car_xf,
+        &lights, &car_lights, env_matrix, d,
+      );
+      di += 1;
+    }
+  }
+  let prep_dep = bench_end(frame_id + 100, render::tiled_batch_sync(&batch));
+  let _ = prep_dep;
+  let composite = (flags & TILED_OPT_TILES) == 0;
+  let color = Buffer::alloc(if composite { width * height } else { 0 }).assume();
+  let depth = Buffer::alloc(if composite { width * height } else { 0 }).assume();
+  let stencil = Buffer::alloc(if composite { width * height } else { 0 }).assume();
+  let local_cache = render::tiled_cache_new();
+  let cache_ref = if (flags & TILED_OPT_CACHE) != 0 { &tiled_cache } else { &local_cache };
+  let (target_next, rs, ts_stats) = render::tiled_batch_finish_target(
+    batch, &dev, target, clear_rgba, opts.clear_mode,
+    cache_ref, composite, &color, &depth, &stencil,
+  );
+  let sync0 = 0;
+  let sync1 = 0;
+  if composite {
+    sync0 = color.load_u32(0).or_use(0);
+    sync1 = color.load_u32(width * height - 1).or_use(0);
+  } else {
+    sync0 = render::tiled_target_sync(&target_next);
+  }
+  if verify {
+    if composite {
+      color.export_ppm(out_path, width, height).or_use(());
+    } else {
+      let vcolor = Buffer::alloc(width * height).assume();
+      let vdepth = Buffer::alloc(width * height).assume();
+      let vstencil = Buffer::alloc(width * height).assume();
+      render::tiled_target_composite(&target_next, &vcolor, &vdepth, &vstencil);
+      vcolor.export_ppm(out_path, width, height).or_use(());
+      vcolor.free().or_use(());
+      vdepth.free().or_use(());
+      vstencil.free().or_use(());
+    }
+  }
+  let end_dep = bench_end(frame_id, sync0 ^ sync1 ^ rs.pixels_written ^ rs.triangles);
+  io.println("FRAME {frame_id} tiled tris={rs.triangles} newsrc={ts_stats.tri_count} clipped={rs.triangles_clipped} culled={rs.triangles_culled} rejected={rs.triangles_rejected} pix={rs.pixels_written} pass={ts_stats.pass_count} tex={ts_stats.tex_count} atlas={ts_stats.atlas_words} grid={ts_stats.tiles_x}x{ts_stats.tiles_y} bins={ts_stats.bin_entries} nonempty={ts_stats.nonempty_tiles} tested={ts_stats.fragments_tested} passed={ts_stats.fragments_passed}");
+  color.free().or_use(()); depth.free().or_use(()); stencil.free().or_use(());
+  (end_dep, target_next)
+}
+
+fn run_scene(&io: &IO, tiled: Bool, fast: Bool, flags: N32, ts: N32, verify: Bool, prefix: String) -> N32 {
   let display = Display::take(&io).assume();
   let params = display.params();
   let width = params >> 16;
@@ -361,8 +546,14 @@ fn run_scene(&io: &IO, tiled: Bool, ts: N32, verify: Bool, prefix: String) -> N3
   ).assume();
   let iworld = res.0;
   let astats = res.1;
-  let modelabel = if tiled { "tiled" } else { "flat" };
+  let modelabel = if tiled { if fast { "tiled_fast" } else { "tiled" } } else { "flat" };
   io.println("BENCH res={width}x{height} mode={modelabel} ts={ts} instances={astats.instances_added} models={cache.model_loads} txds={cache.txd_loads}");
+  let tcache = render::tiled_cache_new();
+  let tiled_target = if tiled and fast {
+    render::tiled_target_new(width, height, ts)
+  } else {
+    render::tiled_target_new(0, 0, 4)
+  };
 
   // Seed the first frame's bench dependency from loaded scene values so the
   // host timer starts only after setup/parse/streaming has actually completed
@@ -399,7 +590,17 @@ fn run_scene(&io: &IO, tiled: Bool, ts: N32, verify: Bool, prefix: String) -> N3
         prefix ++ "_tick" ++ (tick as String) ++ ".ppm"
       } else { "" };
       if tiled {
-        dep = tiled_render_frame(&io, &cache, &iworld, &car_scene, pos, car.heading, width, height, ts, frame_no, dep, verify, out_path);
+        if fast {
+          let (ndep, ntarget) = tiled_render_frame_fast(
+            &io, &cache, &iworld, &car_scene, pos, car.heading,
+            width, height, ts, frame_no, dep,
+            &tcache, tiled_target, flags, verify, out_path,
+          );
+          dep = ndep;
+          tiled_target = ntarget;
+        } else {
+          dep = tiled_render_frame(&io, &cache, &iworld, &car_scene, pos, car.heading, width, height, ts, frame_no, dep, verify, out_path);
+        }
       } else {
         dep = flat_render_frame(&io, &cache, &iworld, &car_scene, pos, car.heading, width, height, frame_no, dep, verify, out_path);
       }
@@ -418,6 +619,10 @@ fn run_scene(&io: &IO, tiled: Bool, ts: N32, verify: Bool, prefix: String) -> N3
     }
   }
   io.println("BENCH frames={frame_no}");
+  if fast {
+    io.println("CACHE builds={tcache.builds} hits={tcache.hits}");
+  }
+  render::tiled_target_free(tiled_target);
   body_dff.free().or_use(());
   body_txd.free().or_use(());
   wheels_dff.free().or_use(());
@@ -428,9 +633,13 @@ fn run_scene(&io: &IO, tiled: Bool, ts: N32, verify: Bool, prefix: String) -> N3
 }
 
 pub fn run_flat(&io: &IO, verify: Bool, prefix: String) -> N32 {
-  run_scene(&io, false, 0, verify, prefix)
+  run_scene(&io, false, false, 0, 0, verify, prefix)
 }
 
 pub fn run_tiled(&io: &IO, ts: N32, verify: Bool, prefix: String) -> N32 {
-  run_scene(&io, true, ts, verify, prefix)
+  run_scene(&io, true, false, 0, ts, verify, prefix)
+}
+
+pub fn run_tiled_fast(&io: &IO, ts: N32, verify: Bool, prefix: String, flags: N32) -> N32 {
+  run_scene(&io, true, true, flags, ts, verify, prefix)
 }
