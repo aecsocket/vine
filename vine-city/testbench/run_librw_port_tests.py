@@ -15,6 +15,7 @@ OUT = HERE / "librw_port_test_report.json"
 
 TESTS = [
     ("core", ["python3", "vine-city/experiments/librw-port/run.py"]),
+    ("core2", ["python3", "vine-city/experiments/librw-core2/run.py"]),
     ("wire", ["python3", "vine-city/experiments/librw-wire/run.py"]),
     ("scene", ["python3", "vine-city/experiments/librw-scene/run.py"]),
     ("render", ["python3", "vine-city/experiments/librw-render/run_tests.py"]),
@@ -22,6 +23,10 @@ TESTS = [
     ("plugins", ["python3", "vine-city/experiments/librw-plugins/run.py"]),
     ("caps", ["bash", "vine-city/experiments/librw-caps/run_tests.sh"]),
     ("caps_scene", ["python3", "vine-city/experiments/librw-caps-scene/run_tests.py", "--workers", "16"]),
+    ("engine", ["python3", "vine-city/experiments/librw-engine/run_tests.py"]),
+    ("world", ["python3", "vine-city/experiments/librw-world/run.py"]),
+    ("oracle_data", ["python3", "vine-city/testbench/librw/run_parity.py", "--skip-build", "--skip-corpus", "--skip-render", "--report", "/tmp/opencode/librw-port-gate-oracle-data.json"]),
+    ("oracle_scene", ["python3", "vine-city/testbench/librw/run_scene_parity.py", "--runs", "2", "--report", "/tmp/opencode/librw-port-gate-scene.json", "--out-dir", "/tmp/opencode/librw-port-gate-scene-out"]),
     ("canonical_bench", ["python3", "vine-city/experiments/librw-render/run_bench.py"]),
 ]
 
