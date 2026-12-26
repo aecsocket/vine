@@ -1,0 +1,316 @@
+/// RenderWare scene texture loading: core TXD -> renderer `Texture`.
+///
+/// Parses a TexDictionary through `#librw::texture`/`#librw::raster` (core
+/// data subsystem), decodes every real TXD mip level into RW-order RGBA words
+/// and freezes the result into a renderer `render::Texture` with the real
+/// level offsets/dimensions and mapped filter/addressing/alpha metadata.
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
+use #librw::base::ID_MATFX;
+use #librw::texture::{
+  parse_txd, parse_texture_native, decode_level, filter_mode, address_u, address_v,
+};
+use #librw::raster::fnv1a_pixels;
+use #librw::stream::ChunkHdr;
+use #librw::render;
+
+pub struct* TextureLevelMeta(pub {
+  index: N32,
+  width: N32,
+  height: N32,
+  source_size: N32,
+  alpha_kind: N32,
+  decode_ok: Bool,
+  fnv1a32_canonical: N32,
+  fnv1a64_rgba: N64,
+});
+
+pub struct* TextureMeta(pub {
+  name: String,
+  mask: String,
+  source: String,
+  platform: N32,
+  format: N32,
+  d3d_format: N32,
+  compression: N32,
+  filter_addressing: N32,
+  filter: N32,
+  address_u: N32,
+  address_v: N32,
+  width: N32,
+  height: N32,
+  source_has_alpha: Bool,
+  source_levels: N32,
+  render_levels: N32,
+  alpha_kind: N32,
+  has_alpha: Bool,
+  decode_ok: Bool,
+  levels: Array[TextureLevelMeta],
+});
+
+pub struct* TextureSet(pub {
+  textures: Array[render::Texture],
+  names: Array[String],
+  masks: Array[String],
+  metas: Array[TextureMeta],
+});
+
+pub fn empty_texture_set() -> TextureSet {
+  TextureSet({
+    textures: Array::empty,
+    names: Array::empty,
+    masks: Array::empty,
+    metas: Array::empty,
+  })
+}
+
+/// Convert canonical `0xAARRGGBB` core/raster pixel words to RenderWare
+/// renderer byte order `0xAABBGGRR` (R in low byte, then G, B, A).
+pub fn canonical_word_to_rw(w: N32) -> N32 {
+  ((w >> 16) & 0xFF) | (w & 0xFF00) | ((w & 0xFF) << 16) | (w & 0xFF000000)
+}
+
+/// RW-order word back to canonical `0xAARRGGBB` (test/verification helper).
+pub fn rw_word_to_canonical(w: N32) -> N32 {
+  canonical_word_to_rw(w)
+}
+
+pub fn map_filter(f: N32) -> N32 {
+  if f >= 1 and f <= 6 { f } else { render::FILTER_NEAREST }
+}
+
+pub fn map_address(a: N32) -> N32 {
+  if a >= 1 and a <= 4 { a } else { render::ADDRESS_WRAP }
+}
+
+fn fnv64_rgba_canonical(&words: &Buffer, count: N32) -> N64 {
+  let h: N64 = 1469598103934665603[N64];
+  let mut_h = h;
+  let i = 0;
+  while i < count {
+    let w = words.load_u32(i).or_use(0);
+    let r = (w >> 16) & 0xFF;
+    let g = (w >> 8) & 0xFF;
+    let b = w & 0xFF;
+    let a = (w >> 24) & 0xFF;
+    mut_h = (mut_h ^ (r as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (g as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (b as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (a as N64)) * 1099511628211[N64];
+    i += 1;
+  }
+  mut_h
+}
+
+/// Uses every real TXD level (no synthesized mips); only if the core texture
+/// has no decodable levels it falls back to a 1x1 white placeholder.
+pub fn decode_core_texture(
+  &src: &Buffer,
+  &t: &#librw::texture::Texture,
+  source: String,
+) -> (render::Texture, TextureMeta) {
+  let fr = map_filter(filter_mode(&t));
+  let au = map_address(address_u(&t));
+  let av = map_address(address_v(&t));
+  let nlev = t.levels.len();
+
+  let mut_total: N32 = 0;
+  let li0 = 0;
+  while li0 < nlev {
+    let lvl = t.levels.get(li0).assume();
+    mut_total += lvl.width * lvl.height;
+    li0 += 1;
+  }
+
+  if nlev == 0 or mut_total == 0 {
+    let data = Buffer::alloc(1).assume();
+    data.store_u32(0, render::RGBA_WHITE).or_use(());
+    let blob = Blob::freeze(data).assume();
+    let tex = render::Texture::from_levels(
+      1, 1, blob, Array::single(0), Array::single(1), Array::single(1),
+      false, 0,
+    ).with_filter_address(fr, au, av);
+    let meta = TextureMeta({
+      name: t.name, mask: t.mask, source,
+      platform: t.platform, format: t.format, d3d_format: t.d3d_format,
+      compression: t.compression, filter_addressing: t.filter_addressing,
+      filter: fr, address_u: au, address_v: av,
+      width: t.width, height: t.height, source_has_alpha: t.has_alpha,
+      source_levels: nlev, render_levels: 1, alpha_kind: 0,
+      has_alpha: false, decode_ok: false,
+      levels: Array::empty,
+    });
+    return (tex, meta);
+  }
+
+  let data = Buffer::alloc(mut_total).assume();
+  let offsets: Array[N32] = Array::empty;
+  let widths: Array[N32] = Array::empty;
+  let heights: Array[N32] = Array::empty;
+  let level_metas: Array[TextureLevelMeta] = Array::empty;
+  let mut_offsets = offsets;
+  let mut_widths = widths;
+  let mut_heights = heights;
+  let mut_level_metas = level_metas;
+
+  let mut_cur: N32 = 0;
+  let mut_l0_kind: N32 = 0;
+  let mut_all_ok = true;
+  let li = 0;
+  while li < nlev {
+    let lvl = t.levels.get(li).assume();
+    let nwords = lvl.width * lvl.height;
+    let tmp = Buffer::alloc(if nwords > 0 { nwords } else { 1 }).assume();
+    let dec = decode_level(&src, &t, li, &tmp);
+    let h32 = fnv1a_pixels(&tmp, 0, nwords);
+    let ak = if dec.ok { dec.alpha_kind } else { 0 };
+    if li == 0 { mut_l0_kind = ak; }
+    if !dec.ok { mut_all_ok = false; }
+    // Copy converted RW-order words into the packed texture blob.
+    let j = 0;
+    while j < nwords {
+      let w = tmp.load_u32(j).or_use(0);
+      data.store_u32(mut_cur + j, canonical_word_to_rw(w)).or_use(());
+      j += 1;
+    }
+    tmp.free().or_use(());
+    // Hash verified on the converted render words (same RGBA bytes order).
+    let h64 = fnv64_rw_words_at(&data, mut_cur, nwords);
+    mut_offsets.push_back(mut_cur);
+    mut_widths.push_back(lvl.width);
+    mut_heights.push_back(lvl.height);
+    mut_level_metas.push_back(TextureLevelMeta({
+      index: li,
+      width: lvl.width,
+      height: lvl.height,
+      source_size: lvl.size,
+      alpha_kind: ak,
+      decode_ok: dec.ok,
+      fnv1a32_canonical: h32,
+      fnv1a64_rgba: h64,
+    }));
+    mut_cur += nwords;
+    li += 1;
+  }
+  let blob = Blob::freeze(data).assume();
+  let render_levels = mut_offsets.len();
+  let has_alpha = mut_l0_kind != 0;
+  let tex = render::Texture::from_levels(
+    t.width, t.height, blob, mut_offsets, mut_widths, mut_heights,
+    has_alpha, mut_l0_kind,
+  ).with_filter_address(fr, au, av);
+  let meta = TextureMeta({
+    name: t.name, mask: t.mask, source,
+    platform: t.platform, format: t.format, d3d_format: t.d3d_format,
+    compression: t.compression, filter_addressing: t.filter_addressing,
+    filter: fr, address_u: au, address_v: av,
+    width: t.width, height: t.height, source_has_alpha: t.has_alpha,
+    source_levels: nlev, render_levels,
+    alpha_kind: mut_l0_kind, has_alpha,
+    decode_ok: mut_all_ok and nlev > 0 and render_levels == nlev,
+    levels: mut_level_metas,
+  });
+  (tex, meta)
+}
+
+fn fnv64_rw_words_at(&words: &Buffer, offset: N32, count: N32) -> N64 {
+  let h: N64 = 1469598103934665603[N64];
+  let mut_h = h;
+  let i = 0;
+  while i < count {
+    let w = words.load_u32(offset + i).or_use(0);
+    let r = w & 0xFF;
+    let g = (w >> 8) & 0xFF;
+    let b = (w >> 16) & 0xFF;
+    let a = (w >> 24) & 0xFF;
+    mut_h = (mut_h ^ (r as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (g as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (b as N64)) * 1099511628211[N64];
+    mut_h = (mut_h ^ (a as N64)) * 1099511628211[N64];
+    i += 1;
+  }
+  mut_h
+}
+
+/// Parse a TXD stream and convert every texture / real mip level.
+pub fn load_txd_textures(&src: &Buffer, len: N32, source: String) -> TextureSet {
+  let dict = parse_txd(&src, len);
+  let textures: Array[render::Texture] = Array::empty;
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let metas: Array[TextureMeta] = Array::empty;
+  let mut_textures = textures;
+  let mut_names = names;
+  let mut_masks = masks;
+  let mut_metas = metas;
+  let ti = 0;
+  while ti < dict.textures.len() {
+    let t = dict.textures.get(ti).assume();
+    let (rtex, meta) = decode_core_texture(&src, &t, source);
+    mut_textures.push_back(rtex);
+    mut_names.push_back(t.name);
+    mut_masks.push_back(t.mask);
+    mut_metas.push_back(meta);
+    ti += 1;
+  }
+  TextureSet({
+    textures: mut_textures,
+    names: mut_names,
+    masks: mut_masks,
+    metas: mut_metas,
+  })
+}
+
+/// Decode one embedded `ID_TEXTURENATIVE` chunk from a DFF/plugin payload.
+pub fn decode_embedded_native_texture(
+  &src: &Buffer,
+  native_chunk: ChunkHdr,
+  source: String,
+) -> (render::Texture, TextureMeta) {
+  let t = parse_texture_native(&src, native_chunk);
+  decode_core_texture(&src, &t, source)
+}
+
+/// Append texture set `b` after `a` (used to merge body + wheel TXDs so
+/// material texture indices resolve against one dictionary order).
+pub fn merge_texture_sets(&a: &TextureSet, &b: &TextureSet) -> TextureSet {
+  let textures: Array[render::Texture] = Array::empty;
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let metas: Array[TextureMeta] = Array::empty;
+  let mut_textures = textures;
+  let mut_names = names;
+  let mut_masks = masks;
+  let mut_metas = metas;
+  let i = 0;
+  while i < a.textures.len() {
+    mut_textures.push_back(a.textures.get(i).assume());
+    mut_names.push_back(a.names.get(i).assume());
+    mut_masks.push_back(a.masks.get(i).assume());
+    mut_metas.push_back(a.metas.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < b.textures.len() {
+    mut_textures.push_back(b.textures.get(i).assume());
+    mut_names.push_back(b.names.get(i).assume());
+    mut_masks.push_back(b.masks.get(i).assume());
+    mut_metas.push_back(b.metas.get(i).assume());
+    i += 1;
+  }
+  TextureSet({
+    textures: mut_textures,
+    names: mut_names,
+    masks: mut_masks,
+    metas: mut_metas,
+  })
+}
+
+/// Find a texture index in the set by name/mask (core material convention).
+pub fn find_texture_index(&set: &TextureSet, name: String, mask: String) -> I32 {
+  #librw::material::find_texture_index_by_name(&set.names, &set.masks, name, mask)
+}
+
+/// Guard constant imported for downstream modules/tests (plugin id used by
+/// MatFX material plugins and embedded texture chunks).
+pub const MATFX_PLUGIN_ID: N32 = ID_MATFX;

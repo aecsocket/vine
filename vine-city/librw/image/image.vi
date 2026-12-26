@@ -1,0 +1,1898 @@
+/// RenderWare Image type + TGA/BMP/PNG codecs in pure Vine.
+///
+/// Decodes TGA (palette/truecolor/gray, uncompressed + RLE), BMP (uncompressed
+/// BI_RGB/BI_BITFIELDS, 1/4/8/16/24/32-bit, palettes, top/bottom origin) and
+/// PNG (non-interlaced, bit depths 1/2/4/8/16, color types 0/2/3/4/6, with
+/// palette + tRNS) into canonical top-left RGBA8888 (`0xAARRGGBB`) words.
+/// Also provides simple TGA/BMP encoders, mask helpers and pixel hashes.
+/// Host `Buffer` is only used as generic linear input memory.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::stream::{
+  u8_at, u16_at, u32_at, set_u8_at, in_bounds,
+};
+use #librw::base::fnv1a_bytes;
+
+pub struct* Image(pub {
+  ok: Bool,
+  width: N32,
+  height: N32,
+  depth: N32,
+  bpp: N32,
+  stride: N32,
+  px: Array[N32],       // canonical top-left RGBA 0xAARRGGBB
+  palette: Array[N32],  // canonical palette if indexed source
+  indices: Array[N32],  // palette indices if indexed source
+  indexed: Bool,
+  format_name: String,
+});
+
+pub fn empty_image() -> Image {
+  Image({
+    ok: false, width: 0, height: 0, depth: 0, bpp: 0, stride: 0,
+    px: Array::empty, palette: Array::empty, indices: Array::empty,
+    indexed: false, format_name: "",
+  })
+}
+
+pub fn image_pack(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+fn resolve_indexed_px(&img: &Image) -> Array[N32] {
+  if img.indexed and img.indices.len() == img.px.len() and img.palette.len() > 0 {
+    let out: Array[N32] = Array::new(img.px.len(), 0xFF000000);
+    let i = 0;
+    while i < img.px.len() {
+      let idx = img.indices.get(i).assume();
+      let w = if idx < img.palette.len() { img.palette.get(idx).assume() } else { 0xFF000000 };
+      out.at(i).assume().* = w;
+      i += 1;
+    }
+    out
+  } else {
+    img.px
+  }
+}
+
+fn alpha_from_source(&img: &Image, &resolved: &Array[N32], i: N32) -> N32 {
+  if img.indexed and img.indices.len() > i and img.palette.len() > 0 {
+    let idx = img.indices.get(i).assume();
+    let w = if idx < img.palette.len() { img.palette.get(idx).assume() } else { 0xFF000000 };
+    (w >> 24) & 0xFF
+  } else {
+    let w = if i < resolved.len() { resolved.get(i).assume() } else { 0xFF000000 };
+    (w >> 24) & 0xFF
+  }
+}
+
+/// librw Image::makeMask: copy max RGB channel into alpha (palette entry for
+/// indexed images, pixel alpha otherwise).
+pub fn image_make_mask(&img: &Image) -> Image {
+  if img.indexed and img.palette.len() > 0 {
+    let newpal: Array[N32] = Array::empty;
+    let i = 0;
+    while i < img.palette.len() {
+      let w = img.palette.get(i).assume();
+      let r = (w >> 16) & 0xFF;
+      let g = (w >> 8) & 0xFF;
+      let b = w & 0xFF;
+      let m = if r >= g and r >= b { r } else { if g >= b { g } else { b } };
+      newpal.push_back((m << 24) | (w & 0x00FFFFFF));
+      i += 1;
+    }
+    let out = Image({
+      ok: img.ok, width: img.width, height: img.height, depth: img.depth,
+      bpp: img.bpp, stride: img.stride, px: img.px, palette: newpal,
+      indices: img.indices, indexed: img.indexed, format_name: img.format_name,
+    });
+    out.px = img.px; // value copy
+    let fixed_px = resolve_indexed_px(&out);
+    Image({
+      ok: img.ok, width: img.width, height: img.height, depth: img.depth,
+      bpp: img.bpp, stride: img.stride, px: fixed_px, palette: newpal,
+      indices: img.indices, indexed: img.indexed, format_name: img.format_name,
+    })
+  } else {
+    let out: Array[N32] = Array::empty;
+    let i = 0;
+    while i < img.px.len() {
+      let w = img.px.get(i).assume();
+      let r = (w >> 16) & 0xFF;
+      let g = (w >> 8) & 0xFF;
+      let b = w & 0xFF;
+      let m = if r >= g and r >= b { r } else { if g >= b { g } else { b } };
+      out.push_back((m << 24) | (w & 0x00FFFFFF));
+      i += 1;
+    }
+    Image({
+      ok: img.ok, width: img.width, height: img.height, depth: img.depth,
+      bpp: img.bpp, stride: img.stride, px: out, palette: img.palette,
+      indices: img.indices, indexed: img.indexed, format_name: img.format_name,
+    })
+  }
+}
+
+/// librw Image::applyMask: copy mask alpha into target (target becomes 32-bit,
+/// non-indexed).  Mirrors the reference rejection of 16/24-bit masks.
+pub fn image_apply_mask(&img: &Image, &mask: &Image) -> Image {
+  if img.width != mask.width or img.height != mask.height or
+     mask.depth == 16 or mask.depth == 24 {
+    return img;
+  }
+  let src = resolve_indexed_px(&img);
+  let mmask = resolve_indexed_px(&mask);
+  let out: Array[N32] = Array::new(img.width * img.height, 0);
+  let i = 0;
+  while i < out.len() {
+    let a = alpha_from_source(&mask, &mmask, i);
+    let w = if i < src.len() { src.get(i).assume() } else { 0 };
+    out.at(i).assume().* = (a << 24) | (w & 0x00FFFFFF);
+    i += 1;
+  }
+  Image({
+    ok: img.ok, width: img.width, height: img.height, depth: 32,
+    bpp: 4, stride: img.width * 4, px: out, palette: Array::empty,
+    indices: Array::empty, indexed: false, format_name: img.format_name,
+  })
+}
+
+/// librw Image::removeMask.
+pub fn image_remove_mask(&img: &Image) -> Image {
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < img.px.len() {
+    out.push_back(img.px.get(i).assume() | 0xFF000000);
+    i += 1;
+  }
+  let newpal: Array[N32] = Array::empty;
+  let p = 0;
+  while p < img.palette.len() {
+    newpal.push_back(img.palette.get(p).assume() | 0xFF000000);
+    p += 1;
+  }
+  let fixed = if img.indexed { resolve_indexed_px(&Image({
+    ok: img.ok, width: img.width, height: img.height, depth: img.depth,
+    bpp: img.bpp, stride: img.stride, px: out, palette: newpal,
+    indices: img.indices, indexed: img.indexed, format_name: img.format_name,
+  })) } else { out };
+  Image({
+    ok: img.ok, width: img.width, height: img.height, depth: img.depth,
+    bpp: img.bpp, stride: img.stride, px: fixed, palette: newpal,
+    indices: img.indices, indexed: img.indexed, format_name: img.format_name,
+  })
+}
+
+/// librw Image::extractMask: returns an 8-bit indexed grayscale image whose
+/// palette is 0..255 grey and whose indices are the source alpha values.
+pub fn image_extract_mask(&img: &Image) -> Image {
+  let palette: Array[N32] = Array::new(256, 0xFF000000);
+  let i = 0;
+  while i < 256 {
+    palette.at(i).assume().* = image_pack(i, i, i, 255);
+    i += 1;
+  }
+  let total = img.width * img.height;
+  let src = resolve_indexed_px(&img);
+  let indices: Array[N32] = Array::new(total, 0);
+  let px: Array[N32] = Array::new(total, 0xFF000000);
+  let k = 0;
+  while k < total {
+    let mut_a = 255;
+    if img.indexed {
+      mut_a = alpha_from_source(&img, &src, k);
+    } else {
+      if img.depth == 24 or img.depth == 8 and !img.indexed {
+        mut_a = 255;
+      } else {
+        let w = if k < src.len() { src.get(k).assume() } else { 0xFF000000 };
+        mut_a = (w >> 24) & 0xFF;
+      }
+    }
+    let gray = image_pack(mut_a, mut_a, mut_a, 255);
+    indices.at(k).assume().* = mut_a;
+    px.at(k).assume().* = gray;
+    k += 1;
+  }
+  Image({
+    ok: true, width: img.width, height: img.height, depth: 8,
+    bpp: 1, stride: img.width, px, palette, indices, indexed: true,
+    format_name: "mask",
+  })
+}
+
+/// librw Image::compressPalette: 8-bit indexed image whose indices all fit in
+/// 4 bits is marked depth 4.
+pub fn image_compress_palette(&img: &Image) -> Image {
+  if img.depth != 8 or !img.indexed or img.indices.len() == 0 {
+    return img;
+  }
+  let i = 0;
+  let fits = true;
+  while i < img.indices.len() and fits {
+    if img.indices.get(i).assume() > 15 { fits = false; }
+    i += 1;
+  }
+  if !fits {
+    return img;
+  }
+  Image({
+    ok: img.ok, width: img.width, height: img.height, depth: 4,
+    bpp: img.bpp, stride: img.stride, px: img.px, palette: img.palette,
+    indices: img.indices, indexed: true, format_name: img.format_name,
+  })
+}
+
+/// librw Image::unpalletize.
+pub fn image_unpalletize(&img: &Image, force_alpha: Bool) -> Image {
+  if img.depth > 8 {
+    return img;
+  }
+  let src = resolve_indexed_px(&img);
+  let hasa = force_alpha or Image::has_alpha(&img);
+  let ndepth: N32 = if hasa { 32 } else { 24 };
+  let out: Array[N32] = Array::new(src.len(), 0xFF000000);
+  let i = 0;
+  while i < src.len() {
+    let w = src.get(i).assume();
+    if hasa {
+      out.at(i).assume().* = w;
+    } else {
+      out.at(i).assume().* = w | 0xFF000000;
+    }
+    i += 1;
+  }
+  Image({
+    ok: img.ok, width: img.width, height: img.height, depth: ndepth,
+    bpp: if ndepth < 8 { 1 } else { ndepth / 8 },
+    stride: img.width * if ndepth < 8 { 1 } else { ndepth / 8 },
+    px: out, palette: Array::empty, indices: Array::empty, indexed: false,
+    format_name: img.format_name,
+  })
+}
+
+/// librw Image::convertTo32.
+pub fn image_convert_to32(&img: &Image) -> Image {
+  if img.depth == 4 or img.depth == 8 or img.indexed {
+    return image_unpalletize(&img, true);
+  }
+  if img.depth == 16 or img.depth == 24 or img.depth == 32 {
+    let out = resolve_indexed_px(&img);
+    return Image({
+      ok: img.ok, width: img.width, height: img.height, depth: 32,
+      bpp: 4, stride: img.width * 4, px: out, palette: Array::empty,
+      indices: Array::empty, indexed: false, format_name: img.format_name,
+    });
+  }
+  img
+}
+
+// ---------------------------------------------------------------------------
+// ColorQuant / Image::palettize (port of image.cpp octree quantizer)
+// ---------------------------------------------------------------------------
+
+const QN_NONE: N32 = 0xFFFFFFFF;
+
+struct* QTree(pub {
+  r: Array[N32],
+  g: Array[N32],
+  b: Array[N32],
+  a: Array[N32],
+  count: Array[N32],
+  parent: Array[N32],
+  children: Array[N32],
+  in_leaf: Array[N32],
+  pal_index: Array[N32],
+  leaves: Array[N32],
+  next_id: N32,
+});
+
+fn make_tree_addr(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  let addr: N32 = 0;
+  let rr: N32 = 1;
+  let gg: N32 = 2;
+  let bb: N32 = 4;
+  let aa: N32 = 8;
+  let i = 0;
+  while i < 8 {
+    let mask = 0x80 >> i;
+    if (r & mask) != 0 { addr |= rr; }
+    if (g & mask) != 0 { addr |= gg; }
+    if (b & mask) != 0 { addr |= bb; }
+    if (a & mask) != 0 { addr |= aa; }
+    rr <<= 4;
+    gg <<= 4;
+    bb <<= 4;
+    aa <<= 4;
+    i += 1;
+  }
+  addr
+}
+
+fn qt_create_node(&tree: &QTree, level: N32) -> N32 {
+  let id = tree.next_id;
+  tree.next_id = id + 1;
+  tree.r.push_back(0);
+  tree.g.push_back(0);
+  tree.b.push_back(0);
+  tree.a.push_back(0);
+  tree.count.push_back(0);
+  tree.parent.push_back(QN_NONE);
+  tree.in_leaf.push_back(0);
+  tree.pal_index.push_back(0);
+  let k = 0;
+  while k < 16 {
+    tree.children.push_back(QN_NONE);
+    k += 1;
+  }
+  if level == 0 {
+    tree.leaves.push_back(id);
+    tree.in_leaf.at(id).assume().* = 1;
+  }
+  id
+}
+
+fn qt_get_node(&tree: &QTree, root: N32, addr: N32, level: N32) -> N32 {
+  let cur = root;
+  let lv = level;
+  let aaddr = addr;
+  while lv > 0 {
+    let a = aaddr & 0xF;
+    let slot = cur * 16 + a;
+    let mut_child = tree.children.get(slot).assume();
+    if mut_child == QN_NONE {
+      mut_child = qt_create_node(&tree, lv - 1);
+      tree.children.at(slot).assume().* = mut_child;
+      tree.parent.at(mut_child).assume().* = cur;
+    }
+    cur = mut_child;
+    aaddr >>= 4;
+    lv -= 1;
+  }
+  cur
+}
+
+fn qt_find_node(&tree: &QTree, root: N32, addr: N32, level: N32) -> N32 {
+  let cur = root;
+  let lv = level;
+  let aaddr = addr;
+  while lv > 0 {
+    let a = aaddr & 0xF;
+    let child = tree.children.get(cur * 16 + a).assume();
+    if child == QN_NONE {
+      return cur;
+    }
+    cur = child;
+    aaddr >>= 4;
+    lv -= 1;
+  }
+  cur
+}
+
+fn qt_leaf_remove(&tree: &QTree, id: N32) {
+  let nl: Array[N32] = Array::empty;
+  let i = 0;
+  while i < tree.leaves.len() {
+    let v = tree.leaves.get(i).assume();
+    if v != id { nl.push_back(v); }
+    i += 1;
+  }
+  tree.leaves = nl;
+  tree.in_leaf.at(id).assume().* = 0;
+}
+
+fn qt_destroy_subtree(&tree: &QTree, node: N32) {
+  if tree.in_leaf.get(node).assume() != 0 {
+    qt_leaf_remove(&tree, node);
+  }
+  let k = 0;
+  while k < 16 {
+    let slot = node * 16 + k;
+    let c = tree.children.get(slot).assume();
+    if c != QN_NONE {
+      tree.children.at(slot).assume().* = QN_NONE;
+      qt_destroy_subtree(&tree, c);
+    }
+    k += 1;
+  }
+}
+
+fn qt_reduce_node(&tree: &QTree, node: N32) {
+  let rr = 0;
+  let gg = 0;
+  let bb = 0;
+  let aa = 0;
+  let cc = 0;
+  let k = 0;
+  while k < 16 {
+    let slot = node * 16 + k;
+    let c = tree.children.get(slot).assume();
+    if c != QN_NONE {
+      rr += tree.r.get(c).assume();
+      gg += tree.g.get(c).assume();
+      bb += tree.b.get(c).assume();
+      aa += tree.a.get(c).assume();
+      cc += tree.count.get(c).assume();
+      tree.children.at(slot).assume().* = QN_NONE;
+      qt_destroy_subtree(&tree, c);
+    }
+    k += 1;
+  }
+  let cr = tree.r.get(node).assume(); tree.r.at(node).assume().* = cr + rr;
+  let cg = tree.g.get(node).assume(); tree.g.at(node).assume().* = cg + gg;
+  let cb = tree.b.get(node).assume(); tree.b.at(node).assume().* = cb + bb;
+  let ca = tree.a.get(node).assume(); tree.a.at(node).assume().* = ca + aa;
+  let cn = tree.count.get(node).assume(); tree.count.at(node).assume().* = cn + cc;
+  tree.leaves.push_back(node);
+  tree.in_leaf.at(node).assume().* = 1;
+}
+
+fn qt_add_color(&tree: &QTree, root: N32, w: N32) {
+  let r = (w >> 16) & 0xFF;
+  let g = (w >> 8) & 0xFF;
+  let b = w & 0xFF;
+  let a = (w >> 24) & 0xFF;
+  let addr = make_tree_addr(r, g, b, a);
+  let node = qt_get_node(&tree, root, addr, 8);
+  let cr = tree.r.get(node).assume(); tree.r.at(node).assume().* = cr + r;
+  let cg = tree.g.get(node).assume(); tree.g.at(node).assume().* = cg + g;
+  let cb = tree.b.get(node).assume(); tree.b.at(node).assume().* = cb + b;
+  let ca = tree.a.get(node).assume(); tree.a.at(node).assume().* = ca + a;
+  let cn = tree.count.get(node).assume(); tree.count.at(node).assume().* = cn + 1;
+}
+
+/// librw Image::palettize: octree color quantization to 2^depth entries.
+pub fn image_palettize(&img: &Image, depth: N32) -> Image {
+  let pal_depth = if depth > 8 { 8 } else { depth };
+  if depth <= 8 {
+    let tree = QTree({
+      r: Array::empty, g: Array::empty, b: Array::empty, a: Array::empty,
+      count: Array::empty, parent: Array::empty, children: Array::empty,
+      in_leaf: Array::empty, pal_index: Array::empty, leaves: Array::empty,
+      next_id: 0,
+    });
+    let root = qt_create_node(&tree, 8);
+    let src = resolve_indexed_px(&img);
+    let total = img.width * img.height;
+    let i = 0;
+    while i < total {
+      let w = if i < src.len() { src.get(i).assume() } else { 0xFF000000 };
+      qt_add_color(&tree, root, w);
+      i += 1;
+    }
+    let num_colors = 1 << pal_depth;
+    while tree.leaves.len() > num_colors and tree.leaves.len() > 0 {
+      let leaf = tree.leaves.get(0).assume();
+      let par = tree.parent.get(leaf).assume();
+      if par == QN_NONE { // unreachable for valid trees; avoid spin
+        let nl: Array[N32] = Array::empty;
+        let j = 0;
+        while j < tree.leaves.len() { nl.push_back(tree.leaves.get(j).assume()); j += 1; }
+        tree.leaves = nl;
+        // force termination by marking; shouldn't happen
+        break;
+      }
+      qt_reduce_node(&tree, par);
+    }
+    let colors: Array[N32] = Array::new(num_colors, 0);
+    let ci = 0;
+    while ci < tree.leaves.len() {
+      let node = tree.leaves.get(ci).assume();
+      let cnt = tree.count.get(node).assume();
+      if cnt > 0 {
+        let rr = tree.r.get(node).assume() / cnt;
+        let gg = tree.g.get(node).assume() / cnt;
+        let bb = tree.b.get(node).assume() / cnt;
+        let aa = tree.a.get(node).assume() / cnt;
+        colors.at(ci).assume().* = image_pack(rr, gg, bb, aa);
+      }
+      tree.pal_index.at(node).assume().* = ci;
+      ci += 1;
+    }
+    // Match pixels to nearest (exact-path) octree leaf.
+    let indices: Array[N32] = Array::new(total, 0);
+    let out_px: Array[N32] = Array::new(total, 0);
+    i = 0;
+    while i < total {
+      let w = if i < src.len() { src.get(i).assume() } else { 0xFF000000 };
+      let addr = make_tree_addr((w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF, (w >> 24) & 0xFF);
+      let node = qt_find_node(&tree, root, addr, 8);
+      let idx = tree.pal_index.get(node).assume();
+      let cw = if idx < colors.len() { colors.get(idx).assume() } else { 0 };
+      indices.at(i).assume().* = idx;
+      out_px.at(i).assume().* = cw;
+      i += 1;
+    }
+    Image({
+      ok: img.ok, width: img.width, height: img.height, depth: pal_depth,
+      bpp: if pal_depth < 8 { 1 } else { pal_depth / 8 },
+      stride: img.width, px: out_px, palette: colors, indices,
+      indexed: true, format_name: img.format_name,
+    })
+  } else {
+    img
+  }
+}
+
+pub mod Image {
+  pub fn create(width: N32, height: N32, depth: N32) -> Image {
+    let bpp = if depth < 8 { 1 } else { depth / 8 };
+    Image({
+      ok: true, width, height, depth, bpp, stride: width * bpp,
+      px: Array::new(width * height, 0xFF000000),
+      palette: Array::empty,
+      indices: Array::empty,
+      indexed: depth <= 8,
+      format_name: "",
+    })
+  }
+
+  pub fn pixel(&img: &Image, x: N32, y: N32) -> N32 {
+    if x < img.width and y < img.height {
+      img.px.get(y * img.width + x).assume()
+    } else { 0 }
+  }
+
+  pub fn has_alpha(&img: &Image) -> Bool {
+    let i = 0;
+    let found = false;
+    if img.indexed and img.palette.len() > 0 {
+      while i < img.palette.len() and !found {
+        if ((img.palette.get(i).assume() >> 24) & 0xFF) != 255 { found = true; }
+        i += 1;
+      }
+    } else {
+      while i < img.px.len() and !found {
+        if ((img.px.get(i).assume() >> 24) & 0xFF) != 255 { found = true; }
+        i += 1;
+      }
+    }
+    found
+  }
+
+  /// FNV-1a over canonical RGBA pixel words (byte order RGBA).
+  pub fn hash(&img: &Image) -> N32 {
+    let h: N32 = 0x811C9DC5;
+    let i = 0;
+    while i < img.px.len() {
+      let w = img.px.get(i).assume();
+      h = (h ^ (w & 0xFF)) * 0x01000193;
+      h = (h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+      h = (h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+      h = (h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+      i += 1;
+    }
+    h
+  }
+
+  pub fn with_mask(&img: &Image) -> Image { image_make_mask(&img) }
+  pub fn apply_mask(&img: &Image, &mask: &Image) -> Image { image_apply_mask(&img, &mask) }
+  pub fn with_alpha_removed(&img: &Image) -> Image { image_remove_mask(&img) }
+  pub fn extract_mask(&img: &Image) -> Image { image_extract_mask(&img) }
+  pub fn compress_palette(&img: &Image) -> Image { image_compress_palette(&img) }
+  pub fn unpalletize(&img: &Image, force_alpha: Bool) -> Image { image_unpalletize(&img, force_alpha) }
+  pub fn palettize(&img: &Image, depth: N32) -> Image { image_palettize(&img, depth) }
+  pub fn convert_to32(&img: &Image) -> Image { image_convert_to32(&img) }
+}
+
+// snake_case free-function aliases matching image.cpp helpers.
+pub fn make_mask(&img: &Image) -> Image { image_make_mask(&img) }
+pub fn apply_mask(&img: &Image, &mask: &Image) -> Image { image_apply_mask(&img, &mask) }
+pub fn remove_mask(&img: &Image) -> Image { image_remove_mask(&img) }
+pub fn extract_mask(&img: &Image) -> Image { image_extract_mask(&img) }
+pub fn compress_palette(&img: &Image) -> Image { image_compress_palette(&img) }
+pub fn unpalletize(&img: &Image, force_alpha: Bool) -> Image { image_unpalletize(&img, force_alpha) }
+pub fn palettize(&img: &Image, depth: N32) -> Image { image_palettize(&img, depth) }
+pub fn convert_to32(&img: &Image) -> Image { image_convert_to32(&img) }
+
+// ---------------------------------------------------------------------------
+// TGA
+// ---------------------------------------------------------------------------
+
+fn tga_read_pixel(
+  &b: &Buffer,
+  p: N32,
+  base_type: N32,
+  depth: N32,
+  use_depth: N32,
+  &palette: &Array[N32],
+) -> (N32, N32, N32) {
+  let mut_word = 0xFF000000;
+  let mut_idx = 0;
+  let mut_adv = 1;
+  when {
+    base_type == 1 {
+      let idx = if use_depth == 4 {
+        let byte = u8_at(&b, p / 2);
+        if (p % 2) == 0 { (byte >> 4) & 0xF } else { byte & 0xF }
+      } else {
+        u8_at(&b, p)
+      };
+      mut_idx = idx;
+      if idx < palette.len() { mut_word = palette.get(idx).assume(); }
+      mut_adv = 1;
+    }
+    base_type == 2 {
+      if depth == 16 {
+        let c = u8_at(&b, p) | (u8_at(&b, p + 1) << 8);
+        let a = if (c & 0x8000) != 0 { 255 } else { 0 };
+        let r = ((c >> 10) & 31) * 255 / 31;
+        let g = ((c >> 5) & 31) * 255 / 31;
+        let bl = (c & 31) * 255 / 31;
+        mut_word = image_pack(r, g, bl, a);
+        mut_adv = 2;
+      } else {
+        if depth == 24 {
+          let bl = u8_at(&b, p);
+          let g = u8_at(&b, p + 1);
+          let r = u8_at(&b, p + 2);
+          mut_word = image_pack(r, g, bl, 255);
+          mut_adv = 3;
+        } else {
+          let bl = u8_at(&b, p);
+          let g = u8_at(&b, p + 1);
+          let r = u8_at(&b, p + 2);
+          let a = u8_at(&b, p + 3);
+          mut_word = image_pack(r, g, bl, a);
+          mut_adv = 4;
+        }
+      }
+    }
+    _ {
+      let l = u8_at(&b, p);
+      mut_word = image_pack(l, l, l, 255);
+      mut_adv = 1;
+    }
+  }
+  (mut_word, mut_idx, mut_adv)
+}
+
+pub fn decode_tga(&b: &Buffer, len: N32) -> Image {
+  if len < 18 { return empty_image(); }
+  let idlen = u8_at(&b, 0);
+  let cmap_type = u8_at(&b, 1);
+  let img_type = u8_at(&b, 2);
+  let cmap_len = u16_at(&b, 5);
+  let cmap_depth = u8_at(&b, 7);
+  let width = u16_at(&b, 12);
+  let height = u16_at(&b, 14);
+  let depth = u8_at(&b, 16);
+  let desc = u8_at(&b, 17);
+  if width == 0 or height == 0 { return empty_image(); }
+  let rle = img_type == 9 or img_type == 10 or img_type == 11;
+  let base_type = if rle { img_type - 8 } else { img_type };
+  if base_type != 1 and base_type != 2 and base_type != 3 { return empty_image(); }
+  let top_origin = (desc & 0x20) != 0;
+  let right_origin = (desc & 0x10) != 0;
+  let mut_p = 18 + idlen;
+  let palette: Array[N32] = Array::empty;
+  let mut_pal = palette;
+  let indexed = base_type == 1;
+  let mut_use_depth = depth;
+  if cmap_type != 0 and base_type == 1 {
+    let entries = cmap_len;
+    let n = if entries > 256 { 256 } else { entries };
+    let i = 0;
+    while i < n and mut_p + (cmap_depth / 8) <= len {
+      if cmap_depth == 24 {
+        let bl = u8_at(&b, mut_p);
+        let g = u8_at(&b, mut_p + 1);
+        let r = u8_at(&b, mut_p + 2);
+        mut_pal.push_back(image_pack(r, g, bl, 255));
+        mut_p += 3;
+      } else {
+        if cmap_depth == 32 {
+          let bl = u8_at(&b, mut_p);
+          let g = u8_at(&b, mut_p + 1);
+          let r = u8_at(&b, mut_p + 2);
+          let a = u8_at(&b, mut_p + 3);
+          mut_pal.push_back(image_pack(r, g, bl, a));
+          mut_p += 4;
+        } else {
+          mut_p += 1;
+        }
+      }
+      i += 1;
+    }
+    while mut_pal.len() < 256 { mut_pal.push_back(0xFF000000); }
+    // TGA header.depth is the index bit depth (usually 8, sometimes 16/24/32
+    // raw palette values; for palette images we support 4/8-bit indices).
+    if mut_use_depth != 4 { mut_use_depth = 8; }
+  }
+  if indexed and mut_use_depth != 4 and mut_use_depth != 8 { mut_use_depth = 8; }
+  let total = width * height;
+  let pixels: Array[N32] = Array::new(total, 0xFF000000);
+  let indices: Array[N32] = Array::empty;
+  let mut_idx = indices;
+  let mut_x = 0;
+  let mut_y = 0;
+  let mut_done = 0;
+  let mut_pix_index = 0;
+  while mut_done < total and mut_p < len {
+    let mut_count = 1;
+    let mut_repeat = false;
+    if rle {
+      let hdr = u8_at(&b, mut_p);
+      mut_p += 1;
+      mut_count = (hdr & 0x7F) + 1;
+      mut_repeat = (hdr & 0x80) != 0;
+    }
+    if mut_repeat {
+      let px_off = if indexed and mut_use_depth == 4 { mut_pix_index } else { mut_p };
+      let (val, idxv, adv) = tga_read_pixel(&b, px_off, base_type, depth, mut_use_depth, &mut_pal);
+      if !(indexed and mut_use_depth == 4) { mut_p += adv; }
+      let ei = 0;
+      while ei < mut_count and mut_done < total {
+        pixels.at(mut_y * width + mut_x).assume().* = val;
+        if indexed { mut_idx.push_back(idxv); }
+        mut_x += 1;
+        if mut_x >= width { mut_x = 0; mut_y += 1; }
+        mut_done += 1;
+        mut_pix_index += 1;
+        ei += 1;
+      }
+    } else {
+      let ei = 0;
+      while ei < mut_count and mut_done < total and mut_p < len {
+        let px_off = if indexed and mut_use_depth == 4 { mut_pix_index } else { mut_p };
+        let (val, idxv, adv) = tga_read_pixel(&b, px_off, base_type, depth, mut_use_depth, &mut_pal);
+        if !(indexed and mut_use_depth == 4) { mut_p += adv; }
+        pixels.at(mut_y * width + mut_x).assume().* = val;
+        if indexed { mut_idx.push_back(idxv); }
+        mut_x += 1;
+        if mut_x >= width { mut_x = 0; mut_y += 1; }
+        mut_done += 1;
+        mut_pix_index += 1;
+        ei += 1;
+      }
+    }
+  }
+  let out_px: Array[N32] = Array::empty;
+  let mut_out = out_px;
+  let yy = 0;
+  while yy < height {
+    let xx = 0;
+    while xx < width {
+      let sy = if top_origin { yy } else { height - 1 - yy };
+      let sx = if right_origin { width - 1 - xx } else { xx };
+      mut_out.push_back(pixels.get(sy * width + sx).assume());
+      xx += 1;
+    }
+    yy += 1;
+  }
+  let out_ibpp = if mut_use_depth < 8 { 1 } else { mut_use_depth / 8 };
+  Image({
+    ok: true, width, height, depth: mut_use_depth, bpp: out_ibpp,
+    stride: width * out_ibpp,
+    px: mut_out, palette: mut_pal, indices: mut_idx, indexed,
+    format_name: "tga",
+  })
+}
+
+// ---------------------------------------------------------------------------
+// BMP
+// ---------------------------------------------------------------------------
+
+fn mask_shift(mask: N32) -> (N32, N32) {
+  if mask == 0 { return (0, 0); }
+  let shift = 0;
+  let mut_m = mask;
+  while (mut_m & 1) == 0 and shift < 32 {
+    mut_m >>= 1;
+    shift += 1;
+  }
+  let bits = 0;
+  while (mut_m & 1) != 0 and bits < 32 {
+    mut_m >>= 1;
+    bits += 1;
+  }
+  (shift, if bits == 0 { 1 } else { bits })
+}
+
+fn extract_channel(pixel: N32, mask: N32) -> N32 {
+  if mask == 0 { return 0; }
+  let (shift, bits) = mask_shift(mask);
+  let v = (pixel >> shift) & ((1 << bits) - 1);
+  if bits >= 32 { v & 0xFF } else { v * 255 / ((1 << bits) - 1) }
+}
+
+pub fn decode_bmp(&b: &Buffer, len: N32) -> Image {
+  if len < 26 or u8_at(&b, 0) != 0x42 or u8_at(&b, 1) != 0x4D {
+    return empty_image();
+  }
+  let data_off = u32_at(&b, 10);
+  let header_size = u32_at(&b, 14);
+  let width_i = u32_at(&b, 18) as I32;
+  let height_raw = u32_at(&b, 22) as I32;
+  let bpp = u16_at(&b, 28);
+  let compression = u32_at(&b, 30);
+  let mut_width = width_i;
+  if mut_width <= +0 { return empty_image(); }
+  let mut_height = height_raw;
+  let top_down = mut_height < +0;
+  if mut_height < +0 { mut_height = -mut_height; }
+  let width = mut_width as N32;
+  let height = mut_height as N32;
+  let pal_len = u32_at(&b, 46);
+  let mut_palette: Array[N32] = Array::empty;
+  let mut_noalpha = true;
+  let mut_rmask: N32 = 0x00FF0000;
+  let mut_gmask: N32 = 0x0000FF00;
+  let mut_bmask: N32 = 0x000000FF;
+  let mut_amask: N32 = 0;
+  let pal_start = 14 + header_size;
+
+  let header_masks_off = 14 + 40;
+  let masks_available = header_size >= 52 and pal_start <= len;
+  if compression == 3 {
+    if masks_available {
+      mut_rmask = u32_at(&b, header_masks_off);
+      mut_gmask = u32_at(&b, header_masks_off + 4);
+      mut_bmask = u32_at(&b, header_masks_off + 8);
+      mut_amask = u32_at(&b, header_masks_off + 12);
+      if header_size > 52 and mut_amask != 0 { mut_noalpha = false; }
+    } else {
+      if header_masks_off + 12 <= len {
+        mut_rmask = u32_at(&b, header_masks_off);
+        mut_gmask = u32_at(&b, header_masks_off + 4);
+        mut_bmask = u32_at(&b, header_masks_off + 8);
+      }
+    }
+  }
+  if compression != 0 and compression != 3 { return empty_image(); }
+  if bpp != 1 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32 {
+    return empty_image();
+  }
+
+  let palette_count = if bpp <= 8 {
+    if pal_len != 0 { pal_len } else { 1 << bpp }
+  } else { 0 };
+  if palette_count > 0 {
+    let i = 0;
+    while i < palette_count and pal_start + i * 4 + 4 <= len {
+      let o = pal_start + i * 4;
+      let bl = u8_at(&b, o);
+      let g = u8_at(&b, o + 1);
+      let r = u8_at(&b, o + 2);
+      let a = if mut_noalpha { 255 } else { u8_at(&b, o + 3) };
+      mut_palette.push_back(image_pack(r, g, bl, a));
+      i += 1;
+    }
+  }
+
+  let row_bytes = ((width * bpp + 31) / 32) * 4;
+  let out_px: Array[N32] = Array::new(width * height, 0xFF000000);
+  let out_idx: Array[N32] = Array::empty;
+  let mut_idx = out_idx;
+  let mut_y = 0;
+  while mut_y < height {
+    let sy = if top_down { mut_y } else { height - 1 - mut_y };
+    let row_off = data_off + sy * row_bytes;
+    let mut_x = 0;
+    while mut_x < width {
+      let mut_word = 0xFF000000;
+      let mut_index = 0;
+      if bpp == 24 {
+        let o = row_off + mut_x * 3;
+        mut_word = image_pack(u8_at(&b, o + 2), u8_at(&b, o + 1), u8_at(&b, o), 255);
+      } else {
+        if bpp == 32 {
+          let o = row_off + mut_x * 4;
+          let p = u32_at(&b, o);
+          if compression == 3 and mut_amask != 0 {
+            let a = extract_channel(p, mut_amask);
+            mut_word = image_pack(
+              extract_channel(p, mut_rmask),
+              extract_channel(p, mut_gmask),
+              extract_channel(p, mut_bmask),
+              a,
+            );
+          } else {
+            mut_word = image_pack(u8_at(&b, o + 2), u8_at(&b, o + 1), u8_at(&b, o), 255);
+          }
+        } else {
+          if bpp == 16 {
+            let o = row_off + mut_x * 2;
+            let p = u8_at(&b, o) | (u8_at(&b, o + 1) << 8);
+            if compression == 3 {
+              mut_word = image_pack(
+                extract_channel(p, mut_rmask),
+                extract_channel(p, mut_gmask),
+                extract_channel(p, mut_bmask),
+                if mut_amask != 0 { extract_channel(p, mut_amask) } else { 255 },
+              );
+            } else {
+              let r = ((p >> 10) & 31) * 255 / 31;
+              let g = ((p >> 5) & 31) * 255 / 31;
+              let bl = (p & 31) * 255 / 31;
+              mut_word = image_pack(r, g, bl, 255);
+            }
+          } else {
+            // 1/4/8-bit indexed
+            let bitpos = mut_x * bpp;
+            let byte_off = row_off + (bitpos / 8);
+            let shift = 8 - bpp - (bitpos % 8);
+            let mask_bits = (1 << bpp) - 1;
+            let idx = (u8_at(&b, byte_off) >> shift) & mask_bits;
+            mut_index = idx;
+            if idx < mut_palette.len() {
+              mut_word = mut_palette.get(idx).assume();
+            }
+          }
+        }
+      }
+      out_px.at(mut_y * width + mut_x).assume().* = mut_word;
+      if bpp <= 8 { mut_idx.push_back(mut_index); }
+      mut_x += 1;
+    }
+    mut_y += 1;
+  }
+  let indexed = bpp <= 8;
+  Image({
+    ok: true, width, height, depth: bpp, bpp: if bpp < 8 { 1 } else { bpp / 8 },
+    stride: row_bytes, px: out_px, palette: mut_palette, indices: mut_idx,
+    indexed, format_name: "bmp",
+  })
+}
+
+// ---------------------------------------------------------------------------
+// PNG (zlib DEFLATE inflate + filters)
+// ---------------------------------------------------------------------------
+
+struct* InflateState(pub {
+  pos: N32,
+  nbits: N32,
+  bitbuf: N32,
+  out_pos: N32,
+  ok: Bool,
+  out_max: N32,
+});
+
+struct* HuffTable(pub {
+  valid: Bool,
+  max_bits: N32,
+  counts: Array[N32],
+  first_code: Array[N32],
+  first_index: Array[N32],
+  symbols: Array[N32],
+});
+
+fn inflate_read_bits(&comp: &Buffer, &st: &InflateState, n: N32) -> N32 {
+  if n == 0 { return 0; }
+  while st.nbits < n {
+    let byte = u8_at(&comp, st.pos);
+    st.bitbuf |= byte << st.nbits;
+    st.pos += 1;
+    st.nbits += 8;
+  }
+  let mask: N32 = if n >= 32 { 0xFFFFFFFF } else { (1 << n) - 1 };
+  let v = st.bitbuf & mask;
+  st.bitbuf >>= n;
+  st.nbits -= n;
+  v
+}
+
+fn inflate_put(&out: &Buffer, &st: &InflateState, byte: N32) {
+  if st.out_pos < st.out_max {
+    set_u8_at(&out, st.out_pos, byte & 0xFF);
+    st.out_pos += 1;
+  } else {
+    st.ok = false;
+  }
+}
+
+fn build_huffman(&lengths: &Array[N32], max_bits: N32) -> HuffTable {
+  let counts: Array[N32] = Array::new(max_bits + 1, 0);
+  let i = 0;
+  let overflow = false;
+  while i < lengths.len() {
+    let l = lengths.get(i).assume();
+    if l > max_bits { overflow = true; } else {
+      if l > 0 {
+        let old = counts.get(l).assume();
+        counts.at(l).assume().* = old + 1;
+      }
+    }
+    i += 1;
+  }
+  let first_code: Array[N32] = Array::new(max_bits + 1, 0);
+  let first_index: Array[N32] = Array::new(max_bits + 1, 0);
+  let mut_code = 0;
+  let mut_index = 0;
+  let b = 1;
+  while b <= max_bits {
+    mut_code = (mut_code + counts.get(b - 1).assume()) << 1;
+    first_code.at(b).assume().* = mut_code;
+    first_index.at(b).assume().* = mut_index;
+    mut_index += counts.get(b).assume();
+    b += 1;
+  }
+  let symbols: Array[N32] = Array::new(mut_index, 0);
+  let used: Array[N32] = Array::new(max_bits + 1, 0);
+  let s = 0;
+  while s < lengths.len() {
+    let l = lengths.get(s).assume();
+    if l > 0 and l <= max_bits {
+      let u = used.get(l).assume();
+      let pos = first_index.get(l).assume() + u;
+      symbols.at(pos).assume().* = s as N32;
+      used.at(l).assume().* = u + 1;
+    }
+    s += 1;
+  }
+  HuffTable({
+    valid: !overflow, max_bits, counts, first_code, first_index, symbols,
+  })
+}
+
+fn huff_decode(&comp: &Buffer, &st: &InflateState, &table: &HuffTable) -> I32 {
+  if !table.valid { return -1; }
+  let code = 0;
+  let len = 0;
+  while len < table.max_bits {
+    code = (code << 1) | inflate_read_bits(&comp, &st, 1);
+    len += 1;
+    let cnt = table.counts.get(len).assume();
+    let fc = table.first_code.get(len).assume();
+    if code >= fc and code - fc < cnt {
+      let idx = table.first_index.get(len).assume() + (code - fc);
+      return table.symbols.get(idx).assume() as I32;
+    }
+  }
+  -1
+}
+
+fn fixed_lit_table() -> HuffTable {
+  let lengths: Array[N32] = Array::new(288, 8);
+  let i = 0;
+  while i < lengths.len() {
+    let l = if i <= 143 { 8 } else { if i <= 255 { 9 } else { if i <= 279 { 7 } else { 8 } } };
+    lengths.at(i).assume().* = l;
+    i += 1;
+  }
+  build_huffman(&lengths, 15)
+}
+
+fn fixed_dist_table() -> HuffTable {
+  let lengths: Array[N32] = Array::new(32, 5);
+  build_huffman(&lengths, 15)
+}
+
+/// Inflate a zlib stream from `comp[start..start+comp_len]` into `out`.
+/// Returns `(bytes_written, ok)`.
+pub fn zlib_inflate(
+  &comp: &Buffer,
+  start: N32,
+  comp_len: N32,
+  &out: &Buffer,
+  out_max: N32,
+) -> (N32, Bool) {
+  if comp_len < 2 { return (0, false); }
+  let cmf = u8_at(&comp, start);
+  let flg = u8_at(&comp, start + 1);
+  if (cmf & 0x0F) != 8 { return (0, false); }
+  let mut_in_pos = start + 2;
+  if (flg & 0x20) != 0 { mut_in_pos += 4; }
+  let st = InflateState({
+    pos: mut_in_pos, nbits: 0, bitbuf: 0, out_pos: 0, ok: true, out_max,
+  });
+
+  let len_base: Array[N32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258] as Array;
+  let len_extra: Array[N32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0] as Array;
+  let dist_base: Array[N32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577] as Array;
+  let dist_extra: Array[N32] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13] as Array;
+
+  let bfinal = false;
+  while !bfinal and st.ok {
+    bfinal = inflate_read_bits(&comp, &st, 1) != 0;
+    let btype = inflate_read_bits(&comp, &st, 2);
+    if btype == 0 {
+      // Byte-align: bitbuf contains only bits from last loaded byte.
+      st.bitbuf = 0;
+      st.nbits = 0;
+      let lo = u8_at(&comp, st.pos);
+      let hi = u8_at(&comp, st.pos + 1);
+      let nlen = u8_at(&comp, st.pos + 2) | (u8_at(&comp, st.pos + 3) << 8);
+      let copy_len = lo | (hi << 8);
+      st.pos += 4;
+      if (copy_len ^ 0xFFFF) != nlen {
+        st.ok = false;
+      } else {
+        let i = 0;
+        while i < copy_len and st.ok {
+          let byte = u8_at(&comp, st.pos);
+          st.pos += 1;
+          inflate_put(&out, &st, byte);
+          i += 1;
+        }
+      }
+    } else {
+      if btype == 1 or btype == 2 {
+        let lit_table: HuffTable;
+        let dist_table: HuffTable;
+        if btype == 1 {
+          lit_table = fixed_lit_table();
+          dist_table = fixed_dist_table();
+        } else {
+          let hlit = inflate_read_bits(&comp, &st, 5) + 257;
+          let hdist = inflate_read_bits(&comp, &st, 5) + 1;
+          let hclen = inflate_read_bits(&comp, &st, 4) + 4;
+          let order: Array[N32] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] as Array;
+          let cl_lengths: Array[N32] = Array::new(19, 0);
+          let ci = 0;
+          while ci < hclen {
+            let v = inflate_read_bits(&comp, &st, 3);
+            let sym = order.get(ci).assume();
+            cl_lengths.at(sym).assume().* = v;
+            ci += 1;
+          }
+          let cl_table = build_huffman(&cl_lengths, 7);
+          let total = hlit + hdist;
+          let lengths: Array[N32] = Array::new(total, 0);
+          let li = 0;
+          while li < total and st.ok {
+            let sym = huff_decode(&comp, &st, &cl_table);
+            if sym < +0 {
+              st.ok = false;
+            } else {
+              let usym = sym as N32;
+              if usym < 16 {
+                lengths.at(li).assume().* = usym;
+                li += 1;
+              } else {
+                if usym == 16 {
+                  let prev = if li > 0 { lengths.get(li - 1).assume() } else { 0 };
+                  let rep = inflate_read_bits(&comp, &st, 2) + 3;
+                  let j = 0;
+                  while j < rep and li < total {
+                    lengths.at(li).assume().* = prev;
+                    li += 1;
+                    j += 1;
+                  }
+                } else {
+                  if usym == 17 {
+                    let rep = inflate_read_bits(&comp, &st, 3) + 3;
+                    let j = 0;
+                    while j < rep and li < total {
+                      lengths.at(li).assume().* = 0;
+                      li += 1;
+                      j += 1;
+                    }
+                  } else {
+                    let rep = inflate_read_bits(&comp, &st, 7) + 11;
+                    let j = 0;
+                    while j < rep and li < total {
+                      lengths.at(li).assume().* = 0;
+                      li += 1;
+                      j += 1;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          let lit_lengths: Array[N32] = Array::empty;
+          let dist_lengths: Array[N32] = Array::empty;
+          let mut_ll = lit_lengths;
+          let mut_dl = dist_lengths;
+          let a = 0;
+          while a < hlit { mut_ll.push_back(lengths.get(a).assume()); a += 1; }
+          let b = 0;
+          while b < hdist { mut_dl.push_back(lengths.get(hlit + b).assume()); b += 1; }
+          lit_table = build_huffman(&mut_ll, 15);
+          dist_table = build_huffman(&mut_dl, 15);
+        }
+        let mut_done = false;
+        while !mut_done and st.ok {
+          let sym = huff_decode(&comp, &st, &lit_table);
+          if sym < +0 {
+            st.ok = false;
+          } else {
+            let usym = sym as N32;
+            if usym < 256 {
+              inflate_put(&out, &st, usym);
+            } else {
+              if usym == 256 {
+                mut_done = true;
+              } else {
+                if usym < 286 {
+                  let li = usym - 257;
+                  let extra = len_extra.get(li).assume();
+                  let len = len_base.get(li).assume() + inflate_read_bits(&comp, &st, extra);
+                  let dsym = huff_decode(&comp, &st, &dist_table);
+                  if dsym < +0 {
+                    st.ok = false;
+                  } else {
+                    let udi = dsym as N32;
+                    if udi >= 30 {
+                      st.ok = false;
+                    } else {
+                      let dextra = dist_extra.get(udi).assume();
+                      let dist = dist_base.get(udi).assume() + inflate_read_bits(&comp, &st, dextra);
+                      if dist == 0 or dist > st.out_pos {
+                        st.ok = false;
+                      } else {
+                        let k = 0;
+                        while k < len and st.ok {
+                          let byte = u8_at(&out, st.out_pos - dist);
+                          inflate_put(&out, &st, byte);
+                          k += 1;
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  st.ok = false;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        st.ok = false;
+      }
+    }
+  }
+  (st.out_pos, st.ok)
+}
+
+fn be32(&b: &Buffer, off: N32) -> N32 {
+  (u8_at(&b, off) << 24) | (u8_at(&b, off + 1) << 16) |
+  (u8_at(&b, off + 2) << 8) | u8_at(&b, off + 3)
+}
+
+fn be16(&b: &Buffer, off: N32) -> N32 {
+  (u8_at(&b, off) << 8) | u8_at(&b, off + 1)
+}
+
+fn paeth(a: N32, b: N32, c: N32) -> N32 {
+  let ai = a as I32;
+  let bi = b as I32;
+  let ci = c as I32;
+  let p = ai + bi - ci;
+  let pa = if p >= ai { p - ai } else { ai - p };
+  let pb = if p >= bi { p - bi } else { bi - p };
+  let pc = if p >= ci { p - ci } else { ci - p };
+  if pa <= pb and pa <= pc { a } else { if pb <= pc { b } else { c } }
+}
+
+pub fn decode_png(&b: &Buffer, len: N32) -> Image {
+  if len < 8 { return empty_image(); }
+  if u8_at(&b, 0) != 0x89 or u8_at(&b, 1) != 0x50 or
+     u8_at(&b, 2) != 0x4E or u8_at(&b, 3) != 0x47 { return empty_image(); }
+  let comp = Buffer::alloc((len + 3) / 4 + 1).assume();
+  let mut_comp_len = 0;
+  let mut_width = 0;
+  let mut_height = 0;
+  let mut_bit_depth = 8;
+  let mut_color_type = 6;
+  let mut_interlace = 0;
+  let palette: Array[N32] = Array::empty;
+  let mut_palette = palette;
+  let trns_alpha: Array[N32] = Array::empty;
+  let mut_trns_alpha = trns_alpha;
+  let mut_has_trns_gray = false;
+  let mut_trns_gray = 0;
+  let mut_has_trns_rgb = false;
+  let mut_trns_r = 0;
+  let mut_trns_g = 0;
+  let mut_trns_b = 0;
+  let mut_ok = true;
+  let mut_p = 8;
+  let mut_saw_iend = false;
+  while mut_p + 12 <= len and mut_ok and !mut_saw_iend {
+    let clen = be32(&b, mut_p);
+    let c0 = u8_at(&b, mut_p + 4);
+    let c1 = u8_at(&b, mut_p + 5);
+    let c2 = u8_at(&b, mut_p + 6);
+    let c3 = u8_at(&b, mut_p + 7);
+    let data = mut_p + 8;
+    let next = data + clen + 4;
+    if next > len or data + clen > len {
+      mut_ok = false;
+    } else {
+      if c0 == 73 and c1 == 72 and c2 == 68 and c3 == 82 {
+        // IHDR
+        if clen >= 13 {
+          mut_width = be32(&b, data);
+          mut_height = be32(&b, data + 4);
+          mut_bit_depth = u8_at(&b, data + 8);
+          mut_color_type = u8_at(&b, data + 9);
+          let compression = u8_at(&b, data + 10);
+          let filter = u8_at(&b, data + 11);
+          mut_interlace = u8_at(&b, data + 12);
+          if compression != 0 or filter != 0 { mut_ok = false; }
+        } else { mut_ok = false; }
+      } else {
+        if c0 == 80 and c1 == 76 and c2 == 84 and c3 == 69 {
+          // PLTE
+          let entries = clen / 3;
+          let i = 0;
+          while i < entries {
+            let r = u8_at(&b, data + i * 3);
+            let g = u8_at(&b, data + i * 3 + 1);
+            let bl = u8_at(&b, data + i * 3 + 2);
+            mut_palette.push_back(image_pack(r, g, bl, 255));
+            i += 1;
+          }
+        } else {
+          if c0 == 116 and c1 == 82 and c2 == 78 and c3 == 83 {
+            // tRNS
+            if mut_color_type == 3 {
+              let i = 0;
+              while i < clen {
+                let ta = u8_at(&b, data + i);
+                mut_trns_alpha.push_back(ta);
+                if i < mut_palette.len() {
+                  let pw = mut_palette.get(i).assume();
+                  mut_palette.at(i).assume().* = (ta << 24) | (pw & 0x00FFFFFF);
+                }
+                i += 1;
+              }
+            } else {
+              if mut_color_type == 0 and clen >= 2 {
+                mut_has_trns_gray = true;
+                mut_trns_gray = be16(&b, data);
+              } else {
+                if mut_color_type == 2 and clen >= 6 {
+                  mut_has_trns_rgb = true;
+                  mut_trns_r = be16(&b, data);
+                  mut_trns_g = be16(&b, data + 2);
+                  mut_trns_b = be16(&b, data + 4);
+                }
+              }
+            }
+          } else {
+            if c0 == 73 and c1 == 68 and c2 == 65 and c3 == 84 {
+              // IDAT
+              let i = 0;
+              while i < clen {
+                set_u8_at(&comp, mut_comp_len, u8_at(&b, data + i));
+                mut_comp_len += 1;
+                i += 1;
+              }
+            } else {
+              if c0 == 73 and c1 == 69 and c2 == 78 and c3 == 68 {
+                mut_saw_iend = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    mut_p = next;
+  }
+  if !mut_ok or mut_width == 0 or mut_height == 0 or mut_comp_len == 0 or
+     (mut_interlace != 0 and mut_interlace != 1) {
+    comp.free().or_use(());
+    return empty_image();
+  }
+  let channels = when {
+    mut_color_type == 0 { 1 }
+    mut_color_type == 2 { 3 }
+    mut_color_type == 3 { 1 }
+    mut_color_type == 4 { 2 }
+    mut_color_type == 6 { 4 }
+    _ { 0 }
+  };
+  if channels == 0 { comp.free().or_use(()); return empty_image(); }
+  if mut_bit_depth != 1 and mut_bit_depth != 2 and mut_bit_depth != 4 and
+     mut_bit_depth != 8 and mut_bit_depth != 16 {
+    comp.free().or_use(());
+    return empty_image();
+  }
+  let bpp_bits = channels * mut_bit_depth;
+  let filter_bpp = if bpp_bits >= 8 { (bpp_bits + 7) / 8 } else { 1 };
+  // Adam7 pass geometry; non-interlaced is a single full-image pass.
+  let xs: Array[N32] = [0, 4, 0, 2, 0, 1, 0] as Array;
+  let ys: Array[N32] = [0, 0, 4, 0, 2, 0, 1] as Array;
+  let dxs: Array[N32] = [8, 8, 4, 4, 2, 2, 1] as Array;
+  let dys: Array[N32] = [8, 8, 8, 4, 4, 2, 2] as Array;
+  let num_passes = if mut_interlace == 1 { 7 } else { 1 };
+  let pass_pw: Array[N32] = Array::new(num_passes, 0);
+  let pass_ph: Array[N32] = Array::new(num_passes, 0);
+  let pass_x0: Array[N32] = Array::new(num_passes, 0);
+  let pass_y0: Array[N32] = Array::new(num_passes, 0);
+  let pass_dx: Array[N32] = Array::new(num_passes, 1);
+  let pass_dy: Array[N32] = Array::new(num_passes, 1);
+  let pass_rows: Array[N32] = Array::new(num_passes, 0);
+  let expected: N32 = 0;
+  let mut_expected = expected;
+  let pi = 0;
+  while pi < num_passes {
+    let x0: N32 = if mut_interlace == 1 { xs.get(pi).assume() } else { 0 };
+    let y0: N32 = if mut_interlace == 1 { ys.get(pi).assume() } else { 0 };
+    let dx: N32 = if mut_interlace == 1 { dxs.get(pi).assume() } else { 1 };
+    let dy: N32 = if mut_interlace == 1 { dys.get(pi).assume() } else { 1 };
+    let pw: N32 = if mut_width > x0 { (mut_width - x0 + dx - 1) / dx } else { 0 };
+    let ph: N32 = if mut_height > y0 { (mut_height - y0 + dy - 1) / dy } else { 0 };
+    let rb: N32 = (pw * bpp_bits + 7) / 8;
+    pass_pw.at(pi).assume().* = pw;
+    pass_ph.at(pi).assume().* = ph;
+    pass_x0.at(pi).assume().* = x0;
+    pass_y0.at(pi).assume().* = y0;
+    pass_dx.at(pi).assume().* = dx;
+    pass_dy.at(pi).assume().* = dy;
+    pass_rows.at(pi).assume().* = rb;
+    if pw > 0 and ph > 0 {
+      mut_expected += ph * (rb + 1);
+    }
+    pi += 1;
+  }
+  let raw = Buffer::alloc((mut_expected + 3) / 4 + 1).assume();
+  let (inflated, inflate_ok) = zlib_inflate(&comp, 0, mut_comp_len, &raw, mut_expected);
+  comp.free().or_use(());
+  if !inflate_ok or inflated < mut_expected {
+    raw.free().or_use(());
+    return empty_image();
+  }
+  let total = mut_width * mut_height;
+  let pixels: Array[N32] = Array::new(total, 0xFF000000);
+  let indexed = mut_color_type == 3;
+  let indices: Array[N32] = if indexed { Array::new(total, 0) } else { Array::empty };
+  let max_sample = (1 << mut_bit_depth) - 1;
+  let raw_base: N32 = 0;
+  let mut_raw_base = raw_base;
+  let pass = 0;
+  while pass < num_passes {
+    let pw = pass_pw.get(pass).assume();
+    let ph = pass_ph.get(pass).assume();
+    let x0 = pass_x0.get(pass).assume();
+    let y0 = pass_y0.get(pass).assume();
+    let dx = pass_dx.get(pass).assume();
+    let dy = pass_dy.get(pass).assume();
+    let row_bytes = pass_rows.get(pass).assume();
+    if pw > 0 and ph > 0 {
+      // Unfilter this pass in place.
+      let yy = 0;
+      while yy < ph {
+        let row_start = mut_raw_base + yy * (row_bytes + 1);
+        let f = u8_at(&raw, row_start);
+        let data_start = row_start + 1;
+        let i = 0;
+        while i < row_bytes {
+          let xbyte = u8_at(&raw, data_start + i);
+          let a = if i >= filter_bpp { u8_at(&raw, data_start + i - filter_bpp) } else { 0 };
+          let bup = if yy > 0 {
+            u8_at(&raw, mut_raw_base + (yy - 1) * (row_bytes + 1) + 1 + i)
+          } else { 0 };
+          let c = if yy > 0 and i >= filter_bpp {
+            u8_at(&raw, mut_raw_base + (yy - 1) * (row_bytes + 1) + 1 + i - filter_bpp)
+          } else { 0 };
+          let mut_v = xbyte;
+          when {
+            f == 0 { mut_v = xbyte; }
+            f == 1 { mut_v = xbyte + a; }
+            f == 2 { mut_v = xbyte + bup; }
+            f == 3 { mut_v = xbyte + ((a + bup) >> 1); }
+            f == 4 { mut_v = xbyte + paeth(a, bup, c); }
+            _ { mut_v = xbyte; }
+          }
+          set_u8_at(&raw, data_start + i, mut_v & 0xFF);
+          i += 1;
+        }
+        yy += 1;
+      }
+      // Decode samples in this pass.
+      let py = 0;
+      while py < ph {
+        let data_start = mut_raw_base + py * (row_bytes + 1) + 1;
+        let px = 0;
+        while px < pw {
+          let mut_raw_r = 0;
+          let mut_raw_g = 0;
+          let mut_raw_b = 0;
+          let mut_raw_a = 0;
+          let ch = 0;
+          while ch < channels {
+            let pos = px * channels + ch;
+            let mut_sample = 0;
+            if mut_bit_depth < 8 {
+              let byte = u8_at(&raw, data_start + (pos * mut_bit_depth) / 8);
+              let shift = 8 - mut_bit_depth - ((pos * mut_bit_depth) % 8);
+              mut_sample = (byte >> shift) & max_sample;
+            } else {
+              if mut_bit_depth == 8 {
+                mut_sample = u8_at(&raw, data_start + pos);
+              } else {
+                let off = data_start + pos * 2;
+                mut_sample = (u8_at(&raw, off) << 8) | u8_at(&raw, off + 1);
+              }
+            }
+            when {
+              ch == 0 { mut_raw_r = mut_sample; }
+              ch == 1 {
+                if mut_color_type == 4 { mut_raw_a = mut_sample; }
+                else { mut_raw_g = mut_sample; }
+              }
+              ch == 2 { mut_raw_b = mut_sample; }
+              _ { mut_raw_a = mut_sample; }
+            }
+            ch += 1;
+          }
+          let mut_word = 0xFF000000;
+          if mut_color_type == 0 {
+            let g8 = if mut_bit_depth == 16 { mut_raw_r >> 8 }
+              else { if mut_bit_depth == 8 { mut_raw_r } else { mut_raw_r * 255 / max_sample } };
+            let mut_a = 255;
+            if mut_has_trns_gray {
+              let tv = if mut_bit_depth == 16 { mut_trns_gray } else { mut_trns_gray & max_sample };
+              if mut_raw_r == tv { mut_a = 0; }
+            }
+            mut_word = image_pack(g8, g8, g8, mut_a);
+          } else {
+            if mut_color_type == 2 {
+              let r8 = if mut_bit_depth == 16 { mut_raw_r >> 8 } else { mut_raw_r };
+              let g8 = if mut_bit_depth == 16 { mut_raw_g >> 8 } else { mut_raw_g };
+              let b8 = if mut_bit_depth == 16 { mut_raw_b >> 8 } else { mut_raw_b };
+              let mut_a = 255;
+              if mut_has_trns_rgb {
+                if mut_bit_depth == 16 {
+                  if mut_raw_r == mut_trns_r and mut_raw_g == mut_trns_g and mut_raw_b == mut_trns_b {
+                    mut_a = 0;
+                  }
+                } else {
+                  if mut_raw_r == (mut_trns_r & max_sample) and
+                     mut_raw_g == (mut_trns_g & max_sample) and
+                     mut_raw_b == (mut_trns_b & max_sample) {
+                    mut_a = 0;
+                  }
+                }
+              }
+              mut_word = image_pack(r8, g8, b8, mut_a);
+            } else {
+              if mut_color_type == 3 {
+                let idx = mut_raw_r;
+                let base_col = if idx < mut_palette.len() {
+                  mut_palette.get(idx).assume()
+                } else { 0xFF000000 };
+                let a = if idx < mut_trns_alpha.len() {
+                  mut_trns_alpha.get(idx).assume()
+                } else { 255 };
+                mut_word = (a << 24) | (base_col & 0x00FFFFFF);
+                let di = (y0 + py * dy) * mut_width + (x0 + px * dx);
+                indices.at(di).assume().* = idx;
+              } else {
+                if mut_color_type == 4 {
+                  let g8 = if mut_bit_depth == 16 { mut_raw_r >> 8 } else { mut_raw_r };
+                  let a8 = if mut_bit_depth == 16 { mut_raw_a >> 8 } else { mut_raw_a };
+                  mut_word = image_pack(g8, g8, g8, a8);
+                } else {
+                  let r8 = if mut_bit_depth == 16 { mut_raw_r >> 8 } else { mut_raw_r };
+                  let g8 = if mut_bit_depth == 16 { mut_raw_g >> 8 } else { mut_raw_g };
+                  let b8 = if mut_bit_depth == 16 { mut_raw_b >> 8 } else { mut_raw_b };
+                  let a8 = if mut_bit_depth == 16 { mut_raw_a >> 8 } else { mut_raw_a };
+                  mut_word = image_pack(r8, g8, b8, a8);
+                }
+              }
+            }
+          }
+          let di = (y0 + py * dy) * mut_width + (x0 + px * dx);
+          pixels.at(di).assume().* = mut_word;
+          px += 1;
+        }
+        py += 1;
+      }
+      mut_raw_base += ph * (row_bytes + 1);
+    }
+    pass += 1;
+  }
+  raw.free().or_use(());
+  Image({
+    ok: true, width: mut_width, height: mut_height, depth: bpp_bits,
+    bpp: if bpp_bits < 8 { 1 } else { bpp_bits / 8 },
+    stride: (mut_width * bpp_bits + 7) / 8, px: pixels, palette: mut_palette,
+    indices, indexed, format_name: "png",
+  })
+}
+
+/// Auto-detect image codec by magic bytes (BMP/PNG; TGA fallback).
+pub fn decode_image(&b: &Buffer, len: N32, format_hint: String) -> Image {
+  if format_hint == "bmp" { return decode_bmp(&b, len); }
+  if format_hint == "png" { return decode_png(&b, len); }
+  if format_hint == "tga" { return decode_tga(&b, len); }
+  if len >= 8 and u8_at(&b, 0) == 0x89 and u8_at(&b, 1) == 0x50 and
+     u8_at(&b, 2) == 0x4E and u8_at(&b, 3) == 0x47 {
+    return decode_png(&b, len);
+  }
+  if len >= 2 and u8_at(&b, 0) == 0x42 and u8_at(&b, 1) == 0x4D {
+    return decode_bmp(&b, len);
+  }
+  decode_tga(&b, len)
+}
+
+// ---------------------------------------------------------------------------
+// librw png.cpp readPNG semantics (reference subset)
+// ---------------------------------------------------------------------------
+
+/// Parse PNG IHDR width/height/bitdepth/colortype (zeros if malformed).
+pub fn png_ihdr(&b: &Buffer, len: N32) -> (N32, N32, N32, N32) {
+  if len < 33 or u8_at(&b, 0) != 0x89 or u8_at(&b, 1) != 0x50 or
+     u8_at(&b, 2) != 0x4E or u8_at(&b, 3) != 0x47 { return (0, 0, 0, 0); }
+  let p = 8;
+  let done = false;
+  let ow = 0; let oh = 0; let ob = 0; let oc = 0;
+  while p + 12 <= len and !done {
+    let clen = be32(&b, p);
+    if u8_at(&b, p + 4) == 73 and u8_at(&b, p + 5) == 72 and
+       u8_at(&b, p + 6) == 68 and u8_at(&b, p + 7) == 82 {
+      if clen >= 13 and p + 8 + 13 <= len {
+        ow = be32(&b, p + 8);
+        oh = be32(&b, p + 12);
+        ob = u8_at(&b, p + 16);
+        oc = u8_at(&b, p + 17);
+      }
+      done = true;
+    } else {
+      if clen > len or p + 12 + clen > len { done = true; }
+      else { p += 12 + clen; }
+    }
+  }
+  (ow, oh, ob, oc)
+}
+
+/// Exact librw `readPNG` (png.cpp) support predicate:
+/// lodepng decodes with `state.decoder.color_convert = 0`; png.cpp only
+/// handles `info_raw.bitdepth == 4 && colortype == PALETTE` and
+/// `info_raw.bitdepth == 8`; 16-bit, grayscale 1/2/4 (non-palette), and
+/// unsupported combos fall through with `image == nil` (returns nil).
+pub fn png_librw_read_supported(&b: &Buffer, len: N32) -> Bool {
+  let (w, h, bd, ct) = png_ihdr(&b, len);
+  if w == 0 or h == 0 { return false; }
+  if bd == 8 and (ct == 0 or ct == 2 or ct == 3 or ct == 4 or ct == 6) {
+    return true;
+  }
+  if bd == 4 and ct == 3 { return true; }
+  false
+}
+
+/// Decode PNG with librw readPNG semantics (returns empty_image where the
+/// reference returns nil).  Pixel content matches `decode_png`'s canonical
+/// 8-bit representation for the supported subset; `depth`/`bpp`/`stride`
+/// mirror png.cpp's output image quirks (e.g. 8-bit palette with <=16 entries
+/// reports depth 4 while pixels remain one byte per index).
+pub fn decode_png_librw(&b: &Buffer, len: N32) -> Image {
+  if !png_librw_read_supported(&b, len) { return empty_image(); }
+  let (w, h, bd, ct) = png_ihdr(&b, len);
+  let img = decode_png(&b, len);
+  if !img.ok { return img; }
+  // Reference palette size check: png.cpp uses state.info_raw.palettesize.
+  let mut_pal_n = 0;
+  let mut_p = 8;
+  let mut_len = len;
+  let done = false;
+  while mut_p + 12 <= mut_len and !done {
+    let clen = be32(&b, mut_p);
+    if u8_at(&b, mut_p + 4) == 80 and u8_at(&b, mut_p + 5) == 76 and
+       u8_at(&b, mut_p + 6) == 84 and u8_at(&b, mut_p + 7) == 69 {
+      mut_pal_n = clen / 3;
+      done = true;
+    } else {
+      if clen > mut_len or mut_p + 12 + clen > mut_len { done = true; }
+      else { mut_p += 12 + clen; }
+    }
+  }
+  let ref_depth = if ct == 2 { 24 }
+    else { if ct == 3 {
+      if bd == 4 { 4 } else { if mut_pal_n <= 16 { 4 } else { 8 } }
+    } else { 32 } };
+  let ref_bpp = if ref_depth < 8 { 1 } else { ref_depth / 8 };
+  let ref_stride = w * ref_bpp;
+  let out = img;
+  Image({
+    ok: out.ok,
+    width: out.width,
+    height: out.height,
+    depth: ref_depth,
+    bpp: ref_bpp,
+    stride: ref_stride,
+    px: out.px,
+    palette: out.palette,
+    indices: out.indices,
+    indexed: out.indexed,
+    format_name: out.format_name,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Simple encoders (byte lists; write with File::write_bytes)
+// ---------------------------------------------------------------------------
+
+fn push_u16_le(&out: &List[N32], v: N32) {
+  out.push_back(v & 0xFF);
+  out.push_back((v >> 8) & 0xFF);
+}
+fn push_u32_le(&out: &List[N32], v: N32) {
+  out.push_back(v & 0xFF);
+  out.push_back((v >> 8) & 0xFF);
+  out.push_back((v >> 16) & 0xFF);
+  out.push_back((v >> 24) & 0xFF);
+}
+
+/// Encode an Image as uncompressed truecolor TGA (top-left origin, 24/32-bit).
+pub fn encode_tga(&img: &Image) -> List[N32] {
+  let out: List[N32] = [];
+  let alpha = Image::has_alpha(&img);
+  let depth = if alpha { 32 } else { 24 };
+  out.push_back(0); // ID length
+  out.push_back(0); // colormap type
+  out.push_back(2); // truecolor
+  push_u16_le(&out, 0);
+  push_u16_le(&out, 0);
+  out.push_back(0);
+  push_u16_le(&out, 0);
+  push_u16_le(&out, 0);
+  push_u16_le(&out, img.width);
+  push_u16_le(&out, img.height);
+  out.push_back(depth);
+  out.push_back(if alpha { 0x28 } else { 0x20 });
+  let i = 0;
+  while i < img.px.len() {
+    let w = img.px.get(i).assume();
+    out.push_back(w & 0xFF);
+    out.push_back((w >> 8) & 0xFF);
+    out.push_back((w >> 16) & 0xFF);
+    if alpha { out.push_back((w >> 24) & 0xFF); }
+    i += 1;
+  }
+  out
+}
+
+/// Encode an Image as 24-bit BI_RGB BMP (bottom-up, rows 4-byte padded).
+pub fn encode_bmp(&img: &Image) -> List[N32] {
+  let out: List[N32] = [];
+  let row_bytes = ((img.width * 3 + 3) / 4) * 4;
+  let pixel_bytes = row_bytes * img.height;
+  out.push_back(0x42); out.push_back(0x4D);
+  push_u32_le(&out, 54 + pixel_bytes);
+  push_u16_le(&out, 0); push_u16_le(&out, 0);
+  push_u32_le(&out, 54);
+  push_u32_le(&out, 40);
+  push_u32_le(&out, img.width);
+  push_u32_le(&out, img.height);
+  push_u16_le(&out, 1);
+  push_u16_le(&out, 24);
+  push_u32_le(&out, 0);
+  push_u32_le(&out, pixel_bytes);
+  push_u32_le(&out, 2835);
+  push_u32_le(&out, 2835);
+  push_u32_le(&out, 0);
+  push_u32_le(&out, 0);
+  let y = 0;
+  while y < img.height {
+    let sy = img.height - 1 - y;
+    let x = 0;
+    while x < img.width {
+      let w = img.px.get(sy * img.width + x).assume();
+      out.push_back(w & 0xFF);
+      out.push_back((w >> 8) & 0xFF);
+      out.push_back((w >> 16) & 0xFF);
+      x += 1;
+    }
+    let pad = row_bytes - img.width * 3;
+    let p = 0;
+    while p < pad { out.push_back(0); p += 1; }
+    y += 1;
+  }
+  out
+}
+
+
+// ---------------------------------------------------------------------------
+// PNG encoder (uncompressed DEFLATE stored blocks; preserves RGBA/RGB)
+// ---------------------------------------------------------------------------
+
+fn push_u32_be(&out: &List[N32], v: N32) {
+  out.push_back((v >> 24) & 0xFF);
+  out.push_back((v >> 16) & 0xFF);
+  out.push_back((v >> 8) & 0xFF);
+  out.push_back(v & 0xFF);
+}
+
+fn list_count_bytes(&bytes: &List[N32]) -> N32 {
+  let n = 0;
+  for _ in bytes.fork() { n += 1; }
+  n
+}
+
+fn crc32_update(&crc: &N32, byte: N32) -> N32 {
+  let c = crc ^ (byte & 0xFF);
+  let i = 0;
+  while i < 8 {
+    if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320; }
+    else { c = c >> 1; }
+    i += 1;
+  }
+  c
+}
+
+fn png_crc_bytes(&bytes: &List[N32]) -> N32 {
+  let c: N32 = 0xFFFFFFFF;
+  let idx = 0;
+  for b in bytes.fork() {
+    c = crc32_update(&c, b);
+    idx += 1;
+  }
+  c ^ 0xFFFFFFFF
+}
+
+fn png_append_chunk(&out: &List[N32], t0: N32, t1: N32, t2: N32, t3: N32, &data: &List[N32]) {
+  let n = list_count_bytes(&data);
+  push_u32_be(&out, n);
+  let crc_bytes: List[N32] = [];
+  out.push_back(t0); out.push_back(t1); out.push_back(t2); out.push_back(t3);
+  crc_bytes.push_back(t0); crc_bytes.push_back(t1); crc_bytes.push_back(t2); crc_bytes.push_back(t3);
+  for b in data.fork() {
+    out.push_back(b);
+    crc_bytes.push_back(b);
+  }
+  let crc = png_crc_bytes(&crc_bytes);
+  push_u32_be(&out, crc);
+}
+
+/// Encode Image as PNG (color type 2 or 6, 8-bit, filter 0, stored DEFLATE).
+pub fn encode_png(&img: &Image) -> List[N32] {
+  let out: List[N32] = [];
+  out.push_back(0x89); out.push_back(0x50); out.push_back(0x4E); out.push_back(0x47);
+  out.push_back(0x0D); out.push_back(0x0A); out.push_back(0x1A); out.push_back(0x0A);
+  let alpha = Image::has_alpha(&img);
+  let ihdr: List[N32] = [];
+  push_u32_be(&ihdr, img.width);
+  push_u32_be(&ihdr, img.height);
+  ihdr.push_back(8);
+  ihdr.push_back(if alpha { 6 } else { 2 });
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  png_append_chunk(&out, 73, 72, 68, 82, &ihdr);
+
+  let raw: List[N32] = [];
+  let y = 0;
+  while y < img.height {
+    raw.push_back(0); // filter type None
+    let x = 0;
+    while x < img.width {
+      let w = img.px.get(y * img.width + x).assume();
+      raw.push_back((w >> 16) & 0xFF);
+      raw.push_back((w >> 8) & 0xFF);
+      raw.push_back(w & 0xFF);
+      if alpha { raw.push_back((w >> 24) & 0xFF); }
+      x += 1;
+    }
+    y += 1;
+  }
+  let raw_arr: Array[N32] = raw as Array;
+  let raw_n = raw_arr.len();
+  // Adler-32 of raw bytes.
+  let s1: N32 = 1;
+  let s2: N32 = 0;
+  let ai = 0;
+  while ai < raw_n {
+    s1 = (s1 + raw_arr.get(ai).assume()) % 65521;
+    s2 = (s2 + s1) % 65521;
+    ai += 1;
+  }
+  let adler = (s2 << 16) | s1;
+  let z: List[N32] = [];
+  z.push_back(0x78); z.push_back(0x01);
+  let pos = 0;
+  while pos < raw_n {
+    let mut_n = raw_n - pos;
+    if mut_n > 65535 { mut_n = 65535; }
+    let final = if pos + mut_n >= raw_n { 1 } else { 0 };
+    z.push_back(final);
+    push_u16_le(&z, mut_n);
+    push_u16_le(&z, mut_n ^ 0xFFFF);
+    let j = 0;
+    while j < mut_n {
+      z.push_back(raw_arr.get(pos + j).assume());
+      j += 1;
+    }
+    pos += mut_n;
+  }
+  push_u32_be(&z, adler);
+  png_append_chunk(&out, 73, 68, 65, 84, &z);
+  let iend: List[N32] = [];
+  png_append_chunk(&out, 73, 69, 78, 68, &iend);
+  out
+}

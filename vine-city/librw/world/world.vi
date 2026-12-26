@@ -1,0 +1,1230 @@
+/// librw World / WorldSector runtime and streaming.
+///
+/// `world.cpp` in librw is a stub (no sector streaming); this module provides
+/// the full Vine runtime and a RenderWare-chunk-based sector stream format:
+///   ID_WORLD(0x0B)
+///     ID_STRUCT: WorldStreamHeader (56 bytes)
+///     ID_ATOMICSECT(0x09)*: ID_STRUCT(SectorHeader + name + atomics + lights +
+///                            LOD children)
+///     ID_PLANESECT(0x0A)*:  ID_STRUCT(sector id + collision planes)
+///     ID_EXTENSION(0x03):   raw world plugin chunks (losslessly preserved)
+/// The runtime uses opaque object IDs for core-owned clumps/atomics/lights/
+/// cameras, so it can integrate with the core object graph without aliasing.
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{
+  Vec2, Vec3, Mat4, RGBAf, Plane, Sphere, BBox,
+  vec3, vec2, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_dot,
+  vec3_normalize, mat_transform_point, bbox_new, bbox_add_point,
+  floor_f32, ceil_f32, clamp_f32, rgbaf, mat_identity,
+};
+use #librw::plugins::stream::{
+  ChunkHdr, ByteWriter, writer_new, w_u8, w_u32, w_i32, w_f32, w_chunk_hdr,
+  ld_u8, ld_u32, ld_i32, ld_f32, read_chunk_hdr, find_chunk,
+  parse_extension, RawChunk,
+  ID_WORLD, ID_STRUCT, ID_EXTENSION, ID_ATOMICSECT, ID_PLANESECT,
+};
+use #librw::plugins::registry::{PluginList, plugin_list_new};
+use #librw::light::{
+  Light, LightingState, lighting_state_new, LIGHT_DIRECTIONAL, LIGHT_AMBIENT,
+  LIGHT_POINT, LIGHT_FLAG_ATOMICS, LIGHT_FLAG_WORLD,
+};
+use #librw::camera::{
+  Camera, SPHERE_OUTSIDE, SPHERE_BOUNDARY, SPHERE_INSIDE,
+  camera_frustum_test_bbox, camera_frustum_test_sphere,
+};
+
+pub const WORLD_ID: N32 = 7;
+
+// GTA VC sector grid defaults (reVC World.h)
+pub const GTA_SECTOR_SIZE_X: F32 = 50.0;
+pub const GTA_SECTOR_SIZE_Y: F32 = 50.0;
+pub const GTA_NUMSECTORS_X: N32 = 80;
+pub const GTA_NUMSECTORS_Y: N32 = 80;
+pub const GTA_WORLD_MIN_X: F32 = -2400.0;
+pub const GTA_WORLD_MIN_Y: F32 = -2000.0;
+pub const GTA_WORLD_MAX_X: F32 = 1600.0;
+pub const GTA_WORLD_MAX_Y: F32 = 2000.0;
+
+// Render ordering buckets (LOD/ordering hooks).
+pub const ORDER_ROAD: N32 = 0;
+pub const ORDER_OPAQUE: N32 = 1;
+pub const ORDER_LOD: N32 = 2;
+pub const ORDER_ALPHA: N32 = 3;
+pub const ORDER_ALPHA_LAST: N32 = 4;
+
+pub struct* WorldPluginData(pub {
+  id: N32,
+  bytes: Array[N32],
+});
+
+pub struct* SectorPlane(pub {
+  plane: Plane,
+  flags: N32,
+});
+
+pub struct* WorldSector(pub {
+  type_id: N32,
+  id: N32,
+  grid_x: I32,
+  grid_y: I32,
+  name: String,
+  flags: N32,
+  bounding_box: BBox,
+  atomics: Array[N32],
+  light_ids: Array[N32],
+  planes: Array[SectorPlane],
+  lod_parent: I32,
+  lod_distance: F32,
+  lod_children: Array[N32],
+  visible: Bool,
+});
+
+pub struct* WorldLight(pub {
+  id: N32,
+  light: Light,
+  linked: Bool,
+});
+
+pub struct* WorldAtomic(pub {
+  id: N32,
+  frame: I32,
+  geometry: I32,
+  flags: N32,
+  has_normals: Bool,
+  bounding_sphere: Sphere,
+  world_bounding_sphere: Sphere,
+  clump: I32,
+  sector: I32,
+  order_bucket: N32,
+  sort_bias: F32,
+  render_cb: N32,
+  linked: Bool,
+  world: I32,
+});
+
+pub struct* WorldClump(pub {
+  id: N32,
+  frame: I32,
+  atomics: Array[N32],
+  lights: Array[N32],
+  cameras: Array[N32],
+  linked: Bool,
+});
+
+pub struct* World(pub {
+  type_id: N32,
+  flags: N32,
+  bounding_box: BBox,
+  cols: N32,
+  rows: N32,
+  origin_x: F32,
+  origin_y: F32,
+  sector_size_x: F32,
+  sector_size_y: F32,
+  next_id: N32,
+  global_lights: Array[N32],
+  local_lights: Array[N32],
+  lights: Array[WorldLight],
+  clumps: Array[N32],
+  clump_data: Array[WorldClump],
+  atomics: Array[WorldAtomic],
+  cameras: Array[N32],
+  sectors: Array[WorldSector],
+  plugins: Array[WorldPluginData],
+  plugin_list: PluginList,
+});
+
+pub fn sector_empty(id: N32, gx: I32, gy: I32) -> WorldSector {
+  WorldSector({
+    type_id: 8,
+    id, grid_x: gx, grid_y: gy,
+    name: "",
+    flags: 0,
+    bounding_box: bbox_new(),
+    atomics: Array::empty,
+    light_ids: Array::empty,
+    planes: Array::empty,
+    lod_parent: -1,
+    lod_distance: 0.0,
+    lod_children: Array::empty,
+    visible: false,
+  })
+}
+
+pub fn world_create_config(
+  flags: N32,
+  cols: N32,
+  rows: N32,
+  origin_x: F32,
+  origin_y: F32,
+  sector_size_x: F32,
+  sector_size_y: F32,
+  bbox: BBox,
+) -> World {
+  World({
+    type_id: WORLD_ID,
+    flags, bounding_box: bbox,
+    cols, rows, origin_x, origin_y, sector_size_x, sector_size_y,
+    next_id: 1,
+    global_lights: Array::empty,
+    local_lights: Array::empty,
+    lights: Array::empty,
+    clumps: Array::empty,
+    clump_data: Array::empty,
+    atomics: Array::empty,
+    cameras: Array::empty,
+    sectors: Array::empty,
+    plugins: Array::empty,
+    plugin_list: plugin_list_new(0),
+  })
+}
+
+pub fn world_create(bbox: BBox) -> World {
+  world_create_config(0, GTA_NUMSECTORS_X, GTA_NUMSECTORS_Y,
+    GTA_WORLD_MIN_X, GTA_WORLD_MIN_Y,
+    GTA_SECTOR_SIZE_X, GTA_SECTOR_SIZE_Y, bbox)
+}
+
+pub fn world_create_gta() -> World {
+  let bb = BBox({
+    inf: vec3(GTA_WORLD_MIN_X, GTA_WORLD_MIN_Y, -100.0),
+    sup: vec3(GTA_WORLD_MAX_X, GTA_WORLD_MAX_Y, 1000.0),
+  });
+  world_create(bb)
+}
+
+// ---------------------------------------------------------------------------
+// Sector grid / traversal helpers
+// ---------------------------------------------------------------------------
+
+pub fn world_sector_index_x(&world: &World, x: F32) -> I32 {
+  floor_f32((x - world.origin_x) / world.sector_size_x) as I32
+}
+pub fn world_sector_index_y(&world: &World, y: F32) -> I32 {
+  floor_f32((y - world.origin_y) / world.sector_size_y) as I32
+}
+pub fn world_sector_id_at_pos(&world: &World, x: F32, y: F32) -> I32 {
+  let gx = world_sector_index_x(&world, x);
+  let gy = world_sector_index_y(&world, y);
+  if gx < +0 or gy < +0 or gx >= (world.cols as I32) or gy >= (world.rows as I32) {
+    -1
+  } else {
+    (gy * (world.cols as I32) + gx) as I32
+  }
+}
+pub fn world_grid_to_sector_id(&world: &World, gx: I32, gy: I32) -> I32 {
+  if gx < +0 or gy < +0 or gx >= (world.cols as I32) or gy >= (world.rows as I32) {
+    -1
+  } else {
+    (gy * (world.cols as I32) + gx) as I32
+  }
+}
+pub fn world_sector_gx(&world: &World, id: N32) -> I32 { (id % world.cols) as I32 }
+pub fn world_sector_gy(&world: &World, id: N32) -> I32 { (id / world.cols) as I32 }
+pub fn world_world_x(&world: &World, gx: I32) -> F32 {
+  world.origin_x + (gx as F32) * world.sector_size_x
+}
+pub fn world_world_y(&world: &World, gy: I32) -> F32 {
+  world.origin_y + (gy as F32) * world.sector_size_y
+}
+
+pub fn world_sector_center(s: WorldSector) -> Vec3 {
+  vec3_scale(vec3_add(s.bounding_box.inf, s.bounding_box.sup), 0.5)
+}
+
+pub fn world_find_sector_idx(&world: &World, id: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < world.sectors.len() and found < +0 {
+    if world.sectors.get(i).assume().id == id { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn world_sector_at_id(&world: &World, id: N32) -> Option[WorldSector] {
+  let idx = world_find_sector_idx(&world, id);
+  if idx < +0 { None() } else { Some(world.sectors.get(idx as N32).assume()) }
+}
+
+pub fn world_sector_at_grid(&world: &World, gx: I32, gy: I32) -> Option[WorldSector] {
+  let id = world_grid_to_sector_id(&world, gx, gy);
+  if id < +0 { None() } else { world_sector_at_id(&world, id as N32) }
+}
+
+/// Ensure a sector exists and return its index in `world.sectors`.
+pub fn world_ensure_sector(&world: &World, id: N32) -> N32 {
+  let idx = world_find_sector_idx(&world, id);
+  if idx >= +0 {
+    idx as N32
+  } else {
+    let gx = world_sector_gx(&world, id);
+    let gy = world_sector_gy(&world, id);
+    let s = sector_empty(id, gx, gy);
+    world.sectors.push_back(s);
+    world.sectors.len() - 1
+  }
+}
+
+pub fn world_add_sector(&world: &World, sector: WorldSector) -> N32 {
+  let idx = world_find_sector_idx(&world, sector.id);
+  if idx >= +0 {
+    world.sectors.at(idx as N32).assume().* = sector;
+    idx as N32
+  } else {
+    world.sectors.push_back(sector);
+    world.sectors.len() - 1
+  }
+}
+
+pub fn world_sector_set_bounds(&world: &World, id: N32, bbox: BBox) {
+  let idx = world_find_sector_idx(&world, id);
+  if idx >= +0 {
+    world.sectors.at(idx as N32).assume().*.bounding_box = bbox;
+  }
+}
+
+pub fn world_sector_set_lod(
+  &world: &World,
+  id: N32,
+  lod_parent: I32,
+  lod_distance: F32,
+  lod_children: Array[N32],
+) {
+  let idx = world_find_sector_idx(&world, id);
+  if idx >= +0 {
+    let s = world.sectors.get(idx as N32).assume();
+    world.sectors.at(idx as N32).assume().* = WorldSector({
+      type_id: s.type_id, id: s.id, grid_x: s.grid_x, grid_y: s.grid_y,
+      name: s.name, flags: s.flags, bounding_box: s.bounding_box,
+      atomics: s.atomics, light_ids: s.light_ids, planes: s.planes,
+      lod_parent, lod_distance, lod_children: lod_children, visible: s.visible,
+    });
+  }
+}
+
+pub fn world_sector_add_lod_child(&world: &World, id: N32, child: N32) {
+  let idx = world_find_sector_idx(&world, id);
+  if idx >= +0 {
+    world.sectors.at(idx as N32).assume().*.lod_children.push_back(child);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clump / atomic / light / camera add/remove
+// ---------------------------------------------------------------------------
+
+fn remove_id_from_array(arr: Array[N32], id: N32) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < arr.len() {
+    let v = arr.get(i).assume();
+    if v != id { out.push_back(v); }
+    i += 1;
+  }
+  out
+}
+
+pub fn world_find_atomic_idx(&world: &World, id: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < world.atomics.len() and found < +0 {
+    if world.atomics.get(i).assume().id == id { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn world_find_light_idx(&world: &World, id: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < world.lights.len() and found < +0 {
+    if world.lights.get(i).assume().id == id { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn world_find_clump_idx(&world: &World, id: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < world.clump_data.len() and found < +0 {
+    if world.clump_data.get(i).assume().id == id { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn world_add_light(&world: &World, light_in: Light) -> I32 {
+  let id = world.next_id;
+  world.next_id += 1;
+  let mut_light = light_in;
+  mut_light.world = id as I32;
+  mut_light.linked = true;
+  world.lights.push_back(WorldLight({ id, light: mut_light, linked: true }));
+  if mut_light.sub_type < LIGHT_POINT {
+    world.global_lights.push_back(id);
+  } else {
+    world.local_lights.push_back(id);
+  }
+  id as I32
+}
+
+pub fn world_remove_light(&world: &World, id: N32) {
+  let idx = world_find_light_idx(&world, id);
+  if idx >= +0 {
+    let wl = world.lights.get(idx as N32).assume();
+    let l = wl.light;
+    l.world = -1;
+    l.linked = false;
+    world.lights.at(idx as N32).assume().* = WorldLight({ id: wl.id, light: l, linked: false });
+  }
+  world.global_lights = remove_id_from_array(world.global_lights, id);
+  world.local_lights = remove_id_from_array(world.local_lights, id);
+}
+
+pub fn world_add_camera(&world: &World, camera_id: N32) {
+  world.cameras.push_back(camera_id);
+}
+pub fn world_remove_camera(&world: &World, camera_id: N32) {
+  world.cameras = remove_id_from_array(world.cameras, camera_id);
+}
+
+pub fn world_add_clump(&world: &World, frame: I32) -> I32 {
+  let id = world.next_id;
+  world.next_id += 1;
+  world.clumps.push_back(id);
+  world.clump_data.push_back(WorldClump({
+    id, frame, atomics: Array::empty, lights: Array::empty, cameras: Array::empty,
+    linked: true,
+  }));
+  id as I32
+}
+
+pub fn world_add_atomic(
+  &world: &World,
+  frame: I32,
+  geometry: I32,
+  flags: N32,
+  bounding_sphere: Sphere,
+  has_normals: Bool,
+  clump: I32,
+) -> I32 {
+  let id = world.next_id;
+  world.next_id += 1;
+  world.atomics.push_back(WorldAtomic({
+    id, frame, geometry, flags, has_normals,
+    bounding_sphere,
+    world_bounding_sphere: bounding_sphere,
+    clump, sector: -1,
+    order_bucket: ORDER_OPAQUE,
+    sort_bias: 0.0,
+    render_cb: 0,
+    linked: true,
+    world: id as I32,
+  }));
+  if clump >= +0 {
+    let ci = world_find_clump_idx(&world, clump as N32);
+    if ci >= +0 {
+      world.clump_data.at(ci as N32).assume().*.atomics.push_back(id);
+    }
+  }
+  id as I32
+}
+
+pub fn world_add_atomic_to_sector(&world: &World, atomic_id: N32, sector_id: N32) {
+  let si = world_ensure_sector(&world, sector_id);
+  world.sectors.at(si).assume().*.atomics.push_back(atomic_id);
+  let ai = world_find_atomic_idx(&world, atomic_id);
+  if ai >= +0 {
+    world.atomics.at(ai as N32).assume().*.sector = sector_id as I32;
+  }
+}
+
+pub fn world_remove_atomic(&world: &World, id: N32) {
+  let ai = world_find_atomic_idx(&world, id);
+  if ai >= +0 {
+    let a = world.atomics.get(ai as N32).assume();
+    world.atomics.at(ai as N32).assume().* = WorldAtomic({
+      id: a.id, frame: a.frame, geometry: a.geometry, flags: a.flags,
+      has_normals: a.has_normals, bounding_sphere: a.bounding_sphere,
+      world_bounding_sphere: a.world_bounding_sphere, clump: a.clump,
+      sector: -1, order_bucket: a.order_bucket, sort_bias: a.sort_bias,
+      render_cb: a.render_cb, linked: false, world: -1,
+    });
+    if a.clump >= +0 {
+      let ci = world_find_clump_idx(&world, a.clump as N32);
+      if ci >= +0 {
+        let cd = world.clump_data.get(ci as N32).assume();
+        world.clump_data.at(ci as N32).assume().*.atomics =
+          remove_id_from_array(cd.atomics, id);
+      }
+    }
+    let si = 0;
+    while si < world.sectors.len() {
+      let s = world.sectors.get(si).assume();
+      let filtered = remove_id_from_array(s.atomics, id);
+      world.sectors.at(si).assume().*.atomics = filtered;
+      si += 1;
+    }
+  }
+}
+
+pub fn world_remove_clump(&world: &World, id: N32) {
+  let ci = world_find_clump_idx(&world, id);
+  if ci >= +0 {
+    let c = world.clump_data.get(ci as N32).assume();
+    let i = 0;
+    while i < c.atomics.len() {
+      let aid = c.atomics.get(i).assume();
+      world_remove_atomic(&world, aid);
+      i += 1;
+    }
+    i = 0;
+    while i < c.lights.len() {
+      world_remove_light(&world, c.lights.get(i).assume());
+      i += 1;
+    }
+    i = 0;
+    while i < c.cameras.len() {
+      world_remove_camera(&world, c.cameras.get(i).assume());
+      i += 1;
+    }
+    let empty = WorldClump({
+      id: c.id, frame: c.frame, atomics: Array::empty, lights: Array::empty,
+      cameras: Array::empty, linked: false,
+    });
+    world.clump_data.at(ci as N32).assume().* = empty;
+    world.clumps = remove_id_from_array(world.clumps, id);
+  }
+}
+
+pub fn world_add_light_to_clump(&world: &World, clump_id: N32, light_id: N32) {
+  let ci = world_find_clump_idx(&world, clump_id);
+  if ci >= +0 { world.clump_data.at(ci as N32).assume().*.lights.push_back(light_id); }
+}
+pub fn world_add_camera_to_clump(&world: &World, clump_id: N32, camera_id: N32) {
+  let ci = world_find_clump_idx(&world, clump_id);
+  if ci >= +0 { world.clump_data.at(ci as N32).assume().*.cameras.push_back(camera_id); }
+}
+
+pub fn world_set_atomic_order(&world: &World, atomic_id: N32, bucket: N32, sort_bias: F32) {
+  let ai = world_find_atomic_idx(&world, atomic_id);
+  if ai >= +0 {
+    world.atomics.at(ai as N32).assume().*.order_bucket = bucket;
+    world.atomics.at(ai as N32).assume().*.sort_bias = sort_bias;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// World lighting enumeration (WorldLights)
+// ---------------------------------------------------------------------------
+
+fn light_frame_pos(&light: &Light, &frame_ltms: &Array[Mat4]) -> Vec3 {
+  if light.frame >= +0 and (light.frame as N32) < frame_ltms.len() {
+    frame_ltms.get(light.frame as N32).assume().pos
+  } else {
+    vec3(0.0, 0.0, 0.0)
+  }
+}
+
+fn atomic_world_sphere_at(a: WorldAtomic, &frame_ltms: &Array[Mat4]) -> Sphere {
+  if a.frame >= +0 and (a.frame as N32) < frame_ltms.len() {
+    let m = frame_ltms.get(a.frame as N32).assume();
+    let c = mat_transform_point(m, a.bounding_sphere.center);
+    let sx = vec3_length(m.right);
+    let sy = vec3_length(m.up);
+    let sz = vec3_length(m.at);
+    let mut_scale = sx;
+    if sy > mut_scale { mut_scale = sy; }
+    if sz > mut_scale { mut_scale = sz; }
+    Sphere({ center: c, radius: a.bounding_sphere.radius * mut_scale })
+  } else {
+    a.world_bounding_sphere
+  }
+}
+
+/// `World::enumerateLights(Atomic*, WorldLights*)` (flags + normals + spheres).
+pub fn world_enumerate_lights_atomic(
+  &world: &World,
+  atomic_id: N32,
+  &frame_ltms: &Array[Mat4],
+  max_directionals: N32,
+  max_locals: N32,
+) -> LightingState {
+  let state = lighting_state_new();
+  state.ambient = rgbaf(0.0, 0.0, 0.0, 1.0);
+  let ai = world_find_atomic_idx(&world, atomic_id);
+  if ai < +0 { return state; }
+  let atomic = world.atomics.get(ai as N32).assume();
+  let normals = atomic.has_normals;
+
+  let i = 0;
+  while i < world.global_lights.len() {
+    let lid = world.global_lights.get(i).assume();
+    let li = world_find_light_idx(&world, lid);
+    if li >= +0 {
+      let wl = world.lights.get(li as N32).assume();
+      let l = wl.light;
+      if wl.linked and (l.flags & LIGHT_FLAG_ATOMICS) != 0 {
+        if l.sub_type == LIGHT_AMBIENT {
+          state.ambient.red += l.color.red;
+          state.ambient.green += l.color.green;
+          state.ambient.blue += l.color.blue;
+          state.num_ambients += 1;
+        } else {
+          if normals and l.sub_type == LIGHT_DIRECTIONAL and state.directionals.len() < max_directionals {
+            state.directionals.push_back(l);
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+
+  if !atomic.linked or !normals {
+    return state;
+  }
+  let atomsphere = atomic_world_sphere_at(atomic, &frame_ltms);
+  i = 0;
+  while i < world.local_lights.len() {
+    if state.locals.len() >= max_locals { return state; }
+    let lid = world.local_lights.get(i).assume();
+    let li = world_find_light_idx(&world, lid);
+    if li >= +0 {
+      let wl = world.lights.get(li as N32).assume();
+      let l = wl.light;
+      if wl.linked and (l.flags & LIGHT_FLAG_ATOMICS) != 0 {
+        let lpos = light_frame_pos(&l, &frame_ltms);
+        let dist = vec3_sub(lpos, atomsphere.center);
+        if vec3_length(dist) < atomsphere.radius + l.radius {
+          state.locals.push_back(l);
+        }
+      }
+    }
+    i += 1;
+  }
+  state
+}
+
+/// `World::enumerateLights(WorldLights*)` (im3d lighting: no flags/normals).
+pub fn world_enumerate_lights_all(
+  &world: &World,
+  &frame_ltms: &Array[Mat4],
+  max_directionals: N32,
+  max_locals: N32,
+) -> LightingState {
+  let state = lighting_state_new();
+  state.ambient = rgbaf(0.0, 0.0, 0.0, 1.0);
+  let i = 0;
+  while i < world.global_lights.len() {
+    let lid = world.global_lights.get(i).assume();
+    let li = world_find_light_idx(&world, lid);
+    if li >= +0 {
+      let wl = world.lights.get(li as N32).assume();
+      let l = wl.light;
+      if wl.linked {
+        if l.sub_type == LIGHT_AMBIENT {
+          state.ambient.red += l.color.red;
+          state.ambient.green += l.color.green;
+          state.ambient.blue += l.color.blue;
+          state.num_ambients += 1;
+        } else {
+          if l.sub_type == LIGHT_DIRECTIONAL and state.directionals.len() < max_directionals {
+            state.directionals.push_back(l);
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < world.local_lights.len() {
+    if state.locals.len() >= max_locals { return state; }
+    let lid = world.local_lights.get(i).assume();
+    let li = world_find_light_idx(&world, lid);
+    if li >= +0 {
+      let wl = world.lights.get(li as N32).assume();
+      if wl.linked { state.locals.push_back(wl.light); }
+    }
+    i += 1;
+  }
+  state
+}
+
+// ---------------------------------------------------------------------------
+// Sector traversal (2D polygon scan) and culling / LOD / ordering
+// ---------------------------------------------------------------------------
+
+fn array_has_n32(&arr: &Array[N32], v: N32) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < arr.len() and !found {
+    if arr.get(i).assume() == v { found = true; }
+    i += 1;
+  }
+  found
+}
+
+/// Scan a convex sector-space polygon (cells use sector coordinates, x/y are
+/// world / sector size) and return covered sector ids, clipped to bounds.
+/// Mirrors the intent of reVC `CRenderer::ScanSectorPoly`.
+pub fn world_scan_sector_poly(&world: &World, &poly: &Array[Vec2]) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  let n = poly.len();
+  if n < 3 { return out; }
+  let mut_miny = poly.get(0).assume().y;
+  let mut_maxy = poly.get(0).assume().y;
+  let i = 1;
+  while i < n {
+    let p = poly.get(i).assume();
+    if p.y < mut_miny { mut_miny = p.y; }
+    if p.y > mut_maxy { mut_maxy = p.y; }
+    i += 1;
+  }
+  let y0 = ceil_f32(mut_miny - 0.5) as I32;
+  let y1 = floor_f32(mut_maxy - 0.5) as I32;
+  let mut_y = y0;
+  while mut_y <= y1 {
+    if mut_y >= +0 and mut_y < (world.rows as I32) {
+      let yf = (mut_y as F32) + 0.5;
+      let xs: Array[F32] = Array::empty;
+      let ei = 0;
+      while ei < n {
+        let j = (ei + 1) % n;
+        let a = poly.get(ei).assume();
+        let b = poly.get(j).assume();
+        let a_cross = a.y <= yf and b.y > yf;
+        let b_cross = b.y <= yf and a.y > yf;
+        if a_cross or b_cross {
+          let denom = b.y - a.y;
+          if denom != 0.0 {
+            let t = (yf - a.y) / denom;
+            xs.push_back(a.x + t * (b.x - a.x));
+          }
+        }
+        ei += 1;
+      }
+      if xs.len() >= 2 {
+        let mut_minx = xs.get(0).assume();
+        let mut_maxx = xs.get(0).assume();
+        let k = 1;
+        while k < xs.len() {
+          let xv = xs.get(k).assume();
+          if xv < mut_minx { mut_minx = xv; }
+          if xv > mut_maxx { mut_maxx = xv; }
+          k += 1;
+        }
+        let mut_x0 = ceil_f32(mut_minx - 0.5) as I32;
+        let mut_x1 = floor_f32(mut_maxx - 0.5) as I32;
+        if mut_x0 < +0 { mut_x0 = +0; }
+        if mut_x1 >= (world.cols as I32) { mut_x1 = (world.cols as I32) - +1; }
+        let mut_x = mut_x0;
+        while mut_x <= mut_x1 {
+          let sid = world_grid_to_sector_id(&world, mut_x, mut_y);
+          if sid >= +0 and !array_has_n32(&out, sid as N32) {
+            out.push_back(sid as N32);
+          }
+          mut_x += +1;
+        }
+      }
+    }
+    mut_y += +1;
+  }
+  out
+}
+
+pub struct* SectorLodDecision(pub {
+  sector_id: N32,
+  lod_sector_id: I32,
+  use_lod: Bool,
+  distance: F32,
+});
+
+pub struct* RenderOrderItem(pub {
+  atomic_id: N32,
+  sector_id: N32,
+  bucket: N32,
+  sort_key: F32,
+  lod_level: N32,
+});
+
+pub fn sector_lod_decision(&world: &World, s: WorldSector, camera_pos: Vec3) -> SectorLodDecision {
+  let center = world_sector_center(s);
+  let dist = vec3_length(vec3_sub(camera_pos, center));
+  let use_lod = s.lod_distance > 0.0 and dist > s.lod_distance and s.lod_parent >= +0;
+  SectorLodDecision({
+    sector_id: s.id,
+    lod_sector_id: if use_lod { s.lod_parent } else { s.id as I32 },
+    use_lod,
+    distance: dist,
+  })
+}
+
+pub fn world_lod_for_sector(&world: &World, sector_id: N32, camera_pos: Vec3) -> I32 {
+  let idx = world_find_sector_idx(&world, sector_id);
+  if idx < +0 { return -1; }
+  let s = world.sectors.get(idx as N32).assume();
+  let d = sector_lod_decision(&world, s, camera_pos);
+  d.lod_sector_id
+}
+
+pub struct* WorldVisibility(pub {
+  visible_sectors: Array[N32],
+  visible_atomics: Array[N32],
+  offscreen_atomics: Array[N32],
+  visible_lights: Array[N32],
+  lod_decisions: Array[SectorLodDecision],
+  render_items: Array[RenderOrderItem],
+});
+
+pub fn world_visibility_cull(
+  &world: &World,
+  &cam: &Camera,
+  &frame_ltms: &Array[Mat4],
+  camera_pos: Vec3,
+) -> WorldVisibility {
+  let vis = WorldVisibility({
+    visible_sectors: Array::empty,
+    visible_atomics: Array::empty,
+    offscreen_atomics: Array::empty,
+    visible_lights: Array::empty,
+    lod_decisions: Array::empty,
+    render_items: Array::empty,
+  });
+  let si = 0;
+  while si < world.sectors.len() {
+    let s = world.sectors.get(si).assume();
+    let frustum = camera_frustum_test_bbox(&cam, s.bounding_box);
+    if frustum != SPHERE_OUTSIDE {
+      vis.visible_sectors.push_back(s.id);
+      let lod = sector_lod_decision(&world, s, camera_pos);
+      vis.lod_decisions.push_back(lod);
+      let lod_level = if lod.use_lod { 1 } else { 0 };
+      let ai = 0;
+      while ai < s.atomics.len() {
+        let aid = s.atomics.get(ai).assume();
+        let idx = world_find_atomic_idx(&world, aid);
+        if idx >= +0 {
+          let a = world.atomics.get(idx as N32).assume();
+          if a.linked {
+            let sphere = atomic_world_sphere_at(a, &frame_ltms);
+            let st = camera_frustum_test_sphere(&cam, sphere);
+            if st == SPHERE_OUTSIDE {
+              vis.offscreen_atomics.push_back(aid);
+            } else {
+              vis.visible_atomics.push_back(aid);
+              let dist = vec3_length(vec3_sub(sphere.center, camera_pos));
+              let key = if a.order_bucket == ORDER_ALPHA or a.order_bucket == ORDER_ALPHA_LAST {
+                a.sort_bias + dist
+              } else {
+                a.sort_bias + dist
+              };
+              vis.render_items.push_back(RenderOrderItem({
+                atomic_id: aid, sector_id: s.id,
+                bucket: a.order_bucket, sort_key: key, lod_level,
+              }));
+            }
+          }
+        }
+        ai += 1;
+      }
+    }
+    si += 1;
+  }
+  // visible lights: all linked lights (world lighting is global/local, not
+  // sector-list restricted in librw).
+  let li = 0;
+  while li < world.lights.len() {
+    let wl = world.lights.get(li).assume();
+    if wl.linked { vis.visible_lights.push_back(wl.id); }
+    li += 1;
+  }
+  vis.render_items = world_order_render_items(vis.render_items, camera_pos);
+  vis
+}
+
+fn item_before(a: RenderOrderItem, b: RenderOrderItem, camera_pos: Vec3) -> Bool {
+  if a.bucket != b.bucket { return a.bucket < b.bucket; }
+  if a.bucket == ORDER_ALPHA or a.bucket == ORDER_ALPHA_LAST {
+    // far to near
+    a.sort_key > b.sort_key
+  } else {
+    // near to far for opaque/lod/road
+    a.sort_key < b.sort_key
+  }
+}
+
+/// Deterministic stable insertion sort of render items (bucket + depth).
+pub fn world_order_render_items(
+  items: Array[RenderOrderItem],
+  camera_pos: Vec3,
+) -> Array[RenderOrderItem] {
+  let out: Array[RenderOrderItem] = Array::empty;
+  let i = 0;
+  while i < items.len() {
+    let cur = items.get(i).assume();
+    let pos = out.len();
+    out.push_back(cur);
+    let mut_pos = pos;
+    while mut_pos > 0 {
+      let left = out.get(mut_pos - 1).assume();
+      if item_before(cur, left, camera_pos) {
+        out.at(mut_pos).assume().* = left;
+        out.at(mut_pos - 1).assume().* = cur;
+        mut_pos -= 1;
+      } else {
+        mut_pos = 0;
+      }
+    }
+    i += 1;
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// World streaming read/write
+// ---------------------------------------------------------------------------
+
+fn read_name_bytes(&b: &Buffer, start: N32, len: N32) -> String {
+  let chars = [];
+  let i = 0;
+  let stop = false;
+  while i < len and !stop {
+    let c = ld_u8(&b, start + i);
+    if c == 0 { stop = true; } else { chars.push_back(c as Char); i += 1; }
+  }
+  chars as String
+}
+
+fn parse_atomicsect(
+  &b: &Buffer,
+  &world: &World,
+  ch: ChunkHdr,
+) -> Result[(), String] {
+  let st = find_chunk(&b, ch.payload, ch.end, ID_STRUCT);
+  if !st.ok or st.length < 56 {
+    return Err("world: truncated ATOMICSECT STRUCT");
+  }
+  let id = ld_u32(&b, st.payload);
+  let name_len = ld_u32(&b, st.payload + 4);
+  let flags = ld_u32(&b, st.payload + 8);
+  let binf = vec3(ld_f32(&b, st.payload + 12), ld_f32(&b, st.payload + 16), ld_f32(&b, st.payload + 20));
+  let bsup = vec3(ld_f32(&b, st.payload + 24), ld_f32(&b, st.payload + 28), ld_f32(&b, st.payload + 32));
+  let num_atomics = ld_u32(&b, st.payload + 36);
+  let num_lights = ld_u32(&b, st.payload + 40);
+  let lod_parent = ld_i32(&b, st.payload + 44);
+  let lod_distance = ld_f32(&b, st.payload + 48);
+  let num_lod_children = ld_u32(&b, st.payload + 52);
+  let mut_p = st.payload + 56;
+  let need = name_len + num_atomics * 48 + num_lights * 4 + num_lod_children * 4;
+  if mut_p + need > st.end {
+    return Err("world: truncated sector body");
+  }
+  let name = read_name_bytes(&b, mut_p, name_len);
+  mut_p += name_len;
+  let gx = world_sector_gx(&world, id);
+  let gy = world_sector_gy(&world, id);
+  let atomics: Array[N32] = Array::empty;
+  let i = 0;
+  while i < num_atomics {
+    let o = mut_p + i * 48;
+    let aid = ld_u32(&b, o);
+    let frame = ld_i32(&b, o + 4);
+    let geometry = ld_i32(&b, o + 8);
+    let aflags = ld_u32(&b, o + 12);
+    let local_bs = Sphere({
+      center: vec3(ld_f32(&b, o + 16), ld_f32(&b, o + 20), ld_f32(&b, o + 24)),
+      radius: ld_f32(&b, o + 28),
+    });
+    let world_bs = Sphere({
+      center: vec3(ld_f32(&b, o + 32), ld_f32(&b, o + 36), ld_f32(&b, o + 40)),
+      radius: ld_f32(&b, o + 44),
+    });
+    let has_normals = (aflags & 0x10) != 0; // Geometry::NORMALS convention
+    world.atomics.push_back(WorldAtomic({
+      id: aid, frame, geometry, flags: aflags, has_normals,
+      bounding_sphere: local_bs, world_bounding_sphere: world_bs,
+      clump: -1, sector: id as I32,
+      order_bucket: ORDER_OPAQUE, sort_bias: 0.0,
+      render_cb: 0, linked: true, world: aid as I32,
+    }));
+    atomics.push_back(aid);
+    if aid >= world.next_id { world.next_id = aid + 1; }
+    i += 1;
+  }
+  mut_p += num_atomics * 48;
+  let light_ids: Array[N32] = Array::empty;
+  i = 0;
+  while i < num_lights {
+    light_ids.push_back(ld_u32(&b, mut_p + i * 4));
+    i += 1;
+  }
+  mut_p += num_lights * 4;
+  let lod_children: Array[N32] = Array::empty;
+  i = 0;
+  while i < num_lod_children {
+    lod_children.push_back(ld_u32(&b, mut_p + i * 4));
+    i += 1;
+  }
+  let sec = WorldSector({
+    type_id: 8, id, grid_x: gx, grid_y: gy,
+    name, flags,
+    bounding_box: BBox({ inf: binf, sup: bsup }),
+    atomics, light_ids, planes: Array::empty,
+    lod_parent, lod_distance, lod_children, visible: false,
+  });
+  let _idx = world_add_sector(&world, sec);
+  Ok(())
+}
+
+fn parse_planesect(
+  &b: &Buffer,
+  &world: &World,
+  ch: ChunkHdr,
+) -> Result[(), String] {
+  let st = find_chunk(&b, ch.payload, ch.end, ID_STRUCT);
+  if !st.ok or st.length < 8 {
+    return Err("world: truncated PLANESECT STRUCT");
+  }
+  let sec_id = ld_u32(&b, st.payload);
+  let num = ld_u32(&b, st.payload + 4);
+  if st.payload + 8 + num * 20 > st.end {
+    return Err("world: truncated plane data");
+  }
+  let si = world_ensure_sector(&world, sec_id);
+  let planes: Array[SectorPlane] = Array::empty;
+  let i = 0;
+  while i < num {
+    let o = st.payload + 8 + i * 20;
+    let n = vec3(ld_f32(&b, o), ld_f32(&b, o + 4), ld_f32(&b, o + 8));
+    let d = ld_f32(&b, o + 12);
+    let fl = ld_u32(&b, o + 16);
+    planes.push_back(SectorPlane({
+      plane: Plane({ normal: n, distance: d }), flags: fl,
+    }));
+    i += 1;
+  }
+  let s = world.sectors.get(si).assume();
+  world.sectors.at(si).assume().* = WorldSector({
+    type_id: s.type_id, id: s.id, grid_x: s.grid_x, grid_y: s.grid_y,
+    name: s.name, flags: s.flags, bounding_box: s.bounding_box,
+    atomics: s.atomics, light_ids: s.light_ids, planes,
+    lod_parent: s.lod_parent, lod_distance: s.lod_distance,
+    lod_children: s.lod_children, visible: s.visible,
+  });
+  Ok(())
+}
+
+pub fn read_world_chunk(&b: &Buffer, start: N32, end: N32) -> Result[World, String] {
+  let top = find_chunk(&b, start, end, ID_WORLD);
+  if !top.ok { return Err("world: missing ID_WORLD chunk"); }
+  let st = find_chunk(&b, top.payload, top.end, ID_STRUCT);
+  if !st.ok or st.length < 56 {
+    return Err("world: missing/truncated world header");
+  }
+  let flags = ld_u32(&b, st.payload);
+  let num_sectors = ld_u32(&b, st.payload + 4);
+  let cols = ld_u32(&b, st.payload + 8);
+  let rows = ld_u32(&b, st.payload + 12);
+  let origin_x = ld_f32(&b, st.payload + 16);
+  let origin_y = ld_f32(&b, st.payload + 20);
+  let sx = ld_f32(&b, st.payload + 24);
+  let sy = ld_f32(&b, st.payload + 28);
+  let binf = vec3(ld_f32(&b, st.payload + 32), ld_f32(&b, st.payload + 36), ld_f32(&b, st.payload + 40));
+  let bsup = vec3(ld_f32(&b, st.payload + 44), ld_f32(&b, st.payload + 48), ld_f32(&b, st.payload + 52));
+  let world = world_create_config(flags, cols, rows, origin_x, origin_y, sx, sy,
+    BBox({ inf: binf, sup: bsup }));
+  let p = st.end;
+  let mut_p = p;
+  while mut_p + 12 <= top.end {
+    let ch = read_chunk_hdr(&b, mut_p, top.end);
+    if !ch.ok {
+      mut_p = top.end;
+    } else {
+      when {
+        ch.typ == ID_ATOMICSECT {
+          let r = parse_atomicsect(&b, &world, ch);
+          match r { Err(e) { return Err(e); } Ok(_) {} }
+        }
+        ch.typ == ID_PLANESECT {
+          let r = parse_planesect(&b, &world, ch);
+          match r { Err(e) { return Err(e); } Ok(_) {} }
+        }
+        ch.typ == ID_EXTENSION {
+          let exts = parse_extension(&b, ch);
+          let i = 0;
+          while i < exts.len() {
+            let e = exts.get(i).assume();
+            let bytes: Array[N32] = Array::empty;
+            let k = e.payload;
+            while k < e.end {
+              bytes.push_back(ld_u8(&b, k));
+              k += 1;
+            }
+            world.plugins.push_back(WorldPluginData({ id: e.id, bytes }));
+            i += 1;
+          }
+        }
+        _ {}
+      }
+      if ch.end <= mut_p { mut_p = top.end; } else { mut_p = ch.end; }
+    }
+  }
+  let _count = num_sectors;
+  Ok(world)
+}
+
+fn append_writer(&w: &ByteWriter, &src: &ByteWriter) {
+  let i = 0;
+  while i < src.bytes.len() {
+    w.bytes.push_back(src.bytes.get(i).assume());
+    i += 1;
+  }
+}
+
+fn make_atomicsect_chunk_full(&world: &World, sector: WorldSector, version: N32, build: N32) -> ByteWriter {
+  let pl = writer_new();
+  w_u32(&pl, sector.id);
+  w_u32(&pl, sector.name.len());
+  w_u32(&pl, sector.flags);
+  w_f32(&pl, sector.bounding_box.inf.x);
+  w_f32(&pl, sector.bounding_box.inf.y);
+  w_f32(&pl, sector.bounding_box.inf.z);
+  w_f32(&pl, sector.bounding_box.sup.x);
+  w_f32(&pl, sector.bounding_box.sup.y);
+  w_f32(&pl, sector.bounding_box.sup.z);
+  w_u32(&pl, sector.atomics.len());
+  w_u32(&pl, sector.light_ids.len());
+  w_i32(&pl, sector.lod_parent);
+  w_f32(&pl, sector.lod_distance);
+  w_u32(&pl, sector.lod_children.len());
+  for c in sector.name { pl.bytes.push_back((c as N32) & 0xFF); }
+  let i = 0;
+  while i < sector.atomics.len() {
+    let aid = sector.atomics.get(i).assume();
+    let idx = world_find_atomic_idx(&world, aid);
+    if idx >= +0 {
+      let a = world.atomics.get(idx as N32).assume();
+      w_u32(&pl, a.id);
+      w_i32(&pl, a.frame);
+      w_i32(&pl, a.geometry);
+      w_u32(&pl, a.flags);
+      w_f32(&pl, a.bounding_sphere.center.x);
+      w_f32(&pl, a.bounding_sphere.center.y);
+      w_f32(&pl, a.bounding_sphere.center.z);
+      w_f32(&pl, a.bounding_sphere.radius);
+      w_f32(&pl, a.world_bounding_sphere.center.x);
+      w_f32(&pl, a.world_bounding_sphere.center.y);
+      w_f32(&pl, a.world_bounding_sphere.center.z);
+      w_f32(&pl, a.world_bounding_sphere.radius);
+    } else {
+      let zero = 0;
+      let mut_z = 0;
+      while mut_z < 12 {
+        w_u32(&pl, 0);
+        mut_z += 1;
+      }
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < sector.light_ids.len() {
+    w_u32(&pl, sector.light_ids.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < sector.lod_children.len() {
+    w_u32(&pl, sector.lod_children.get(i).assume());
+    i += 1;
+  }
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_ATOMICSECT, 12 + pl.bytes.len(), version, build);
+  w_chunk_hdr(&w, ID_STRUCT, pl.bytes.len(), version, build);
+  append_writer(&w, &pl);
+  w
+}
+
+fn make_planesect_chunk(sector: WorldSector, version: N32, build: N32) -> ByteWriter {
+  let pl = writer_new();
+  w_u32(&pl, sector.id);
+  w_u32(&pl, sector.planes.len());
+  let i = 0;
+  while i < sector.planes.len() {
+    let p = sector.planes.get(i).assume();
+    w_f32(&pl, p.plane.normal.x);
+    w_f32(&pl, p.plane.normal.y);
+    w_f32(&pl, p.plane.normal.z);
+    w_f32(&pl, p.plane.distance);
+    w_u32(&pl, p.flags);
+    i += 1;
+  }
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_PLANESECT, 12 + pl.bytes.len(), version, build);
+  w_chunk_hdr(&w, ID_STRUCT, pl.bytes.len(), version, build);
+  append_writer(&w, &pl);
+  w
+}
+
+pub fn write_world_chunk(&world: &World, version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  // header struct
+  let hdr = writer_new();
+  w_u32(&hdr, world.flags);
+  w_u32(&hdr, world.sectors.len());
+  w_u32(&hdr, world.cols);
+  w_u32(&hdr, world.rows);
+  w_f32(&hdr, world.origin_x);
+  w_f32(&hdr, world.origin_y);
+  w_f32(&hdr, world.sector_size_x);
+  w_f32(&hdr, world.sector_size_y);
+  w_f32(&hdr, world.bounding_box.inf.x);
+  w_f32(&hdr, world.bounding_box.inf.y);
+  w_f32(&hdr, world.bounding_box.inf.z);
+  w_f32(&hdr, world.bounding_box.sup.x);
+  w_f32(&hdr, world.bounding_box.sup.y);
+  w_f32(&hdr, world.bounding_box.sup.z);
+  w_chunk_hdr(&body, ID_STRUCT, hdr.bytes.len(), version, build);
+  append_writer(&body, &hdr);
+  // sectors
+  let si = 0;
+  while si < world.sectors.len() {
+    let s = world.sectors.get(si).assume();
+    let ac = make_atomicsect_chunk_full(&world, s, version, build);
+    append_writer(&body, &ac);
+    if s.planes.len() > 0 {
+      let pc = make_planesect_chunk(s, version, build);
+      append_writer(&body, &pc);
+    }
+    si += 1;
+  }
+  // world plugin extension
+  if world.plugins.len() > 0 {
+    let ext = writer_new();
+    let i = 0;
+    while i < world.plugins.len() {
+      let p = world.plugins.get(i).assume();
+      w_chunk_hdr(&ext, p.id, p.bytes.len(), version, build);
+      let k = 0;
+      while k < p.bytes.len() {
+        ext.bytes.push_back(p.bytes.get(k).assume());
+        k += 1;
+      }
+      i += 1;
+    }
+    w_chunk_hdr(&body, ID_EXTENSION, ext.bytes.len(), version, build);
+    append_writer(&body, &ext);
+  }
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_WORLD, body.bytes.len(), version, build);
+  append_writer(&w, &body);
+  w
+}
+
+pub fn world_stream_get_size(&world: &World) -> N32 {
+  // compute by serializing; kept for API parity with streamGetSize
+  let w = write_world_chunk(&world, 0x34003, 0xFFFF);
+  w.bytes.len()
+}

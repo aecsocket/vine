@@ -1,0 +1,555 @@
+/// librw `geoplg.cpp` (BinMesh / MeshHeader plugin ID_MESH 0x50E, NativeData
+/// 0x510, VertexFormat 0x511 from xboxvfmt) plus GTA VC collision model
+/// (`.col` / embedded collision plugin) parsing and writing.
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{
+  Vec3, Sphere, BBox, vec3, sphere, bbox_new, bbox_add_point,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u8, w_u16, w_u32, w_i32, w_f32, w_bytes, w_pad,
+  w_chunk_hdr, ld_u8, ld_u16, ld_u32, ld_i16, ld_i32, ld_f32,
+  pack_library_id, unpack_version, unpack_build, read_chunk_hdr,
+  ID_STRUCT, ID_MESH, ID_NATIVEDATA, ID_VERTEXFMT,
+};
+
+use #librw::plugins::registry::{PluginList, register_plugin, register_stream};
+pub const MESH_TRISTRIP: N32 = 1;
+
+pub struct* Mesh(pub {
+  num_indices: N32,
+  mat_index: I32,
+  indices: Array[N32],
+});
+
+pub struct* MeshHeader(pub {
+  flags: N32,
+  num_meshes: N32,
+  serial_num: N32,
+  total_indices: N32,
+  meshes: Array[Mesh],
+});
+
+pub fn mesh_header_guess_num_triangles(&hdr: &MeshHeader) -> N32 {
+  if hdr.flags == MESH_TRISTRIP {
+    if hdr.total_indices >= 2 * hdr.num_meshes {
+      hdr.total_indices - 2 * hdr.num_meshes
+    } else { 0 }
+  } else {
+    hdr.total_indices / 3
+  }
+}
+
+/// Parse `ID_MESH` (Bin Mesh PLG) payload.
+/// `geo_native` selects War Drum-style native mesh layout: if there are bytes
+/// after the mesh table, indices are u16; otherwise no indices are stored.
+pub fn read_mesh_payload(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  geo_native: Bool,
+) -> Result[MeshHeader, String] {
+  if end < start or end - start < 12 {
+    return Err("mesh: truncated header");
+  }
+  let flags = ld_u32(&b, start);
+  let num_meshes = ld_u32(&b, start + 4);
+  let total_indices = ld_u32(&b, start + 8);
+  let table_end = start + 12 + num_meshes * 8;
+  if table_end > end {
+    return Err("mesh: truncated mesh table");
+  }
+  let has_data = end > table_end;
+  let mut_p = table_end;
+  let meshes: Array[Mesh] = Array::empty;
+  let i = 0;
+  let bad = false;
+  while i < num_meshes and !bad {
+    let mi = start + 12 + i * 8;
+    let num_idx = ld_u32(&b, mi);
+    let mat_idx = ld_i32(&b, mi + 4);
+    let indices: Array[N32] = Array::empty;
+    if !geo_native {
+      if mut_p + num_idx * 4 > end {
+        bad = true;
+      } else {
+        let j = 0;
+        while j < num_idx {
+          indices.push_back(ld_u32(&b, mut_p + j * 4));
+          j += 1;
+        }
+        mut_p += num_idx * 4;
+      }
+    } else {
+      if has_data {
+        if mut_p + num_idx * 2 > end {
+          bad = true;
+        } else {
+          let j = 0;
+          while j < num_idx {
+            indices.push_back(ld_u16(&b, mut_p + j * 2));
+            j += 1;
+          }
+          mut_p += num_idx * 2;
+        }
+      }
+    }
+    if !bad {
+      meshes.push_back(Mesh({ num_indices: num_idx, mat_index: mat_idx, indices }));
+    }
+    i += 1;
+  }
+  if bad {
+    Err("mesh: truncated index data")
+  } else {
+    Ok(MeshHeader({
+      flags, num_meshes, serial_num: 1, total_indices, meshes,
+    }))
+  }
+}
+
+pub fn mesh_payload_size(&hdr: &MeshHeader, geo_native: Bool) -> N32 {
+  let size = 12 + hdr.num_meshes * 8;
+  if geo_native {
+    // Only War Drum native meshes (platform 11) store uint16 index data.
+    size + hdr.total_indices * 2
+  } else {
+    size + hdr.total_indices * 4
+  }
+}
+
+/// Serialize BinMesh payload.  For native geometry pass `native_has_data`
+/// false to match librw's native (PS2/XBOX/D3D) empty mesh index table.
+pub fn write_mesh_payload(&hdr: &MeshHeader, geo_native: Bool, native_has_data: Bool) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, hdr.flags);
+  w_u32(&w, hdr.num_meshes);
+  w_u32(&w, hdr.total_indices);
+  let i = 0;
+  while i < hdr.meshes.len() {
+    let m = hdr.meshes.get(i).assume();
+    w_u32(&w, m.num_indices);
+    w_i32(&w, m.mat_index);
+    i += 1;
+  }
+  if !geo_native or native_has_data {
+    let i = 0;
+    while i < hdr.meshes.len() {
+      let m = hdr.meshes.get(i).assume();
+      let j = 0;
+      while j < m.indices.len() {
+        if geo_native {
+          w_u16(&w, m.indices.get(j).assume());
+        } else {
+          w_u32(&w, m.indices.get(j).assume());
+        }
+        j += 1;
+      }
+      i += 1;
+    }
+  }
+  w
+}
+
+// ---------------------------------------------------------------------------
+// VertexFormat plugin (xboxvfmt.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn vertex_fmt_make(flags: N32, num_tex_sets: N32) -> N32 {
+  let fmt = 0x5; // FLOAT3
+  if (flags & 0x10) != 0 { fmt |= 0x40; } // NORMALS
+  let n = if num_tex_sets > 4 { 4 } else { num_tex_sets };
+  let i = 0;
+  while i < n {
+    fmt |= 0x500 << (i * 4);
+    i += 1;
+  }
+  if (flags & 0x08) != 0 { fmt |= 0x1000000; } // PRELIT
+  fmt
+}
+
+fn vfmt_size(v: N32) -> N32 {
+  when {
+    v == 0 { 0 }
+    v == 1 { 1 }
+    v == 2 { 2 }
+    v == 3 { 2 }
+    v == 4 { 4 }
+    v == 5 { 4 }
+    _ { 0 }
+  }
+}
+
+pub fn vertex_fmt_stride(fmt: N32) -> N32 {
+  let stride = 0;
+  let v = fmt & 0xF;
+  let n = (fmt >> 4) & 0xF;
+  stride += if v == 4 { 4 } else { 3 * vfmt_size(v) };
+  stride += if n == 4 { 4 } else { 3 * vfmt_size(n) };
+  if (fmt & 0x1000000) != 0 { stride += 4; }
+  let i = 0;
+  while i < 4 {
+    let t = (fmt >> (i * 4 + 8)) & 0xF;
+    stride += if t == 4 { 4 } else { 2 * vfmt_size(t) };
+    i += 1;
+  }
+  if (fmt & 0xE000000) != 0 { stride += 8; }
+  stride
+}
+
+pub fn read_vertexfmt_payload(&b: &Buffer, start: N32, end: N32) -> Result[N32, String] {
+  if end < start or end - start < 4 { return Err("vertexfmt: truncated"); }
+  Ok(ld_u32(&b, start))
+}
+
+pub fn write_vertexfmt_payload(fmt: N32) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, fmt);
+  w
+}
+
+// ---------------------------------------------------------------------------
+// NativeData plugin: preserve raw platform-native geometry payload.
+// ---------------------------------------------------------------------------
+
+pub const PLATFORM_NULL: N32 = 0;
+pub const PLATFORM_PS2: N32 = 4;
+pub const PLATFORM_XBOX: N32 = 5;
+pub const PLATFORM_D3D8: N32 = 8;
+pub const PLATFORM_D3D9: N32 = 9;
+pub const PLATFORM_WDGL: N32 = 11;
+pub const PLATFORM_GL3: N32 = 12;
+
+pub struct* NativeData(pub {
+  platform: N32,
+  payload_start: N32,
+  payload_end: N32,
+  length: N32,
+});
+
+/// Parse ID_NATIVEDATA payload platform tag following librw's probing rules
+/// (`readNativeData`).  Raw bytes remain in the source Buffer for the core
+/// platform-specific native-geometry readers.
+pub fn read_nativedata_payload(&b: &Buffer, start: N32, end: N32) -> NativeData {
+  let platform = PLATFORM_WDGL;
+  if end >= start + 12 {
+    let typ = ld_u32(&b, start);
+    let len = ld_u32(&b, start + 4);
+    let libid = ld_u32(&b, start + 8);
+    let ver = unpack_version(libid);
+    let build = unpack_build(libid);
+    if typ == ID_STRUCT and pack_library_id(ver, build) == libid and start + 16 <= end {
+      platform = ld_u32(&b, start + 12);
+    }
+  }
+  NativeData({ platform, payload_start: start, payload_end: end, length: end - start })
+}
+
+/// Copy raw native data bytes into a fresh writer.
+pub fn write_nativedata_payload(&b: &Buffer, data: NativeData) -> ByteWriter {
+  let w = writer_new();
+  if data.length > 0 {
+    w_bytes(&w, &b, data.payload_start, data.length);
+  }
+  w
+}
+
+// ---------------------------------------------------------------------------
+// GTA VC collision model (.col and GTA collision plugin payload)
+// ---------------------------------------------------------------------------
+
+pub struct* CColSphere(pub {
+  radius: F32,
+  center: Vec3,
+  surface: N32,
+  piece: N32,
+});
+
+pub struct* CColBox(pub {
+  min: Vec3,
+  max: Vec3,
+  surface: N32,
+  piece: N32,
+});
+
+pub struct* CColLine(pub {
+  p0: Vec3,
+  p1: Vec3,
+});
+
+pub struct* CColTriangle(pub {
+  a: N32,
+  b: N32,
+  c: N32,
+  surface: N32,
+});
+
+pub struct* CColModel(pub {
+  bounding_sphere: Sphere,
+  bounding_box: BBox,
+  spheres: Array[CColSphere],
+  lines: Array[CColLine],
+  boxes: Array[CColBox],
+  vertices: Array[Vec3],
+  triangles: Array[CColTriangle],
+  level: N32,
+});
+
+pub struct* ColEntry(pub {
+  name: String,
+  model: CColModel,
+  offset: N32,
+  size: N32,
+});
+
+fn f32_at(&b: &Buffer, off: N32) -> F32 { ld_f32(&b, off) }
+fn vec3_at(&b: &Buffer, off: N32) -> Vec3 {
+  Vec3({ x: f32_at(&b, off), y: f32_at(&b, off + 4), z: f32_at(&b, off + 8) })
+}
+
+/// Parse the CColModel body (after the 24-byte model name).  VC PC builds use
+/// uncompressed float vertices (12 bytes each).
+pub fn parse_col_model(&b: &Buffer, start: N32, end: N32) -> Result[CColModel, String] {
+  if end < start or end - start < 44 {
+    return Err("col: truncated model header");
+  }
+  let radius = f32_at(&b, start);
+  let center = vec3_at(&b, start + 4);
+  let min = vec3_at(&b, start + 16);
+  let max = vec3_at(&b, start + 28);
+  let bs = Sphere({ center, radius });
+  let bb = BBox({ inf: min, sup: max });
+  let num_spheres = ld_i16(&b, start + 40);
+  let p = start + 44;
+  if num_spheres < +0 { return Err("col: negative sphere count"); }
+  let ns = num_spheres as N32;
+  if p + ns * 20 + 8 > end { return Err("col: truncated spheres"); }
+  let spheres: Array[CColSphere] = Array::empty;
+  let i = 0;
+  while i < ns {
+    let o = p + i * 20;
+    spheres.push_back(CColSphere({
+      radius: f32_at(&b, o),
+      center: vec3_at(&b, o + 4),
+      surface: ld_u8(&b, o + 16),
+      piece: ld_u8(&b, o + 17),
+    }));
+    i += 1;
+  }
+  let mut_p = p + ns * 20;
+  let num_lines = ld_i16(&b, mut_p);
+  mut_p += 4;
+  if num_lines < +0 { return Err("col: negative line count"); }
+  let nl = num_lines as N32;
+  if mut_p + nl * 24 + 4 > end { return Err("col: truncated lines"); }
+  let lines: Array[CColLine] = Array::empty;
+  i = 0;
+  while i < nl {
+    let o = mut_p + i * 24;
+    lines.push_back(CColLine({ p0: vec3_at(&b, o), p1: vec3_at(&b, o + 12) }));
+    i += 1;
+  }
+  mut_p += nl * 24;
+  let num_boxes = ld_i16(&b, mut_p);
+  mut_p += 4;
+  if num_boxes < +0 { return Err("col: negative box count"); }
+  let nb = num_boxes as N32;
+  if mut_p + nb * 28 + 4 > end { return Err("col: truncated boxes"); }
+  let boxes: Array[CColBox] = Array::empty;
+  i = 0;
+  while i < nb {
+    let o = mut_p + i * 28;
+    boxes.push_back(CColBox({
+      min: vec3_at(&b, o), max: vec3_at(&b, o + 12),
+      surface: ld_u8(&b, o + 24), piece: ld_u8(&b, o + 25),
+    }));
+    i += 1;
+  }
+  mut_p += nb * 28;
+  let num_verts = ld_i16(&b, mut_p);
+  mut_p += 4;
+  if num_verts < +0 { return Err("col: negative vertex count"); }
+  let nv = num_verts as N32;
+  if mut_p + nv * 12 + 4 > end { return Err("col: truncated vertices"); }
+  let verts: Array[Vec3] = Array::empty;
+  i = 0;
+  while i < nv {
+    verts.push_back(vec3_at(&b, mut_p + i * 12));
+    i += 1;
+  }
+  mut_p += nv * 12;
+  let num_tris = ld_i16(&b, mut_p);
+  mut_p += 4;
+  if num_tris < +0 { return Err("col: negative triangle count"); }
+  let nt = num_tris as N32;
+  if mut_p + nt * 16 > end { return Err("col: truncated triangles"); }
+  let tris: Array[CColTriangle] = Array::empty;
+  i = 0;
+  while i < nt {
+    let o = mut_p + i * 16;
+    tris.push_back(CColTriangle({
+      a: ld_u32(&b, o), b: ld_u32(&b, o + 4), c: ld_u32(&b, o + 8),
+      surface: ld_u8(&b, o + 12),
+    }));
+    i += 1;
+  }
+  Ok(CColModel({
+    bounding_sphere: bs, bounding_box: bb,
+    spheres, lines, boxes, vertices: verts, triangles: tris, level: 0,
+  }))
+}
+
+fn write_col_model_raw(&w: &ByteWriter, &m: &CColModel) {
+  let bs = m.bounding_sphere;
+  let bb = m.bounding_box;
+  w_f32(&w, bs.radius);
+  w_f32(&w, bs.center.x); w_f32(&w, bs.center.y); w_f32(&w, bs.center.z);
+  w_f32(&w, bb.inf.x); w_f32(&w, bb.inf.y); w_f32(&w, bb.inf.z);
+  w_f32(&w, bb.sup.x); w_f32(&w, bb.sup.y); w_f32(&w, bb.sup.z);
+  // int16 count + 2 zero pad bytes
+  w_u16(&w, m.spheres.len());
+  w_u16(&w, 0);
+  let i = 0;
+  while i < m.spheres.len() {
+    let s = m.spheres.get(i).assume();
+    w_f32(&w, s.radius);
+    w_f32(&w, s.center.x); w_f32(&w, s.center.y); w_f32(&w, s.center.z);
+    w_u8(&w, s.surface); w_u8(&w, s.piece); w_u16(&w, 0);
+    i += 1;
+  }
+  w_u16(&w, m.lines.len()); w_u16(&w, 0);
+  i = 0;
+  while i < m.lines.len() {
+    let l = m.lines.get(i).assume();
+    w_f32(&w, l.p0.x); w_f32(&w, l.p0.y); w_f32(&w, l.p0.z);
+    w_f32(&w, l.p1.x); w_f32(&w, l.p1.y); w_f32(&w, l.p1.z);
+    i += 1;
+  }
+  w_u16(&w, m.boxes.len()); w_u16(&w, 0);
+  i = 0;
+  while i < m.boxes.len() {
+    let bx = m.boxes.get(i).assume();
+    w_f32(&w, bx.min.x); w_f32(&w, bx.min.y); w_f32(&w, bx.min.z);
+    w_f32(&w, bx.max.x); w_f32(&w, bx.max.y); w_f32(&w, bx.max.z);
+    w_u8(&w, bx.surface); w_u8(&w, bx.piece); w_u16(&w, 0);
+    i += 1;
+  }
+  w_u16(&w, m.vertices.len()); w_u16(&w, 0);
+  i = 0;
+  while i < m.vertices.len() {
+    let v = m.vertices.get(i).assume();
+    w_f32(&w, v.x); w_f32(&w, v.y); w_f32(&w, v.z);
+    i += 1;
+  }
+  w_u16(&w, m.triangles.len()); w_u16(&w, 0);
+  i = 0;
+  while i < m.triangles.len() {
+    let t = m.triangles.get(i).assume();
+    w_u32(&w, t.a); w_u32(&w, t.b); w_u32(&w, t.c);
+    w_u8(&w, t.surface); w_pad(&w, 3);
+    i += 1;
+  }
+}
+
+/// Serialize a single CColModel body (without 24-byte name / 8-byte COLL hdr).
+pub fn write_col_model(&m: &CColModel) -> ByteWriter {
+  let w = writer_new();
+  write_col_model_raw(&w, &m);
+  w
+}
+
+/// Parse all COLL entries in a .col file buffer.
+pub fn parse_col_file(&b: &Buffer, start: N32, end: N32) -> Result[Array[ColEntry], String] {
+  let entries: Array[ColEntry] = Array::empty;
+  let mut_p = start;
+  let bad = false;
+  while mut_p + 8 <= end and !bad {
+    let ident = ld_u32(&b, mut_p);
+    if ident != 0x4C4C4F43 { // 'COLL' little-endian
+      bad = true;
+    } else {
+      let size = ld_u32(&b, mut_p + 4);
+      if size < 24 or mut_p + 8 + size > end {
+        bad = true;
+      } else {
+        let name_chars = [];
+        let k = 0;
+        let stop = false;
+        while k < 24 and !stop {
+          let c = ld_u8(&b, mut_p + 8 + k);
+          if c == 0 { stop = true; } else { name_chars.push_back(c as Char); k += 1; }
+        }
+        let name = name_chars as String;
+        let mstart = mut_p + 32;
+        let mend = mut_p + 8 + size;
+        let r = parse_col_model(&b, mstart, mend);
+        match r {
+          Err(e) { return Err(e); }
+          Ok(model) {
+            entries.push_back(ColEntry({ name, model, offset: mut_p, size }));
+          }
+        }
+        mut_p = mend;
+      }
+    }
+  }
+  if bad or entries.len() == 0 {
+    Err("col: malformed or empty COLL stream")
+  } else {
+    Ok(entries)
+  }
+}
+
+/// Serialize COLL entries into a .col file stream.
+pub fn write_col_file(&entries: &Array[ColEntry]) -> ByteWriter {
+  let w = writer_new();
+  let i = 0;
+  while i < entries.len() {
+    let e = entries.get(i).assume();
+    let model_w = write_col_model_raw_wrap(&e.model);
+    let size = 24 + model_w.len();
+    // ident bytes 'C','O','L','L' = LE 0x4C4C4F43
+    w_u32(&w, 0x4C4C4F43);
+    w_u32(&w, size);
+    // name fixed 24 bytes NUL padded
+    let n = e.name.len();
+    let k = 0;
+    for c in e.name {
+      if k < 24 { w.bytes.push_back((c as N32) & 0xFF); k += 1; }
+    }
+    while k < 24 { w.bytes.push_back(0); k += 1; }
+    let j = 0;
+    while j < model_w.len() {
+      w.bytes.push_back(model_w.get(j).assume());
+      j += 1;
+    }
+    i += 1;
+  }
+  w
+}
+
+fn write_col_model_raw_wrap(&m: &CColModel) -> List[N32] {
+  let temp = writer_new();
+  write_col_model_raw(&temp, &m);
+  temp.bytes
+}
+
+
+pub fn register_mesh_plugin(&geometry_list: &PluginList) -> I32 {
+  let off = register_plugin(&geometry_list, 0, ID_MESH);
+  let stream_off = register_stream(&geometry_list, ID_MESH);
+  off
+}
+
+pub fn register_nativedata_plugin(&geometry_list: &PluginList) -> I32 {
+  let off = register_plugin(&geometry_list, 0, ID_NATIVEDATA);
+  let stream_off = register_stream(&geometry_list, ID_NATIVEDATA);
+  off
+}
+
+pub fn register_vertexfmt_plugin(&geometry_list: &PluginList) -> I32 {
+  let off = register_plugin(&geometry_list, 4, ID_VERTEXFMT);
+  let stream_off = register_stream(&geometry_list, ID_VERTEXFMT);
+  off
+}

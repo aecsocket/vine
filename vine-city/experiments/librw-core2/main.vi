@@ -1,0 +1,819 @@
+/// Vine librw core2 parity experiment: tristrip builder/expander, raster/texture
+/// format extensions (DXT2/4, PS2, Xbox, D3D9 formats), image helpers/Adam7/APNG,
+/// stream writer edges, material duplicate refcounts, native geometry and
+/// light/camera core objects.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V3d, V2d, RGBA, SurfaceProperties, PluginChunk, Sphere, GEO_NATIVE,
+  PLATFORM_PS2, PLATFORM_XBOX, PLATFORM_D3D8, PLATFORM_D3D9, PLATFORM_GL3,
+  ID_STRUCT, ID_STRING, ID_EXTENSION, ID_MATERIAL, ID_MATLIST, ID_GEOMETRY,
+  ID_CLUMP, ID_FRAMELIST, ID_GEOMETRYLIST, ID_LIGHT, ID_CAMERA,
+  ID_MESH, ID_VERTEXFMT, ID_NATIVEDATA, ID_UNICODESTRING, RASTER_C8888,
+};
+use #librw::stream::{
+  u8_at, u16_at, u32_at, i32_at, cstr_at, fixed_string_at, read_chunk_header,
+  find_chunk, find_struct, list_chunks, plugin_chunks, plugin_chunk_from_hdr,
+  begin_chunk, end_chunk, begin_struct, begin_plugin_chunk, end_plugin_chunk,
+  set_u8_at, set_u16_at, set_u32_at, write_chunk_header_at,
+  write_string_chunk_padded_at, write_fixed_string_at,
+  write_extension_from_chunks_at, write_plugin_chunk_at,
+  extension_chunk_size_from_chunks, stream_copy_bytes_at,
+  write_cstr_at, read_plugin_extension,
+};
+use #librw::geometry::{
+  Geometry, Triangle, MorphTarget, MeshHeader, empty_geometry,
+  build_tristrips, verify_tristrip_mesh, correct_tristrip_winding,
+  generate_triangles, triangles_from_meshes, write_geometry,
+  geometry_chunk_size, parse_geometry_at,
+};
+use #librw::material::{
+  Material, TextureRef, empty_material, parse_matlist, write_material_at,
+  material_chunk_size,
+};
+use #librw::clump::{
+  Clump, ClumpObjects, parse_clump, parse_clump_with_objects,
+  write_clump_with_objects, clump_stream_size_with_objects,
+  empty_clump_objects,
+};
+use #librw::light::{
+  Light, light_create, light_set_radius, light_set_color, light_set_frame,
+  write_light_chunk, LIGHT_POINT,
+};
+use #librw::camera::{
+  Camera, camera_create, camera_set_view_window, camera_set_view_offset,
+  camera_set_near_plane, camera_set_far_plane, camera_set_fog_plane,
+  camera_set_projection, camera_set_frame, write_camera_chunk,
+  CAMERA_PARALLEL,
+};
+use #librw::texture::{Texture, TexDictionary, parse_txd, decode_level};
+use #librw::raster::{
+  DecodedLevel, fnv1a_pixels, decode_level as raster_decode_level,
+  decode_dxt, unpremultiply_rgba, argb1555_to_rgba, rgb565_to_rgba,
+  d3d9_format_image_support,
+};
+use #librw::image::{
+  Image, decode_png, decode_image, encode_png, image_pack,
+  make_mask, apply_mask, remove_mask, extract_mask, compress_palette,
+  unpalletize, palettize, convert_to32,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, writer_to_buffer, w_u32, w_i32, w_u16, w_u8, w_f32,
+  w_chunk_hdr,
+};
+use #librw::plugins::math::{vec2, rgba};
+use #librw::plugins::geoplg::{read_vertexfmt_payload, read_nativedata_payload};
+
+fn check_out(&io: &IO, name: String, cond: Bool) -> N32 {
+  if cond { io.println("SELF {name} ok=true"); 0 }
+  else { io.println("SELF {name} ok=false"); 1 }
+}
+
+fn approx(a: F32, b: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d < 0.0005 } else { d < 0.0005 }
+}
+
+fn hash_words(&arr: &Array[N32]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < arr.len() {
+    let w = arr.get(i).assume();
+    h = (h ^ (w & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+    i += 1;
+  }
+  h
+}
+
+fn words_csv(&arr: &Array[N32]) -> String {
+  let s = "";
+  let i = 0;
+  while i < arr.len() {
+    if i > 0 { s ++= ","; }
+    s ++= (arr.get(i).assume() as String);
+    i += 1;
+  }
+  s
+}
+
+fn read_name16(&b: &Buffer, off: N32) -> String {
+  let chars = [];
+  let i = 0;
+  let stop = false;
+  while i < 16 and !stop {
+    let c = u8_at(&b, off + i);
+    if c == 0 { stop = true; } else { chars.push_back(c as Char); i += 1; }
+  }
+  chars as String
+}
+
+fn indices_string(&m: &#librw::geometry::Mesh) -> String {
+  let s = "";
+  let i = 0;
+  while i < m.indices.len() {
+    s ++= " ";
+    s ++= (m.indices.get(i).assume() as String);
+    i += 1;
+  }
+  s
+}
+
+fn mesh_transcript(&mh: &MeshHeader, tag: String) -> String {
+  let flags = mh.flags; let nm = mh.num_meshes; let total = mh.total_indices;
+  let nmesh = mh.meshes.len();
+  let out = "{tag} FLAGS {flags} NM {nm} TOTAL {total}\n";
+  let i = 0;
+  while i < nmesh {
+    let m = mh.meshes.get(i).assume();
+    let mat_i = m.material_index; let ni = m.num_indices;
+    let idline = indices_string(&m);
+    out ++= "{tag}MESH {i} MAT {mat_i} N {ni}\n";
+    out ++= "{tag}IDX";
+    out ++= idline;
+    out ++= "\n";
+    i += 1;
+  }
+  out
+}
+
+fn process_tri_geometry(&io: &IO, &g: &Geometry, name: String) -> (String, Bool) {
+  let out = "CASE {name}\n";
+  let h1 = build_tristrips(&g);
+  let v1 = verify_tristrip_mesh(&g, &h1);
+  out ++= mesh_transcript(&h1, "");
+  let h2 = correct_tristrip_winding(&h1);
+  out ++= mesh_transcript(&h2, "CORRECT_");
+  let g2 = g;
+  g2.mesh_header = h2;
+  let gen = generate_triangles(&g2);
+  let ngen = gen.len();
+  let i = 0;
+  while i < ngen {
+    let t = gen.get(i).assume();
+    let v0 = t.v0; let v1t = t.v1; let v2 = t.v2; let mid = t.mat_id;
+    out ++= "TRI {v0} {v1t} {v2} {mid}\n";
+    i += 1;
+  }
+  out ++= "ENDCASE {name}\n";
+  (out, v1)
+}
+
+fn run_case_buffer(&io: &IO, name: String, num_mats: N32, tris: Array[Triangle]) -> (String, Bool) {
+  let maxv: N32 = 1;
+  let mut_max = maxv;
+  let i = 0;
+  while i < tris.len() {
+    let t = tris.get(i).assume();
+    if t.v0 + 1 > mut_max { mut_max = t.v0 + 1; }
+    if t.v1 + 1 > mut_max { mut_max = t.v1 + 1; }
+    if t.v2 + 1 > mut_max { mut_max = t.v2 + 1; }
+    i += 1;
+  }
+  let mats: Array[Material] = Array::empty;
+  let mi = 0;
+  while mi < num_mats { mats.push_back(empty_material()); mi += 1; }
+  let g = empty_geometry();
+  g.version = 0x34003;
+  g.build = 0xFFFF;
+  g.flags_raw = 0;
+  g.flags = 0;
+  g.num_vertices = mut_max;
+  g.num_triangles = tris.len();
+  g.num_morph_targets = 0;
+  g.triangles = tris;
+  g.materials = mats;
+  g.morph_targets = Array::empty;
+  process_tri_geometry(&io, &g, name)
+}
+
+fn tristrip_tests(&io: &IO) -> N32 {
+  let fails = 0;
+  let transcript = "TRI_BEGIN\n";
+  let all_ok = true;
+  match Buffer::from_file("/tmp/opencode/librw-core2/cases.bin") {
+    Ok(buf) {
+      let ncases = u32_at(&buf, 0);
+      let mut_off = 4;
+      let ci = 0;
+      while ci < ncases {
+        let name = read_name16(&buf, mut_off);
+        mut_off += 16;
+        let num_mats = u32_at(&buf, mut_off);
+        let ntris = u32_at(&buf, mut_off + 4);
+        mut_off += 8;
+        let tris: Array[Triangle] = Array::empty;
+        let ti = 0;
+        while ti < ntris {
+          let v0 = u32_at(&buf, mut_off);
+          let v1 = u32_at(&buf, mut_off + 4);
+          let v2 = u32_at(&buf, mut_off + 8);
+          let mid = u32_at(&buf, mut_off + 12);
+          tris.push_back(Triangle({ v0, v1, v2, mat_id: mid }));
+          mut_off += 16;
+          ti += 1;
+        }
+        let (line, ok) = run_case_buffer(&io, name, num_mats, tris);
+        transcript ++= line;
+        if !ok { all_ok = false; }
+        ci += 1;
+      }
+      buf.free().or_use(());
+    }
+    Err(_) { all_ok = false; }
+  }
+  // Real DFF geometry cases from real.bin
+  match Buffer::from_file("/tmp/opencode/librw-core2/real.bin") {
+    Ok(rb) {
+      let off = 4;
+      let nreal = u32_at(&rb, 0);
+      let ri = 0;
+      while ri < nreal {
+        let name = read_name16(&rb, off);
+        off += 16;
+        let plen = u32_at(&rb, off);
+        off += 4;
+        let pchars = [];
+        let k = 0;
+        while k < plen {
+          pchars.push_back(u8_at(&rb, off + k) as Char);
+          k += 1;
+        }
+        off += plen;
+        let path = pchars as String;
+        let gidx = u32_at(&rb, off);
+        off += 4;
+        match Buffer::from_file(path) {
+          Ok(dff) {
+            let dlen = dff.byte_len();
+            let names: Array[String] = Array::empty;
+            let masks: Array[String] = Array::empty;
+            let clump = parse_clump(&dff, dlen, &names, &masks);
+            if gidx < clump.geometries.len() {
+              let g = clump.geometries.get(gidx).assume();
+              let (line, ok) = process_tri_geometry(&io, &g, name);
+              transcript ++= line;
+              if !ok { all_ok = false; }
+            } else {
+              transcript ++= "CASE {name}\nERROR nogeom\nENDCASE {name}\n";
+              all_ok = false;
+            }
+            dff.free().or_use(());
+          }
+          Err(_) {
+            transcript ++= "CASE {name}\nERROR missing\nENDCASE {name}\n";
+            all_ok = false;
+          }
+        }
+        ri += 1;
+      }
+      rb.free().or_use(());
+    }
+    Err(_) { all_ok = false; }
+  }
+  transcript ++= "TRI_END\n";
+  let tf = File::create(&io, "/tmp/opencode/librw-core2/vine_tristrip.txt").assume();
+  tf.write_string(&io, transcript).assume();
+  tf.close(&io);
+  // Extra Vine-side robustness: geometry with empty material slot.
+  let mats: Array[Material] = Array::empty;
+  mats.push_back(empty_material());
+  mats.push_back(empty_material());
+  mats.push_back(empty_material());
+  let tris: Array[Triangle] = Array::empty;
+  tris.push_back(Triangle({ v0: 0, v1: 1, v2: 2, mat_id: 0 }));
+  tris.push_back(Triangle({ v0: 2, v1: 1, v2: 3, mat_id: 0 }));
+  let g = empty_geometry();
+  g.num_vertices = 4;
+  g.triangles = tris;
+  g.materials = mats;
+  let h = build_tristrips(&g);
+  let empty_ok = h.num_meshes == 3 and h.meshes.get(1).assume().num_indices == 0
+    and verify_tristrip_mesh(&g, &h);
+  io.println("TRI_EXTRA empty_material_ok={empty_ok}");
+  fails += check_out(&io, "tristrip.all_verified", all_ok and empty_ok);
+  fails
+}
+
+// ---------------------------------------------------------------------------
+// Image / PNG / helper tests
+// ---------------------------------------------------------------------------
+
+fn decode_file_png(path: String) -> (Buffer, Image, Bool) {
+  match Buffer::from_file(path) {
+    Ok(b) {
+      let len = b.byte_len();
+      let img = decode_png(&b, len);
+      (b, img, img.ok)
+    }
+    Err(_) {
+      let dummy = Buffer::alloc(1).assume();
+      (dummy, Image::create(0, 0, 8), false)
+    }
+  }
+}
+
+fn png_tests(&io: &IO) -> N32 {
+  let names: Array[String] = Array::empty;
+  names.push_back("adam7_rgba.png");
+  names.push_back("adam7_rgb.png");
+  names.push_back("adam7_gray4.png");
+  names.push_back("adam7_gray1.png");
+  names.push_back("adam7_la.png");
+  names.push_back("adam7_pal.png");
+  names.push_back("adam7_pal4.png");
+  names.push_back("adam7_rgb16.png");
+  names.push_back("apng.png");
+  let i = 0;
+  while i < names.len() {
+    let name = names.get(i).assume();
+    let (b, img, ok) = decode_file_png("/tmp/opencode/librw-core2/fixtures/" ++ name);
+    let hash = Image::hash(&img);
+    io.println("PNG {name} ok={ok} w={img.width} h={img.height} depth={img.depth} indexed={img.indexed} pal={img.palette.len()} hash={hash}");
+    b.free().or_use(());
+    i += 1;
+  }
+  0
+}
+
+fn img_help_tests(&io: &IO) -> N32 {
+  let (b1, rgba_img, ok1) = decode_file_png("/tmp/opencode/librw-core2/fixtures/adam7_rgba.png");
+  let (b2, rgb_img, ok2) = decode_file_png("/tmp/opencode/librw-core2/fixtures/adam7_rgb.png");
+  let (b3, pal_img, ok3) = decode_file_png("/tmp/opencode/librw-core2/fixtures/adam7_pal.png");
+  let (b4, pal4_img, ok4) = decode_file_png("/tmp/opencode/librw-core2/fixtures/adam7_pal4.png");
+  let mask_rgba = make_mask(&rgba_img);
+  let mask_pal = make_mask(&pal_img);
+  let app_rgba = apply_mask(&rgba_img, &mask_rgba);
+  let app_rgb = apply_mask(&rgba_img, &rgb_img);
+  let app_pal = apply_mask(&pal_img, &mask_pal);
+  let rem_rgba = remove_mask(&mask_rgba);
+  let rem_pal = remove_mask(&mask_pal);
+  let ext_rgba = extract_mask(&rgba_img);
+  let ext_pal = extract_mask(&pal_img);
+  let comp_pal = compress_palette(&pal_img);
+  let comp_pal4 = compress_palette(&pal4_img);
+  let unpal = unpalletize(&pal_img, false);
+  let conv_rgb = convert_to32(&rgb_img);
+  let conv_pal4 = convert_to32(&pal4_img);
+  io.println("IMGHELP mask_rgba hash={Image::hash(&mask_rgba)} depth={mask_rgba.depth}");
+  io.println("IMGHELP mask_pal hash={Image::hash(&mask_pal)} depth={mask_pal.depth} palhash={hash_words(&mask_pal.palette)}");
+  io.println("IMGHELP apply_rgba hash={Image::hash(&app_rgba)} depth={app_rgba.depth} indexed={app_rgba.indexed}");
+  io.println("IMGHELP apply_reject24 hash={Image::hash(&app_rgb)} same={Image::hash(&app_rgb) == Image::hash(&rgba_img)}");
+  io.println("IMGHELP apply_pal hash={Image::hash(&app_pal)} depth={app_pal.depth} indexed={app_pal.indexed}");
+  io.println("IMGHELP remove_rgba hash={Image::hash(&rem_rgba)}");
+  io.println("IMGHELP remove_pal hash={Image::hash(&rem_pal)} palhash={hash_words(&rem_pal.palette)} indexed={rem_pal.indexed}");
+  io.println("IMGHELP extract_rgba hash={Image::hash(&ext_rgba)} depth={ext_rgba.depth} indexed={ext_rgba.indexed} palhash={hash_words(&ext_rgba.palette)} idxhash={hash_words(&ext_rgba.indices)}");
+  io.println("IMGHELP extract_pal hash={Image::hash(&ext_pal)} depth={ext_pal.depth} indexed={ext_pal.indexed} idxhash={hash_words(&ext_pal.indices)}");
+  io.println("IMGHELP compress_pal depth={comp_pal.depth} hash={Image::hash(&comp_pal)}");
+  io.println("IMGHELP compress_pal4 depth={comp_pal4.depth} hash={Image::hash(&comp_pal4)}");
+  io.println("IMGHELP unpal depth={unpal.depth} bpp={unpal.bpp} indexed={unpal.indexed} hash={Image::hash(&unpal)}");
+  io.println("IMGHELP conv_rgb depth={conv_rgb.depth} bpp={conv_rgb.bpp} hash={Image::hash(&conv_rgb)}");
+  io.println("IMGHELP conv_pal4 depth={conv_pal4.depth} bpp={conv_pal4.bpp} hash={Image::hash(&conv_pal4)}");
+  // palettize on a small fixture with known pixels
+  let (b5, psrc, ok5) = decode_file_png("/tmp/opencode/librw-core2/fixtures/pal_src.png");
+  let p4 = palettize(&psrc, 4);
+  let p8 = palettize(&psrc, 8);
+  io.println("IMGHELP pal4 depth={p4.depth} indexed={p4.indexed} hash={Image::hash(&p4)} palhash={hash_words(&p4.palette)} idxhash={hash_words(&p4.indices)}");
+  io.println("IMGHELP pal8 depth={p8.depth} indexed={p8.indexed} hash={Image::hash(&p8)} palhash={hash_words(&p8.palette)} idxhash={hash_words(&p8.indices)}");
+  io.println("IMGHELP rgb565 {rgb565_to_rgba(0xF800)} {rgb565_to_rgba(0x07E0)} {rgb565_to_rgba(0x001F)}");
+  io.println("IMGHELP argb1555 {argb1555_to_rgba(0xFC00)} {argb1555_to_rgba(0x83E0)} {argb1555_to_rgba(0x801F)}");
+  b1.free().or_use(()); b2.free().or_use(()); b3.free().or_use(());
+  b4.free().or_use(()); b5.free().or_use(());
+  let _u = ok1 and ok2 and ok3 and ok4 and ok5;
+  0
+}
+
+fn dxt_tests(&io: &IO) -> N32 {
+  let names: Array[String] = Array::empty;
+  names.push_back("dxt2"); names.push_back("dxt3");
+  names.push_back("dxt4"); names.push_back("dxt5");
+  let i = 0;
+  while i < names.len() {
+    let name = names.get(i).assume();
+    match Buffer::from_file("/tmp/opencode/librw-core2/fixtures/" ++ name ++ ".txd") {
+      Ok(buf) {
+        let len = buf.byte_len();
+        let dict = parse_txd(&buf, len);
+        let ok = dict.textures.len() == 1;
+        let h: N32 = 0;
+        let uh: N32 = 0;
+        if ok {
+          let t = dict.textures.get(0).assume();
+          let scratch = Buffer::alloc(t.width * t.height + 1).assume();
+          let dl = decode_level(&buf, &t, 0, &scratch);
+          if dl.ok { h = fnv1a_pixels(&scratch, 0, dl.width * dl.height); }
+          let scratch2 = Buffer::alloc(t.width * t.height + 1).assume();
+          let dl2 = decode_level(&buf, &t, 0, &scratch2);
+          if dl2.ok {
+            unpremultiply_rgba(&scratch2, dl2.width * dl2.height);
+            uh = fnv1a_pixels(&scratch2, 0, dl2.width * dl2.height);
+          }
+          scratch2.free().or_use(());
+          scratch.free().or_use(());
+        }
+        io.println("DXT {name} ok={ok} hash={h} unpremul={uh}");
+        buf.free().or_use(());
+      }
+      Err(_) { io.println("DXT {name} ok=false hash=0 unpremul=0"); }
+    }
+    i += 1;
+  }
+  0
+}
+
+// ---------------------------------------------------------------------------
+// TXD / raster format fixture tests
+// ---------------------------------------------------------------------------
+
+fn txd_fixture_lines(&io: &IO, name: String) {
+  match Buffer::from_file("/tmp/opencode/librw-core2/fixtures/" ++ name ++ ".txd") {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let dict = parse_txd(&buf, len);
+      let ntex = dict.textures.len();
+      if ntex == 0 {
+        io.println("TXDFIX {name} tex=0 platform=0 w=0 h=0 depth=0 fmt=0 d3d=0 levels=0 pal=0 ok=false hash=0 ref=0 xboxfmt=0 style=0");
+        buf.free().or_use(());
+      } else {
+        let t = dict.textures.get(0).assume();
+        let scratch = Buffer::alloc(t.width * t.height + 4).assume();
+        let dl = decode_level(&buf, &t, 0, &scratch);
+        let hash = if dl.ok { fnv1a_pixels(&scratch, 0, dl.width * dl.height) } else { 0 };
+        io.println("TXDFIX {name} tex={ntex} platform={t.platform} w={t.width} h={t.height} depth={t.depth} fmt={t.format.to_hex()} d3d={t.d3d_format} levels={t.levels.len()} pal={t.palette.len()} ok={dl.ok} hash={hash} ref={t.ref_count} ext={t.plugins.len()} xboxfmt={t.xbox_format} style={t.ps2_style_version}");
+        scratch.free().or_use(());
+        buf.free().or_use(());
+      }
+    }
+    Err(_) {
+      io.println("TXDFIX {name} tex=0 platform=0 w=0 h=0 depth=0 fmt=0 d3d=0 levels=0 pal=0 ok=false hash=0 ref=0 xboxfmt=0 style=0");
+    }
+  }
+}
+
+fn txd_tests(&io: &IO) -> N32 {
+  let names: Array[String] = Array::empty;
+  names.push_back("d3d8_pal8_noalpha");
+  names.push_back("d3d8_pal4_alpha");
+  names.push_back("d3d9_p8");
+  names.push_back("d3d9_a8p8");
+  names.push_back("d3d9_g16r16");
+  names.push_back("d3d9_a16b16g16r16");
+  names.push_back("d3d9_l16");
+  names.push_back("d3d9_depth_reject");
+  names.push_back("d3d9_float_reject");
+  names.push_back("d3d9_cube_reject");
+  names.push_back("gl3_c8888");
+  names.push_back("gl3_c888");
+  names.push_back("gl3_c1555");
+  names.push_back("gl3_c8888_rows");
+  names.push_back("gl3_c888_rows");
+  names.push_back("gl3_dxt1");
+  names.push_back("ps2_ct32_new");
+  names.push_back("ps2_ct32_old");
+  names.push_back("ps2_ct24");
+  names.push_back("ps2_c1555");
+  names.push_back("ps2_c555");
+  names.push_back("ps2_pal8_new");
+  names.push_back("ps2_pal8_old");
+  names.push_back("ps2_pal4_new");
+  names.push_back("xbox_dxt1_noalpha");
+  names.push_back("xbox_dxt1_alpha");
+  names.push_back("xbox_dxt5");
+  names.push_back("xbox_c8888");
+  names.push_back("xbox_c1555");
+  names.push_back("xbox_p8");
+  names.push_back("xbox_c565_reject");
+  let i = 0;
+  while i < names.len() {
+    txd_fixture_lines(&io, names.get(i).assume());
+    i += 1;
+  }
+  io.println("D3D9SUP {d3d9_format_image_support(21)} {d3d9_format_image_support(75)} {d3d9_format_image_support(114)} {d3d9_format_image_support(999)}");
+  0
+}
+
+// ---------------------------------------------------------------------------
+// Object / stream parity tests
+// ---------------------------------------------------------------------------
+
+fn material_duplicate_test(&io: &IO) -> N32 {
+  let ver = 0x34003;
+  let build = 0xFFFF;
+  let src = Buffer::alloc(1).assume();
+  let ma = empty_material();
+  ma.color = RGBA::make(10, 20, 30, 40);
+  ma.color_raw = RGBA::to_stream_word(ma.color);
+  let mb = empty_material();
+  mb.color = RGBA::make(200, 150, 100, 255);
+  mb.color_raw = RGBA::to_stream_word(mb.color);
+  let sa = material_chunk_size(&ma, &src, ver);
+  let sb = material_chunk_size(&mb, &src, ver);
+  let total = 12 + (12 + 4 + 4 * 4) + sa + sb;
+  let out = Buffer::alloc((total + 3) / 4 + 1).assume();
+  let payload = begin_chunk(&out, 0, ID_MATLIST, ver, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, ver, build);
+  set_u32_at(&out, sp, 4);
+  set_u32_at(&out, sp + 4, 0xFFFFFFFF); // -1 -> new material A
+  set_u32_at(&out, sp + 8, 0);          // duplicate A
+  set_u32_at(&out, sp + 12, 0xFFFFFFFF); // -1 -> new material B
+  set_u32_at(&out, sp + 16, 0);          // duplicate A
+  let mut_p = end_chunk(&out, struct_start, sp + 20);
+  mut_p = write_material_at(&out, mut_p, &ma, &src, ver, build);
+  mut_p = write_material_at(&out, mut_p, &mb, &src, ver, build);
+  let end = end_chunk(&out, 0, mut_p);
+  let hdr = read_chunk_header(&out, 0, end);
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let mats = parse_matlist(&out, hdr, &names, &masks);
+  let refs: Array[N32] = Array::empty;
+  let cols: Array[N32] = Array::empty;
+  let i = 0;
+  while i < mats.len() {
+    let m = mats.get(i).assume();
+    refs.push_back(m.ref_count);
+    cols.push_back(RGBA::to_stream_word(m.color));
+    i += 1;
+  }
+  io.println("MATLIST len={mats.len()} refs={words_csv(&refs)} colors={words_csv(&cols)}");
+  out.free().or_use(());
+  src.free().or_use(());
+  0
+}
+
+fn w_chunk(&w: &ByteWriter, typ: N32, &payload: &ByteWriter, version: N32, build: N32) {
+  let n = payload.bytes.len();
+  w_chunk_hdr(&w, typ, n, version, build);
+  let i = 0;
+  while i < n {
+    w.bytes.push_back(payload.bytes.get(i).assume());
+    i += 1;
+  }
+}
+
+fn w_append(&w: &ByteWriter, &bytes: &List[N32]) {
+  let i = 0;
+  while i < len(&bytes) {
+    w.bytes.push_back(bytes.get(i).assume());
+    i += 1;
+  }
+}
+
+fn len(&bytes: &List[N32]) -> N32 {
+  let n = 0;
+  for _ in bytes.fork() { n += 1; }
+  n
+}
+
+fn make_lc_dff() -> (Buffer, N32) {
+  let version = 0x34003;
+  let build = 0xFFFF;
+  let body = writer_new();
+  let cs = writer_new();
+  w_u32(&cs, 0); w_u32(&cs, 1); w_u32(&cs, 1);
+  w_chunk(&body, ID_STRUCT, &cs, version, build);
+  // one identity frame record
+  let fl_payload = writer_new();
+  let fl_st = writer_new();
+  w_u32(&fl_st, 1);
+  w_f32(&fl_st, 1.0); w_f32(&fl_st, 0.0); w_f32(&fl_st, 0.0);
+  w_f32(&fl_st, 0.0); w_f32(&fl_st, 1.0); w_f32(&fl_st, 0.0);
+  w_f32(&fl_st, 0.0); w_f32(&fl_st, 0.0); w_f32(&fl_st, 1.0);
+  w_f32(&fl_st, 0.0); w_f32(&fl_st, 0.0); w_f32(&fl_st, 0.0);
+  w_i32(&fl_st, -1); w_u32(&fl_st, 0);
+  w_chunk(&fl_payload, ID_STRUCT, &fl_st, version, build);
+  let fl = writer_new();
+  w_chunk(&fl, ID_FRAMELIST, &fl_payload, version, build);
+  w_append(&body, &fl.bytes);
+  // empty geometry list
+  let glp = writer_new();
+  let gls = writer_new(); w_u32(&gls, 0);
+  w_chunk(&glp, ID_STRUCT, &gls, version, build);
+  let gl = writer_new();
+  w_chunk(&gl, ID_GEOMETRYLIST, &glp, version, build);
+  w_append(&body, &gl.bytes);
+  // light wrapper + ID_LIGHT
+  let lw = writer_new(); w_u32(&lw, 0);
+  let lwrapper = writer_new();
+  w_chunk(&lwrapper, ID_STRUCT, &lw, version, build);
+  w_append(&body, &lwrapper.bytes);
+  let light = light_create(LIGHT_POINT);
+  light_set_radius(&light, 25.0);
+  light_set_color(&light, 0.25, 0.5, 0.75);
+  light_set_frame(&light, +0);
+  light.minus_cos_angle = -0.5;
+  light.flags = 3;
+  let lchunk = write_light_chunk(&light, version, build);
+  w_append(&body, &lchunk.bytes);
+  // camera wrapper + ID_CAMERA
+  let cw = writer_new(); w_u32(&cw, 0);
+  let cwrapper = writer_new();
+  w_chunk(&cwrapper, ID_STRUCT, &cw, version, build);
+  w_append(&body, &cwrapper.bytes);
+  let cam = camera_create();
+  camera_set_view_window(&cam, vec2(0.8, 0.6));
+  camera_set_view_offset(&cam, vec2(0.1, -0.2));
+  camera_set_near_plane(&cam, 0.5);
+  camera_set_far_plane(&cam, 100.0);
+  camera_set_fog_plane(&cam, 50.0);
+  camera_set_projection(&cam, CAMERA_PARALLEL);
+  camera_set_frame(&cam, +0);
+  let cchunk = write_camera_chunk(&cam, version, build);
+  w_append(&body, &cchunk.bytes);
+  let ext = writer_new();
+  let extc = writer_new();
+  w_chunk(&extc, ID_EXTENSION, &ext, version, build);
+  w_append(&body, &extc.bytes);
+  let top = writer_new();
+  w_chunk(&top, ID_CLUMP, &body, version, build);
+  let n = len(&top.bytes);
+  let buf = writer_to_buffer(top);
+  (buf, n)
+}
+
+fn lc_line(&io: &IO, label: String, &clump: &Clump, &objects: &ClumpObjects) {
+  let ok = clump.frames.len() == 1 and clump.light_frames.len() == 1
+    and clump.camera_frames.len() == 1 and objects.lights.len() == 1
+    and objects.cameras.len() == 1;
+  if ok {
+    let lr = objects.lights.get(0).assume();
+    let cr = objects.cameras.get(0).assume();
+    let l = lr.light;
+    let c = cr.camera;
+    let ok_l = lr.frame == 0 and approx(l.radius, 25.0)
+      and approx(l.color.red, 0.25) and approx(l.color.green, 0.5)
+      and approx(l.color.blue, 0.75) and approx(l.minus_cos_angle, -0.5)
+      and l.sub_type == LIGHT_POINT and l.flags == 3;
+    let ok_c = cr.frame == 0 and approx(c.view_window.x, 0.8)
+      and approx(c.view_window.y, 0.6) and approx(c.view_offset.x, 0.1)
+      and approx(c.view_offset.y, -0.2) and approx(c.near_plane, 0.5)
+      and approx(c.far_plane, 100.0) and approx(c.fog_plane, 50.0)
+      and c.projection == CAMERA_PARALLEL;
+    io.println("LC {label} counts={ok} light={ok_l} camera={ok_c} lframe={lr.frame} cframe={cr.frame}");
+  } else {
+    io.println("LC {label} counts=false light=false camera=false lframe=-1 cframe=-1");
+  }
+}
+
+fn object_tests(&io: &IO) -> N32 {
+  let fails = 0;
+  material_duplicate_test(&io);
+  let (buf, len) = make_lc_dff();
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let (clump, objects) = parse_clump_with_objects(&buf, len, &names, &masks);
+  lc_line(&io, "parse", &clump, &objects);
+  let wlen = clump_stream_size_with_objects(&clump, &objects, &buf);
+  let wbuf = write_clump_with_objects(&clump, &objects, &buf);
+  let (clump2, objects2) = parse_clump_with_objects(&wbuf, wlen, &names, &masks);
+  lc_line(&io, "roundtrip", &clump2, &objects2);
+  // Also verify parse_clump (old API) still returns geometry/frames and drops objects.
+  let c3 = parse_clump(&buf, len, &names, &masks);
+  io.println("LC old_api frames={c3.frames.len()} lights={c3.num_lights} cameras={c3.num_cameras} lf={c3.light_frames.len()} cf={c3.camera_frames.len()}");
+  wbuf.free().or_use(());
+  buf.free().or_use(());
+  // Native geometry with WarDrum-style BinMesh 16-bit indices + writer roundtrip.
+  let ver = 0x34003;
+  let build = 0xFFFF;
+  let src = Buffer::alloc(32).assume();
+  let mesh_payload = begin_plugin_chunk(&src, 0, ID_MESH, 28);
+  set_u32_at(&src, mesh_payload, 1); // TRISTRIP
+  set_u32_at(&src, mesh_payload + 4, 1); // one mesh
+  set_u32_at(&src, mesh_payload + 8, 4); // total indices
+  set_u32_at(&src, mesh_payload + 12, 4); // mesh numIndices
+  set_u32_at(&src, mesh_payload + 16, 0); // material index 0
+  set_u16_at(&src, mesh_payload + 20, 0);
+  set_u16_at(&src, mesh_payload + 22, 1);
+  set_u16_at(&src, mesh_payload + 24, 2);
+  set_u16_at(&src, mesh_payload + 26, 3);
+  let mesh_end = end_plugin_chunk(&src, 0, mesh_payload + 28);
+  let mhdr = read_chunk_header(&src, 0, mesh_end);
+  let pc = plugin_chunk_from_hdr(mhdr);
+  // Additional native geometry plugins: Xbox VertexFormat + NativeData instance header.
+  let vf_payload = begin_plugin_chunk(&src, mesh_end, ID_VERTEXFMT, 4);
+  set_u32_at(&src, vf_payload, 0x01001505);
+  let vf_end = end_plugin_chunk(&src, mesh_end, vf_payload + 4);
+  let vf_hdr = read_chunk_header(&src, mesh_end, vf_end);
+  let vf_pc = plugin_chunk_from_hdr(vf_hdr);
+  let nd_payload = begin_plugin_chunk(&src, vf_end, ID_NATIVEDATA, 16);
+  write_chunk_header_at(&src, nd_payload, ID_STRUCT, 4, 0x34003, 0xFFFF);
+  set_u32_at(&src, nd_payload + 12, PLATFORM_PS2);
+  let nd_end = end_plugin_chunk(&src, vf_end, nd_payload + 16);
+  let nd_hdr = read_chunk_header(&src, vf_end, nd_end);
+  let nd_pc = plugin_chunk_from_hdr(nd_hdr);
+  let g = empty_geometry();
+  g.version = ver; g.build = build;
+  g.flags_raw = GEO_NATIVE; g.flags = GEO_NATIVE;
+  g.num_triangles = 2; g.num_vertices = 6; g.num_morph_targets = 1;
+  g.native = true;
+  let mats: Array[Material] = Array::empty;
+  mats.push_back(empty_material());
+  g.materials = mats;
+  let mts: Array[MorphTarget] = Array::empty;
+  mts.push_back(MorphTarget({
+    bounding_center: V3d({ x: 0.0, y: 0.0, z: 0.0 }), bounding_radius: 1.0,
+    has_vertices: false, has_normals: false,
+    vertices: Array::empty, normals: Array::empty,
+  }));
+  g.morph_targets = mts;
+  let pls: Array[PluginChunk] = Array::empty;
+  pls.push_back(pc);
+  pls.push_back(vf_pc);
+  pls.push_back(nd_pc);
+  g.plugins = pls;
+  let glen = geometry_chunk_size(&g, &src);
+  let gbuf = write_geometry(&g, &src);
+  let g2 = parse_geometry_at(&gbuf, 0, glen, &names, &masks);
+  let tris = triangles_from_meshes(&g2);
+  let mut_vf_ok = false;
+  let mut_nd_platform: N32 = 0;
+  let pi = 0;
+  while pi < g2.plugins.len() {
+    let p = g2.plugins.get(pi).assume();
+    if p.id == ID_VERTEXFMT {
+      match read_vertexfmt_payload(&gbuf, p.payload, p.end) {
+        Ok(v) { mut_vf_ok = v == 0x01001505; }
+        Err(_) {}
+      }
+    }
+    if p.id == ID_NATIVEDATA {
+      let nd = read_nativedata_payload(&gbuf, p.payload, p.end);
+      mut_nd_platform = nd.platform;
+    }
+    pi += 1;
+  }
+  let exp_ok = g2.native and g2.triangles.len() == 0
+    and g2.mesh_header.present and g2.mesh_header.flags == 1
+    and g2.mesh_header.meshes.len() == 1
+    and g2.mesh_header.meshes.get(0).assume().indices.len() == 4
+    and g2.plugins.len() == 3 and mut_vf_ok and mut_nd_platform == 4
+    and tris.len() == 2
+    and tris.get(0).assume().v0 == 0 and tris.get(0).assume().v1 == 1 and tris.get(0).assume().v2 == 2
+    and tris.get(1).assume().v0 == 2 and tris.get(1).assume().v1 == 1 and tris.get(1).assume().v2 == 3;
+  io.println("NATIVEGEO native={g2.native} tris={tris.len()} mesh_flags={g2.mesh_header.flags} idx={g2.mesh_header.meshes.get(0).assume().indices.len()} plugins={g2.plugins.len()} vf={mut_vf_ok} ndplat={mut_nd_platform} ok={exp_ok}");
+  gbuf.free().or_use(());
+  fails += check_out(&io, "object.native_geometry", exp_ok);
+  // Stream writer edges.
+  let sb = Buffer::alloc(128).assume();
+  let mut_p = 0;
+  let pad_ok = true;
+  let sizes: Array[N32] = Array::empty;
+  let l = 0;
+  while l <= 8 {
+    let s = "";
+    let k = 0;
+    while k < l { s ++= "x"; k += 1; }
+    let start = mut_p;
+    mut_p = write_string_chunk_padded_at(&sb, mut_p, s, ver, build);
+    let h = read_chunk_header(&sb, start, mut_p);
+    let expected = (l + 4) & !3;
+    sizes.push_back(h.length);
+    if !h.ok or h.length != expected { pad_ok = false; }
+    l += 1;
+  }
+  // empty extension must be emitted (12 bytes)
+  let chunks: Array[PluginChunk] = Array::empty;
+  let ext_start = mut_p;
+  mut_p = write_extension_from_chunks_at(&sb, mut_p, &src, &chunks, ver, build);
+  let eh = read_chunk_header(&sb, ext_start, mut_p);
+  let empty_ext_ok = eh.ok and eh.typ == ID_EXTENSION and eh.length == 0 and (mut_p - ext_start) == 12;
+  // extension with one plugin chunk copied from src
+  let one: Array[PluginChunk] = Array::empty;
+  one.push_back(pc);
+  let e2_start = mut_p;
+  mut_p = write_extension_from_chunks_at(&sb, mut_p, &src, &one, ver, build);
+  let (found, parsed) = plugin_chunks(&sb, e2_start, mut_p);
+  let one_ok = found and parsed.len() == 1 and parsed.get(0).assume().id == ID_MESH
+    and parsed.get(0).assume().length == 28;
+  // fixed string + unicode chunk header raw
+  let fs_start = mut_p;
+  mut_p = write_fixed_string_at(&sb, mut_p, "abc", 8);
+  let fs_read = fixed_string_at(&sb, fs_start, 8);
+  let unicode_ok = fs_read == "abc";
+  let uh_start = mut_p;
+  write_chunk_header_at(&sb, mut_p, ID_UNICODESTRING, 4, ver, build);
+  mut_p += 16;
+  let uh = read_chunk_header(&sb, uh_start, mut_p);
+  let found_chunks = list_chunks(&sb, uh_start, mut_p);
+  let unicode_hdr_ok = uh.ok and uh.typ == ID_UNICODESTRING and uh.length == 4
+    and found_chunks.len() == 1;
+  io.println("STREAM pad_ok={pad_ok} pad_sizes={words_csv(&sizes)} empty_ext={empty_ext_ok} ext_one={one_ok} fixed={unicode_ok} unicode_hdr={unicode_hdr_ok}");
+  fails += check_out(&io, "stream.writer_edges", pad_ok and empty_ext_ok and one_ok and unicode_ok and unicode_hdr_ok);
+  sb.free().or_use(());
+  src.free().or_use(());
+  fails
+}
+
+pub fn main(&io: &IO) {
+  let fails = 0;
+  fails += tristrip_tests(&io);
+  png_tests(&io);
+  img_help_tests(&io);
+  dxt_tests(&io);
+  txd_tests(&io);
+  fails += object_tests(&io);
+  io.println("fails={fails}");
+}

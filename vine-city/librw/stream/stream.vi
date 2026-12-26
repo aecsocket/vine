@@ -1,0 +1,616 @@
+/// RenderWare stream / chunk layer for Vine.
+///
+/// Mirrors librw Stream/StreamMemory/StreamFile + readChunkHeaderInfo,
+/// writeChunkHeader and findChunk (base.cpp).  All reading is bounds-checked
+/// over a generic linear host `Buffer` containing the file bytes (read-only
+/// view); writing goes to a caller-owned linear `Buffer` of zeroed words and
+/// returns the next byte offset for each write.  No host parser or asset
+/// semantics live here.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  PluginChunk, ID_NAOBJECT, ID_EXTENSION, ID_STRUCT, ID_STRING,
+  library_id_pack, library_id_unpack_version, library_id_unpack_build,
+};
+
+pub struct* ChunkHdr(pub {
+  ok: Bool,
+  typ: N32,
+  length: N32,
+  libid: N32,
+  version: N32,
+  build: N32,
+  payload: N32,
+  end: N32,
+  start: N32,
+});
+
+fn bad_chunk() -> ChunkHdr {
+  ChunkHdr({
+    ok: false, typ: 0, length: 0, libid: 0, version: 0, build: 0,
+    payload: 0, end: 0, start: 0,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-safe primitive loads from a host byte Buffer
+// ---------------------------------------------------------------------------
+
+pub fn in_bounds(&b: &Buffer, off: N32, len: N32) -> Bool {
+  off >= 0 and len >= 0 and off <= b.byte_len() and len <= b.byte_len() - off
+}
+
+pub fn u8_at(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+pub fn u16_at(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u16_le(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+pub fn u32_at(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u32_le(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+pub fn i32_at(&b: &Buffer, off: N32) -> I32 { u32_at(&b, off) as I32 }
+pub fn f32_at(&b: &Buffer, off: N32) -> F32 { F32::from_bits(u32_at(&b, off)) }
+
+pub fn read_u8(&b: &Buffer, &cursor: &N32, end: N32) -> (N32, N32) {
+  if cursor >= end { (0, cursor) }
+  else { (u8_at(&b, cursor), cursor + 1) }
+}
+pub fn read_u16(&b: &Buffer, &cursor: &N32, end: N32) -> (N32, N32) {
+  if cursor + 2 > end { (0, cursor) }
+  else { (u16_at(&b, cursor), cursor + 2) }
+}
+pub fn read_u32(&b: &Buffer, &cursor: &N32, end: N32) -> (N32, N32) {
+  if cursor + 4 > end { (0, cursor) }
+  else { (u32_at(&b, cursor), cursor + 4) }
+}
+pub fn read_f32(&b: &Buffer, &cursor: &N32, end: N32) -> (F32, N32) {
+  if cursor + 4 > end { (0.0, cursor) }
+  else { (f32_at(&b, cursor), cursor + 4) }
+}
+
+pub fn v2_at(&b: &Buffer, off: N32) -> (F32, F32) {
+  (f32_at(&b, off), f32_at(&b, off + 4))
+}
+pub fn v3_at(&b: &Buffer, off: N32) -> (F32, F32, F32) {
+  (f32_at(&b, off), f32_at(&b, off + 4), f32_at(&b, off + 8))
+}
+
+/// Read a NUL-terminated string from a bounded window.
+pub fn cstr_at(&b: &Buffer, off: N32, max_len: N32) -> String {
+  let chars = [];
+  let i = 0;
+  let stop = false;
+  while i < max_len and !stop {
+    let c = u8_at(&b, off + i);
+    if c == 0 {
+      stop = true;
+    } else {
+      chars.push_back(c as Char);
+      i += 1;
+    }
+  }
+  chars as String
+}
+
+/// Read a fixed-width string field (32-byte texture/frame names etc.).
+pub fn fixed_string_at(&b: &Buffer, off: N32, width: N32) -> String {
+  cstr_at(&b, off, width)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk header read / find / iterate (librw base.cpp semantics)
+// ---------------------------------------------------------------------------
+
+/// readChunkHeaderInfo: 12-byte (type, length, libraryID) header at `start`,
+/// bounded by `end`.  Library id is unpacked into version/build.
+pub fn read_chunk_header(&b: &Buffer, start: N32, end: N32) -> ChunkHdr {
+  if start < 0 or end < start + 12 {
+    return bad_chunk();
+  }
+  let typ = u32_at(&b, start);
+  let length = u32_at(&b, start + 4);
+  let libid = u32_at(&b, start + 8);
+  let payload = start + 12;
+  if length > end - payload {
+    return bad_chunk();
+  }
+  ChunkHdr({
+    ok: true,
+    typ,
+    length,
+    libid,
+    version: library_id_unpack_version(libid),
+    build: library_id_unpack_build(libid),
+    payload,
+    end: payload + length,
+    start,
+  })
+}
+
+/// findChunk: scan sibling chunks from `start` to `end`, skipping
+/// non-matching lengths and stopping at ID_NAOBJECT / truncated input.
+pub fn find_chunk(&b: &Buffer, start: N32, end: N32, want: N32) -> ChunkHdr {
+  let p = start;
+  let done = end < start + 12;
+  let out = bad_chunk();
+  while !done {
+    if p > end or p + 12 > end {
+      done = true;
+    } else {
+      let h = read_chunk_header(&b, p, end);
+      when {
+        !h.ok { done = true; }
+        h.typ == ID_NAOBJECT { done = true; }
+        h.typ == want { out = h; done = true; }
+        _ { p = h.end; }
+      }
+    }
+  }
+  out
+}
+
+/// Like findChunk but returns all matching sibling chunks in order.
+pub fn find_all_chunks(&b: &Buffer, start: N32, end: N32, want: N32) -> Array[ChunkHdr] {
+  let out: Array[ChunkHdr] = Array::empty;
+  let p = start;
+  let done = end < start + 12;
+  while !done {
+    if p > end or p + 12 > end {
+      done = true;
+    } else {
+      let h = read_chunk_header(&b, p, end);
+      when {
+        !h.ok { done = true; }
+        h.typ == ID_NAOBJECT { done = true; }
+        h.typ == want { out.push_back(h); p = h.end; }
+        _ { p = h.end; }
+      }
+    }
+  }
+  out
+}
+
+/// Collect all direct child chunks in [start, end) (bounds permitting).
+pub fn list_chunks(&b: &Buffer, start: N32, end: N32) -> Array[ChunkHdr] {
+  let out: Array[ChunkHdr] = Array::empty;
+  let p = start;
+  let done = false;
+  while !done {
+    if p < 0 or p + 12 > end {
+      done = true;
+    } else {
+      let h = read_chunk_header(&b, p, end);
+      when {
+        !h.ok { done = true; }
+        h.typ == ID_NAOBJECT { done = true; }
+        _ {
+          out.push_back(h);
+          if h.end <= p { done = true; } else { p = h.end; }
+        }
+      }
+    }
+  }
+  out
+}
+
+/// findChunk with explicit length/version out values.
+pub fn find_chunk_info(&b: &Buffer, start: N32, end: N32, want: N32)
+  -> (Bool, N32, N32, N32)
+{
+  let h = find_chunk(&b, start, end, want);
+  if h.ok { (true, h.length, h.version, h.build) } else { (false, 0, 0, 0) }
+}
+
+/// Find a STRUCT chunk directly inside a parent payload and return its window.
+pub fn find_struct(&b: &Buffer, start: N32, end: N32) -> ChunkHdr {
+  find_chunk(&b, start, end, ID_STRUCT)
+}
+
+/// Read an ID_STRING chunk payload as String.
+pub fn read_string_chunk(&b: &Buffer, start: N32, end: N32) -> String {
+  let h = find_chunk(&b, start, end, ID_STRING);
+  if h.ok { cstr_at(&b, h.payload, h.length) } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// Plugin / extension chunk hooks
+// ---------------------------------------------------------------------------
+
+pub fn plugin_chunk_from_hdr(h: ChunkHdr) -> PluginChunk {
+  PluginChunk({
+    id: h.typ,
+    version: h.version,
+    build: h.build,
+    payload: h.payload,
+    end: h.end,
+    length: h.length,
+  })
+}
+
+/// Parse an EXTENSION chunk's child plugin chunks (librw PluginList::streamRead).
+/// Returns (found_extension, child_chunks).
+pub fn plugin_chunks(&b: &Buffer, start: N32, end: N32) -> (Bool, Array[PluginChunk]) {
+  let out: Array[PluginChunk] = Array::empty;
+  let ext = find_chunk(&b, start, end, ID_EXTENSION);
+  if !ext.ok {
+    return (false, out);
+  }
+  let p = ext.payload;
+  let done = false;
+  while !done {
+    if p + 12 > ext.end {
+      done = true;
+    } else {
+      let h = read_chunk_header(&b, p, ext.end);
+      if !h.ok {
+        done = true;
+      } else {
+        out.push_back(plugin_chunk_from_hdr(h));
+        if h.end <= p {
+          done = true;
+        } else {
+          p = h.end;
+        }
+      }
+    }
+  }
+  (true, out)
+}
+
+/// Iterate plugin child chunks of the extension in [start, end), invoking `f`
+/// on each.  This is the Vine plugin read hook: downstream plugins pass a
+/// closure matching their id and parse the bounded payload window.
+pub fn read_plugin_extension[F*; fn F(PluginChunk)](
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  f: F,
+) -> Bool {
+  let (found, chunks) = plugin_chunks(&b, start, end);
+  if !found { return false; }
+  let i = 0;
+  while i < chunks.len() {
+    f(chunks.get(i).assume());
+    i += 1;
+  }
+  true
+}
+
+pub fn find_plugin_chunk(&b: &Buffer, start: N32, end: N32, id: N32) -> Option[PluginChunk] {
+  let (found, chunks) = plugin_chunks(&b, start, end);
+  if !found { return None(); }
+  let i = 0;
+  while i < chunks.len() {
+    let c = chunks.get(i).assume();
+    if c.id == id {
+      return Some(c);
+    }
+    i += 1;
+  }
+  None()
+}
+
+/// Position immediately after an EXTENSION chunk if one starts at `start`,
+/// otherwise `start` unchanged (mirrors PluginList::streamSkip / chaining).
+pub fn skip_plugin_extension(&b: &Buffer, start: N32, end: N32) -> N32 {
+  let ext = find_chunk(&b, start, end, ID_EXTENSION);
+  if ext.ok { ext.end } else { start }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk / byte writers over a caller-owned zeroed linear Buffer
+// ---------------------------------------------------------------------------
+
+pub fn set_u8_at(&b: &Buffer, off: N32, value: N32) -> Bool {
+  let word_idx = off / 4;
+  let shift = (off % 4) * 8;
+  match b.load_u32(word_idx) {
+    Ok(old) {
+      let mask: N32 = !(0xFF << shift);
+      let v = ((old & mask) | ((value & 0xFF) << shift));
+      match b.store_u32(word_idx, v) { Ok(_) { true } Err(_) { false } }
+    }
+    Err(_) { false }
+  }
+}
+
+pub fn set_u16_at(&b: &Buffer, off: N32, value: N32) -> Bool {
+  if (off % 4) <= 2 {
+    let word_idx = off / 4;
+    let shift = (off % 4) * 8;
+    match b.load_u32(word_idx) {
+      Ok(old) {
+        let mask: N32 = !(0xFFFF << shift);
+        let v = ((old & mask) | ((value & 0xFFFF) << shift));
+        match b.store_u32(word_idx, v) { Ok(_) { true } Err(_) { false } }
+      }
+      Err(_) { false }
+    }
+  } else {
+    set_u8_at(&b, off, value & 0xFF) and set_u8_at(&b, off + 1, (value >> 8) & 0xFF)
+  }
+}
+
+pub fn set_u32_at(&b: &Buffer, off: N32, value: N32) -> Bool {
+  if (off % 4) == 0 {
+    match b.store_u32(off / 4, value) { Ok(_) { true } Err(_) { false } }
+  } else {
+    let ok0 = set_u16_at(&b, off, value & 0xFFFF);
+    let ok1 = set_u16_at(&b, off + 2, (value >> 16) & 0xFFFF);
+    ok0 and ok1
+  }
+}
+
+pub fn set_f32_at(&b: &Buffer, off: N32, value: F32) -> Bool {
+  set_u32_at(&b, off, value.to_bits())
+}
+
+/// writeChunkHeader: write (type, length, libraryID(version,build)) at byte
+/// offset `off`.  Returns `off + 12`.
+pub fn write_chunk_header_at(
+  &b: &Buffer,
+  off: N32,
+  typ: N32,
+  length: N32,
+  version: N32,
+  build: N32,
+) -> N32 {
+  set_u32_at(&b, off, typ);
+  set_u32_at(&b, off + 4, length);
+  set_u32_at(&b, off + 8, library_id_pack(version, build));
+  off + 12
+}
+
+pub fn write_chunk_header(
+  &b: &Buffer,
+  off: N32,
+  typ: N32,
+  length: N32,
+  version: N32,
+  build: N32,
+) -> N32 {
+  write_chunk_header_at(&b, off, typ, length, version, build)
+}
+
+/// Begin a chunk at `off` with length 0; returns payload offset.  Call
+/// `end_chunk` after writing the payload to patch the length.
+pub fn begin_chunk(&b: &Buffer, off: N32, typ: N32, version: N32, build: N32) -> N32 {
+  write_chunk_header_at(&b, off, typ, 0, version, build)
+}
+
+pub fn end_chunk(&b: &Buffer, chunk_start: N32, payload_end: N32) -> N32 {
+  set_u32_at(&b, chunk_start + 4, payload_end - (chunk_start + 12));
+  payload_end
+}
+
+pub fn begin_struct(&b: &Buffer, off: N32, version: N32, build: N32) -> N32 {
+  begin_chunk(&b, off, ID_STRUCT, version, build)
+}
+
+pub fn begin_string(&b: &Buffer, off: N32, version: N32, build: N32) -> N32 {
+  begin_chunk(&b, off, ID_STRING, version, build)
+}
+
+/// Serialize a byte list payload at offset `off`; returns `off + len`.
+pub fn write_bytes_at(&b: &Buffer, off: N32, bytes: List[N32]) -> N32 {
+  let p = off;
+  for byte in bytes {
+    set_u8_at(&b, p, byte);
+    p += 1;
+  }
+  p
+}
+
+/// Write a zero-terminated string payload at offset `off` and return next offset.
+pub fn write_cstr_at(&b: &Buffer, off: N32, s: String) -> N32 {
+  let p = off;
+  for ch in s {
+    set_u8_at(&b, p, ch as N32);
+    p += 1;
+  }
+  set_u8_at(&b, p, 0);
+  p + 1
+}
+
+/// Write a fixed-width zero-padded string field (e.g. 32-byte name).
+pub fn write_fixed_string_at(&b: &Buffer, off: N32, s: String, width: N32) -> N32 {
+  let p = 0;
+  for ch in s {
+    if p < width {
+      set_u8_at(&b, off + p, ch as N32);
+      p += 1;
+    }
+  }
+  while p < width {
+    set_u8_at(&b, off + p, 0);
+    p += 1;
+  }
+  off + width
+}
+
+/// Write an EXTENSION chunk with child plugin chunks already laid out in `b`:
+/// `child_start`..`child_end` are bytes of plugin chunks (each with its own
+/// 12-byte header).  Returns end offset of the extension chunk.
+pub fn write_plugin_extension_at(
+  &b: &Buffer,
+  off: N32,
+  version: N32,
+  build: N32,
+  child_start: N32,
+  child_end: N32,
+) -> N32 {
+  let payload = begin_chunk(&b, off, ID_EXTENSION, version, build);
+  let payload_len = child_end - child_start;
+  if payload_len > 0 and payload != child_start {
+    // Caller normally lays out children starting at `payload` (use
+    // write_plugin_child_at with parent_payload).  Copy bytewise for the
+    // general case.
+    let i = 0;
+    while i < payload_len {
+      set_u8_at(&b, payload + i, u8_at(&b, child_start + i));
+      i += 1;
+    }
+  }
+  end_chunk(&b, off, payload + payload_len)
+}
+
+/// Emit one plugin child chunk header at `off` with payload length `length`
+/// (version/build are usually 0 for plugin chunks).  Returns payload offset.
+pub fn begin_plugin_chunk(&b: &Buffer, off: N32, id: N32, length: N32) -> N32 {
+  write_chunk_header_at(&b, off, id, length, 0, 0)
+}
+
+pub fn end_plugin_chunk(&b: &Buffer, chunk_start: N32, payload_end: N32) -> N32 {
+  end_chunk(&b, chunk_start, payload_end)
+}
+
+// ---------------------------------------------------------------------------
+// Small stream value helpers used by all object readers
+// ---------------------------------------------------------------------------
+
+pub fn skip_bytes(&b: &Buffer, cursor: N32, n: N32, end: N32) -> N32 {
+  let p = cursor + n;
+  if p > end { end } else { p }
+}
+
+pub fn align4(n: N32) -> N32 { (n + 3) & !3 }
+
+// ---------------------------------------------------------------------------
+// Higher-level stream writers (chunk/plugin/string/byte copying)
+// ---------------------------------------------------------------------------
+
+/// Copy `len` raw bytes from `src` at `src_off` into `dst` at `dst_off`,
+/// returning the next byte offset in `dst`.  Works for unaligned offsets and
+/// separate linear Buffers; bulk copies 4 bytes at a time.
+pub fn stream_copy_bytes_at(
+  &dst: &Buffer,
+  dst_off: N32,
+  &src: &Buffer,
+  src_off: N32,
+  len: N32,
+) -> N32 {
+  let p = dst_off;
+  let i = 0;
+  while i + 4 <= len {
+    let w = match src.load_u32_le(src_off + i) {
+      Ok(v) { v }
+      Err(_) { 0 }
+    };
+    set_u32_at(&dst, p, w);
+    i += 4;
+    p += 4;
+  }
+  while i < len {
+    set_u8_at(&dst, p, match src.load_u8(src_off + i) {
+      Ok(v) { v }
+      Err(_) { 0 }
+    });
+    i += 1;
+    p += 1;
+  }
+  p
+}
+
+/// Write `len` zero bytes at `off`; returns the next byte offset.
+pub fn stream_zero_bytes_at(&dst: &Buffer, off: N32, len: N32) -> N32 {
+  let p = off;
+  let i = 0;
+  while i < len {
+    set_u8_at(&dst, p, 0);
+    i += 1;
+    p += 1;
+  }
+  p
+}
+
+/// Write an ID_STRING chunk whose payload is `s` plus NUL padding aligned to
+/// 4 bytes like librw `Texture::streamWrite` / frame names.  The output buffer
+/// must be zero-initialized.  Returns the offset after the chunk.
+pub fn write_string_chunk_padded_at(
+  &out: &Buffer,
+  off: N32,
+  s: String,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let raw_len = s.len();
+  let padded = (raw_len + 4) & !3;
+  let payload = begin_chunk(&out, off, ID_STRING, version, build);
+  let i = 0;
+  for c in s {
+    if i < raw_len {
+      set_u8_at(&out, payload + i, c as N32);
+      i += 1;
+    }
+  }
+  let j = raw_len;
+  while j < padded {
+    set_u8_at(&out, payload + j, 0);
+    j += 1;
+  }
+  end_chunk(&out, off, payload + padded)
+}
+
+/// Total size in bytes of an extension chunk payload built from raw plugin
+/// chunks (each contributes 12-byte header + payload).
+pub fn plugins_payload_size(&chunks: &Array[PluginChunk]) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < chunks.len() {
+    total += 12 + chunks.get(i).assume().length;
+    i += 1;
+  }
+  total
+}
+
+/// Copy one retained plugin chunk (header and raw payload) from `src` into
+/// `out` at `off`; returns the next offset.
+pub fn write_plugin_chunk_at(
+  &out: &Buffer,
+  off: N32,
+  &src: &Buffer,
+  pc: PluginChunk,
+) -> N32 {
+  let payload = write_chunk_header_at(&out, off, pc.id, pc.length, pc.version, pc.build);
+  stream_copy_bytes_at(&out, payload, &src, pc.payload, pc.length)
+}
+
+/// Write an ID_EXTENSION chunk containing retained raw plugin chunks.  An
+/// empty extension is emitted when `chunks` is empty (matching librw's
+/// unconditional `PluginList::streamWrite`).  Returns the next offset.
+pub fn write_extension_from_chunks_at(
+  &out: &Buffer,
+  off: N32,
+  &src: &Buffer,
+  &chunks: &Array[PluginChunk],
+  version: N32,
+  build: N32,
+) -> N32 {
+  let total = plugins_payload_size(&chunks);
+  let payload = begin_chunk(&out, off, ID_EXTENSION, version, build);
+  let p = payload;
+  let i = 0;
+  while i < chunks.len() {
+    let pc = chunks.get(i).assume();
+    p = write_plugin_chunk_at(&out, p, &src, pc);
+    i += 1;
+  }
+  end_chunk(&out, off, payload + total)
+}
+
+pub fn extension_chunk_size_from_chunks(&chunks: &Array[PluginChunk]) -> N32 {
+  12 + plugins_payload_size(&chunks)
+}

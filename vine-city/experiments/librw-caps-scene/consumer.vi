@@ -1,0 +1,496 @@
+/// Scene/consumer library for the capability end-to-end demo.
+///
+/// Receives only kernel-minted linear capabilities (`Asset`, `Display` +
+/// `Surface`, `Keyboard`/`Mouse`, `Clock`, `Promise`) and generic linear
+/// `Buffer`s.  There is no raw host IO parameter anywhere in this module or in
+/// the RenderWare capability/scene library modules it uses.
+///
+/// The full `#librw::scene` vehicle loader (Infernus+wheels preprocessing,
+/// real TXD mip levels, MatFX env pipeline) consumes Asset-cap byte buffers;
+/// each frame is gated by a Clock promise wire, updated from the Keyboard
+/// ring, drawn through `render::Device`, and presented through the Display /
+/// Surface capability path.  The final frame is also verified through the
+/// RGBA target/destination-alpha path.
+use #hivm::buffer::Buffer;
+use #hivm::caps::{Asset, Clock, Keyboard, Mouse, Promise};
+use #hivm::display::{Display, surface::Surface};
+use #librw::caps::{asset, frame, input, present};
+use #librw::immediate::im2d;
+use #librw::render;
+use #librw::scene;
+
+pub struct* Report(pub {
+  ok: Bool,
+  display_w: N32,
+  display_h: N32,
+  asset_bytes: N32,
+  ready_bytes: N32,
+  asset_chunks: N32,
+  asset_words: N32,
+  read_span_ok: Bool,
+  textures: N32,
+  texture_levels: N32,
+  geometries: N32,
+  atomics: N32,
+  base_atomics: N32,
+  wheel_atomics: N32,
+  hidden_atomics: N32,
+  matfx_materials: N32,
+  matfx_resolved: N32,
+  unresolved_tex_refs: N32,
+  vertices: N32,
+  triangles: N32,
+  materials: N32,
+  lights: N32,
+  default_lights: Bool,
+  frames_rendered: N32,
+  renders_total: N32,
+  ticks: N32,
+  first_tick: N32,
+  last_tick: N32,
+  input_events: N32,
+  input_turns: N32,
+  input_overruns: N32,
+  input_dropped: N32,
+  frame1_turns: N32,
+  frame2_turns: N32,
+  render_triangles: N32,
+  render_pixels: N32,
+  present_ok: Bool,
+  surface_checksum: N32,
+  frame1_checksum: N32,
+  rgb_checksum: N32,
+  rgba_checksum: N32,
+  rgba_match_rgb: Bool,
+  rgba_export_ok: Bool,
+  dest_alpha_ok: Bool,
+});
+
+pub mod Report {
+  pub fn .summary(&self: &Report) -> String {
+    "ok={self.ok.show()} display={self.display_w.show()}x{self.display_h.show()} asset_bytes={self.asset_bytes.show()} ready_bytes={self.ready_bytes.show()} asset_chunks={self.asset_chunks.show()} asset_words={self.asset_words.show()} read_span_ok={self.read_span_ok.show()} textures={self.textures.show()} texture_levels={self.texture_levels.show()} geometries={self.geometries.show()} atomics={self.atomics.show()} base_atomics={self.base_atomics.show()} wheel_atomics={self.wheel_atomics.show()} hidden_atomics={self.hidden_atomics.show()} matfx_mats={self.matfx_materials.show()} matfx_resolved={self.matfx_resolved.show()} unresolved_tex_refs={self.unresolved_tex_refs.show()} verts={self.vertices.show()} tris={self.triangles.show()} mats={self.materials.show()} lights={self.lights.show()} default_lights={self.default_lights.show()} frames={self.frames_rendered.show()} renders={self.renders_total.show()} ticks={self.ticks.show()} first_tick={self.first_tick.show()} last_tick={self.last_tick.show()} input_events={self.input_events.show()} input_turns={self.input_turns.show()} overruns={self.input_overruns.show()} dropped={self.input_dropped.show()} frame1_turns={self.frame1_turns.show()} frame2_turns={self.frame2_turns.show()} render_tris={self.render_triangles.show()} render_pixels={self.render_pixels.show()} present_ok={self.present_ok.show()} checksum={self.surface_checksum.show()} frame1_checksum={self.frame1_checksum.show()} rgb_checksum={self.rgb_checksum.show()} rgba_checksum={self.rgba_checksum.show()} rgba_match_rgb={self.rgba_match_rgb.show()} rgba_export_ok={self.rgba_export_ok.show()} dest_alpha_ok={self.dest_alpha_ok.show()}"
+  }
+}
+
+fn fail(what: String) {
+  debug::error("librw-caps-scene consumer failed: {what}");
+}
+
+fn camera_for_yaw(
+  &sc: &scene::Scene,
+  yaw: F32,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  if yaw == 0.0 {
+    return scene::scene_front34_camera(&sc, 2.1, 0.5, 200.0, width, height);
+  }
+  let center = render::V3::new(
+    sc.bounds_center.x, sc.bounds_center.y, sc.bounds_center.z,
+  );
+  let base_dir = render::V3::normalize(render::V3::new(0.75, 1.25, 0.55));
+  let c = render::cos_f32(yaw);
+  let s = render::sin_f32(yaw);
+  let dir = render::V3::new(
+    base_dir.x * c - base_dir.y * s,
+    base_dir.x * s + base_dir.y * c,
+    base_dir.z,
+  );
+  let dist = sc.bounds_radius * 2.15;
+  let eye = render::V3::add(center, render::V3::scale(dir, dist));
+  let view = render::M4::look_at(
+    eye, center, render::V3::new(0.0, 0.0, 1.0),
+  );
+  let proj = render::M4::perspective_focal(
+    2.1, (width as F32) / (height as F32), 0.5, 200.0,
+  );
+  render::Camera::new(view, proj, width, height, 0.5, 200.0, 100.0, 200.0)
+}
+
+/// Small deterministic RGBA-target/destination-alpha test: clears an alpha
+/// value, writes opaque alpha verbatim, then blends against destination alpha
+/// through DESTALPHA / INVDESTALPHA / SRCALPHA factors.
+fn run_dest_alpha_test() -> Bool {
+  let w = 32;
+  let h = 16;
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h).with_rgba_target(true);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+  dev.set_render_state(render::RS_ALPHATESTENABLE, 0);
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  dev.set_render_state(render::RS_FOGENABLE, 0);
+  dev.set_render_state(render::RS_STENCILENABLE, 0);
+  dev.set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.set_render_state(render::RS_DEPTHFUNC, render::DEPTH_LESS);
+  dev.set_render_state(render::RS_SHADEMODE, render::SHADE_SMOOTH);
+  dev.set_scissor(0, 0, w, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(10, 20, 30, 64),
+    render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+  );
+  let clear_px = color.load_u32(0).or_use(0);
+  let clear_ok = render::rgba_a(clear_px) == 64
+    and render::rgba_r(clear_px) == 10
+    and render::rgba_g(clear_px) == 20
+    and render::rgba_b(clear_px) == 30;
+
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  im2d::render_rect(
+    &dev, &color, &depth, &stencil,
+    2.0, 2.0, 4.0, 4.0, render::rgba(200, 0, 0, 200),
+  );
+  let opaque_px = color.load_u32(2 * w + 2).or_use(0);
+  let opaque_ok = render::rgba_a(opaque_px) == 200
+    and render::rgba_r(opaque_px) == 200;
+
+  // DESTALPHA as source factor over dst alpha 128.
+  dev.set_scissor(0, 0, 8, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(0, 0, 0, 128),
+    render::CLEAR_IMAGE | render::CLEAR_Z,
+  );
+  dev.set_render_state(render::RS_BLENDENABLE, 1);
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_DESTALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+  im2d::render_rect(
+    &dev, &color, &depth, &stencil,
+    0.0, 0.0, 8.0, 16.0, render::rgba(200, 0, 0, 255),
+  );
+  // INVDESTALPHA as source factor over dst alpha 128.
+  dev.set_scissor(8, 0, 8, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(0, 0, 0, 128),
+    render::CLEAR_IMAGE | render::CLEAR_Z,
+  );
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_INVDESTALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+  im2d::render_rect(
+    &dev, &color, &depth, &stencil,
+    8.0, 0.0, 8.0, 16.0, render::rgba(0, 200, 0, 255),
+  );
+  // Alpha-preserving SRCALPHA/INVSRCALPHA over dst alpha 100.
+  dev.set_scissor(16, 0, 8, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(100, 100, 100, 100),
+    render::CLEAR_IMAGE | render::CLEAR_Z,
+  );
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  im2d::render_rect(
+    &dev, &color, &depth, &stencil,
+    16.0, 0.0, 8.0, 16.0, render::rgba(200, 0, 0, 128),
+  );
+  // DESTALPHA as destination factor over dst alpha 128.
+  dev.set_scissor(24, 0, 8, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(80, 0, 0, 128),
+    render::CLEAR_IMAGE | render::CLEAR_Z,
+  );
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_DESTALPHA);
+  im2d::render_rect(
+    &dev, &color, &depth, &stencil,
+    24.0, 0.0, 8.0, 16.0, render::rgba(0, 0, 100, 255),
+  );
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  dev.set_scissor(0, 0, w, h);
+
+  let p1 = color.load_u32(4 * w + 4).or_use(0);
+  let p2 = color.load_u32(4 * w + 12).or_use(0);
+  let p3 = color.load_u32(4 * w + 20).or_use(0);
+  let p4 = color.load_u32(4 * w + 28).or_use(0);
+  let p1_rgb = render::rgba_target_to_rgb888(p1);
+  let ok = clear_ok and opaque_ok
+    and render::rgba_a(p1) >= 126 and render::rgba_a(p1) <= 130
+    and render::rgba_a(p2) >= 125 and render::rgba_a(p2) <= 130
+    and render::rgba_a(p3) >= 111 and render::rgba_a(p3) <= 115
+    and render::rgba_a(p4) == 255;
+  render::export_rgba_target_to_rgb888(&color, w, h);
+  let export_ok = color.load_u32(4 * w + 4).or_use(1) == p1_rgb
+    and render::rgba_target_to_rgb888(render::rgba(10, 20, 30, 64)) == 0x000A141E;
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  ok and export_ok
+}
+
+pub fn run(
+  dff_asset: Asset,
+  txd_asset: Asset,
+  wheels_dff_asset: Asset,
+  wheels_txd_asset: Asset,
+  display: Display,
+  surface: Surface,
+  keyboard: Keyboard,
+  mouse: Mouse,
+  clock: Clock,
+  promise: Promise,
+) -> Report {
+  let params = display.params();
+  let w = params >> 16;
+  let h = params & 0xFFFF;
+  let ok = w > 0 and h > 0;
+
+  // ---- Asset capability -> generic stream Buffers (no path / no host IO) ----
+  // Gate drawing on a generic linear Promise: wait() leaves its result wire
+  // dangling; loading the assets resolves it with the total byte count,
+  // linking the wire and letting the continuation below proceed.
+  let (resolver_r, awaiter_r) = promise.split();
+  let resolver = resolver_r.assume();
+  let awaiter = awaiter_r.assume();
+  let ready_pending = awaiter.wait();
+
+  let dff_len = asset::byte_len(&dff_asset).assume();
+  let txd_len = asset::byte_len(&txd_asset).assume();
+  let wdff_len = asset::byte_len(&wheels_dff_asset).assume();
+  let wtxd_len = asset::byte_len(&wheels_txd_asset).assume();
+  // Page a bounded header window through the streaming span primitive before
+  // reading the whole assets into linear buffers for the scene loader.
+  let dff_head = asset::read_span(&dff_asset, 0, 12).assume();
+  let read_span_ok = dff_head.len() == 12
+    and dff_head.get(0).or_use(1) == 0x10
+    and dff_head.get(4).or_use(0) == 0x55
+    and dff_head.get(5).or_use(0) == 0xDD;
+  if !read_span_ok {
+    fail("asset read_span header mismatch");
+  }
+  let dff = asset::read_all(&dff_asset).assume();
+  let txd = asset::read_all(&txd_asset).assume();
+  let wdff = asset::read_all(&wheels_dff_asset).assume();
+  let wtxd = asset::read_all(&wheels_txd_asset).assume();
+  let total_bytes = dff_len + txd_len + wdff_len + wtxd_len;
+  let asset_words = asset::words_for_bytes(dff_len)
+    + asset::words_for_bytes(txd_len)
+    + asset::words_for_bytes(wdff_len)
+    + asset::words_for_bytes(wtxd_len);
+  let asset_chunks = asset::chunks_for_bytes(dff_len)
+    + asset::chunks_for_bytes(txd_len)
+    + asset::chunks_for_bytes(wdff_len)
+    + asset::chunks_for_bytes(wtxd_len);
+  resolver.resolve(total_bytes).assume();
+  let ready_bytes = ready_pending.assume();
+  if ready_bytes != total_bytes {
+    fail("promise ready bytes mismatch");
+  }
+  dff_asset.release();
+  txd_asset.release();
+  wheels_dff_asset.release();
+  wheels_txd_asset.release();
+
+  // ---- Real #librw::scene vehicle load (Infernus + wheels preprocessing) ----
+  let cfg = scene::default_scene_config(w, h);
+  let sc = scene::load_vehicle_scene(
+    &dff, dff_len, &txd, txd_len,
+    &wdff, wdff_len, &wtxd, wtxd_len,
+    &cfg,
+  );
+  dff.free().or_use(());
+  txd.free().or_use(());
+  wdff.free().or_use(());
+  wtxd.free().or_use(());
+
+  let texture_levels: N32 = 0;
+  let ti = 0;
+  while ti < sc.texture_metas.len() {
+    texture_levels += sc.texture_metas.get(ti).assume().render_levels;
+    ti += 1;
+  }
+  let vertices: N32 = 0;
+  let triangles: N32 = 0;
+  let materials: N32 = 0;
+  let gi = 0;
+  while gi < sc.geometry_metas.len() {
+    let gm = sc.geometry_metas.get(gi).assume();
+    vertices += gm.vertices;
+    triangles += gm.triangles;
+    materials += gm.materials;
+    gi += 1;
+  }
+
+  let dest_alpha_ok = run_dest_alpha_test();
+
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let rgba_color = Buffer::alloc(w * h).assume();
+  let dev_rgb = render::Device::new(w, h);
+  let dev_rgba = render::Device::new(w, h).with_rgba_target(true);
+  let opts = scene::default_render_options(
+    w, h, scene::clear_rgba_from_rgb24(0x1b222c),
+  );
+  let opts_rgba = scene::with_rgba_target(&opts, true);
+
+  let input_state = input::InputState::new();
+  let frames = 2;
+  let frames_rendered = 0;
+  let renders_total = 0;
+  let ticks = 0;
+  let first_tick = 0;
+  let last_tick = 0;
+  let frame1_turns = 0;
+  let frame2_turns = 0;
+  let present_ok = true;
+  let render_triangles = 0;
+  let render_pixels = 0;
+  let checksum = 0;
+  let frame1_checksum = 0;
+  let rgb_checksum = 0;
+  let rgba_checksum = 0;
+  let rgba_match_rgb = true;
+  let rgba_export_ok = true;
+
+  let frame_i = 0;
+  while frame_i < frames {
+    // Frame clock: next_frame creates a pending wire; tick resolves it before
+    // this continuation's draw/present work proceeds. No blocking host loop.
+    let tick = frame::await_next_frame(&clock).assume();
+    if frame_i == 0 { first_tick = tick; }
+    last_tick = tick;
+    ticks += 1;
+
+    // Input ring: consume at most one queued key event this frame and update
+    // the camera yaw animation state.
+    input_state = input::poll_key(&keyboard, &input_state);
+    if frame_i == 0 { frame1_turns = input_state.turns; }
+    if frame_i == 1 { frame2_turns = input_state.turns; }
+
+    let cam = camera_for_yaw(&sc, input_state.yaw, w, h);
+    let st = scene::render_world_to_target(
+      &dev_rgb, &color, &depth, &stencil, &sc.world, cam, &opts,
+    );
+    render_triangles += st.triangles;
+    render_pixels += st.pixels_written;
+    renders_total += 1;
+
+    if frame_i == 0 {
+      let status = present::present_buffer(
+        &display, &surface, &color, w, h, present::FORMAT_RGB888,
+      );
+      if status != 0 {
+        present_ok = false;
+        fail("present_buffer frame1 failed");
+      }
+      frame1_checksum = surface.checksum();
+    } else {
+      // Present the RGB path to its own checksum before switching the surface
+      // to the RGBA target path for the same final camera/view.
+      let rgb_status = present::present_buffer(
+        &display, &surface, &color, w, h, present::FORMAT_RGB888,
+      );
+      if rgb_status != 0 {
+        present_ok = false;
+        fail("present_buffer rgb path failed");
+      }
+      rgb_checksum = surface.checksum();
+
+      let st_rgba = scene::render_world_to_target(
+        &dev_rgba, &rgba_color, &depth, &stencil, &sc.world, cam, &opts_rgba,
+      );
+      render_triangles += st_rgba.triangles;
+      render_pixels += st_rgba.pixels_written;
+      renders_total += 1;
+
+      let n = w * h;
+      let i = 0;
+      while i < n {
+        let rgb_word = color.load_u32(i).or_use(0);
+        let rgba_word = rgba_color.load_u32(i).or_use(0);
+        if render::rgba_target_to_rgb888(rgba_word) != rgb_word {
+          rgba_match_rgb = false;
+        }
+        i += 1;
+      }
+
+      let rgba_status = present::present_rgba_target(
+        &display, &surface, &rgba_color, w, h,
+      );
+      if rgba_status != 0 {
+        present_ok = false;
+        fail("present_rgba_target failed");
+      }
+      rgba_checksum = surface.checksum();
+
+      // Export compatibility: convert RGBA target in place to RGB888 words
+      // and verify the converted buffer equals the RGB render word-for-word.
+      render::export_rgba_target_to_rgb888(&rgba_color, w, h);
+      i = 0;
+      while i < n {
+        let rgb_word = color.load_u32(i).or_use(0);
+        let converted = rgba_color.load_u32(i).or_use(1);
+        if converted != rgb_word {
+          rgba_export_ok = false;
+        }
+        i += 1;
+      }
+    }
+
+    checksum = surface.checksum();
+    frames_rendered += 1;
+    frame_i += 1;
+  }
+
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  rgba_color.free().or_use(());
+  keyboard.release();
+  mouse.release();
+  clock.release();
+  surface.release();
+  display.release();
+
+  Report({
+    ok,
+    display_w: w,
+    display_h: h,
+    asset_bytes: total_bytes,
+    ready_bytes,
+    asset_chunks,
+    asset_words,
+    read_span_ok,
+    textures: sc.textures.len(),
+    texture_levels,
+    geometries: sc.geometries.len(),
+    atomics: sc.atomics.len(),
+    base_atomics: sc.base_atomic_count,
+    wheel_atomics: sc.wheel_atomic_count,
+    hidden_atomics: sc.hidden_atomics,
+    matfx_materials: sc.matfx_materials,
+    matfx_resolved: sc.matfx_textures_resolved,
+    unresolved_tex_refs: sc.unresolved_texture_refs,
+    vertices,
+    triangles,
+    materials,
+    lights: sc.lights.len(),
+    default_lights: sc.default_lights_applied,
+    frames_rendered,
+    renders_total,
+    ticks,
+    first_tick,
+    last_tick,
+    input_events: input_state.events,
+    input_turns: input_state.turns,
+    input_overruns: input_state.overruns,
+    input_dropped: input_state.dropped,
+    frame1_turns,
+    frame2_turns,
+    render_triangles,
+    render_pixels,
+    present_ok,
+    surface_checksum: checksum,
+    frame1_checksum,
+    rgb_checksum,
+    rgba_checksum,
+    rgba_match_rgb,
+    rgba_export_ok,
+    dest_alpha_ok,
+  })
+}

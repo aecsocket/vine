@@ -1,0 +1,793 @@
+/// Vine RenderWare Engine/Driver/Device/Pipeline/plugin lifecycle tests and
+/// canonical render demo through the `#librw::engine` facade.
+///
+/// The library side (`vine-city/librw/engine/**`) never sees `&IO` or host
+/// paths in RenderWare calls; this experiment's `main` mints kernel
+/// capabilities (`Asset`, `Display`/`Surface`) and passes them to facade
+/// adapter functions, while using generic Vine callbacks for memory/file and
+/// plugin stream hooks.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #hivm::display::{Display, surface::Surface};
+use #kernel;
+use #librw::base;
+use #librw::camera;
+use #librw::caps::asset;
+use #librw::engine;
+use #librw::image;
+use #librw::immediate::{Im2DVertex, Im3DVertex};
+use #librw::plugins::math;
+use #librw::render;
+use #librw::scene;
+use #librw::stream;
+use #canonical;
+
+const OUT: String = "vine-city/experiments/librw-engine/out/";
+const W: N32 = 192;
+const H: N32 = 144;
+
+fn report(&io: &IO, name: String, cond: Bool, detail: String) -> Bool {
+  if cond {
+    io.println("PASS {name} {detail}");
+  } else {
+    io.println("FAIL {name} {detail}");
+  }
+  cond
+}
+
+// ---------------------------------------------------------------------------
+// NULL-mode Engine lifecycle / error transitions
+// ---------------------------------------------------------------------------
+
+fn test_null_lifecycle(&io: &IO) -> Bool {
+  let ok = true;
+  let e = engine::Engine::new();
+  let r = report(&io, "null.initial_dead", engine::Engine::state(&e) == engine::ENGINE_DEAD, "");
+  ok = ok and r;
+
+  let r = report(&io, "null.dead_rejects_open", !engine::Engine::open(&e, engine::engine_open_params_null(8, 8)) and engine::Engine::last_error(&e) == base::ERR_ENGINEOPEN, "");
+  ok = ok and r;
+  let r = report(&io, "null.dead_rejects_start", !engine::Engine::start(&e) and engine::Engine::last_error(&e) == base::ERR_ENGINESTART, "");
+  ok = ok and r;
+  let r = report(&io, "null.dead_rejects_stop_close_term",
+    !engine::Engine::stop(&e) and !engine::Engine::close(&e) and !engine::Engine::term(&e), "");
+  ok = ok and r;
+
+  let r = report(&io, "null.init_transition", engine::Engine::init(&e) and engine::Engine::state(&e) == engine::ENGINE_INITIALIZED, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_init_fails", !engine::Engine::init(&e) and engine::Engine::last_error(&e) == base::ERR_ENGINEINIT, "");
+  ok = ok and r;
+
+  let bad = engine::EngineOpenParams({
+    width: 0, height: 8, depth: 32,
+    driver_platform: base::PLATFORM_NULL,
+    device_backend: engine::DEVICE_BACKEND_NULL,
+    surface_format: 0, fullscreen: false, title: "bad",
+  });
+  let r = report(&io, "null.open_invalid_params", !engine::Engine::open(&e, bad) and engine::Engine::state(&e) == engine::ENGINE_INITIALIZED, "");
+  ok = ok and r;
+
+  let r = report(&io, "null.open_null_backend", engine::Engine::open(&e, engine::engine_open_params_null(8, 8)) and engine::Engine::state(&e) == engine::ENGINE_OPENED, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_open_fails", !engine::Engine::open(&e, engine::engine_open_params_null(8, 8)) and engine::Engine::last_error(&e) == base::ERR_ENGINEOPEN, "");
+  ok = ok and r;
+
+  let r = report(&io, "null.start_transition", engine::Engine::start(&e) and engine::Engine::state(&e) == engine::ENGINE_STARTED, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_start_fails", !engine::Engine::start(&e) and engine::Engine::last_error(&e) == base::ERR_ENGINESTART, "");
+  ok = ok and r;
+
+  // NULL DeviceSystem matches libretro null-device semantics (0 subsystems,
+  // 1 default video mode, 0 MSAA levels).
+  let r = report(&io, "null.system_subsystems",
+    engine::Engine::get_num_subsystems(&e) == 0 and
+    engine::Engine::get_current_subsystem(&e) == 0 and
+    engine::Engine::get_subsystem_info(&e, 0) is None() and
+    !engine::Engine::set_subsystem(&e, 0), "");
+  ok = ok and r;
+  let r = report(&io, "null.system_video_modes",
+    engine::Engine::get_num_video_modes(&e) == 1 and
+    engine::Engine::get_current_video_mode(&e) == 0 and
+    engine::Engine::set_video_mode(&e, 0) and
+    !engine::Engine::set_video_mode(&e, 1), "");
+  ok = ok and r;
+  let vm = engine::Engine::get_video_mode_info(&e, 0);
+  let vm_ok = match vm {
+    Some(m) { m.width == 8 and m.height == 8 and m.depth == 32 }
+    None() { false }
+  };
+  let r = report(&io, "null.video_mode_info", vm_ok, "");
+  ok = ok and r;
+  let r = report(&io, "null.multisampling",
+    engine::Engine::get_max_multisampling_levels(&e) == 0 and
+    engine::Engine::get_multisampling_levels(&e) == 0 and
+    engine::Engine::set_multisampling_levels(&e, 0) and
+    !engine::Engine::set_multisampling_levels(&e, 1), "");
+  ok = ok and r;
+
+  let color = Buffer::alloc(64).assume();
+  let depth = Buffer::alloc(64).assume();
+  let stencil = Buffer::alloc(64).assume();
+  let cam = render::Camera::look_at_fov(
+    render::V3::new(0.0, 0.0, 3.0), render::V3::new(0.0, 0.0, 0.0),
+    render::V3::new(0.0, 1.0, 0.0), 55.0, 1.0, 0.5, 100.0, 8, 8,
+  );
+  let began = engine::camera_begin_update(&e, cam, +1);
+  let set_old = engine::device_set_render_state(&e, render::RS_ZTESTENABLE, 0);
+  let got = engine::device_get_render_state(&e, render::RS_ZTESTENABLE);
+  let cleared = engine::camera_clear(&e, &color, &depth, &stencil, render::rgba(1, 2, 3, 255), render::CLEAR_IMAGE | render::CLEAR_Z);
+  let req = engine::camera_show_raster_buffer(&e, &color, 8, 8, 0, 0);
+  let ended = engine::camera_end_update(&e);
+  let r = report(&io, "null.device_noop_hooks",
+    began and set_old == 0 and got == 0 and cleared and
+    req.pending and req.status == 0 and req.kind == engine::SHOW_RASTER_BUFFER and
+    ended and e.device.clear_calls == 1 and e.device.show_raster_count == 1, "");
+  ok = ok and r;
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+
+  let r = report(&io, "null.stop_transition", engine::Engine::stop(&e) and engine::Engine::state(&e) == engine::ENGINE_OPENED, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_stop_fails", !engine::Engine::stop(&e) and engine::Engine::last_error(&e) == base::ERR_GENERAL, "");
+  ok = ok and r;
+  let r = report(&io, "null.close_transition", engine::Engine::close(&e) and engine::Engine::state(&e) == engine::ENGINE_INITIALIZED, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_close_fails", !engine::Engine::close(&e) and engine::Engine::last_error(&e) == base::ERR_GENERAL, "");
+  ok = ok and r;
+  let r = report(&io, "null.term_transition", engine::Engine::term(&e) and engine::Engine::state(&e) == engine::ENGINE_DEAD, "");
+  ok = ok and r;
+  let r = report(&io, "null.double_term_fails", !engine::Engine::term(&e) and engine::Engine::last_error(&e) == base::ERR_GENERAL, "");
+  ok = ok and r;
+
+  // Re-init with explicit managed memory funcs after term (PluginList::open
+  // style reset is represented by re-initializing plugin registries).
+  let r = report(&io, "null.reinit_managed_mem",
+    engine::Engine::init_with(&e, engine::memory_functions_managed()) and
+    engine::engine_mem_funcs(&e).mode == engine::MEM_MODE_MANAGED and
+    engine::Engine::term(&e), "");
+  ok = ok and r;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Vine software engine setup, Driver/Pipeline/Plugin/Memory/File tests
+// ---------------------------------------------------------------------------
+
+fn test_vine_setup(&io: &IO, &e: &engine::Engine) -> Bool {
+  let ok = true;
+  let r = report(&io, "vine.init_seeded_metadata",
+    engine::Engine::init(&e) and
+    engine::plugin_metadata(&e, engine::DOMAIN_GEOMETRY).len() > 0 and
+    engine::plugin_get_offset(&e, engine::DOMAIN_GEOMETRY, base::ID_MESH) >= +0 and
+    engine::plugin_metadata(&e, engine::DOMAIN_FRAME).len() > 0 and
+    engine::plugin_metadata(&e, engine::DOMAIN_MATERIAL).len() > 0 and
+    engine::plugin_metadata(&e, engine::DOMAIN_TEXTURE).len() > 0, "");
+  ok = ok and r;
+
+  // Verify seeded metadata names include BinMesh PLG from wire defaults.
+  let geom_meta = engine::plugin_metadata(&e, engine::DOMAIN_GEOMETRY);
+  let has_binmesh = false;
+  let i = 0;
+  while i < geom_meta.len() {
+    let m = geom_meta.get(i).assume();
+    if m.id == base::ID_MESH and m.name == "BinMesh PLG" { has_binmesh = true; }
+    i += 1;
+  }
+  let r = report(&io, "vine.seeded_plugin_names", has_binmesh, "");
+  ok = ok and r;
+
+  // Register custom engine plugins before open/start (lifecycle test).
+  let off1 = engine::plugin_register(&e, engine::DOMAIN_ENGINE, 0x1234, "TestPlugin", 8);
+  let off2 = engine::plugin_register(&e, engine::DOMAIN_ENGINE, 0x1235, "Second", 12);
+  let off3 = engine::plugin_register(&e, engine::DOMAIN_ENGINE, 0x1236, "Third", 4);
+  let r = report(&io, "vine.plugin_offsets_aligned",
+    off1 == +0 and off2 == +8 and off3 == +24 and
+    engine::plugin_get_offset(&e, engine::DOMAIN_ENGINE, 0x1234) == +0 and
+    engine::plugin_get_offset(&e, engine::DOMAIN_ENGINE, 0x1235) == +8 and
+    engine::plugin_get_offset(&e, engine::DOMAIN_ENGINE, 0x1236) == +24, "");
+  ok = ok and r;
+  let r = report(&io, "vine.plugin_invalid_ops",
+    engine::plugin_register(&e, 999, 0x2222, "Bad", 4) == -1 and
+    engine::plugin_get_offset(&e, engine::DOMAIN_ENGINE, 0x9999) == -1 and
+    engine::plugin_register_stream(&e, engine::DOMAIN_ENGINE, 0x9999) == -1, "");
+  ok = ok and r;
+
+  let s1 = engine::plugin_register_stream(&e, engine::DOMAIN_ENGINE, 0x1234);
+  let s2 = engine::plugin_set_always_callback(&e, engine::DOMAIN_ENGINE, 0x1234);
+  let s3 = engine::plugin_set_rights_callback(&e, engine::DOMAIN_ENGINE, 0x1234);
+  let info = engine::plugin_entry_info(&e, engine::DOMAIN_ENGINE, 0x1234);
+  let flags_ok = match info {
+    Some(en) {
+      en.offset == +0 and en.size == 8 and
+      en.has_stream_read and en.has_stream_write and en.has_stream_size and
+      en.has_rights and en.has_always
+    }
+    None() { false }
+  };
+  let r = report(&io, "vine.plugin_stream_flags",
+    s1 == +0 and s2 == +0 and s3 == +0 and flags_ok and
+    engine::plugin_entry_info(&e, engine::DOMAIN_ENGINE, 0x9999) is None(), "");
+  ok = ok and r;
+
+  // Driver plugin registrations survive engine init/open (static list model).
+  let doff1 = engine::engine_driver_register_plugin(&e, engine::PLATFORM_VINE, 0x7777, "DriverPlugin", 4);
+  let doff2 = engine::engine_driver_register_plugin(&e, engine::PLATFORM_VINE, 0x7778, "DriverPlugin2", 8);
+  let ds = engine::engine_driver_register_stream(&e, engine::PLATFORM_VINE, 0x7777);
+  let r = report(&io, "vine.driver_plugin_register",
+    doff1 == +0 and doff2 == +8 and ds == +0, "");
+  ok = ok and r;
+
+  // Open Vine software driver/device.
+  let r = report(&io, "vine.open_vine_backend",
+    engine::Engine::open(&e, engine::engine_open_params_default(W, H)) and
+    engine::Engine::state(&e) == engine::ENGINE_OPENED, "");
+  ok = ok and r;
+
+  // Driver lookup: NULL + Vine software platform hooks/default pipeline.
+  let dn = engine::driver_lookup(&e, base::PLATFORM_NULL);
+  let dv = engine::driver_lookup(&e, engine::PLATFORM_VINE);
+  let dnull_ok = match dn {
+    Some(d) {
+      d.platform == base::PLATFORM_NULL and
+      !d.hooks.has_raster_create and !d.hooks.has_raster_from_image and
+      d.default_pipeline.platform == base::PLATFORM_NULL
+    }
+    None() { false }
+  };
+  let dvine_ok = match dv {
+    Some(d) {
+      d.platform == engine::PLATFORM_VINE and
+      d.hooks.has_raster_create and d.hooks.has_raster_lock and
+      d.hooks.has_raster_num_levels and d.hooks.has_image_find_raster_format and
+      d.hooks.has_raster_from_image and d.hooks.has_raster_to_image and
+      d.default_pipeline.platform == engine::PLATFORM_VINE and
+      d.raster_native_offset == +0
+    }
+    None() { false }
+  };
+  let r = report(&io, "vine.driver_lookup",
+    dnull_ok and dvine_ok and
+    engine::driver_lookup(&e, 99) is None() and
+    engine::driver_index(&e, base::PLATFORM_NULL) == +0 and
+    engine::driver_index(&e, engine::PLATFORM_VINE) >= +0, "");
+  ok = ok and r;
+  let r = report(&io, "vine.driver_native_offset",
+    engine::driver_set_raster_native_offset(&e, engine::PLATFORM_VINE, +32) and
+    engine::driver_raster_native_offset(&e, engine::PLATFORM_VINE) == +32, "");
+  ok = ok and r;
+
+  // Start transitions and plugin/driver constructed counters.
+  let r = report(&io, "vine.start_transition",
+    engine::Engine::start(&e) and engine::Engine::state(&e) == engine::ENGINE_STARTED and
+    engine::plugin_domain_construct_calls(&e, engine::DOMAIN_ENGINE) == 3 and
+    engine::driver_plugin_construct_calls(&e, engine::PLATFORM_VINE) == 2 and
+    e.plugin_construct_passes == 1, "");
+  ok = ok and r;
+
+  // DeviceSystem on Vine software backend.
+  let sub_ok = match engine::Engine::get_subsystem_info(&e, 0) {
+    Some(si) { si.name == "Vine Software" }
+    None() { false }
+  };
+  let vm_ok = match engine::Engine::get_video_mode_info(&e, 0) {
+    Some(vm) { vm.width == W and vm.height == H and vm.depth == 32 }
+    None() { false }
+  };
+  let r = report(&io, "vine.system_queries",
+    engine::Engine::get_num_subsystems(&e) == 1 and
+    engine::Engine::get_current_subsystem(&e) == 0 and
+    engine::Engine::set_subsystem(&e, 0) and
+    !engine::Engine::set_subsystem(&e, 1) and sub_ok and
+    engine::Engine::get_num_video_modes(&e) == 1 and
+    engine::Engine::get_current_video_mode(&e) == 0 and
+    engine::Engine::set_video_mode(&e, 0) and
+    !engine::Engine::set_video_mode(&e, 1) and vm_ok and
+    engine::Engine::get_max_multisampling_levels(&e) == 1 and
+    engine::Engine::set_multisampling_levels(&e, 1) and
+    engine::Engine::get_multisampling_levels(&e) == 1 and
+    !engine::Engine::set_multisampling_levels(&e, 2), "");
+  ok = ok and r;
+
+  // Pipeline registry bridge (built-ins + custom + ObjPipeline).
+  let op = engine::obj_pipeline_create();
+  let init_ok = op.platform == base::PLATFORM_NULL and op.plugin_id == 0 and
+    op.instance_impl == engine::PIPELINE_HOOK_NONE and
+    op.uninstance_impl == engine::PIPELINE_HOOK_NONE and
+    op.render_impl == engine::PIPELINE_HOOK_NONE;
+  engine::obj_pipeline_init(&op, engine::PLATFORM_VINE);
+  engine::obj_pipeline_set_impl(&op, render::PIPELINE_MATFX, render::PIPELINE_PLUGINID_MATFX, 0x55);
+  let rid = engine::obj_pipeline_register_render(&e, &op);
+  let lookup_ok = match engine::pipeline_lookup(&e, rid as N32) {
+    Some(p) {
+      p.id == rid as N32 and p.kind == render::PIPELINE_MATFX and
+      p.plugin_id == render::PIPELINE_PLUGINID_MATFX and p.plugin_data == 0x55
+    }
+    None() { false }
+  };
+  let skin_pipe = engine::obj_pipeline_builtin(render::PIPELINE_SKIN);
+  let def_pipe = engine::obj_pipeline_builtin(render::PIPELINE_DEFAULT);
+  let auto_id = engine::pipeline_register(&e, render::PIPELINE_DEFAULT, 0x99, 0xAB);
+  let auto_ok = match engine::pipeline_lookup(&e, auto_id) {
+    Some(p) { p.kind == render::PIPELINE_DEFAULT and p.plugin_id == 0x99 and p.plugin_data == 0xAB }
+    None() { false }
+  };
+  let r = report(&io, "vine.pipeline_registry",
+    init_ok and op.platform == engine::PLATFORM_VINE and
+    op.registry_id == rid and rid >= +3 and lookup_ok and
+    engine::pipeline_kind(&e, rid as N32) == render::PIPELINE_MATFX and
+    engine::pipeline_register_id(&e, 9, render::PIPELINE_SKIN, 0x116, 0x77) == 9 and
+    engine::pipeline_kind(&e, 9) == render::PIPELINE_SKIN and
+    auto_id >= 4 and auto_ok and
+    engine::pipeline_lookup(&e, 1234) is None() and
+    engine::pipeline_kind(&e, 1234) == render::PIPELINE_DEFAULT and
+    skin_pipe.plugin_id == render::PIPELINE_PLUGINID_SKIN and
+    def_pipe.kind == render::PIPELINE_DEFAULT, "");
+  ok = ok and r;
+  let r = report(&io, "vine.driver_default_pipeline",
+    engine::driver_set_default_pipeline(&e, engine::PLATFORM_VINE, op) and
+    match engine::driver_default_pipeline(&e, engine::PLATFORM_VINE) {
+      Some(p) { p.registry_id == rid and p.kind == render::PIPELINE_MATFX }
+      None() { false }
+    }, "");
+  ok = ok and r;
+
+  // Driver raster conversion hooks.
+  let r = report(&io, "vine.driver_raster_levels",
+    engine::driver_raster_num_levels(&e, engine::PLATFORM_VINE, 64, 32, base::RASTER_C8888 | base::RASTER_MIPMAP) == 7 and
+    engine::driver_raster_num_levels(&e, engine::PLATFORM_VINE, 64, 32, base::RASTER_C8888) == 1 and
+    engine::driver_raster_num_levels(&e, base::PLATFORM_NULL, 64, 32, base::RASTER_C8888) == 0, "");
+  ok = ok and r;
+  let desc_ok = match engine::driver_raster_create(&e, engine::PLATFORM_VINE, 64, 32, 32, base::RASTER_C8888 | base::RASTER_MIPMAP, base::RASTER_TYPE_NORMAL) {
+    Ok(d) { d.num_levels == 7 and d.width == 64 and d.height == 32 and d.platform == engine::PLATFORM_VINE }
+    Err(_) { false }
+  };
+  let null_rand_err = match engine::driver_raster_create(&e, base::PLATFORM_NULL, 8, 8, 32, base::RASTER_C8888, base::RASTER_TYPE_NORMAL) {
+    Err(code) { code == base::ERR_FORMAT_UNSUPPORTED }
+    Ok(_) { false }
+  };
+  let bad_platform = match engine::driver_raster_create(&e, 99, 8, 8, 32, base::RASTER_C8888, base::RASTER_TYPE_NORMAL) {
+    Err(code) { code == base::ERR_PLATFORM }
+    Ok(_) { false }
+  };
+  let r = report(&io, "vine.driver_raster_create", desc_ok and null_rand_err and bad_platform, "");
+  ok = ok and r;
+
+  let img = image::Image::create(2, 2, 32);
+  let px: Array[N32] = Array::empty;
+  px.push_back(0xFF112233);
+  px.push_back(0xFF445566);
+  px.push_back(0xFF778899);
+  px.push_back(0xFFAABBCC);
+  img.px = px;
+  let fmt_ok = match engine::driver_image_find_raster_format(&e, engine::PLATFORM_VINE, &img, base::RASTER_TYPE_NORMAL) {
+    Ok(info) { info.width == 2 and info.height == 2 and info.depth == 32 and info.format == base::RASTER_C8888 }
+    Err(_) { false }
+  };
+  let info_res = engine::driver_image_find_raster_format(&e, engine::PLATFORM_VINE, &img, base::RASTER_TYPE_NORMAL);
+  let conv_ok = match info_res {
+    Ok(info) {
+      match engine::driver_raster_from_image(&e, engine::PLATFORM_VINE, &img, &info) {
+        Ok(rp) {
+          rp.words.len() == 4 and rp.words.get(0).assume() == 0xFF332211 and
+          match engine::driver_raster_to_image(&e, engine::PLATFORM_VINE, &rp) {
+            Ok(img2) { img2.px.get(0).assume() == 0xFF112233 and img2.px.get(3).assume() == 0xFFAABBCC }
+            Err(_) { false }
+          }
+        }
+        Err(_) { false }
+      }
+    }
+    Err(_) { false }
+  };
+  let r = report(&io, "vine.driver_image_conversion", fmt_ok and conv_ok, "");
+  ok = ok and r;
+
+  // Plugin generic lifecycle callbacks (construct/destruct/copy/rights/always).
+  let seen = 0;
+  let last_id: N32 = 0;
+  let count = engine::plugin_construct_with(&e, engine::DOMAIN_ENGINE, fn* (id: N32, off: I32, size: N32) {
+    seen += 1;
+    last_id = id;
+  });
+  let dseen = 0;
+  let dcount = engine::plugin_destruct_with(&e, engine::DOMAIN_ENGINE, fn* (id: N32, off: I32, size: N32) {
+    dseen += 1;
+  });
+  let cseen = 0;
+  let ccount = engine::plugin_copy_with(&e, engine::DOMAIN_ENGINE, fn* (id: N32, off: I32, size: N32) {
+    cseen += 1;
+  });
+  let r = report(&io, "vine.plugin_lifecycle_callbacks",
+    count == 3 and seen == 3 and last_id == 0x1236 and
+    dcount == 3 and dseen == 3 and ccount == 3 and cseen == 3 and
+    engine::plugin_domain_construct_calls(&e, engine::DOMAIN_ENGINE) == 6 and
+    engine::plugin_domain_destruct_calls(&e, engine::DOMAIN_ENGINE) == 3, "");
+  ok = ok and r;
+
+  // Stream hooks: synthetic EXTENSION with known + unknown child chunks.
+  let sb = Buffer::alloc(32).assume();
+  let ext = stream::begin_chunk(&sb, 0, base::ID_EXTENSION, 0, 0);
+  let p1 = stream::begin_plugin_chunk(&sb, ext, 0x1234, 4);
+  let _w1 = stream::set_u32_at(&sb, p1, 0x11223344);
+  let next1 = stream::end_plugin_chunk(&sb, ext, p1 + 4);
+  let p2 = stream::begin_plugin_chunk(&sb, next1, 0x9999, 4);
+  let _w2 = stream::set_u32_at(&sb, p2, 0x55667788);
+  let next2 = stream::end_plugin_chunk(&sb, next1, p2 + 4);
+  let _end = stream::end_chunk(&sb, 0, next2);
+  let stream_seen = 0;
+  let stream_id: N32 = 0;
+  let stream_len: N32 = 0;
+  let rep = engine::plugin_stream_read_with(&e, engine::DOMAIN_ENGINE, &sb, 0, next2, fn* (c: engine::PluginStreamChunk) {
+    stream_seen += 1;
+    stream_id = c.id;
+    stream_len = c.length;
+  });
+  let r = report(&io, "vine.plugin_stream_read",
+    rep.found and rep.total == 2 and rep.dispatched == 1 and rep.skipped == 1 and
+    stream_seen == 1 and stream_id == 0x1234 and stream_len == 4 and
+    engine::plugin_domain_read_calls(&e, engine::DOMAIN_ENGINE) == 1, "");
+  ok = ok and r;
+
+  let always_seen = 0;
+  let always_id: N32 = 0;
+  let acount = engine::plugin_stream_always_with(&e, engine::DOMAIN_ENGINE, fn* (id: N32, off: I32, size: N32) {
+    always_seen += 1;
+    always_id = id;
+  });
+  let r = report(&io, "vine.plugin_stream_always",
+    acount == 1 and always_seen == 1 and always_id == 0x1234 and
+    engine::plugin_domain_always_calls(&e, engine::DOMAIN_ENGINE) == 1, "");
+  ok = ok and r;
+
+  let plan = engine::plugin_stream_size_with(&e, engine::DOMAIN_ENGINE, fn* (id: N32, off: I32, size: N32) -> I32 {
+    if id == 0x1234 { +7 } else { +0 }
+  });
+  let r = report(&io, "vine.plugin_stream_size",
+    plan.total_size == 19 and plan.count == 1 and
+    engine::plugin_domain_write_calls(&e, engine::DOMAIN_ENGINE) == 1, "");
+  ok = ok and r;
+
+  let rseen = 0;
+  let rid_data: N32 = 0;
+  let rights_ok = engine::plugin_rights_with(&e, engine::DOMAIN_ENGINE, 0x1234, 0x55, fn* (id: N32, off: I32, size: N32, data: N32) {
+    rseen += 1;
+    rid_data = data;
+  });
+  let r = report(&io, "vine.plugin_rights",
+    rights_ok and rseen == 1 and rid_data == 0x55 and
+    !engine::plugin_rights_with(&e, engine::DOMAIN_ENGINE, 0x1235, 0x55, fn* (id: N32, off: I32, size: N32, data: N32) {}) and
+    engine::plugin_domain_rights_calls(&e, engine::DOMAIN_ENGINE) == 1, "");
+  ok = ok and r;
+  sb.free().or_use(());
+
+  // Memory function generic callbacks + bookkeeping.
+  engine::engine_set_mem_funcs(&e, engine::memory_functions_callback(7));
+  let mem_alloc_seen = 0;
+  let h1 = engine::engine_memory_alloc_with(&e, 100, engine::MEMDUR_GLOBAL, fn* (size: N32, hint: N32) -> N32 {
+    mem_alloc_seen += 1;
+    size + 1
+  });
+  let mem_realloc_seen = 0;
+  let h2 = engine::engine_memory_realloc_with(&e, h1, 100, 150, engine::MEMDUR_FRAME, fn* (h: N32, new_size: N32, hint: N32) -> N32 {
+    mem_realloc_seen += 1;
+    h + new_size
+  });
+  let mem_free_seen = 0;
+  engine::engine_memory_free_with(&e, h2, 150, fn* (h: N32, size: N32) {
+    mem_free_seen += 1;
+  });
+  let r = report(&io, "vine.memory_callbacks",
+    mem_alloc_seen == 1 and h1 == 101 and
+    mem_realloc_seen == 1 and h2 == 251 and mem_free_seen == 1 and
+    e.memory_alloc_count == 1 and e.memory_realloc_count == 1 and
+    e.memory_free_count == 1 and e.memory_live_bytes == 0 and
+    e.memory_peak_bytes == 150, "");
+  ok = ok and r;
+
+  // File callback generic path.
+  engine::engine_set_file_funcs(&e, engine::file_functions_callback(9));
+  let file_seen = 0;
+  let fres = engine::engine_file_read_with(&e, 10, 4, fn* (off: N32, len: N32) -> Result[List[N32], N32] {
+    file_seen += 1;
+    let out: List[N32] = [];
+    out.push_back(off);
+    out.push_back(len);
+    out.push_back(0xAA);
+    out.push_back(0xBB);
+    Ok(out)
+  });
+  let file_ok = match fres {
+    Ok(bytes) { bytes.len() == 4 and bytes.get(0).assume() == 10 and bytes.get(1).assume() == 4 }
+    Err(_) { false }
+  };
+  let r = report(&io, "vine.file_callback",
+    file_seen == 1 and file_ok and
+    e.file_read_count == 1 and e.file_read_bytes == 4, "");
+  ok = ok and r;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Capability-backed file + canonical 192x144 render + scene smoke
+// ---------------------------------------------------------------------------
+
+fn test_caps_and_resources(
+  &io: &IO,
+  &e: &engine::Engine,
+  &dff_asset: &Asset,
+  &txd_asset: &Asset,
+  &display: &Display,
+  &surface: &Surface,
+) -> Bool {
+  let ok = true;
+
+  // Default (no capabilities installed) file read is rejected; then Asset cap.
+  engine::engine_set_file_funcs(&e, engine::file_functions_default());
+  let rejected = match engine::engine_file_read(&e, &dff_asset, 0, 4) {
+    Err(code) { code == base::ERR_FILE }
+    Ok(_) { false }
+  };
+  engine::engine_set_file_funcs(&e, engine::file_functions_asset_cap(1));
+  let span = engine::engine_file_read(&e, &dff_asset, 0, 4);
+  let span_ok = match span {
+    Ok(bytes) {
+      bytes.len() == 4 and bytes.get(0).assume() == 0x10 and
+      bytes.get(1).assume() == 0 and bytes.get(2).assume() == 0 and
+      bytes.get(3).assume() == 0
+    }
+    Err(_) { false }
+  };
+  let r = report(&io, "caps.asset_file_read",
+    rejected and span_ok and e.file_read_count == 2 and e.file_read_bytes == 8, "");
+  ok = ok and r;
+  let r = report(&io, "caps.asset_stream_after_mode",
+    engine::plugin_domain_read_calls(&e, engine::DOMAIN_ENGINE) == 1, "");
+  ok = ok and r;
+
+  // ---- Canonical 192x144 render through Engine facade ----
+  let color = Buffer::alloc(W * H).assume();
+  let depth = Buffer::alloc(W * H).assume();
+  let stencil = Buffer::alloc(W * H).assume();
+  let cam = canonical::canonical_camera(W, H);
+  engine::device_reset_stats(&e);
+
+  // Render state get/set before draw (set returns renderer status 0 on success).
+  let s_cull = engine::device_set_render_state(&e, render::RS_CULLMODE, render::CULL_NONE);
+  let got_cull = engine::device_get_render_state(&e, render::RS_CULLMODE);
+  let s_cull2 = engine::device_set_render_state(&e, render::RS_CULLMODE, render::CULL_BACK);
+  let got2 = engine::device_get_render_state(&e, render::RS_CULLMODE);
+  let s_f1 = engine::device_set_render_state_f32(&e, render::RS_FOGDENSITY, 0.25);
+  let fbits1 = engine::device_get_render_state(&e, render::RS_FOGDENSITY);
+  let s_f2 = engine::device_set_render_state_f32(&e, render::RS_FOGDENSITY, 0.5);
+  let fbits2 = engine::device_get_render_state(&e, render::RS_FOGDENSITY);
+  let r = report(&io, "render.render_state_get_set",
+    s_cull == 0 and got_cull == render::CULL_NONE and
+    s_cull2 == 0 and got2 == render::CULL_BACK and
+    s_f1 == 0 and s_f2 == 0 and fbits1 != 0 and fbits2 != fbits1, "");
+  ok = ok and r;
+
+  let began = engine::camera_begin_update(&e, cam, +7);
+  let state_ok = engine::device_set_render_state(&e, render::RS_CULLMODE, render::CULL_NONE) == 0 and
+    engine::device_set_render_state(&e, render::RS_DEPTHFUNC, render::DEPTH_LESS) == 0 and
+    engine::device_set_render_state(&e, render::RS_ZTESTENABLE, 1) == 0 and
+    engine::device_set_render_state(&e, render::RS_ZWRITEENABLE, 1) == 0 and
+    engine::device_set_render_state(&e, render::RS_BLENDENABLE, 0) == 0 and
+    engine::device_set_render_state(&e, render::RS_ALPHATESTENABLE, 0) == 0 and
+    engine::device_set_render_state(&e, render::RS_FOGENABLE, 0) == 0 and
+    engine::device_set_render_state(&e, render::RS_SHADEMODE, render::SHADE_FLAT) == 0;
+  let clear_mode = render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL;
+  let cleared = engine::camera_clear(&e, &color, &depth, &stencil, canonical::canonical_clear, clear_mode);
+
+  let geo = canonical::build_canonical_geometry();
+  let atom = render::Atomic::new(geo, render::M4::identity());
+  let atomics: Array[render::Atomic] = Array::single(atom);
+  let world = render::World({ atomics, lights: Array::empty });
+  let rendered = engine::world_render(&e, &color, &depth, &stencil, &world, render::PASS_ALL);
+  let stats = engine::device_stats(&e);
+  let r = report(&io, "render.canonical_world",
+    began and engine::engine_current_camera(&e) == +7 and e.camera_active and
+    state_ok and cleared and rendered and
+    e.world_render_calls == 1 and e.camera_clear_requests == 1 and
+    stats.triangles == 18 and stats.pixels_written > 0, "");
+  ok = ok and r;
+
+  // World.renderVisible with and without distance culling.
+  let empty_lods: Array[render::WorldLod] = Array::empty;
+  let vis_filter = render::VisibilityFilter::new();
+  let vstats = engine::world_render_visible(&e, &color, &depth, &stencil, &world, render::PASS_ALL, &vis_filter, &empty_lods);
+  let cull_filter = render::VisibilityFilter::new().with_max_distance(0.001);
+  let cstats = engine::world_render_visible(&e, &color, &depth, &stencil, &world, render::PASS_ALL, &cull_filter, &empty_lods);
+  let r = report(&io, "render.world_visible",
+    vstats.tested == 1 and vstats.drawn == 1 and vstats.frustum_culled == 0 and
+    cstats.tested == 1 and cstats.drawn == 0 and cstats.distance_culled == 1 and
+    engine::world_render_visible(&e, &color, &depth, &stencil, &world, render::PASS_ALL, &cull_filter, &empty_lods).drawn == 0 and
+    e.world_visible_render_calls == 3, "");
+  ok = ok and r;
+
+  // showRaster: PPM export + pending Buffer request + Display capability present.
+  let ppm_status = engine::camera_show_raster_ppm(&e, &color, W, H, 0, 0, "{OUT}canonical.ppm");
+  let ppm_req = engine::device_last_show_raster(&e);
+  let buf_req = engine::camera_show_raster_buffer(&e, &color, W, H, 0, 0);
+  let present_status = engine::camera_show_raster_cap(&e, &display, &surface, &color, W, H, 0, 0);
+  let last_req = engine::device_last_show_raster(&e);
+  let checksum = surface.checksum();
+  let r = report(&io, "render.show_raster_hooks",
+    ppm_status == 0 and ppm_req.kind == engine::SHOW_RASTER_PPM and
+    buf_req.pending and buf_req.status == 0 and buf_req.kind == engine::SHOW_RASTER_BUFFER and
+    present_status == 0 and last_req.kind == engine::SHOW_RASTER_DISPLAY and
+    last_req.pending and last_req.status == 0 and
+    e.present_count == 1 and e.present_bytes == W * H * 4 and
+    e.camera_show_raster_requests == 3, "");
+  ok = ok and r;
+  io.println("canonical: width={W} height={H} triangles={stats.triangles} wrote={stats.pixels_written} present_count={e.present_count} surface_checksum={checksum}");
+
+  // im2d / im3d hooks through Device facade.
+  let v2d: Array[Im2DVertex] = Array::empty;
+  v2d.push_back(Im2DVertex::at(4.0, 4.0, render::rgba(255, 0, 0, 255)));
+  v2d.push_back(Im2DVertex::at(12.0, 4.0, render::rgba(255, 0, 0, 255)));
+  v2d.push_back(Im2DVertex::at(12.0, 12.0, render::rgba(255, 0, 0, 255)));
+  let i1 = engine::device_im2d_render_line(&e, &color, &depth, &stencil, &v2d, 0, 1);
+  let i2 = engine::device_im2d_render_triangle(&e, &color, &depth, &stencil, &v2d, 0, 1, 2);
+  let i3 = engine::device_im2d_render_primitive(&e, &color, &depth, &stencil, render::PRIM_TRILIST, &v2d);
+  let idx: Array[N32] = Array::empty;
+  idx.push_back(0); idx.push_back(1); idx.push_back(2);
+  let i4 = engine::device_im2d_render_indexed_primitive(&e, &color, &depth, &stencil, render::PRIM_TRILIST, &v2d, &idx);
+
+  let v3d: Array[Im3DVertex] = Array::empty;
+  v3d.push_back(Im3DVertex::new(render::V3::new(0.0, 0.0, 0.0), render::V3::new(0.0, 0.0, 1.0), render::rgba(0, 255, 0, 255), 0.0, 0.0));
+  v3d.push_back(Im3DVertex::new(render::V3::new(0.5, 0.0, 0.0), render::V3::new(0.0, 0.0, 1.0), render::rgba(0, 255, 0, 255), 1.0, 0.0));
+  v3d.push_back(Im3DVertex::new(render::V3::new(0.0, 0.5, 0.0), render::V3::new(0.0, 0.0, 1.0), render::rgba(0, 255, 0, 255), 0.0, 1.0));
+  let i5 = engine::device_im3d_transform(&e, &v3d, render::M4::identity(), 16);
+  let lights = render::LightSet::empty();
+  let i6 = engine::device_im3d_render_primitive(&e, &color, &depth, &stencil, render::PRIM_TRILIST, &lights);
+  let i7 = engine::device_im3d_render_indexed_primitive(&e, &color, &depth, &stencil, render::PRIM_TRILIST, &idx, &lights);
+  let i8 = engine::device_im3d_end(&e);
+  let r = report(&io, "render.immediate_hooks",
+    i1 and i2 and i3 and i4 and i5 and i6 == 0 and i7 == 0 and i8 and
+    e.device.im2d_calls == 4 and e.device.im3d_calls >= 3, "");
+  ok = ok and r;
+
+  // Explicit Device geometry / indexed draw hooks.
+  let geo2 = canonical::build_canonical_geometry();
+  let lights2 = render::LightSet::empty();
+  let dg_ok = engine::device_draw_geometry(&e, &color, &depth, &stencil, &geo2, render::M4::identity(), &lights2);
+  let idx2: Array[N32] = Array::empty;
+  idx2.push_back(0); idx2.push_back(1); idx2.push_back(2);
+  let mat2 = render::Material::new(render::rgba(255, 0, 0, 255), None());
+  let di_ok = engine::device_draw_indexed(
+    &e, &color, &depth, &stencil, &geo2.vertices, &idx2, &mat2,
+    render::M4::identity(), render::GEOM_POSITIONS | render::GEOM_MODULATE, &lights2,
+  );
+  let r = report(&io, "render.device_draw_hooks",
+    dg_ok and di_ok and e.device.draw_calls == 2, "");
+  ok = ok and r;
+
+  // Existing camera plugin command bridge -> Engine Device hooks.
+  let pcmds: Array[camera::CameraDeviceCommand] = Array::empty;
+  let pcam = camera::camera_create();
+  camera::camera_set_frame(&pcam, +42);
+  pcam.frame_buffer = camera::RasterRef({ present: true, width: W, height: H, format: 0, id: 1 });
+  camera::camera_begin_update(&pcam, &pcmds);
+  camera::camera_clear(&pcam, math::rgba(1, 2, 3, 255), camera::CAMERA_CLEAR_IMAGE | camera::CAMERA_CLEAR_Z, &pcmds);
+  camera::camera_show_raster(&pcam, 0, &pcmds);
+  camera::camera_end_update(&pcam, &pcmds);
+  let applied = engine::camera_apply_commands(&e, &pcmds, &color, &depth, &stencil);
+  let r = report(&io, "render.camera_plugin_commands",
+    applied == 5 and engine::engine_current_camera(&e) == +42 and
+    !e.camera_active and e.camera_clear_requests == 2 and
+    e.camera_show_raster_requests == 4 and e.camera_command_count >= 5, "");
+  ok = ok and r;
+
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+
+  // ---- librw::scene (Infernus DFF/TXD via Asset cap) through Engine ----
+  let dff = asset::read_all(&dff_asset).assume();
+  let txd = asset::read_all(&txd_asset).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let tex_set = scene::load_txd_textures(&txd, txd_len, "engine.txd");
+  let mut_cfg = scene::default_scene_config(W, H);
+  mut_cfg.enable_matfx = false;
+  let sc = scene::load_clump_scene(&dff, dff_len, &tex_set, &mut_cfg);
+  let scam = scene::scene_front34_camera(&sc, 2.1, 0.5, 200.0, W, H);
+  let sopts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x1b222c));
+  let direct_st = scene::render_scene_to_ppm(&sc, scam, &sopts, "{OUT}infernus_direct.ppm");
+
+  let color2 = Buffer::alloc(W * H).assume();
+  let depth2 = Buffer::alloc(W * H).assume();
+  let stencil2 = Buffer::alloc(W * H).assume();
+  engine::camera_begin_update(&e, scam, +9);
+  engine::device_set_render_state(&e, render::RS_CULLMODE, render::CULL_BACK);
+  engine::device_set_render_state(&e, render::RS_DEPTHFUNC, render::DEPTH_LESS);
+  engine::device_set_render_state(&e, render::RS_ZTESTENABLE, 1);
+  engine::device_set_render_state(&e, render::RS_ZWRITEENABLE, 1);
+  engine::device_set_render_state(&e, render::RS_STENCILENABLE, 0);
+  engine::device_set_render_state(&e, render::RS_ALPHATESTENABLE, 1);
+  engine::device_set_render_state(&e, render::RS_ALPHATESTFUNC, render::ALPHA_GREATEREQUAL);
+  engine::device_set_render_state(&e, render::RS_ALPHATESTREF, 10);
+  engine::device_set_render_state(&e, render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  engine::device_set_render_state(&e, render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  engine::device_set_render_state(&e, render::RS_FOGENABLE, 0);
+  engine::device_set_render_state(&e, render::RS_SHADEMODE, render::SHADE_SMOOTH);
+  engine::device_reset_stats(&e);
+  engine::camera_clear(&e, &color2, &depth2, &stencil2, sopts.clear_rgba, sopts.clear_mode);
+  let scene_rendered = engine::world_render_two_pass(&e, &color2, &depth2, &stencil2, &sc.world);
+  let sstats = engine::device_stats(&e);
+  let direct_ppm = engine::camera_show_raster_ppm(&e, &color2, W, H, 0, 0, "{OUT}infernus_engine.ppm");
+  let r = report(&io, "scene.infernus_through_engine",
+    direct_st.triangles > 0 and scene_rendered and direct_ppm == 0 and
+    sstats.triangles > 0 and sstats.pixels_written > 0 and
+    sstats.triangles == direct_st.triangles and
+    sstats.pixels_written == direct_st.pixels_written, "");
+  ok = ok and r;
+  io.println("scene: triangles={sstats.triangles} wrote={sstats.pixels_written} direct_triangles={direct_st.triangles} direct_wrote={direct_st.pixels_written} geometries={sc.geometries.len()} atomics={sc.atomics.len()}");
+
+  color2.free().or_use(());
+  depth2.free().or_use(());
+  stencil2.free().or_use(());
+  dff.free().or_use(());
+  txd.free().or_use(());
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// teardown + registry reset (term closes plugin lists like plg.cpp)
+// ---------------------------------------------------------------------------
+
+fn test_vine_teardown(&io: &IO, &e: &engine::Engine) -> Bool {
+  let ok = true;
+  let r = report(&io, "vine.stop_transition",
+    engine::Engine::stop(&e) and engine::Engine::state(&e) == engine::ENGINE_OPENED and
+    engine::plugin_domain_destruct_calls(&e, engine::DOMAIN_ENGINE) == 6 and
+    engine::driver_plugin_destruct_calls(&e, engine::PLATFORM_VINE) == 2 and
+    e.plugin_destruct_passes == 1, "");
+  ok = ok and r;
+  let r = report(&io, "vine.close_transition",
+    engine::Engine::close(&e) and engine::Engine::state(&e) == engine::ENGINE_INITIALIZED and
+    !engine::Engine::close(&e) and engine::Engine::last_error(&e) == base::ERR_GENERAL, "");
+  ok = ok and r;
+  let r = report(&io, "vine.term_transition_and_reset",
+    engine::Engine::term(&e) and engine::Engine::state(&e) == engine::ENGINE_DEAD and
+    engine::plugin_get_offset(&e, engine::DOMAIN_ENGINE, 0x1234) == -1 and
+    engine::driver_lookup(&e, engine::PLATFORM_VINE) is None() and
+    !engine::Engine::term(&e) and engine::Engine::last_error(&e) == base::ERR_GENERAL, "");
+  ok = ok and r;
+  let r = report(&io, "vine.reinit_after_term",
+    engine::Engine::init(&e) and
+    engine::plugin_get_offset(&e, engine::DOMAIN_GEOMETRY, base::ID_MESH) >= +0 and
+    engine::Engine::term(&e), "");
+  ok = ok and r;
+  // Capability file read rejected after first Asset has not been consumed here;
+  // release happens in main.
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok0 = test_null_lifecycle(&io);
+  let e = engine::Engine::new();
+  let ok1 = test_vine_setup(&io, &e);
+
+  let dff_asset = kernel::open_asset(&io, "extracted/infernus.dff");
+  let txd_asset = kernel::open_asset(&io, "extracted/infernus.txd");
+  let display = kernel::take_display(&io);
+  let params = display.params();
+  let dw = params >> 16;
+  let dh = params & 0xFFFF;
+  let surface = kernel::create_surface(&io, dw, dh);
+  let size_ok = dw == W and dh == H;
+  let r = report(&io, "caps.display_size_192x144", size_ok, "");
+  let ok2 = r and test_caps_and_resources(&io, &e, &dff_asset, &txd_asset, &display, &surface);
+  let ok3 = test_vine_teardown(&io, &e);
+
+  dff_asset.release();
+  txd_asset.release();
+  surface.release();
+  display.release();
+
+  let all = ok0 and ok1 and ok2 and ok3;
+  io.println("librw-engine: ok={all} null={ok0} setup={ok1} caps_render={ok2} teardown={ok3}");
+}

@@ -1,0 +1,351 @@
+/// librw `uvanim.cpp` / `rwplugins.h`: UVAnimDictionary (ID_UVANIMDICT 0x2B)
+/// and Material UV animation plugin (ID_UVANIMATION 0x135, interpolation IDs
+/// 0x1C0 linear and 0x1C1 parameter).
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{Mat4, mat_identity, mat_mult};
+use #librw::animation::anim::{
+  Animation, AnimKeyFrame, UV6, uv6_zero, animation_create, animation_num_nodes,
+  anim_sample_uv_linear, anim_sample_uv_param, uv_linear_to_matrix,
+  uv_param_to_matrix, INTERP_UV_LINEAR, INTERP_UV_PARAM,
+  read_animation_payload, write_animation_payload,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u32, w_i32, w_f32, w_cstr, w_chunk_hdr,
+  ld_u32, ld_i32, ld_f32, find_chunk, read_chunk_hdr,
+  ID_STRUCT, ID_ANIMANIMATION, ID_UVANIMDICT, ID_UVANIMATION,
+};
+
+use #librw::plugins::registry::{PluginList, register_plugin, register_stream};
+pub struct* UVAnimDictionary(pub { animations: Array[Animation] });
+
+pub fn uvanim_dict_create() -> UVAnimDictionary {
+  UVAnimDictionary({ animations: Array::empty })
+}
+
+fn char_lower(c: Char) -> N32 {
+  let v = c as N32;
+  if v >= 65 and v <= 90 { v + 32 } else { v }
+}
+
+pub fn uvanim_name_eq_ci(a: String, b: String) -> Bool {
+  if a.len() != b.len() { return false; }
+  let i = 0;
+  let ca = [];
+  let cb = [];
+  for c in a { ca.push_back(char_lower(c)); }
+  for c in b { cb.push_back(char_lower(c)); }
+  let same = true;
+  while i < ca.len() and same {
+    if ca.get(i).assume() != cb.get(i).assume() { same = false; }
+    i += 1;
+  }
+  same
+}
+
+pub fn uvanim_dict_count(&dict: &UVAnimDictionary) -> N32 {
+  dict.animations.len()
+}
+
+pub fn uvanim_dict_add(&dict: &UVAnimDictionary, anim: Animation) {
+  dict.animations.push_back(anim);
+}
+
+pub fn uvanim_dict_find(&dict: &UVAnimDictionary, name: String) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < dict.animations.len() and found < +0 {
+    let a = dict.animations.get(i).assume();
+    if uvanim_name_eq_ci(a.uv_name, name) { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+/// `makeDummyAnimation`: two-frame linear placeholder for an unresolved UVAnim
+/// name (time 0 and 1, zero uv transform).
+pub fn make_dummy_animation(name: String) -> Animation {
+  let anim = animation_create(INTERP_UV_LINEAR, 2, 0, 1.0);
+  anim.uv_name = name;
+  let chans: Array[I32] = Array::empty;
+  let j = 0;
+  while j < 8 { chans.push_back(+0); j += 1; }
+  anim.node_to_uv_channel = chans;
+  let f0 = anim.frames.get(0).assume();
+  let ident_uv = UV6({ u0: 1.0, u1: 0.0, u2: 0.0, u3: 1.0, u4: 0.0, u5: 0.0 });
+  anim.frames.at(0).assume().* = AnimKeyFrame({
+    time: 0.0, quat: f0.quat, trans: f0.trans, uv: ident_uv, prev: -1,
+  });
+  anim.frames.at(1).assume().* = AnimKeyFrame({
+    time: 1.0, quat: f0.quat, trans: f0.trans, uv: ident_uv, prev: +0,
+  });
+  anim
+}
+
+pub fn read_uvanim_dictionary_chunk(&b: &Buffer, start: N32, end: N32) -> Result[UVAnimDictionary, String] {
+  let top = find_chunk(&b, start, end, ID_UVANIMDICT);
+  if !top.ok {
+    return Err("uvanim: missing UVANIMDICT chunk");
+  }
+  let st = find_chunk(&b, top.payload, top.end, ID_STRUCT);
+  if !st.ok or st.length < 4 {
+    return Err("uvanim: missing dictionary STRUCT");
+  }
+  let num = ld_i32(&b, st.payload);
+  if num < +0 { return Err("uvanim: negative animation count"); }
+  let dict = uvanim_dict_create();
+  let cur = st.end;
+  let i = 0;
+  let bad = false;
+  while i < num as N32 and !bad {
+    let ac = find_chunk(&b, cur, top.end, ID_ANIMANIMATION);
+    if !ac.ok {
+      bad = true;
+    } else {
+      let r = read_animation_payload(&b, ac.payload, ac.end);
+      match r {
+        Err(_) { bad = true; }
+        Ok(anim) {
+          dict.animations.push_back(anim);
+          // caller loop must advance past this chunk; find_chunk from cur
+          // would find the same chunk again, so we scan sequentially below.
+          bad = false;
+        }
+      }
+      // advance manually: find_chunk stops at first matching; determine next
+      // by scanning chunks from cur to ac.start.
+      cur = ac.end;
+    }
+    i += 1;
+  }
+  if bad { Err("uvanim: malformed animation dictionary") } else { Ok(dict) }
+}
+
+pub fn write_uvanim_dictionary_chunk(
+  &dict: &UVAnimDictionary,
+  version: N32,
+  build: N32,
+) -> ByteWriter {
+  // inner payload: ID_STRUCT(4 numAnims) + animation chunks
+  let body = writer_new();
+  w_chunk_hdr(&body, ID_STRUCT, 4, version, build);
+  w_i32(&body, dict.animations.len() as I32);
+  let i = 0;
+  let mut_payload_size = 4;
+  while i < dict.animations.len() {
+    let a = dict.animations.get(i).assume();
+    let p = write_animation_payload(&a);
+    w_chunk_hdr(&body, ID_ANIMANIMATION, p.bytes.len(), version, build);
+    let j = 0;
+    while j < p.bytes.len() {
+      body.bytes.push_back(p.bytes.get(j).assume());
+      j += 1;
+    }
+    i += 1;
+  }
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_UVANIMDICT, body.bytes.len(), version, build);
+  let j = 0;
+  while j < body.bytes.len() {
+    w.bytes.push_back(body.bytes.get(j).assume());
+    j += 1;
+  }
+  w
+}
+
+// ---------------------------------------------------------------------------
+// Material UVAnim plugin
+// ---------------------------------------------------------------------------
+
+pub struct* UVAnimChannel(pub {
+  present: Bool,
+  name: String,
+  anim: Animation,
+  current_time: F32,
+});
+
+pub struct* UVAnimMaterial(pub {
+  uv0: Mat4,
+  uv1: Mat4,
+  channels: Array[UVAnimChannel], // length 8
+});
+
+pub fn uvanim_channel_empty() -> UVAnimChannel {
+  UVAnimChannel({
+    present: false,
+    name: "",
+    anim: make_dummy_animation(""),
+    current_time: 0.0,
+  })
+}
+
+pub fn uvanim_material_new() -> UVAnimMaterial {
+  let chans: Array[UVAnimChannel] = Array::empty;
+  let i = 0;
+  while i < 8 { chans.push_back(uvanim_channel_empty()); i += 1; }
+  UVAnimMaterial({ uv0: mat_identity(), uv1: mat_identity(), channels: chans })
+}
+
+pub fn uvanim_exists(&mat: &UVAnimMaterial) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < 8 and !found {
+    if mat.channels.get(i).assume().present { found = true; }
+    i += 1;
+  }
+  found
+}
+
+/// Parse Material ID_UVANIMATION plugin payload (starts with nested ID_STRUCT).
+pub fn read_uvanim_material_payload(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  &dict: &UVAnimDictionary,
+) -> Result[UVAnimMaterial, String] {
+  let st = find_chunk(&b, start, end, ID_STRUCT);
+  if !st.ok {
+    return Err("uvanim: missing material STRUCT");
+  }
+  let mat = uvanim_material_new();
+  if st.length < 4 { return Ok(mat); }
+  let mask = ld_u32(&b, st.payload);
+  let p = st.payload + 4;
+  let chan_len = 32;
+  let i = 0;
+  while i < 8 {
+    let bit = 1 << i;
+    if (mask & bit) != 0 {
+      if p + chan_len > st.end {
+        return Err("uvanim: truncated channel name");
+      }
+      // read 32-byte NUL padded name
+      let chars = [];
+      let k = 0;
+      let stop = false;
+      while k < chan_len and !stop {
+        let c = b.load_u8(p + k).or_use(0);
+        if c == 0 { stop = true; } else { chars.push_back(c as Char); k += 1; }
+      }
+      let name = chars as String;
+      let found = uvanim_dict_find(&dict, name);
+      let anim = if found >= +0 {
+        dict.animations.get(found as N32).assume()
+      } else {
+        make_dummy_animation(name)
+      };
+      mat.channels.at(i).assume().* = UVAnimChannel({
+        present: true, name, anim, current_time: 0.0,
+      });
+      p += chan_len;
+    }
+    i += 1;
+  }
+  Ok(mat)
+}
+
+pub fn uvanim_material_size(&mat: &UVAnimMaterial) -> N32 {
+  let count = 0;
+  let i = 0;
+  while i < 8 {
+    if mat.channels.get(i).assume().present { count += 1; }
+    i += 1;
+  }
+  if count == 0 { 0 } else { 12 + 4 + count * 32 }
+}
+
+pub fn write_uvanim_material_payload(
+  &mat: &UVAnimMaterial,
+  version: N32,
+  build: N32,
+) -> ByteWriter {
+  let mask = 0;
+  let count = 0;
+  let i = 0;
+  while i < 8 {
+    if mat.channels.get(i).assume().present {
+      mask |= 1 << i;
+      count += 1;
+    }
+    i += 1;
+  }
+  let w = writer_new();
+  if count == 0 { return w; }
+  let struct_len = 4 + count * 32;
+  w_chunk_hdr(&w, ID_STRUCT, struct_len, version, build);
+  w_u32(&w, mask);
+  let j = 0;
+  while j < 8 {
+    let ch = mat.channels.get(j).assume();
+    if ch.present {
+      w_cstr(&w, ch.name, 32);
+    }
+    j += 1;
+  }
+  w
+}
+
+pub fn uvanim_add_time(&mat: &UVAnimMaterial, dt: F32) {
+  let i = 0;
+  while i < 8 {
+    let ch = mat.channels.get(i).assume();
+    if ch.present and dt > 0.0 {
+      let t = ch.current_time + dt;
+      let new_t = if t > ch.anim.duration { 0.0 } else { t };
+      ch.current_time = new_t;
+      mat.channels.at(i).assume().* = UVAnimChannel({
+        present: ch.present, name: ch.name, anim: ch.anim, current_time: new_t,
+      });
+    }
+    i += 1;
+  }
+}
+
+pub fn uvanim_apply_update(&mat: &UVAnimMaterial) {
+  mat.uv0 = mat_identity();
+  mat.uv1 = mat_identity();
+  let i = 0;
+  while i < 8 {
+    let ch = mat.channels.get(i).assume();
+    if ch.present {
+      let n = animation_num_nodes(&ch.anim);
+      let num_nodes = if n == 0 { 1 } else { n };
+      let j = 0;
+      while j < num_nodes {
+        let uv_slot = if j < ch.anim.node_to_uv_channel.len() {
+          ch.anim.node_to_uv_channel.get(j).assume()
+        } else {
+          +0
+        };
+        let m = if ch.anim.interp_id == INTERP_UV_PARAM {
+          let uv = anim_sample_uv_param(&ch.anim, j, num_nodes, ch.current_time);
+          uv_param_to_matrix(uv)
+        } else {
+          let uv = anim_sample_uv_linear(&ch.anim, j, num_nodes, ch.current_time);
+          uv_linear_to_matrix(uv)
+        };
+        if uv_slot == +0 {
+          mat.uv0 = mat_mult(mat.uv0, m);
+        } else {
+          if uv_slot == +1 {
+            mat.uv1 = mat_mult(mat.uv1, m);
+          }
+        }
+        j += 1;
+      }
+    }
+    i += 1;
+  }
+}
+
+pub fn uvanim_get_uv_matrices(&mat: &UVAnimMaterial) -> (Mat4, Mat4) {
+  (mat.uv0, mat.uv1)
+}
+
+
+pub fn register_uvanim_plugin(&material_list: &PluginList) -> I32 {
+  let off = register_plugin(&material_list, 0, ID_UVANIMATION);
+  let stream_off = register_stream(&material_list, ID_UVANIMATION);
+  off
+}

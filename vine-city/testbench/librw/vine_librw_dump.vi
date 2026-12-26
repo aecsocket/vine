@@ -1,0 +1,1011 @@
+/// Generic Vine librw-core data oracle dumper.
+///
+/// Uses `#librw` core modules (clump/geometry/material/texture/raster/plugins)
+/// to parse DFF/TXD assets and emit deterministic JSON in the same hash format
+/// as `testbench/librw/src/librw_dump.cpp` (FNV-1a 64 over canonical LE bytes).
+/// A small generated runner supplies the asset jobs (paths are kept out of the
+/// committed source; see `run_vine_librw_dump.py`).
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V2d, V3d, RGBA, Matrix, PluginChunk,
+  ID_SKIN, ID_HANIM, ID_MATFX, ID_UVANIMATION, ID_MESH, ID_EXTENSION,
+  PLATFORM_NULL, PLATFORM_D3D8, PLATFORM_D3D9, PLATFORM_PS2, PLATFORM_XBOX,
+  PLATFORM_WDGL, PLATFORM_GL3,
+  RASTER_PAL4, RASTER_PAL8,
+};
+use #librw::clump::{
+  Clump, Frame, Atomic, parse_clump, frame_name, frame_ltm, compute_bounds,
+};
+use #librw::geometry::{Geometry, MeshHeader, Mesh, Triangle, MorphTarget};
+use #librw::material::{Material, TextureRef};
+use #librw::texture::{
+  Texture, TexDictionary, TextureLevel, parse_txd, decode_level, empty_txd,
+  texture_names, texture_masks, filter_mode, address_u, address_v,
+};
+use #librw::raster::{format_has_alpha, DecodedLevel};
+use #librw::animation::hanim::{HAnimData, HAnimHierarchy, read_hanim_plugin_payload};
+use #librw::animation::skin::{Skin, read_skin_payload};
+use #librw::plugins::matfx::{
+  read_matfx_material_chunk, read_matfx_atomic_chunk, MatFXMaterial, MatFXEffect,
+  MatFXTextureRef, MATFX_BUMPMAP, MATFX_ENVMAP, MATFX_DUAL,
+};
+use #librw::plugins::wire::resolve_matfx_texture_ref;
+
+// ---------------------------------------------------------------------------
+// FNV-1a 64-bit hashing (matches librw_dump canonical byte layout)
+// ---------------------------------------------------------------------------
+
+fn fnv_init() -> N64 { 1469598103934665603[N64] }
+
+fn h8(h: N64, b: N32) -> N64 {
+  (h ^ (b & 0xFF) as N64) * 1099511628211[N64]
+}
+
+fn h16(h: N64, v: N32) -> N64 {
+  let h = h8(h, v & 0xFF);
+  h8(h, (v >> 8) & 0xFF)
+}
+
+fn h32(h: N64, v: N32) -> N64 {
+  let h = h8(h, v & 0xFF);
+  let h = h8(h, (v >> 8) & 0xFF);
+  let h = h8(h, (v >> 16) & 0xFF);
+  h8(h, (v >> 24) & 0xFF)
+}
+
+fn hf(h: N64, f: F32) -> N64 { h32(h, f.to_bits()) }
+
+fn hstr(h: N64) -> String {
+  let s = h.to_hex_raw();
+  let out = "";
+  let pad = 16 - s.len();
+  while pad > 0 { out ++= "0"; pad -= 1; }
+  out ++= s;
+  out
+}
+
+fn hbytes(h_in: N64, &b: &Buffer, off: N32, len: N32) -> N64 {
+  let h = h_in;
+  let i = 0;
+  let n = if len < 0 { 0 } else { len };
+  while i < n {
+    h = h8(h, b.load_u8(off + i).or_use(0));
+    i += 1;
+  }
+  h
+}
+
+fn hash_bytes(&b: &Buffer, off: N32, len: N32) -> String {
+  hstr(hbytes(fnv_init(), &b, off, len))
+}
+
+fn hash_file(&b: &Buffer) -> String {
+  let len = b.byte_len();
+  hash_bytes(&b, 0, len)
+}
+
+fn hash_v3(h: N64, v: V3d) -> N64 {
+  let h = hf(h, v.x);
+  let h = hf(h, v.y);
+  hf(h, v.z)
+}
+
+fn hash_v2(h: N64, v: V2d) -> N64 {
+  let h = hf(h, v.x);
+  hf(h, v.y)
+}
+
+fn hash_matrix(m: Matrix) -> String {
+  let h = fnv_init();
+  let h = hash_v3(h, m.right);
+  let h = hash_v3(h, m.up);
+  let h = hash_v3(h, m.at);
+  hstr(hash_v3(h, m.pos))
+}
+
+fn hash_v3_list(&a: &Array[V3d]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    h = hash_v3(h, a.get(i).assume());
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_v2_list(&a: &Array[V2d]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    h = hash_v2(h, a.get(i).assume());
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_colors(&a: &Array[N32]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    let w = a.get(i).assume();
+    let h1 = h8(h, (w >> 16) & 0xFF);
+    let h2 = h8(h1, (w >> 8) & 0xFF);
+    let h3 = h8(h2, w & 0xFF);
+    h = h8(h3, (w >> 24) & 0xFF);
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_triangles(&a: &Array[Triangle]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    let t = a.get(i).assume();
+    let hh = h16(h, t.v0);
+    let hh = h16(hh, t.v1);
+    let hh = h16(hh, t.v2);
+    h = h16(hh, t.mat_id);
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_u16_list(&a: &Array[N32]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    h = h16(h, a.get(i).assume());
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_u8_list(&a: &Array[N32]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    h = h8(h, a.get(i).assume());
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hash_f32_list(&a: &Array[F32]) -> String {
+  let h = fnv_init();
+  let i = 0;
+  while i < a.len() {
+    h = hf(h, a.get(i).assume());
+    i += 1;
+  }
+  hstr(h)
+}
+
+fn hex32(v: N32) -> String {
+  "0x" ++ v.to_hex_fixed(8)
+}
+
+// ---------------------------------------------------------------------------
+// JSON string helpers
+// ---------------------------------------------------------------------------
+
+fn jstr(s: String) -> String {
+  // Asset names/labels are ASCII identifiers without quotes or backslashes.
+  s
+}
+
+fn jbool(v: Bool) -> String { if v { "true" } else { "false" } }
+
+fn jf32(v: F32) -> String { v as String }
+
+// ---------------------------------------------------------------------------
+// TXD dump
+// ---------------------------------------------------------------------------
+
+struct* DecodedStats(pub {
+  hash: String,
+  amin: N32,
+  amax: N32,
+  zero: N32,
+  smooth: N32,
+  kind: N32,
+});
+
+fn analyze_decoded(&buf: &Buffer, width: N32, height: N32) -> DecodedStats {
+  let h = fnv_init();
+  let amin: N32 = 255;
+  let amax: N32 = 0;
+  let zero: N32 = 0;
+  let smooth: N32 = 0;
+  let n = width * height;
+  let i = 0;
+  while i < n {
+    let w = buf.load_u32(i).or_use(0xFF000000);
+    let r = (w >> 16) & 0xFF;
+    let g = (w >> 8) & 0xFF;
+    let b = w & 0xFF;
+    let a = (w >> 24) & 0xFF;
+    h = h8(h, r);
+    h = h8(h, g);
+    h = h8(h, b);
+    h = h8(h, a);
+    if a < amin { amin = a; }
+    if a > amax { amax = a; }
+    if a == 0 { zero += 1; } else { if a < 255 { smooth += 1; } }
+    i += 1;
+  }
+  let kind: N32 = 0;
+  if smooth > 0 { kind = 2; } else { if zero > 0 { kind = 1; } }
+  DecodedStats({ hash: hstr(h), amin, amax, zero, smooth, kind })
+}
+
+fn platform_name(p: N32) -> String {
+  when {
+    p == PLATFORM_NULL { "NULL" }
+    p == PLATFORM_D3D8 { "D3D8" }
+    p == PLATFORM_D3D9 { "D3D9" }
+    p == PLATFORM_PS2 { "PS2" }
+    p == PLATFORM_XBOX { "XBOX" }
+    p == PLATFORM_WDGL { "WDGL" }
+    p == PLATFORM_GL3 { "GL3" }
+    _ { "OTHER" }
+  }
+}
+
+fn raster_type_name(t: N32) -> String {
+  let v = t & 0xF;
+  when {
+    v == 0 { "NORMAL" }
+    v == 1 { "ZBUFFER" }
+    v == 2 { "CAMERA" }
+    v == 4 { "TEXTURE" }
+    v == 5 { "CAMERATEXTURE" }
+    _ { "UNKNOWN" }
+  }
+}
+
+fn lookup_texture(&td: &TexDictionary, name: String, mask: String) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < td.textures.len() and found < +0 {
+    let t = td.textures.get(i).assume();
+    let by_name = name != "" and t.name == name;
+    let by_mask = mask != "" and t.mask == mask;
+    if by_name or by_mask { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+fn dump_texture_ref_json(
+  &td: &TexDictionary,
+  name: String,
+  mask: String,
+  filter_fallback: N32,
+) -> String {
+  let idx = lookup_texture(&td, name, mask);
+  let has_raster = idx >= +0;
+  let fa = if has_raster { td.textures.get(idx as N32).assume().filter_addressing } else { filter_fallback };
+  let out = "\{\"name\":\"" ++ jstr(name) ++ "\",\"mask\":\"" ++ jstr(mask) ++
+    "\",\"filter_addressing\":" ++ (fa as String) ++
+    ",\"filter_raw\":" ++ ((fa & 0xFF) as String) ++
+    ",\"address_u_raw\":" ++ (((fa >> 8) & 0xF) as String) ++
+    ",\"address_v_raw\":" ++ (((fa >> 12) & 0xF) as String) ++
+    ",\"has_raster\":" ++ jbool(has_raster);
+  if has_raster {
+    let t = td.textures.get(idx as N32).assume();
+    out ++= ",\"raster_format\":" ++ (t.format as String) ++
+      ",\"width\":" ++ (t.width as String) ++
+      ",\"height\":" ++ (t.height as String) ++
+      ",\"depth\":" ++ (t.depth as String) ++
+      ",\"platform\":\"" ++ platform_name(t.platform) ++ "\"," ++
+      "\"raster_type\":\"" ++ raster_type_name(t.tex_type) ++ "\"," ++
+      "\"format_has_alpha\":" ++ jbool(format_has_alpha(t.format));
+  }
+  out ++= "}";
+  out
+}
+
+fn matfx_texture_json(
+  &td: &TexDictionary,
+  &b: &Buffer,
+  &names: &Array[String],
+  &masks: &Array[String],
+  tref: MatFXTextureRef,
+) -> String {
+  if !tref.present { return "null"; }
+  let rt = resolve_matfx_texture_ref(&b, tref, &names, &masks);
+  if !rt.present { return "null"; }
+  let t = rt.texture;
+  dump_texture_ref_json(&td, t.name, t.mask, t.filter_addressing)
+}
+
+fn raw_ext_json(&b: &Buffer, &pc: &PluginChunk) -> String {
+  let len = pc.length;
+  let ph = hash_bytes(&b, pc.payload, len);
+  "\{\"type\":" ++ (pc.id as String) ++
+    ",\"length\":" ++ (len as String) ++
+    ",\"version\":" ++ (pc.version as String) ++
+    ",\"build\":" ++ (pc.build as String) ++
+    ",\"payload_hash\":\"" ++ ph ++ "\"}"
+}
+
+fn json_hanim_hierarchy(&h: &HAnimHierarchy, parent_frame: N32, index: N32) -> String {
+  let has_mat = (h.flags & 0x2) == 0;
+  let out = "\{\"index\":" ++ (index as String) ++
+    ",\"flags\":" ++ (h.flags as String) ++
+    ",\"num_nodes\":" ++ (h.num_nodes as String) ++
+    ",\"has_matrices\":" ++ jbool(has_mat) ++
+    ",\"parent_frame\":" ++ (parent_frame as String) ++
+    ",\"parent_hierarchy\":" ++ (index as String) ++
+    ",\"interpolator\":\{\"max_interp_keyframe_size\":" ++ (h.max_key_size as String) ++
+    ",\"current_interp_keyframe_size\":" ++ (h.max_key_size as String) ++
+    ",\"current_anim_keyframe_size\":-1" ++
+    ",\"num_nodes\":" ++ (h.num_nodes as String) ++
+    ",\"current_time\":" ++ jf32(h.interpolator.current_time) ++
+    ",\"current_anim\":null},\"node_info\":[";
+  let i = 0;
+  while i < h.num_nodes and i < h.node_info.len() {
+    if i > 0 { out ++= ","; }
+    let ni = h.node_info.get(i).assume();
+    out ++= "\{\"id\":" ++ (ni.id as String) ++
+      ",\"index\":" ++ (ni.index as String) ++
+      ",\"flags\":" ++ (ni.flags as String) ++
+      ",\"frame\":";
+    if ni.frame >= +0 {
+      out ++= (ni.frame as String);
+    } else {
+      out ++= "null";
+    }
+    out ++= "}";
+    i += 1;
+  }
+  out ++= "]}";
+  out
+}
+
+fn triangles_material_counts_json(&tris: &Array[Triangle]) -> String {
+  if tris.len() == 0 { return "[]"; }
+  let mut_max: N32 = 0;
+  let i = 0;
+  while i < tris.len() {
+    let id = tris.get(i).assume().mat_id;
+    if id > mut_max { mut_max = id; }
+    i += 1;
+  }
+  let counts: Array[N32] = Array::new(mut_max + 1, 0);
+  i = 0;
+  while i < tris.len() {
+    let id = tris.get(i).assume().mat_id;
+    let c = counts.get(id).assume();
+    counts.at(id).assume().* = c + 1;
+    i += 1;
+  }
+  let out = "[";
+  let first = true;
+  let id2 = 0;
+  while id2 <= mut_max {
+    let c = counts.get(id2).assume();
+    if c > 0 {
+      if !first { out ++= ","; }
+      out ++= "\{\"material_id\":" ++ (id2 as String) ++ ",\"count\":" ++ (c as String) ++ "}";
+      first = false;
+    }
+    id2 += 1;
+  }
+  out ++= "]";
+  out
+}
+
+fn dump_txd_levels(
+  &b: &Buffer,
+  &t: &Texture,
+  &scratch: &Buffer,
+) -> (String, String) {
+  let out = "[";
+  let l0 = "null";
+  let li = 0;
+  while li < t.levels.len() {
+    let lvl = t.levels.get(li).assume();
+    if li > 0 { out ++= ","; }
+    let ok = lvl.in_bounds;
+    let raw_hash = if ok { hash_bytes(&b, lvl.offset, lvl.size) } else { "" };
+    let dl = if ok {
+      decode_level(&b, &t, li, &scratch)
+    } else {
+      DecodedLevel({ ok: false, width: 0, height: 0, alpha_kind: 0, bytes_written: 0 })
+    };
+    out ++= "\{\"level\":" ++ (li as String) ++ ",\"width\":" ++ (lvl.width as String) ++
+      ",\"height\":" ++ (lvl.height as String) ++
+      ",\"raw_bytes\":" ++ (lvl.size as String) ++
+      ",\"raw_hash\":\"" ++ raw_hash ++ "\"";
+    if ok and dl.ok {
+      let st = analyze_decoded(&scratch, dl.width, dl.height);
+      if li == 0 { l0 = "\"" ++ st.hash ++ "\""; }
+      out ++= ",\"decoded\":\{\"width\":" ++ (dl.width as String) ++
+        ",\"height\":" ++ (dl.height as String) ++
+        ",\"rgba_hash\":\"" ++ st.hash ++ "\"" ++
+        ",\"alpha_min\":" ++ (st.amin as String) ++
+        ",\"alpha_max\":" ++ (st.amax as String) ++
+        ",\"alpha_zero_pixels\":" ++ (st.zero as String) ++
+        ",\"alpha_smooth_pixels\":" ++ (st.smooth as String) ++
+        ",\"alpha_kind\":" ++ (st.kind as String) ++ "}";
+    } else {
+      out ++= ",\"decoded\":null";
+    }
+    out ++= "}";
+    li += 1;
+  }
+  out ++= "]";
+  (out, l0)
+}
+
+pub fn dump_txd(label: String, path: String) -> String {
+  let b = Buffer::from_file(path).assume();
+  let len = b.byte_len();
+  let td = parse_txd(&b, len);
+  let max_px: N32 = 1;
+  let mut_max = max_px;
+  let ti = 0;
+  while ti < td.textures.len() {
+    let t = td.textures.get(ti).assume();
+    let px = t.width * t.height;
+    if px > mut_max { mut_max = px; }
+    ti += 1;
+  }
+  let scratch = Buffer::alloc(mut_max).assume();
+  let out = "\{\"source\":\"" ++ jstr(label) ++ "\",\"file_size\":" ++ (len as String) ++
+    ",\"file_hash\":\"" ++ hash_file(&b) ++ "\"" ++
+    ",\"version\":" ++ (td.version as String) ++
+    ",\"version_hex\":\"" ++ hex32(td.version) ++ "\"" ++
+    ",\"build\":" ++ (td.build as String) ++
+    ",\"build_hex\":\"" ++ hex32(td.build) ++ "\"" ++
+    ",\"header_num_textures\":" ++ (td.num_textures as String) ++
+    ",\"device\":" ++ (td.device as String) ++
+    ",\"texture_count\":" ++ (td.textures.len() as String) ++
+    ",\"textures\":[";
+  let i = 0;
+  while i < td.textures.len() {
+    let t = td.textures.get(i).assume();
+    if i > 0 { out ++= ","; }
+    let rw_fmt = t.format;
+    out ++= "\{\"name\":\"" ++ jstr(t.name) ++ "\",\"mask\":\"" ++ jstr(t.mask) ++
+      "\",\"filter_addressing\":" ++ (t.filter_addressing as String) ++
+      ",\"filter_raw\":" ++ (filter_mode(&t) as String) ++
+      ",\"address_u_raw\":" ++ (address_u(&t) as String) ++
+      ",\"address_v_raw\":" ++ (address_v(&t) as String) ++
+      ",\"raster\":\{\"platform\":\"" ++ platform_name(t.platform) ++
+      "\",\"format\":" ++ (rw_fmt as String) ++
+      ",\"format_hex\":\"" ++ hex32(rw_fmt) ++ "\"" ++
+      ",\"width\":" ++ (t.width as String) ++
+      ",\"height\":" ++ (t.height as String) ++
+      ",\"depth\":" ++ (t.depth as String) ++
+      ",\"format_has_alpha\":" ++ jbool(format_has_alpha(rw_fmt)) ++
+      ",\"d3d_format\":" ++ (t.d3d_format as String) ++
+      ",\"has_alpha\":" ++ jbool(t.has_alpha) ++
+      ",\"tex_type\":" ++ (t.tex_type as String) ++
+      ",\"compression\":" ++ (t.compression as String) ++
+      ",\"num_levels\":" ++ (t.levels.len() as String) ++
+      ",\"levels\":";
+    let (levels_str, l0) = dump_txd_levels(&b, &t, &scratch);
+    out ++= levels_str;
+    out ++= ",\"level0_rgba_hash\":" ++ l0 ++ "}}";
+    i += 1;
+  }
+  out ++= "]}";
+  scratch.free().or_use(());
+  b.free().or_use(());
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Clump dump
+// ---------------------------------------------------------------------------
+
+fn json_sphere(center: V3d, radius: F32) -> String {
+  "\{\"center\":[" ++ jf32(center.x) ++ "," ++ jf32(center.y) ++ "," ++ jf32(center.z) ++
+    "],\"radius\":" ++ jf32(radius) ++ "}"
+}
+
+fn json_matrix_hash(m: Matrix) -> String { hash_matrix(m) }
+
+fn dump_skin(
+  &b: &Buffer,
+  &g: &Geometry,
+  &pc: &PluginChunk,
+) -> String {
+  let out = "null";
+  let r = read_skin_payload(&b, pc.payload, pc.end, g.num_vertices);
+  match r {
+    Err(_) {}
+    Ok(skin) {
+      let nv = g.num_vertices;
+      let indices_hash = hash_u8_list(&skin.indices);
+      let weights_hash = hash_f32_list(&skin.weights);
+      let used_hash = hash_u8_list(&skin.used_bones);
+      let nb = skin.num_bones;
+      let nub_raw = b.load_u8(pc.payload + 1).or_use(0);
+      let old_format = nub_raw == 0;
+      let used_len = if old_format { 0 } else { nub_raw };
+      let mat_off = pc.payload + 4 + used_len + nv * 4 + nv * 16;
+      let inv_hash = "";
+      let hh = fnv_init();
+      if old_format {
+        // Old (<0x34000) skin stores a 4-byte 0xdeaddead tag before each
+        // 64-byte inverse matrix.
+        let q = mat_off;
+        let bi = 0;
+        let ok = true;
+        while bi < nb and ok {
+          q += 4;
+          if q + 64 > pc.end { ok = false; } else {
+            hh = hbytes(hh, &b, q, 64);
+            q += 64;
+            bi += 1;
+          }
+        }
+        if ok { inv_hash = hstr(hh); }
+      } else {
+        if mat_off + nb * 64 <= pc.end {
+          inv_hash = hash_bytes(&b, mat_off, nb * 64);
+        }
+      }
+      out = "\{\"num_bones\":" ++ (skin.num_bones as String) ++
+        ",\"num_used_bones\":" ++ (skin.num_used_bones as String) ++
+        ",\"num_weights\":" ++ (skin.num_weights as String) ++
+        ",\"legacy_type\":" ++ jbool(skin.legacy_type) ++
+        ",\"bone_limit\":" ++ (skin.bone_limit as String) ++
+        ",\"num_meshes\":" ++ (skin.num_meshes as String) ++
+        ",\"rle_size\":" ++ (skin.rle_size as String) ++
+        ",\"has_data\":true" ++
+        ",\"inverse_matrices_hash\":\"" ++ inv_hash ++ "\"" ++
+        ",\"indices_hash\":\"" ++ indices_hash ++ "\"" ++
+        ",\"weights_hash\":\"" ++ weights_hash ++ "\"" ++
+        ",\"used_bones_hash\":\"" ++ used_hash ++ "\"}";
+    }
+  }
+  out
+}
+
+fn matfx_effect_json(
+  &td: &TexDictionary,
+  &b: &Buffer,
+  &names: &Array[String],
+  &masks: &Array[String],
+  e: MatFXEffect,
+) -> String {
+  let out = "\{\"type\":" ++ (e.typ as String);
+  when {
+    e.typ == MATFX_BUMPMAP {
+      out ++= ",\"coefficient\":" ++ jf32(e.bump_coefficient);
+      out ++= ",\"bumped_texture\":" ++ matfx_texture_json(&td, &b, &names, &masks, e.bump_bumped_tex);
+      out ++= ",\"texture\":" ++ matfx_texture_json(&td, &b, &names, &masks, e.bump_tex);
+    }
+    e.typ == MATFX_ENVMAP {
+      out ++= ",\"coefficient\":" ++ jf32(e.env_coefficient);
+      out ++= ",\"fb_alpha\":" ++ (if e.env_fb_alpha { "1" } else { "0" });
+      out ++= ",\"texture\":" ++ matfx_texture_json(&td, &b, &names, &masks, e.env_tex);
+    }
+    e.typ == MATFX_DUAL {
+      out ++= ",\"src_blend\":" ++ (e.dual_src_blend as String);
+      out ++= ",\"dst_blend\":" ++ (e.dual_dst_blend as String);
+      out ++= ",\"texture\":" ++ matfx_texture_json(&td, &b, &names, &masks, e.dual_tex);
+    }
+    _ {}
+  }
+  out ++= "}";
+  out
+}
+
+fn dump_matfx(
+  &b: &Buffer,
+  &m: &Material,
+  &td: &TexDictionary,
+  &names: &Array[String],
+  &masks: &Array[String],
+) -> String {
+  let pi = 0;
+  let found = false;
+  let out = "null";
+  while pi < m.plugins.len() and !found {
+    let pc = m.plugins.get(pi).assume();
+    if pc.id == ID_MATFX {
+      let r = read_matfx_material_chunk(&b, pc.payload, pc.end);
+      match r {
+        Err(_) {}
+        Ok(mfx) {
+          out = "\{\"type\":" ++ (mfx.typ as String) ++ ",\"fx\":[" ++
+            matfx_effect_json(&td, &b, &names, &masks, mfx.fx0) ++ "," ++
+            matfx_effect_json(&td, &b, &names, &masks, mfx.fx1) ++ "]}";
+          found = true;
+        }
+      }
+    }
+    pi += 1;
+  }
+  out
+}
+
+fn dump_mesh_header(&g: &Geometry) -> String {
+  if !g.mesh_header.present { return "null"; }
+  let mh = g.mesh_header;
+  let out = "\{\"flags\":" ++ (mh.flags as String) ++
+    ",\"tristrip\":" ++ jbool(mh.flags == 1) ++
+    ",\"num_meshes\":" ++ (mh.meshes.len() as String) ++
+    ",\"serial_num\":" ++ (mh.serial_num as String) ++
+    ",\"total_indices\":" ++ (mh.total_indices as String) ++
+    ",\"meshes\":[";
+  let i = 0;
+  while i < mh.meshes.len() {
+    let m = mh.meshes.get(i).assume();
+    if i > 0 { out ++= ","; }
+    out ++= "\{\"index\":" ++ (i as String) ++
+      ",\"num_indices\":" ++ (m.num_indices as String) ++
+      ",\"material_index\":" ++ (m.material_index as String) ++
+      ",\"indices_hash\":\"" ++ hash_u16_list(&m.indices) ++ "\"}";
+    i += 1;
+  }
+  out ++= "]}";
+  out
+}
+
+fn dump_material(
+  &b: &Buffer,
+  &m: &Material,
+  &td: &TexDictionary,
+  &names: &Array[String],
+  &masks: &Array[String],
+) -> String {
+  let pr = m.color;
+  let out = "\{\"color_word_le\":" ++ (m.color_raw as String) ++
+    ",\"color_hex\":\"" ++ hex32(m.color_raw) ++ "\"," ++
+    "\"color_rgba\":[" ++ (pr.red as String) ++ "," ++ (pr.green as String) ++ "," ++
+    (pr.blue as String) ++ "," ++ (pr.alpha as String) ++ "]," ++
+    "\"surface_props\":\{\"ambient\":" ++ jf32(m.surface_props.ambient) ++
+    ",\"specular\":" ++ jf32(m.surface_props.specular) ++
+    ",\"diffuse\":" ++ jf32(m.surface_props.diffuse) ++ "}," ++
+    "\"textured\":" ++ jbool(m.textured) ++ ",\"texture\":";
+  if m.textured {
+    let tr = m.texture;
+    out ++= dump_texture_ref_json(&td, m.texture_name, m.texture_mask, tr.filter_addressing);
+  } else {
+    out ++= "null";
+  }
+  out ++= ",\"pipeline\":null,\"matfx\":" ++ dump_matfx(&b, &m, &td, &names, &masks) ++
+    ",\"uvanim\":null,\"user_data\":null}";
+  out
+}
+
+fn dump_geometry(
+  &b: &Buffer,
+  &g: &Geometry,
+  index: N32,
+  &plugin_ids: &Array[N32],
+  &td: &TexDictionary,
+  &names: &Array[String],
+  &masks: &Array[String],
+) -> String {
+  let out = "\{\"index\":" ++ (index as String) ++
+    ",\"flags\":" ++ (g.flags as String) ++
+    ",\"flags_hex\":\"" ++ hex32(g.flags) ++ "\"," ++
+    "\"num_vertices\":" ++ (g.num_vertices as String) ++
+    ",\"num_triangles\":" ++ (g.num_triangles as String) ++
+    ",\"num_morph_targets\":" ++ (g.num_morph_targets as String) ++
+    ",\"num_texcoord_sets\":" ++ (g.num_tex_coord_sets as String) ++
+    ",\"has_colors\":" ++ jbool(g.has_prelit) ++
+    ",\"has_mesh_header\":" ++ jbool(g.mesh_header.present) ++
+    ",\"native\":" ++ jbool(g.native) ++
+    ",\"bounding_sphere\":" ++ json_sphere(g.bound_center, g.bound_radius) ++
+    ",\"morph_targets\":[";
+  let i = 0;
+  while i < g.morph_targets.len() {
+    let mt = g.morph_targets.get(i).assume();
+    if i > 0 { out ++= ","; }
+    out ++= "\{\"index\":" ++ (i as String) ++
+      ",\"bounding_sphere\":" ++ json_sphere(mt.bounding_center, mt.bounding_radius) ++
+      ",\"has_vertices\":" ++ jbool(mt.has_vertices) ++
+      ",\"has_normals\":" ++ jbool(mt.has_normals) ++
+      ",\"vertices_hash\":" ++ (if mt.has_vertices { "\"" ++ hash_v3_list(&mt.vertices) ++ "\"" } else { "null" }) ++
+      ",\"normals_hash\":" ++ (if mt.has_normals { "\"" ++ hash_v3_list(&mt.normals) ++ "\"" } else { "null" }) ++ "}";
+    i += 1;
+  }
+  out ++= "]";
+  // local bounds
+  if g.positions.len() > 0 {
+    let mn = g.positions.get(0).assume();
+    let mx = g.positions.get(0).assume();
+    let mut_mn = mn;
+    let mut_mx = mx;
+    let k = 0;
+    while k < g.positions.len() {
+      let v = g.positions.get(k).assume();
+      if v.x < mut_mn.x { mut_mn = V3d({ x: v.x, y: mut_mn.y, z: mut_mn.z }); }
+      if v.y < mut_mn.y { mut_mn = V3d({ x: mut_mn.x, y: v.y, z: mut_mn.z }); }
+      if v.z < mut_mn.z { mut_mn = V3d({ x: mut_mn.x, y: mut_mn.y, z: v.z }); }
+      if v.x > mut_mx.x { mut_mx = V3d({ x: v.x, y: mut_mx.y, z: mut_mx.z }); }
+      if v.y > mut_mx.y { mut_mx = V3d({ x: mut_mx.x, y: v.y, z: mut_mx.z }); }
+      if v.z > mut_mx.z { mut_mx = V3d({ x: mut_mx.x, y: mut_mx.y, z: v.z }); }
+      k += 1;
+    }
+    out ++= ",\"local_bounds\":\{\"min\":[" ++ jf32(mut_mn.x) ++ "," ++ jf32(mut_mn.y) ++ "," ++ jf32(mut_mn.z) ++
+      "],\"max\":[" ++ jf32(mut_mx.x) ++ "," ++ jf32(mut_mx.y) ++ "," ++ jf32(mut_mx.z) ++ "]}";
+  } else {
+    out ++= ",\"local_bounds\":null";
+  }
+  let has_pos = g.morph_targets.len() > 0 and g.morph_targets.get(0).assume().has_vertices;
+  let has_nrm = g.morph_targets.len() > 0 and g.morph_targets.get(0).assume().has_normals;
+  if has_pos {
+    out ++= ",\"positions\":\{\"count\":" ++ (g.num_vertices as String) ++
+      ",\"hash\":\"" ++ hash_v3_list(&g.positions) ++ "\"}";
+  } else { out ++= ",\"positions\":null"; }
+  if has_nrm {
+    out ++= ",\"normals\":\{\"count\":" ++ (g.num_vertices as String) ++
+      ",\"hash\":\"" ++ hash_v3_list(&g.normals) ++ "\"}";
+  } else { out ++= ",\"normals\":null"; }
+  out ++= ",\"uv_sets\":[";
+  i = 0;
+  let tcs = g.tex_coords;
+  while i < tcs.len() {
+    let set = tcs.get(i).assume();
+    if i > 0 { out ++= ","; }
+    out ++= "\{\"set\":" ++ (i as String) ++ ",\"count\":" ++ (set.len() as String) ++
+      ",\"hash\":\"" ++ hash_v2_list(&set) ++ "\"}";
+    i += 1;
+  }
+  out ++= "]";
+  if g.has_prelit {
+    out ++= ",\"colors\":\{\"count\":" ++ (g.colors.len() as String) ++
+      ",\"hash\":\"" ++ hash_colors(&g.colors) ++ "\"}";
+  } else { out ++= ",\"colors\":null"; }
+  if !g.native {
+    out ++= ",\"triangles\":\{\"count\":" ++ (g.triangles.len() as String) ++
+      ",\"present\":" ++ jbool(g.triangles.len() > 0 or g.num_triangles == 0) ++
+      ",\"hash\":\"" ++ hash_triangles(&g.triangles) ++ "\"," ++
+      "\"material_counts\":" ++ triangles_material_counts_json(&g.triangles) ++ "}";
+  } else { out ++= ",\"triangles\":null"; }
+  out ++= ",\"mesh\":" ++ dump_mesh_header(&g);
+  // skin plugin
+  let skin_json = "null";
+  let pi = 0;
+  while pi < g.plugins.len() {
+    let pc = g.plugins.get(pi).assume();
+    if pc.id == ID_SKIN {
+      skin_json = dump_skin(&b, &g, &pc);
+    }
+    pi += 1;
+  }
+  out ++= ",\"skin\":" ++ skin_json ++ ",\"user_data\":null,\"materials\":[";
+  i = 0;
+  while i < g.materials.len() {
+    let m = g.materials.get(i).assume();
+    if i > 0 { out ++= ","; }
+    out ++= dump_material(&b, &m, &td, &names, &masks);
+    i += 1;
+  }
+  out ++= "]}";
+  out
+}
+
+pub fn dump_clump(label: String, dff_path: String, txd_path: String, paired_txd_index: I32) -> String {
+  let dff = Buffer::from_file(dff_path).assume();
+  let dff_len = dff.byte_len();
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let mut_names = names;
+  let mut_masks = masks;
+  let mut_td = empty_txd();
+  if txd_path != "" {
+    let txd = Buffer::from_file(txd_path).assume();
+    let txd_len = txd.byte_len();
+    let td = parse_txd(&txd, txd_len);
+    let i = 0;
+    while i < td.textures.len() {
+      let t = td.textures.get(i).assume();
+      mut_names.push_back(t.name);
+      mut_masks.push_back(t.mask);
+      i += 1;
+    }
+    mut_td = td;
+    txd.free().or_use(());
+  }
+  let clump = parse_clump(&dff, dff_len, &mut_names, &mut_masks);
+  let plugin_ids: Array[N32] = Array::empty;
+  let mut_plugins = plugin_ids;
+  let raw_exts: Array[String] = Array::empty;
+  let mut_exts = raw_exts;
+  // collect clump-level plugins
+  let pi = 0;
+  while pi < clump.plugins.len() {
+    let pc = clump.plugins.get(pi).assume();
+    mut_plugins.push_back(pc.id);
+    mut_exts.push_back(raw_ext_json(&dff, &pc));
+    pi += 1;
+  }
+
+  let out = "\{\"source\":\"" ++ jstr(label) ++ "\",\"file_size\":" ++ (dff_len as String) ++
+    ",\"file_hash\":\"" ++ hash_file(&dff) ++ "\"," ++
+    "\"paired_txd_index\":" ++ (if paired_txd_index >= +0 { paired_txd_index as String } else { "null" }) ++
+    ",\"version\":" ++ (clump.version as String) ++
+    ",\"version_hex\":\"" ++ hex32(clump.version) ++ "\"," ++
+    "\"build\":" ++ (clump.build as String) ++
+    ",\"build_hex\":\"" ++ hex32(clump.build) ++ "\"," ++
+    "\"loaded\":1" ++
+    ",\"raw_struct_num_atomics\":" ++ (clump.requested_atomics as String) ++
+    ",\"raw_struct_num_lights\":" ++ (clump.num_lights as String) ++
+    ",\"raw_struct_num_cameras\":" ++ (clump.num_cameras as String) ++
+    ",\"num_atomics\":" ++ (clump.atomics.len() as String) ++
+    ",\"num_lights\":" ++ (clump.light_frames.len() as String) ++
+    ",\"num_cameras\":" ++ (clump.camera_frames.len() as String) ++
+    ",\"num_frames\":" ++ (clump.frames.len() as String) ++
+    ",\"frames\":[";
+  let hier_json = "";
+  let hier_count: N32 = 0;
+  let i = 0;
+  while i < clump.frames.len() {
+    let f = clump.frames.get(i).assume();
+    if i > 0 { out ++= ","; }
+    let ltm = frame_ltm(&clump, i as I32);
+    let hanim = "null";
+    let fp = 0;
+    while fp < f.plugins.len() {
+      let pc = f.plugins.get(fp).assume();
+      mut_plugins.push_back(pc.id);
+      mut_exts.push_back(raw_ext_json(&dff, &pc));
+      if pc.id == ID_HANIM {
+        let r = read_hanim_plugin_payload(&dff, pc.payload, pc.end);
+        match r {
+          Err(_) {}
+          Ok(hd) {
+            hanim = "\{\"id\":" ++ (hd.id as String) ++ ",\"has_hierarchy\":" ++ jbool(hd.has_hierarchy) ++ "}";
+            if hd.has_hierarchy and hd.hierarchy.num_nodes > 0 {
+              if hier_count > 0 { hier_json ++= ","; }
+              hier_json ++= json_hanim_hierarchy(&hd.hierarchy, i as N32, hier_count);
+              hier_count += 1;
+            }
+          }
+        }
+      }
+      fp += 1;
+    }
+    out ++= "\{\"index\":" ++ (i as String) ++
+      ",\"name\":\"" ++ jstr(frame_name(&clump, i as N32)) ++ "\"," ++
+      "\"parent\":" ++ (f.parent as String) ++
+      ",\"local_matrix_hash\":\"" ++ hash_matrix(f.matrix) ++ "\"," ++
+      "\"ltm_hash\":\"" ++ hash_matrix(ltm) ++ "\"," ++
+      "\"hanim\":" ++ hanim ++ ",\"user_data\":null}";
+    i += 1;
+  }
+  out ++= "],\"hanim_hierarchies\":[" ++ hier_json ++ "],\"atomics\":[";
+  i = 0;
+  while i < clump.atomics.len() {
+    let a = clump.atomics.get(i).assume();
+    if i > 0 { out ++= ","; }
+    let atomic_mfx = false;
+    let ap = 0;
+    while ap < a.plugins.len() {
+      let pc = a.plugins.get(ap).assume();
+      mut_plugins.push_back(pc.id);
+      mut_exts.push_back(raw_ext_json(&dff, &pc));
+      if pc.id == ID_MATFX {
+        if read_matfx_atomic_chunk(&dff, pc.payload, pc.end) { atomic_mfx = true; }
+      }
+      ap += 1;
+    }
+    out ++= "\{\"frame\":" ++ (a.frame as String) ++
+      ",\"geometry\":" ++ (a.geometry as String) ++
+      ",\"flags\":" ++ (a.flags as String) ++
+      ",\"flags_hex\":\"" ++ hex32(a.flags) ++ "\"," ++
+      "\"matfx_effects\":" ++ jbool(atomic_mfx) ++
+      ",\"legacy_skin_hierarchy\":-1}";
+    i += 1;
+  }
+  out ++= "],\"geometries\":[";
+  let total_verts: N32 = 0;
+  let total_tris: N32 = 0;
+  let total_mats: N32 = 0;
+  let total_tex_mats: N32 = 0;
+  let total_indices: N32 = 0;
+  i = 0;
+  while i < clump.geometries.len() {
+    let g = clump.geometries.get(i).assume();
+    if i > 0 { out ++= ","; }
+    let gp = 0;
+    while gp < g.plugins.len() {
+      let pc = g.plugins.get(gp).assume();
+      mut_plugins.push_back(pc.id);
+      mut_exts.push_back(raw_ext_json(&dff, &pc));
+      gp += 1;
+    }
+    let mp = 0;
+    while mp < g.materials.len() {
+      let m = g.materials.get(mp).assume();
+      let mpl = 0;
+      while mpl < m.plugins.len() {
+        let pc = m.plugins.get(mpl).assume();
+        mut_plugins.push_back(pc.id);
+        mut_exts.push_back(raw_ext_json(&dff, &pc));
+        mpl += 1;
+      }
+      let tpl = 0;
+      while tpl < m.texture.plugins.len() {
+        let pc = m.texture.plugins.get(tpl).assume();
+        mut_plugins.push_back(pc.id);
+        mut_exts.push_back(raw_ext_json(&dff, &pc));
+        tpl += 1;
+      }
+      total_mats += 1;
+      if m.textured { total_tex_mats += 1; }
+      mp += 1;
+    }
+    total_verts += g.num_vertices;
+    total_tris += g.num_triangles;
+    if g.mesh_header.present { total_indices += g.mesh_header.total_indices; }
+    out ++= dump_geometry(&dff, &g, i as N32, &mut_plugins, &mut_td, &mut_names, &mut_masks);
+    i += 1;
+  }
+  out ++= "],\"lights\":[],\"cameras\":[]";
+  let (bmin, bmax, bcenter, bradius) = compute_bounds(&clump);
+  out ++= ",\"world_bounds\":\{\"min\":[" ++ jf32(bmin.x) ++ "," ++ jf32(bmin.y) ++ "," ++ jf32(bmin.z) ++
+    "],\"max\":[" ++ jf32(bmax.x) ++ "," ++ jf32(bmax.y) ++ "," ++ jf32(bmax.z) ++
+    "],\"center\":[" ++ jf32(bcenter.x) ++ "," ++ jf32(bcenter.y) ++ "," ++ jf32(bcenter.z) ++
+    "],\"radius\":" ++ jf32(bradius) ++ "}";
+  out ++= ",\"totals\":\{\"frames\":" ++ (clump.frames.len() as String) ++
+    ",\"geometries\":" ++ (clump.geometries.len() as String) ++
+    ",\"atomics\":" ++ (clump.atomics.len() as String) ++
+    ",\"lights\":" ++ (clump.light_frames.len() as String) ++
+    ",\"cameras\":" ++ (clump.camera_frames.len() as String) ++
+    ",\"vertices\":" ++ (total_verts as String) ++
+    ",\"triangles\":" ++ (total_tris as String) ++
+    ",\"materials\":" ++ (total_mats as String) ++
+    ",\"textured_materials\":" ++ (total_tex_mats as String) ++
+    ",\"indices\":" ++ (total_indices as String) ++ "}";
+  out ++= ",\"plugin_ids\":[";
+  i = 0;
+  while i < mut_plugins.len() {
+    if i > 0 { out ++= ","; }
+    out ++= (mut_plugins.get(i).assume() as String);
+    i += 1;
+  }
+  out ++= "],\"raw_extensions\":[";
+  i = 0;
+  while i < mut_exts.len() {
+    if i > 0 { out ++= ","; }
+    out ++= mut_exts.get(i).assume();
+    i += 1;
+  }
+  out ++= "]}";
+  dff.free().or_use(());
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Top-level writer used by generated runner
+// ---------------------------------------------------------------------------
+
+pub fn write_dump(
+  &io: &IO,
+  out_path: String,
+  &txds: &Array[String],
+  &clumps: &Array[String],
+) {
+  let all = "\{\"schema\":\"vine-librw-dump/1\",\"txds\":[";
+  let i = 0;
+  while i < txds.len() {
+    if i > 0 { all ++= ","; }
+    all ++= txds.get(i).assume();
+    i += 1;
+  }
+  all ++= "],\"clumps\":[";
+  i = 0;
+  while i < clumps.len() {
+    if i > 0 { all ++= ","; }
+    all ++= clumps.get(i).assume();
+    i += 1;
+  }
+  all ++= "]}";
+  let f = File::create(&io, out_path).assume();
+  f.write_string(&io, all).assume();
+  f.close(&io);
+}

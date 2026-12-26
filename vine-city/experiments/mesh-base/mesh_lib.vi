@@ -1,0 +1,1936 @@
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::display::{Display, surface::Surface};
+use #root::IO::File;
+
+// ---------------------------------------------------------------------------
+// Chunk stream reader (ports librw base.cpp stream / findChunk semantics)
+// ---------------------------------------------------------------------------
+
+pub const ID_NAOBJECT: N32 = 0x0000;
+pub const ID_STRUCT: N32 = 0x0001;
+pub const ID_STRING: N32 = 0x0002;
+pub const ID_EXTENSION: N32 = 0x0003;
+pub const ID_TEXTURE: N32 = 0x0006;
+pub const ID_MATERIAL: N32 = 0x0007;
+pub const ID_MATLIST: N32 = 0x0008;
+pub const ID_FRAMELIST: N32 = 0x000e;
+pub const ID_GEOMETRY: N32 = 0x000f;
+pub const ID_CLUMP: N32 = 0x0010;
+pub const ID_ATOMIC: N32 = 0x0014;
+pub const ID_TEXTURENATIVE: N32 = 0x0015;
+pub const ID_TEXDICTIONARY: N32 = 0x0016;
+pub const ID_GEOMETRYLIST: N32 = 0x001a;
+
+pub struct* ChunkHdr({
+  ok: Bool,
+  typ: N32,
+  length: N32,
+  libid: N32,
+  version: N32,
+  build: N32,
+  payload: N32,
+  end: N32,
+});
+
+fn bad_chunk() -> ChunkHdr {
+  ChunkHdr({
+    ok: false, typ: 0, length: 0, libid: 0, version: 0, build: 0, payload: 0, end: 0,
+  })
+}
+
+fn ld_u8(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+fn ld_u16(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u16_le(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+fn ld_u32(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u32_le(off) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+fn ld_f32(&b: &Buffer, off: N32) -> F32 {
+  F32::from_bits(ld_u32(&b, off))
+}
+
+/// librw libraryIDUnpackVersion.
+pub fn unpack_version(libid: N32) -> N32 {
+  if (libid & 0xFFFF0000) != 0 {
+    (((libid >> 14) & 0x3FF00) + 0x30000) | ((libid >> 16) & 0x3F)
+  } else {
+    libid << 8
+  }
+}
+
+/// librw libraryIDUnpackBuild.
+pub fn unpack_build(libid: N32) -> N32 {
+  if (libid & 0xFFFF0000) != 0 { libid & 0xFFFF } else { 0 }
+}
+
+/// readChunkHeaderInfo: 12-byte header (type, length, library id), bounds-safe.
+fn read_chunk_hdr(&b: &Buffer, start: N32, end: N32) -> ChunkHdr {
+  if end < 12 or start > end - 12 {
+    return bad_chunk();
+  }
+  let typ = ld_u32(&b, start);
+  let length = ld_u32(&b, start + 4);
+  let libid = ld_u32(&b, start + 8);
+  let payload = start + 12;
+  let version = unpack_version(libid);
+  let build = unpack_build(libid);
+  if length > end - payload {
+    return ChunkHdr({
+      ok: false, typ, length, libid, version, build, payload, end: payload,
+    });
+  }
+  ChunkHdr({
+    ok: true, typ, length, libid, version, build, payload, end: payload + length,
+  })
+}
+
+/// findChunk: scan forward over chunks, skip non-matching lengths, stop at
+/// ID_NAOBJECT or truncated bounds, return the matching chunk window.
+fn find_chunk(&b: &Buffer, start: N32, end: N32, want: N32) -> ChunkHdr {
+  let p = start;
+  let done = end < 12;
+  let out = bad_chunk();
+  while !done {
+    if p > end - 12 {
+      done = true;
+    } else {
+      let h = read_chunk_hdr(&b, p, end);
+      when {
+        !h.ok { done = true; }
+        h.typ == ID_NAOBJECT { done = true; }
+        h.typ == want { out = h; done = true; }
+        _ { p = h.end; }
+      }
+    }
+  }
+  out
+}
+
+/// Read a NUL-terminated ASCII name from a fixed/string payload into a Vine String.
+fn read_cstr(&b: &Buffer, off: N32, max_len: N32) -> String {
+  let chars = [];
+  let i = 0;
+  let stop = false;
+  while i < max_len and !stop {
+    let c = ld_u8(&b, off + i);
+    if c == 0 {
+      stop = true;
+    } else {
+      chars.push_back(c as Char);
+      i += 1;
+    }
+  }
+  chars as String
+}
+
+// ---------------------------------------------------------------------------
+// Small math layer (matches surface-display renderer Mat4 conventions)
+// ---------------------------------------------------------------------------
+
+pub struct* Vec2({ u: F32, v: F32 });
+
+pub struct* Vec3({ x: F32, y: F32, z: F32 });
+pub struct* Vec4({ x: F32, y: F32, z: F32, w: F32 });
+pub struct* Color({ r: F32, g: F32, b: F32 });
+
+/// 4x4 matrix stored as columns (column-vector convention).
+pub struct* Mat4((Vec4, Vec4, Vec4, Vec4));
+
+pub mod Vec3 {
+  pub fn add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z })
+  }
+
+  pub fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z })
+  }
+
+  pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3({
+      x: a.y * b.z - a.z * b.y,
+      y: a.z * b.x - a.x * b.z,
+      z: a.x * b.y - a.y * b.x,
+    })
+  }
+
+  pub fn dot(a: Vec3, b: Vec3) -> F32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+  }
+
+  pub fn length(a: Vec3) -> F32 {
+    (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+  }
+
+  pub fn normalize(a: Vec3) -> Vec3 {
+    let l = length(a);
+    if l == 0.0 {
+      Vec3({ x: 0.0, y: 0.0, z: 0.0 })
+    } else {
+      let inv = 1.0 / l;
+      Vec3({ x: a.x * inv, y: a.y * inv, z: a.z * inv })
+    }
+  }
+}
+
+pub mod Vec4 {
+  pub fn new(x: F32, y: F32, z: F32, w: F32) -> Vec4 {
+    Vec4({ x, y, z, w })
+  }
+}
+
+pub mod Color {
+  pub fn new(r: F32, g: F32, b: F32) -> Color {
+    Color({ r, g, b })
+  }
+}
+
+pub mod Mat4 {
+  pub fn identity() -> Mat4 {
+    Mat4((
+      Vec4({ x: 1.0, y: 0.0, z: 0.0, w: 0.0 }),
+      Vec4({ x: 0.0, y: 1.0, z: 0.0, w: 0.0 }),
+      Vec4({ x: 0.0, y: 0.0, z: 1.0, w: 0.0 }),
+      Vec4({ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+    ))
+  }
+
+  pub fn perspective(focal: F32, aspect: F32, near: F32, far: F32) -> Mat4 {
+    let nf = 1.0 / (near - far);
+    Mat4((
+      Vec4({ x: focal / aspect, y: 0.0, z: 0.0, w: 0.0 }),
+      Vec4({ x: 0.0, y: focal, z: 0.0, w: 0.0 }),
+      Vec4({ x: 0.0, y: 0.0, z: (far + near) * nf, w: -1.0 }),
+      Vec4({ x: 0.0, y: 0.0, z: 2.0 * far * near * nf, w: 0.0 }),
+    ))
+  }
+
+  pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = Vec3::normalize(Vec3::sub(target, eye));
+    let s = Vec3::normalize(Vec3::cross(f, up));
+    let u = Vec3::cross(s, f);
+    Mat4((
+      Vec4({ x: s.x, y: u.x, z: -f.x, w: 0.0 }),
+      Vec4({ x: s.y, y: u.y, z: -f.y, w: 0.0 }),
+      Vec4({ x: s.z, y: u.z, z: -f.z, w: 0.0 }),
+      Vec4({
+        x: -Vec3::dot(s, eye),
+        y: -Vec3::dot(u, eye),
+        z: Vec3::dot(f, eye),
+        w: 1.0,
+      }),
+    ))
+  }
+
+  pub fn mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    let Mat4((c0, c1, c2, c3)) = m;
+    Vec4({
+      x: c0.x * v.x + c1.x * v.y + c2.x * v.z + c3.x * v.w,
+      y: c0.y * v.x + c1.y * v.y + c2.y * v.z + c3.y * v.w,
+      z: c0.z * v.x + c1.z * v.y + c2.z * v.z + c3.z * v.w,
+      w: c0.w * v.x + c1.w * v.y + c2.w * v.z + c3.w * v.w,
+    })
+  }
+
+  pub fn mul(a: Mat4, b: Mat4) -> Mat4 {
+    let Mat4((b0, b1, b2, b3)) = b;
+    Mat4((
+      mul_vec4(a, b0),
+      mul_vec4(a, b1),
+      mul_vec4(a, b2),
+      mul_vec4(a, b3),
+    ))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TXD parser (ports librw texture.cpp + d3d/d3d8.cpp readNativeTexture)
+// ---------------------------------------------------------------------------
+
+pub const ERR_BAD_TXD: N32 = 0;
+
+pub struct* TextureInfo({
+  name: String,
+  mask: String,
+  filter_addressing: N32,
+  format: N32,
+  has_alpha: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+  num_levels: N32,
+  tex_type: N32,
+  compression: N32,
+  level0_offset: N32,
+  level0_size: N32,
+});
+
+pub struct* TexDictionary({
+  version: N32,
+  build: N32,
+  num_textures: N32,
+  device: N32,
+  textures: Array[TextureInfo],
+});
+
+pub fn parse_txd(&b: &Buffer, len: N32) -> TexDictionary {
+  let td = find_chunk(&b, 0, len, ID_TEXDICTIONARY);
+  if !td.ok {
+    return TexDictionary({
+      version: 0, build: 0, num_textures: 0, device: 0, textures: Array::empty,
+    });
+  }
+  let st = find_chunk(&b, td.payload, td.end, ID_STRUCT);
+  if !st.ok or st.length < 4 {
+    return TexDictionary({
+      version: td.version, build: td.build, num_textures: 0, device: 0,
+      textures: Array::empty,
+    });
+  }
+  let num_tex = ld_u16(&b, st.payload);
+  let device = ld_u16(&b, st.payload + 2);
+  let textures = Array::empty;
+  let cursor = st.end;
+  let cur = cursor;
+  let count = 0;
+  while count < num_tex {
+    let tn = find_chunk(&b, cur, td.end, ID_TEXTURENATIVE);
+    if !tn.ok {
+      count = num_tex;
+    } else {
+      cur = tn.end;
+      let ns = find_chunk(&b, tn.payload, tn.end, ID_STRUCT);
+      if !ns.ok or ns.length < 88 {
+        count = num_tex;
+      } else {
+        let p = ns.payload;
+        let filter_addressing = ld_u32(&b, p + 4);
+        let name = read_cstr(&b, p + 8, 32);
+        let mask = read_cstr(&b, p + 40, 32);
+        let format = ld_u32(&b, p + 72);
+        let has_alpha = ld_u32(&b, p + 76);
+        let width = ld_u16(&b, p + 80);
+        let height = ld_u16(&b, p + 82);
+        let depth = ld_u8(&b, p + 84);
+        let num_levels = ld_u8(&b, p + 85);
+        let tex_type = ld_u8(&b, p + 86);
+        let compression = ld_u8(&b, p + 87);
+        let lv = ns.payload + 88;
+        when {
+          (format & 0x4000) != 0 { lv += 128; }
+          (format & 0x2000) != 0 { lv += 1024; }
+          _ {}
+        }
+        let level0_size = if lv + 4 <= tn.end { ld_u32(&b, lv) } else { 0 };
+        let level0_offset = lv + 4;
+        let info = TextureInfo({
+          name, mask, filter_addressing, format, has_alpha, width, height, depth,
+          num_levels, tex_type, compression, level0_offset, level0_size,
+        });
+        textures.push_back(info);
+        count += 1;
+      }
+    }
+  }
+  TexDictionary({
+    version: td.version, build: td.build, num_textures: num_tex, device,
+    textures,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// DXT decode (ports d3d compression semantics: DXT1 / DXT3 / basic DXT5)
+// ---------------------------------------------------------------------------
+
+fn pack_rgb(r: N32, g: N32, b: N32) -> N32 {
+  ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+fn rgb565(c: N32) -> N32 {
+  let r5 = (c >> 11) & 31;
+  let g6 = (c >> 5) & 63;
+  let b5 = c & 31;
+  let r = (r5 << 3) | (r5 >> 2);
+  let g = (g6 << 2) | (g6 >> 4);
+  let b = (b5 << 3) | (b5 >> 2);
+  pack_rgb(r, g, b)
+}
+
+fn blend_rgb(a: N32, b: N32, wa: N32, wb: N32, wd: N32) -> N32 {
+  let r = (((a >> 16) & 0xFF) * wa + ((b >> 16) & 0xFF) * wb) / wd;
+  let g = (((a >> 8) & 0xFF) * wa + ((b >> 8) & 0xFF) * wb) / wd;
+  let bl = ((a & 0xFF) * wa + (b & 0xFF) * wb) / wd;
+  pack_rgb(r, g, bl)
+}
+
+fn pick_pal(p0: N32, p1: N32, p2: N32, p3: N32, ci: N32) -> N32 {
+  when {
+    ci == 0 { p0 }
+    ci == 1 { p1 }
+    ci == 2 { p2 }
+    _ { p3 }
+  }
+}
+
+/// Decode texture level 0 into `out` (w*h RGBA words 0xAARRGGBB).
+/// Returns alpha classification: 0 opaque, 1 cutout (0/255), 2 smooth alpha.
+pub fn decode_texture(&b: &Buffer, &out: &Buffer, tex: TextureInfo) -> N32 {
+  let w = tex.width;
+  let h = tex.height;
+  let comp = tex.compression;
+  let data_off = tex.level0_offset;
+  let saw_zero = false;
+  let saw_smooth = false;
+  if comp == 1 or comp == 3 or comp == 5 {
+    let blocks_x = (w + 3) / 4;
+    let block_size = if comp == 1 { 8 } else { 16 };
+    let by = 0;
+    while by < h {
+      let bx = 0;
+      while bx < w {
+        let block_index = (by / 4) * blocks_x + (bx / 4);
+        let off = data_off + block_index * block_size;
+        let color_off = off;
+        let a_lo = 0;
+        let a_hi = 0;
+        let a0 = 0;
+        let a1 = 0;
+        let bits_lo = 0;
+        let bits_hi = 0;
+        if comp == 3 {
+          a_lo = ld_u32(&b, off);
+          a_hi = ld_u32(&b, off + 4);
+          color_off = off + 8;
+        }
+        if comp == 5 {
+          a0 = ld_u8(&b, off);
+          a1 = ld_u8(&b, off + 1);
+          // DXT5 alpha indices are 48 bits starting at byte 2; read as 3 bytes + 3 bytes
+          bits_lo = ld_u8(&b, off + 2) | (ld_u8(&b, off + 3) << 8) | (ld_u8(&b, off + 4) << 16);
+          bits_hi = ld_u8(&b, off + 5) | (ld_u8(&b, off + 6) << 8) | (ld_u8(&b, off + 7) << 16);
+          color_off = off + 8;
+        }
+        let c0 = ld_u16(&b, color_off);
+        let c1 = ld_u16(&b, color_off + 2);
+        let idx = ld_u32(&b, color_off + 4);
+        let p0 = rgb565(c0);
+        let p1 = rgb565(c1);
+        let p2 = 0;
+        let p3 = 0;
+        let cutout4 = false;
+        if comp == 1 and c0 <= c1 {
+          p2 = blend_rgb(p0, p1, 1, 1, 2);
+          p3 = 0;
+          cutout4 = true;
+        } else {
+          p2 = blend_rgb(p0, p1, 2, 1, 3);
+          p3 = blend_rgb(p0, p1, 1, 2, 3);
+        }
+        let a_pal0 = 255;
+        let a_pal1 = 255;
+        let a_pal2 = 255;
+        let a_pal3 = 255;
+        let a_pal4 = 255;
+        let a_pal5 = 255;
+        let a_pal6 = 255;
+        let a_pal7 = 255;
+        if comp == 5 {
+          a_pal0 = a0;
+          a_pal1 = a1;
+          if a0 > a1 {
+            a_pal2 = (6 * a0 + 1 * a1) / 7;
+            a_pal3 = (5 * a0 + 2 * a1) / 7;
+            a_pal4 = (4 * a0 + 3 * a1) / 7;
+            a_pal5 = (3 * a0 + 4 * a1) / 7;
+            a_pal6 = (2 * a0 + 5 * a1) / 7;
+            a_pal7 = (1 * a0 + 6 * a1) / 7;
+          } else {
+            a_pal2 = (4 * a0 + 1 * a1) / 5;
+            a_pal3 = (3 * a0 + 2 * a1) / 5;
+            a_pal4 = (2 * a0 + 3 * a1) / 5;
+            a_pal5 = (1 * a0 + 4 * a1) / 5;
+            a_pal6 = 0;
+            a_pal7 = 255;
+          }
+        }
+        let py = 0;
+        while py < 4 {
+          let y = by + py;
+          if y < h {
+            let px = 0;
+            while px < 4 {
+              let x = bx + px;
+              if x < w {
+                let n = py * 4 + px;
+                let ci = (idx >> (n * 2)) & 3;
+                let alpha = 255;
+                let col = p0;
+                when {
+                  comp == 1 {
+                    col = pick_pal(p0, p1, p2, p3, ci);
+                    if cutout4 and ci == 3 {
+                      alpha = 0;
+                    }
+                  }
+                  comp == 3 {
+                    // DXT3 color block is always 4-color mode (p2/p3 already set).
+                    col = pick_pal(p0, p1, p2, p3, ci);
+                    let nib = if n < 8 {
+                      (a_lo >> (n * 4)) & 15
+                    } else {
+                      (a_hi >> ((n - 8) * 4)) & 15
+                    };
+                    alpha = (nib << 4) | nib;
+                  }
+                  _ {
+                    col = pick_pal(p0, p1, p2, p3, ci);
+                    let ai = if n < 8 {
+                      (bits_lo >> (n * 3)) & 7
+                    } else {
+                      (bits_hi >> ((n - 8) * 3)) & 7
+                    };
+                    alpha = when {
+                      ai == 0 { a_pal0 }
+                      ai == 1 { a_pal1 }
+                      ai == 2 { a_pal2 }
+                      ai == 3 { a_pal3 }
+                      ai == 4 { a_pal4 }
+                      ai == 5 { a_pal5 }
+                      ai == 6 { a_pal6 }
+                      _ { a_pal7 }
+                    };
+                  }
+                }
+                let word = (alpha << 24) | col;
+                out.store_u32(y * w + x, word).or_use(());
+                if alpha == 0 {
+                  saw_zero = true;
+                } else {
+                  if alpha < 255 {
+                    saw_smooth = true;
+                  }
+                }
+              }
+              px += 1;
+            }
+          }
+          py += 1;
+        }
+        bx += 4;
+      }
+      by += 4;
+    }
+  } else {
+    // Basic uncompressed fallbacks: C8888 (32-bit), C565 (16-bit), C888 (24-bit).
+    let fmt = tex.format & 0x0F00;
+    let n = w * h;
+    let i = 0;
+    while i < n {
+      let alpha = 255;
+      let col = 0;
+      when {
+        fmt == 0x0500 {
+          let off = data_off + i * 4;
+          let b0 = ld_u8(&b, off);
+          let g0 = ld_u8(&b, off + 1);
+          let r0 = ld_u8(&b, off + 2);
+          alpha = ld_u8(&b, off + 3);
+          col = pack_rgb(r0, g0, b0);
+        }
+        fmt == 0x0200 {
+          let off = data_off + i * 2;
+          col = rgb565(ld_u16(&b, off));
+        }
+        fmt == 0x0600 {
+          let off = data_off + i * 3;
+          let b0 = ld_u8(&b, off);
+          let g0 = ld_u8(&b, off + 1);
+          let r0 = ld_u8(&b, off + 2);
+          col = pack_rgb(r0, g0, b0);
+        }
+        _ {
+          col = 0xFF00FF;
+          alpha = 255;
+        }
+      }
+      out.store_u32(i, (alpha << 24) | col).or_use(());
+      if alpha == 0 {
+        saw_zero = true;
+      } else {
+        if alpha < 255 {
+          saw_smooth = true;
+        }
+      }
+      i += 1;
+    }
+  }
+  when {
+    saw_smooth { 2 }
+    saw_zero { 1 }
+    _ { 0 }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DFF (Clump) parser (ports librw clump/frame/geometry/material stream logic)
+// ---------------------------------------------------------------------------
+
+pub struct* FrameInfo({
+  right: Vec3,
+  up: Vec3,
+  at: Vec3,
+  pos: Vec3,
+  parent: I32,
+});
+
+pub struct* MaterialInfo({
+  color: N32,
+  textured: Bool,
+  tex_name: String,
+  tex_mask: String,
+  tex_index: I32,
+  surf_ambient: F32,
+  surf_specular: F32,
+  surf_diffuse: F32,
+});
+
+pub struct* TriIdx({ a: N32, b: N32, c: N32, mat: N32 });
+
+pub struct* GeometryInfo({
+  flags: N32,
+  num_vertices: N32,
+  num_triangles: N32,
+  num_morph: N32,
+  num_tex_sets: N32,
+  has_prelit: Bool,
+  positions: Array[Vec3],
+  normals: Array[Vec3],
+  uvs: Array[Vec2],
+  colors: Array[N32],
+  tris: Array[TriIdx],
+  materials: Array[MaterialInfo],
+  bound_center: Vec3,
+  bound_radius: F32,
+  skipped_chunks: N32,
+});
+
+pub struct* AtomicInfo({ frame: N32, geometry: N32, flags: N32 });
+
+pub struct* Clump({
+  version: N32,
+  build: N32,
+  requested_atomics: N32,
+  num_lights: N32,
+  num_cameras: N32,
+  frames: Array[FrameInfo],
+  frame_names: Array[String],
+  geometries: Array[GeometryInfo],
+  atomics: Array[AtomicInfo],
+  num_materials: N32,
+  skipped_plugin_chunks: N32,
+});
+
+fn find_tex_index(&textures: &Array[TextureInfo], name: String, mask: String) -> I32 {
+  let n = textures.len();
+  let i = 0;
+  let found = -1;
+  while i < n and found < +0 {
+    let t = textures.get(i).assume();
+    if t.name == name {
+      found = i as I32;
+    } else {
+      if mask != "" and t.mask == mask {
+        found = i as I32;
+      }
+    }
+    i += 1;
+  }
+  found
+}
+
+fn parse_material_texture(&b: &Buffer, tc: ChunkHdr, &textures: &Array[TextureInfo]) -> (String, String, I32) {
+  let ts = find_chunk(&b, tc.payload, tc.end, ID_STRUCT);
+  let name = "";
+  let mask = "";
+  if ts.ok {
+    let s1 = find_chunk(&b, ts.end, tc.end, ID_STRING);
+    if s1.ok {
+      name = read_cstr(&b, s1.payload, s1.length);
+      let s2 = find_chunk(&b, s1.end, tc.end, ID_STRING);
+      if s2.ok {
+        mask = read_cstr(&b, s2.payload, s2.length);
+      }
+    }
+  }
+  let idx = find_tex_index(&textures, name, mask);
+  (name, mask, idx)
+}
+
+fn parse_material(&b: &Buffer, m: ChunkHdr, &textures: &Array[TextureInfo]) -> MaterialInfo {
+  let ms = find_chunk(&b, m.payload, m.end, ID_STRUCT);
+  let color = 0xFFFFFFFF;
+  let textured = false;
+  let tex_name = "";
+  let tex_mask = "";
+  let tex_index: I32 = -1;
+  let amb = 1.0;
+  let spec = 1.0;
+  let diff = 1.0;
+  if ms.ok {
+    let p = ms.payload;
+    color = ld_u32(&b, p + 4);
+    textured = ld_u32(&b, p + 12) != 0;
+    if ms.version >= 0x30400 and ms.length >= 28 {
+      amb = ld_f32(&b, p + 16);
+      spec = ld_f32(&b, p + 20);
+      diff = ld_f32(&b, p + 24);
+    }
+    if textured {
+      let tc = find_chunk(&b, ms.end, m.end, ID_TEXTURE);
+      if tc.ok {
+        let (n, mk, idx) = parse_material_texture(&b, tc, &textures);
+        tex_name = n;
+        tex_mask = mk;
+        tex_index = idx;
+      }
+    }
+  }
+  MaterialInfo({
+    color, textured, tex_name, tex_mask, tex_index,
+    surf_ambient: amb, surf_specular: spec, surf_diffuse: diff,
+  })
+}
+
+fn parse_matlist(&b: &Buffer, ml: ChunkHdr, &textures: &Array[TextureInfo]) -> (Array[MaterialInfo], N32) {
+  let s = find_chunk(&b, ml.payload, ml.end, ID_STRUCT);
+  let mats: Array[MaterialInfo] = Array::empty;
+  let skipped = 0;
+  if s.ok and s.length >= 4 {
+    let num = ld_u32(&b, s.payload);
+    let cursor = s.end;
+    let i = 0;
+    while i < num {
+      let idx = ld_u32(&b, s.payload + 4 + i * 4) as I32;
+      if idx >= +0 {
+        if (idx as N32) < mats.len() {
+          let prev = mats.get(idx as N32).assume();
+          mats.push_back(prev);
+        }
+        i += 1;
+      } else {
+        let mchunk = find_chunk(&b, cursor, ml.end, ID_MATERIAL);
+        if !mchunk.ok {
+          i = num;
+        } else {
+          cursor = mchunk.end;
+          let mat = parse_material(&b, mchunk, &textures);
+          mats.push_back(mat);
+          i += 1;
+        }
+      }
+    }
+  }
+  (mats, skipped)
+}
+
+fn parse_geometry(&b: &Buffer, g: ChunkHdr, &textures: &Array[TextureInfo]) -> GeometryInfo {
+  let st = find_chunk(&b, g.payload, g.end, ID_STRUCT);
+  let flags = 0;
+  let num_tris = 0;
+  let num_verts = 0;
+  let num_morph = 0;
+  let num_tex_sets = 0;
+  let has_prelit = false;
+  let positions = Array::empty;
+  let normals = Array::empty;
+  let uvs = Array::empty;
+  let colors = Array::empty;
+  let tris = Array::empty;
+  let materials = Array::empty;
+  let bc = Vec3({ x: 0.0, y: 0.0, z: 0.0 });
+  let br = 0.0;
+  let skipped = 0;
+  if st.ok and st.length >= 16 {
+    let v = st.version;
+    let raw_flags = ld_u32(&b, st.payload);
+    num_tris = ld_u32(&b, st.payload + 4);
+    num_verts = ld_u32(&b, st.payload + 8);
+    num_morph = ld_u32(&b, st.payload + 12);
+    flags = raw_flags & 0xFF00FFFF;
+    num_tex_sets = (raw_flags >> 16) & 0xFF;
+    if num_tex_sets == 0 {
+      when {
+        (flags & 0x04) != 0 { num_tex_sets = 1; }
+        (flags & 0x80) != 0 { num_tex_sets = 2; }
+        _ {}
+      }
+    }
+    has_prelit = (flags & 0x08) != 0;
+    let q = st.payload + 16;
+    if v < 0x34000 {
+      q += 12; // old surface properties in geometry struct
+    }
+    if (flags & 0x01000000) == 0 {
+      if has_prelit {
+        let i = 0;
+        while i < num_verts {
+          colors.push_back(ld_u32(&b, q));
+          q += 4;
+          i += 1;
+        }
+      }
+      let s = 0;
+      while s < num_tex_sets {
+        if s == 0 {
+          let i = 0;
+          while i < num_verts {
+            let u = ld_f32(&b, q);
+            let vv = ld_f32(&b, q + 4);
+            uvs.push_back(Vec2({ u, v: vv }));
+            q += 8;
+            i += 1;
+          }
+        } else {
+          q += num_verts * 8;
+        }
+        s += 1;
+      }
+      let i = 0;
+      while i < num_tris {
+        let t0 = ld_u32(&b, q);
+        let t1 = ld_u32(&b, q + 4);
+        tris.push_back(TriIdx({
+          a: (t0 >> 16) & 0xFFFF,
+          b: t0 & 0xFFFF,
+          c: (t1 >> 16) & 0xFFFF,
+          mat: t1 & 0xFFFF,
+        }));
+        q += 8;
+        i += 1;
+      }
+    }
+    let mi = 0;
+    while mi < num_morph {
+      let cx = ld_f32(&b, q);
+      let cy = ld_f32(&b, q + 4);
+      let cz = ld_f32(&b, q + 8);
+      let cr = ld_f32(&b, q + 12);
+      let hv = ld_u32(&b, q + 16);
+      let hn = ld_u32(&b, q + 20);
+      q += 24;
+      if mi == 0 {
+        bc = Vec3({ x: cx, y: cy, z: cz });
+        br = cr;
+      }
+      if hv != 0 {
+        let i = 0;
+        while i < num_verts {
+          let x = ld_f32(&b, q);
+          let y = ld_f32(&b, q + 4);
+          let z = ld_f32(&b, q + 8);
+          if mi == 0 {
+            positions.push_back(Vec3({ x, y, z }));
+          }
+          q += 12;
+          i += 1;
+        }
+      }
+      if hn != 0 {
+        let i = 0;
+        while i < num_verts {
+          let x = ld_f32(&b, q);
+          let y = ld_f32(&b, q + 4);
+          let z = ld_f32(&b, q + 8);
+          if mi == 0 {
+            normals.push_back(Vec3({ x, y, z }));
+          }
+          q += 12;
+          i += 1;
+        }
+      }
+      mi += 1;
+    }
+    let ml = find_chunk(&b, q, g.end, ID_MATLIST);
+    if ml.ok {
+      let (mats, sk) = parse_matlist(&b, ml, &textures);
+      materials = mats;
+      skipped += sk;
+    }
+  }
+  GeometryInfo({
+    flags, num_vertices: num_verts, num_triangles: num_tris, num_morph,
+    num_tex_sets, has_prelit, positions, normals, uvs, colors, tris, materials,
+    bound_center: bc, bound_radius: br, skipped_chunks: skipped,
+  })
+}
+
+pub fn parse_dff(&b: &Buffer, len: N32, &textures: &Array[TextureInfo]) -> Clump {
+  let empty = Clump({
+    version: 0, build: 0, requested_atomics: 0, num_lights: 0, num_cameras: 0,
+    frames: Array::empty, frame_names: Array::empty, geometries: Array::empty, atomics: Array::empty,
+    num_materials: 0, skipped_plugin_chunks: 0,
+  });
+  let top = find_chunk(&b, 0, len, ID_CLUMP);
+  if !top.ok {
+    return empty;
+  }
+  let st = find_chunk(&b, top.payload, top.end, ID_STRUCT);
+  if !st.ok or st.length < 4 {
+    return empty;
+  }
+  let req_atomics = ld_u32(&b, st.payload);
+  let num_lights = 0;
+  let num_cameras = 0;
+  if st.version > 0x33000 and st.length >= 12 {
+    num_lights = ld_u32(&b, st.payload + 4);
+    num_cameras = ld_u32(&b, st.payload + 8);
+  }
+  let frames = Array::empty;
+  let frame_names = Array::empty;
+  let fl = find_chunk(&b, st.end, top.end, ID_FRAMELIST);
+  if fl.ok {
+    let fs = find_chunk(&b, fl.payload, fl.end, ID_STRUCT);
+    if fs.ok and fs.length >= 4 {
+      let nfr = ld_u32(&b, fs.payload);
+      let base = fs.payload + 4;
+      let i = 0;
+      while i < nfr and base + i * 56 + 56 <= fs.end {
+        let o = base + i * 56;
+        let f = FrameInfo({
+          right: Vec3({ x: ld_f32(&b, o), y: ld_f32(&b, o + 4), z: ld_f32(&b, o + 8) }),
+          up: Vec3({ x: ld_f32(&b, o + 12), y: ld_f32(&b, o + 16), z: ld_f32(&b, o + 20) }),
+          at: Vec3({ x: ld_f32(&b, o + 24), y: ld_f32(&b, o + 28), z: ld_f32(&b, o + 32) }),
+          pos: Vec3({ x: ld_f32(&b, o + 36), y: ld_f32(&b, o + 40), z: ld_f32(&b, o + 44) }),
+          parent: ld_u32(&b, o + 48) as I32,
+        });
+        frames.push_back(f);
+        i += 1;
+      }
+      // Frame plugin extension chunks: each frame has an EXTENSION (0x03)
+      // containing a NodeName plugin child (0x0253F2FE) with the name bytes.
+      let fcur = fs.end;
+      let fi = 0;
+      while fi < nfr {
+        let name = "";
+        if fcur + 12 <= fl.end {
+          let eh = read_chunk_hdr(&b, fcur, fl.end);
+          if eh.ok and eh.typ == ID_EXTENSION {
+            let nc = find_chunk(&b, eh.payload, eh.end, 0x0253F2FE);
+            if nc.ok {
+              name = read_cstr(&b, nc.payload, nc.length);
+            }
+            fcur = eh.end;
+          } else {
+            if eh.ok {
+              fcur = eh.end;
+            } else {
+              fcur = fl.end;
+            }
+          }
+        }
+        frame_names.push_back(name);
+        fi += 1;
+      }
+    }
+  }
+  let geometries = Array::empty;
+  let cursor = fl.end;
+  if cursor == 0 { cursor = st.end; }
+  let gl = find_chunk(&b, cursor, top.end, ID_GEOMETRYLIST);
+  if gl.ok {
+    let gls = find_chunk(&b, gl.payload, gl.end, ID_STRUCT);
+    let ngeo = 0;
+    let gcur = gls.end;
+    if gls.ok {
+      ngeo = ld_u32(&b, gls.payload);
+    }
+    let i = 0;
+    while i < ngeo {
+      let g = find_chunk(&b, gcur, gl.end, ID_GEOMETRY);
+      if !g.ok {
+        i = ngeo;
+      } else {
+        gcur = g.end;
+        let geo = parse_geometry(&b, g, &textures);
+        geometries.push_back(geo);
+        i += 1;
+      }
+    }
+    cursor = gl.end;
+  }
+  let atomics = Array::empty;
+  let i = 0;
+  while i < req_atomics {
+    let a = find_chunk(&b, cursor, top.end, ID_ATOMIC);
+    if !a.ok {
+      i = req_atomics;
+    } else {
+      cursor = a.end;
+      let as_ = find_chunk(&b, a.payload, a.end, ID_STRUCT);
+      if as_.ok and as_.length >= 12 {
+        atomics.push_back(AtomicInfo({
+          frame: ld_u32(&b, as_.payload),
+          geometry: ld_u32(&b, as_.payload + 4),
+          flags: ld_u32(&b, as_.payload + 8),
+        }));
+      }
+      i += 1;
+    }
+  }
+  let num_materials = 0;
+  let ng = geometries.len();
+  let gi = 0;
+  while gi < ng {
+    let geo = geometries.get(gi).assume();
+    num_materials += geo.materials.len();
+    gi += 1;
+  }
+  let skipped_plugins = 0;
+  let pcur = cursor;
+  while pcur + 12 <= top.end {
+    let h = read_chunk_hdr(&b, pcur, top.end);
+    if !h.ok {
+      pcur = top.end;
+    } else {
+      if h.typ == ID_EXTENSION or h.typ == ID_GEOMETRYLIST {
+        skipped_plugins += 1;
+      }
+      if h.end <= pcur {
+        pcur = top.end;
+      } else {
+        pcur = h.end;
+      }
+    }
+  }
+  Clump({
+    version: top.version, build: top.build, requested_atomics: req_atomics,
+    num_lights, num_cameras, frames, frame_names, geometries, atomics, num_materials,
+    skipped_plugin_chunks: skipped_plugins,
+  })
+}
+
+pub fn frame_name(&clump: &Clump, idx: N32) -> String {
+  if idx < clump.frame_names.len() {
+    clump.frame_names.get(idx).assume()
+  } else {
+    ""
+  }
+}
+
+pub fn find_frame(&clump: &Clump, name: String) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.frame_names.len() and found < +0 {
+    let n = clump.frame_names.get(i).assume();
+    if n == name {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+fn add_wheel_atomic(
+  &atomics: &Array[AtomicInfo],
+  &clump: &Clump,
+  name: String,
+  geometry: N32,
+) {
+  let fidx = find_frame(&clump, name);
+  if fidx >= +0 {
+    atomics.push_back(AtomicInfo({ frame: fidx as N32, geometry, flags: 0x5 }));
+  }
+}
+
+fn scale_geometry_positions(g: GeometryInfo, scale: F32) -> GeometryInfo {
+  let scaled = Array::empty;
+  let i = 0;
+  while i < g.positions.len() {
+    let p = g.positions.get(i).assume();
+    scaled.push_back(Vec3({ x: p.x * scale, y: p.y * scale, z: p.z * scale }));
+    i += 1;
+  }
+  GeometryInfo({
+    flags: g.flags,
+    num_vertices: g.num_vertices,
+    num_triangles: g.num_triangles,
+    num_morph: g.num_morph,
+    num_tex_sets: g.num_tex_sets,
+    has_prelit: g.has_prelit,
+    positions: scaled,
+    normals: g.normals,
+    uvs: g.uvs,
+    colors: g.colors,
+    tris: g.tris,
+    materials: g.materials,
+    bound_center: Vec3({
+      x: g.bound_center.x * scale,
+      y: g.bound_center.y * scale,
+      z: g.bound_center.z * scale,
+    }),
+    bound_radius: g.bound_radius * scale,
+    skipped_chunks: g.skipped_chunks,
+  })
+}
+
+fn find_frame_atomic_geometry(&clump: &Clump, frame: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.atomics.len() and found < +0 {
+    let a = clump.atomics.get(i).assume();
+    if a.frame == frame {
+      found = a.geometry as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+// ---------------------------------------------------------------------------
+// Frame world transforms / model bounds
+// ---------------------------------------------------------------------------
+
+pub fn frame_local_matrix(f: FrameInfo) -> Mat4 {
+  Mat4((
+    Vec4({ x: f.right.x, y: f.right.y, z: f.right.z, w: 0.0 }),
+    Vec4({ x: f.up.x, y: f.up.y, z: f.up.z, w: 0.0 }),
+    Vec4({ x: f.at.x, y: f.at.y, z: f.at.z, w: 0.0 }),
+    Vec4({ x: f.pos.x, y: f.pos.y, z: f.pos.z, w: 1.0 }),
+  ))
+}
+
+fn frame_ltm_rec(&frames: &Array[FrameInfo], idx: I32, depth: N32) -> Mat4 {
+  if idx < +0 or idx as N32 >= frames.len() or depth > 64 {
+    return Mat4::identity();
+  }
+  let f = frames.get(idx as N32).assume();
+  let local = frame_local_matrix(f);
+  if f.parent >= +0 and f.parent as N32 < frames.len() {
+    Mat4::mul(frame_ltm_rec(&frames, f.parent, depth + 1), local)
+  } else {
+    local
+  }
+}
+
+pub fn frame_ltm(&frames: &Array[FrameInfo], idx: I32) -> Mat4 {
+  frame_ltm_rec(&frames, idx, 0)
+}
+
+pub struct* Bounds({
+  min: Vec3,
+  max: Vec3,
+  center: Vec3,
+  radius: F32,
+});
+
+pub fn compute_bounds(&clump: &Clump) -> Bounds {
+  let mnx = 1.0e30;
+  let mny = 1.0e30;
+  let mnz = 1.0e30;
+  let mxx = -1.0e30;
+  let mxy = -1.0e30;
+  let mxz = -1.0e30;
+  let ai = 0;
+  let na = clump.atomics.len();
+  while ai < na {
+    let at = clump.atomics.get(ai).assume();
+    if at.geometry < clump.geometries.len() and at.frame < clump.frames.len() {
+      let geo = clump.geometries.get(at.geometry).assume();
+      let m = frame_ltm(&clump.frames, at.frame as I32);
+      let i = 0;
+      let nv = geo.positions.len();
+      while i < nv {
+        let p = geo.positions.get(i).assume();
+        let w = Mat4::mul_vec4(m, Vec4({ x: p.x, y: p.y, z: p.z, w: 1.0 }));
+        if w.x < mnx { mnx = w.x; }
+        if w.y < mny { mny = w.y; }
+        if w.z < mnz { mnz = w.z; }
+        if w.x > mxx { mxx = w.x; }
+        if w.y > mxy { mxy = w.y; }
+        if w.z > mxz { mxz = w.z; }
+        i += 1;
+      }
+    }
+    ai += 1;
+  }
+  let cx = (mnx + mxx) * 0.5;
+  let cy = (mny + mxy) * 0.5;
+  let cz = (mnz + mxz) * 0.5;
+  let dx = (mxx - mnx) * 0.5;
+  let dy = (mxy - mny) * 0.5;
+  let dz = (mxz - mnz) * 0.5;
+  let r = (dx * dx + dy * dy + dz * dz).sqrt();
+  Bounds({
+    min: Vec3({ x: mnx, y: mny, z: mnz }),
+    max: Vec3({ x: mxx, y: mxy, z: mxz }),
+    center: Vec3({ x: cx, y: cy, z: cz }),
+    radius: r,
+  })
+}
+
+
+// ---------------------------------------------------------------------------
+// Textured RenderWare-style software rasterizer (Vine code, linear Buffers)
+// ---------------------------------------------------------------------------
+
+pub struct* RenderStats({
+  tris_considered: N32,
+  tris_rasterized: N32,
+  rows: N32,
+  pass_opaque: N32,
+  pass_blend: N32,
+});
+
+fn min_f32(a: F32, b: F32) -> F32 {
+  if a < b { a } else { b }
+}
+
+fn max_f32(a: F32, b: F32) -> F32 {
+  if a > b { a } else { b }
+}
+
+fn min_n32(a: N32, b: N32) -> N32 {
+  if a < b { a } else { b }
+}
+
+fn max_n32(a: N32, b: N32) -> N32 {
+  if a > b { a } else { b }
+}
+
+fn ceil_pos_f32(x: F32) -> N32 {
+  if x <= 0.0 {
+    0
+  } else {
+    let n = x as N32;
+    if (n as F32) < x { n + 1 } else { n }
+  }
+}
+
+fn wrap01(x: F32) -> F32 {
+  let i = (x as I32) as F32;
+  let f = x - i;
+  if f < 0.0 { f + 1.0 } else { f }
+}
+
+fn grad_dx(a0: F32, a1: F32, a2: F32, y0: F32, y1: F32, y2: F32, invdet: F32) -> F32 {
+  ((a1 - a0) * (y2 - y0) - (a2 - a0) * (y1 - y0)) * invdet
+}
+
+fn grad_dy(a0: F32, a1: F32, a2: F32, x0: F32, x1: F32, x2: F32, invdet: F32) -> F32 {
+  ((x1 - x0) * (a2 - a0) - (x2 - x0) * (a1 - a0)) * invdet
+}
+
+pub struct* SV({
+  x: F32,
+  y: F32,
+  z: F32,
+  iw: F32,
+  uw: F32,
+  vw: F32,
+});
+
+fn pack_rgb_n(r: N32, g: N32, b: N32) -> N32 {
+  ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+/// Render one camera view into color/depth Buffers.
+/// Pass 0: opaque + binary cutout materials (alpha test, depth write).
+/// Pass 1: smooth-alpha materials (blend over opaque, depth test only, no write).
+pub fn render_view(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+) -> RenderStats {
+  render_view_band(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+    &color, &depth, width, height, eye, target, up, clear, 0, height,
+  )
+}
+
+/// Render one horizontal scanline band [band_y0, band_y1) of a view into the
+/// full-size color/depth Buffers. Only the band's rows are cleared/written;
+/// callers can loop bands to bound IVM graph memory at high resolutions.
+pub fn render_view_band(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+  band_y0: N32,
+  band_y1: N32,
+) -> RenderStats {
+  let band_h = if band_y1 > band_y0 { band_y1 - band_y0 } else { 0 };
+  color.fill(band_y0 * width, band_h * width, clear).or_use(());
+  depth.fill(band_y0 * width, band_h * width, 0xFFFFFFFF).or_use(());
+  let wf = width as F32;
+  let hf = height as F32;
+  let view = Mat4::look_at(eye, target, up);
+  let projection = Mat4::perspective(2.1, wf / hf, 0.5, 200.0);
+  let vp = Mat4::mul(projection, view);
+
+  let tris_considered = 0;
+  let tris_rasterized = 0;
+  let rows = 0;
+  let pass_opaque = 0;
+  let pass_blend = 0;
+
+  let pass = 0;
+  while pass < 2 {
+    let ai = 0;
+    let na = clump.atomics.len();
+    while ai < na {
+      let at = clump.atomics.get(ai).assume();
+      if at.geometry < clump.geometries.len() and at.frame < clump.frames.len() and (at.flags & 0x04) != 0 {
+        let geo = clump.geometries.get(at.geometry).assume();
+        let ltm = frame_ltm(&clump.frames, at.frame as I32);
+        let mvp = Mat4::mul(vp, ltm);
+        let Mat4((mc0, mc1, mc2, _)) = ltm;
+        let nverts = geo.positions.len();
+        let has_normals = geo.normals.len() == nverts;
+        let has_uvs = geo.uvs.len() == nverts;
+        let ntri = geo.tris.len();
+        let nmat = geo.materials.len();
+        let ti = 0;
+        while ti < ntri {
+          let tri = geo.tris.get(ti).assume();
+          tris_considered += 1;
+          if tri.mat < nmat and tri.a < nverts and tri.b < nverts and tri.c < nverts {
+            let mat = geo.materials.get(tri.mat).assume();
+            let mat_a = (mat.color >> 24) & 0xFF;
+            let mat_r = (mat.color >> 16) & 0xFF;
+            let mat_g = (mat.color >> 8) & 0xFF;
+            let mat_b = mat.color & 0xFF;
+            let has_tex = mat.textured and mat.tex_index >= +0 and (mat.tex_index as N32) < textures.len();
+            let tex_slot = if has_tex { mat.tex_index as N32 } else { 0 };
+            let tinfo = textures.get(tex_slot).assume();
+            let t_alpha = tex_alpha_kinds.get(tex_slot).assume();
+            let t_offset = tex_offsets.get(tex_slot).assume();
+            let is_blend = mat_a < 250 or (has_tex and t_alpha == 2);
+            let active = if pass == 0 { !is_blend } else { is_blend };
+            if active {
+              let p0 = geo.positions.get(tri.a).assume();
+              let p1 = geo.positions.get(tri.b).assume();
+              let p2 = geo.positions.get(tri.c).assume();
+              let c0 = Mat4::mul_vec4(mvp, Vec4({ x: p0.x, y: p0.y, z: p0.z, w: 1.0 }));
+              let c1 = Mat4::mul_vec4(mvp, Vec4({ x: p1.x, y: p1.y, z: p1.z, w: 1.0 }));
+              let c2 = Mat4::mul_vec4(mvp, Vec4({ x: p2.x, y: p2.y, z: p2.z, w: 1.0 }));
+              if c0.w > 0.001 and c1.w > 0.001 and c2.w > 0.001 {
+                let iw0 = 1.0 / c0.w;
+                let iw1 = 1.0 / c1.w;
+                let iw2 = 1.0 / c2.w;
+                let sx0 = (c0.x * iw0 * 0.5 + 0.5) * wf;
+                let sy0 = (0.5 - c0.y * iw0 * 0.5) * hf;
+                let sz0 = (c0.z * iw0) * 0.5 + 0.5;
+                let sx1 = (c1.x * iw1 * 0.5 + 0.5) * wf;
+                let sy1 = (0.5 - c1.y * iw1 * 0.5) * hf;
+                let sz1 = (c1.z * iw1) * 0.5 + 0.5;
+                let sx2 = (c2.x * iw2 * 0.5 + 0.5) * wf;
+                let sy2 = (0.5 - c2.y * iw2 * 0.5) * hf;
+                let sz2 = (c2.z * iw2) * 0.5 + 0.5;
+                let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+                // Right-handed CCW front faces are clockwise on screen (area < 0): cull back faces.
+                if area < -0.000001 {
+                  // Flat directional lighting from a fixed world-space key light, folded into material RGB.
+                  let nrm = if has_normals {
+                    let n0 = geo.normals.get(tri.a).assume();
+                    let n1 = geo.normals.get(tri.b).assume();
+                    let n2 = geo.normals.get(tri.c).assume();
+                    Vec3({
+                      x: n0.x + n1.x + n2.x,
+                      y: n0.y + n1.y + n2.y,
+                      z: n0.z + n1.z + n2.z,
+                    })
+                  } else {
+                    let e1 = Vec3::sub(p1, p0);
+                    let e2 = Vec3::sub(p2, p0);
+                    Vec3::cross(e1, e2)
+                  };
+                  let wn = Vec3::normalize(Vec3({
+                    x: mc0.x * nrm.x + mc1.x * nrm.y + mc2.x * nrm.z,
+                    y: mc0.y * nrm.x + mc1.y * nrm.y + mc2.y * nrm.z,
+                    z: mc0.z * nrm.x + mc1.z * nrm.y + mc2.z * nrm.z,
+                  }));
+                  let ndl = wn.x * -0.25 + wn.y * 0.55 + wn.z * 0.80;
+                  let dcl = if ndl > 0.0 { ndl } else { 0.0 };
+                  let shade = 0.62 + 0.38 * dcl;
+                  let mr = ((mat_r as F32) * shade) as N32;
+                  let mg = ((mat_g as F32) * shade) as N32;
+                  let mb = ((mat_b as F32) * shade) as N32;
+                  let mat_rgb = pack_rgb_n(mr, mg, mb);
+
+                  let u0 = if has_tex and has_uvs { geo.uvs.get(tri.a).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+                  let u1 = if has_tex and has_uvs { geo.uvs.get(tri.b).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+                  let u2 = if has_tex and has_uvs { geo.uvs.get(tri.c).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+                  let uw0 = u0.u * iw0;
+                  let vw0 = u0.v * iw0;
+                  let uw1 = u1.u * iw1;
+                  let vw1 = u1.v * iw1;
+                  let uw2 = u2.u * iw2;
+                  let vw2 = u2.v * iw2;
+
+                  let q0 = SV({ x: sx0, y: sy0, z: sz0, iw: iw0, uw: uw0, vw: vw0 });
+                  let q1 = SV({ x: sx1, y: sy1, z: sz1, iw: iw1, uw: uw1, vw: vw1 });
+                  let q2 = SV({ x: sx2, y: sy2, z: sz2, iw: iw2, uw: uw2, vw: vw2 });
+                  if q1.y < q0.y {
+                    let tmp = q0; q0 = q1; q1 = tmp;
+                  }
+                  if q2.y < q1.y {
+                    let tmp = q1; q1 = q2; q2 = tmp;
+                  }
+                  if q1.y < q0.y {
+                    let tmp = q0; q0 = q1; q1 = tmp;
+                  }
+                  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+                  if det < -0.000001 or det > 0.000001 {
+                    let invdet = 1.0 / det;
+                    let z_dx = grad_dx(q0.z, q1.z, q2.z, q0.y, q1.y, q2.y, invdet);
+                    let z_dy = grad_dy(q0.z, q1.z, q2.z, q0.x, q1.x, q2.x, invdet);
+                    let iw_dx = grad_dx(q0.iw, q1.iw, q2.iw, q0.y, q1.y, q2.y, invdet);
+                    let iw_dy = grad_dy(q0.iw, q1.iw, q2.iw, q0.x, q1.x, q2.x, invdet);
+                    let uw_dx = grad_dx(q0.uw, q1.uw, q2.uw, q0.y, q1.y, q2.y, invdet);
+                    let uw_dy = grad_dy(q0.uw, q1.uw, q2.uw, q0.x, q1.x, q2.x, invdet);
+                    let vw_dx = grad_dx(q0.vw, q1.vw, q2.vw, q0.y, q1.y, q2.y, invdet);
+                    let vw_dy = grad_dy(q0.vw, q1.vw, q2.vw, q0.x, q1.x, q2.x, invdet);
+
+                    let py0 = max_n32(ceil_pos_f32(q0.y - 0.5), band_y0);
+                    let py1 = min_n32(min_n32(ceil_pos_f32(q2.y - 0.5), height), band_y1);
+                    let tw = tinfo.width;
+                    let th = tinfo.height;
+                    let twf = tw as F32;
+                    let thf = th as F32;
+                    let mat_a_local = mat_a;
+                    let t_alpha_local = t_alpha;
+                    let pass_local = pass;
+
+                    let py = py0;
+                    if py < py1 {
+                      tris_rasterized += 1;
+                      if pass == 0 { pass_opaque += 1; } else { pass_blend += 1; }
+                    }
+                    while py < py1 {
+                      let cy = py as F32 + 0.5;
+                      let x_main = q0.x + (q2.x - q0.x) * ((cy - q0.y) / (q2.y - q0.y));
+                      let x_other = if cy < q1.y {
+                        q0.x + (q1.x - q0.x) * ((cy - q0.y) / (q1.y - q0.y))
+                      } else {
+                        q1.x + (q2.x - q1.x) * ((cy - q1.y) / (q2.y - q1.y))
+                      };
+                      let xl = min_f32(x_main, x_other);
+                      let xr = max_f32(x_main, x_other);
+                      if xr > 0.0 and xl < wf {
+                        let px0 = if xl <= 0.5 { 0 } else { ceil_pos_f32(xl - 0.5) };
+                        let px1 = min_n32(ceil_pos_f32(xr - 0.5), width);
+                        if px1 > px0 {
+                          rows += 1;
+                          let cx0 = px0 as F32 + 0.5;
+                          let bdx = cx0 - q0.x;
+                          let bdy = cy - q0.y;
+                          let z = q0.z + z_dx * bdx + z_dy * bdy;
+                          let iw = q0.iw + iw_dx * bdx + iw_dy * bdy;
+                          let uw = q0.uw + uw_dx * bdx + uw_dy * bdy;
+                          let vw = q0.vw + vw_dx * bdx + vw_dy * bdy;
+                          let px = px0;
+                          let row_base = py * width;
+                          while px < px1 {
+                            let chunk_end = min_n32(px1, ((px >> 5) + 1) << 5);
+                            while px < chunk_end {
+                            let zc = z;
+                            let zq = if zc < 0.0 { 0 } else { if zc > 1.0 { 0xFFFFFF } else { (zc * 16777215.0) as N32 } };
+                            let idx = row_base + px;
+                            let old = depth.load_u32(idx).or_use(0xFFFFFFFF);
+                            if zq < old {
+                              if pass_local == 0 {
+                                if has_tex {
+                                  let fu = wrap01(uw / iw);
+                                  let fv = wrap01(vw / iw);
+                                  let tx0 = (fu * twf) as N32;
+                                  let ty0 = (fv * thf) as N32;
+                                  let tx = if tx0 >= tw { tw - 1 } else { tx0 };
+                                  let ty = if ty0 >= th { th - 1 } else { ty0 };
+                                  let texpix = atlas.load_u32(t_offset + ty * tw + tx).or_use(0);
+                                  let ta = (texpix >> 24) & 0xFF;
+                                  let alpha = (ta * mat_a_local) >> 8;
+                                  if t_alpha_local == 0 or alpha >= 128 {
+                                    let tr = (texpix >> 16) & 0xFF;
+                                    let tg = (texpix >> 8) & 0xFF;
+                                    let tb = texpix & 0xFF;
+                                    let r = (tr * mr) >> 8;
+                                    let g = (tg * mg) >> 8;
+                                    let b = (tb * mb) >> 8;
+                                    depth.store_u32(idx, zq).or_use(());
+                                    color.store_u32(idx, pack_rgb_n(r, g, b)).or_use(());
+                                  }
+                                } else {
+                                  depth.store_u32(idx, zq).or_use(());
+                                  color.store_u32(idx, mat_rgb).or_use(());
+                                }
+                              } else {
+                                let sr = 0;
+                                let sg = 0;
+                                let sb = 0;
+                                let alpha = if has_tex {
+                                  let fu = wrap01(uw / iw);
+                                  let fv = wrap01(vw / iw);
+                                  let tx0 = (fu * twf) as N32;
+                                  let ty0 = (fv * thf) as N32;
+                                  let tx = if tx0 >= tw { tw - 1 } else { tx0 };
+                                  let ty = if ty0 >= th { th - 1 } else { ty0 };
+                                  let texpix = atlas.load_u32(t_offset + ty * tw + tx).or_use(0);
+                                  let ta = (texpix >> 24) & 0xFF;
+                                  let tr = (texpix >> 16) & 0xFF;
+                                  let tg = (texpix >> 8) & 0xFF;
+                                  let tb = texpix & 0xFF;
+                                  sr = (tr * mr) >> 8;
+                                  sg = (tg * mg) >> 8;
+                                  sb = (tb * mb) >> 8;
+                                  (ta * mat_a_local) >> 8
+                                } else {
+                                  sr = mr;
+                                  sg = mg;
+                                  sb = mb;
+                                  mat_a_local
+                                };
+                                if alpha > 0 {
+                                  if alpha >= 250 {
+                                    color.store_u32(idx, pack_rgb_n(sr, sg, sb)).or_use(());
+                                  } else {
+                                    let dst = color.load_u32(idx).or_use(clear);
+                                    let dr = (dst >> 16) & 0xFF;
+                                    let dg = (dst >> 8) & 0xFF;
+                                    let db = dst & 0xFF;
+                                    let inv = 255 - alpha;
+                                    let r = (sr * alpha + dr * inv) >> 8;
+                                    let g = (sg * alpha + dg * inv) >> 8;
+                                    let b = (sb * alpha + db * inv) >> 8;
+                                    color.store_u32(idx, pack_rgb_n(r, g, b)).or_use(());
+                                  }
+                                }
+                              }
+                            }
+                            z += z_dx;
+                            iw += iw_dx;
+                            uw += uw_dx;
+                            vw += vw_dx;
+                            px += 1;
+                            }
+                          }
+                        }
+                      }
+                      py += 1;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          ti += 1;
+        }
+      }
+      ai += 1;
+    }
+    pass += 1;
+  }
+  RenderStats({
+    tris_considered, tris_rasterized, rows, pass_opaque, pass_blend,
+  })
+}
+
+/// Render a full view in bounded scanline bands so high-resolution renders do
+/// not exhaust the IVM heap with one giant lazy reduction graph.
+pub fn render_view_bands(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Buffer,
+  &color: &Buffer,
+  &depth: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+) -> RenderStats {
+  // 32-row bands (with 32-pixel inner chunks below) = 32x32 tile-sized work
+  // units, bounding the lazy IVM interaction graph per tile.
+  let band_h = 32;
+  let tc = 0;
+  let tr = 0;
+  let rows = 0;
+  let po = 0;
+  let pb = 0;
+  let y0 = 0;
+  while y0 < height {
+    let y1 = min_n32(y0 + band_h, height);
+    let s = render_view_band(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye, target, up, clear, y0, y1,
+    );
+    tc += s.tris_considered;
+    tr += s.tris_rasterized;
+    rows += s.rows;
+    po += s.pass_opaque;
+    pb += s.pass_blend;
+    y0 = y1;
+  }
+  RenderStats({
+    tris_considered: tc,
+    tris_rasterized: tr,
+    rows,
+    pass_opaque: po,
+    pass_blend: pb,
+  })
+}
+
+fn flush_color_to_surface(
+  &surface: &Surface,
+  &color: &Buffer,
+  width: N32,
+  height: N32,
+) -> N32 {
+  let status = 0;
+  let y = 0;
+  while y < height and status == 0 {
+    let x = 0;
+    while x < width and status == 0 {
+      let n = min_n32(16, width - x);
+      let base = y * width + x;
+      let c0 = color.load_u32(base + 0).or_use(0);
+      let c1 = color.load_u32(base + 1).or_use(0);
+      let c2 = color.load_u32(base + 2).or_use(0);
+      let c3 = color.load_u32(base + 3).or_use(0);
+      let c4 = color.load_u32(base + 4).or_use(0);
+      let c5 = color.load_u32(base + 5).or_use(0);
+      let c6 = color.load_u32(base + 6).or_use(0);
+      let c7 = color.load_u32(base + 7).or_use(0);
+      let c8 = color.load_u32(base + 8).or_use(0);
+      let c9 = color.load_u32(base + 9).or_use(0);
+      let c10 = color.load_u32(base + 10).or_use(0);
+      let c11 = color.load_u32(base + 11).or_use(0);
+      let c12 = color.load_u32(base + 12).or_use(0);
+      let c13 = color.load_u32(base + 13).or_use(0);
+      let c14 = color.load_u32(base + 14).or_use(0);
+      let c15 = color.load_u32(base + 15).or_use(0);
+      status = surface.write_span(
+        x, y, n,
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        c8, c9, c10, c11, c12, c13, c14, c15,
+      );
+      x += 16;
+    }
+    y += 1;
+  }
+  status
+}
+
+fn v3(x: F32, y: F32, z: F32) -> Vec3 {
+  Vec3({ x, y, z })
+}
+
+fn dir_scaled(dx: F32, dy: F32, dz: F32, scale: F32) -> Vec3 {
+  let n = Vec3::normalize(Vec3({ x: dx, y: dy, z: dz }));
+  Vec3({ x: n.x * scale, y: n.y * scale, z: n.z * scale })
+}
+
+pub fn run_mesh_base(&io: &IO) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wheels_dff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wheels_txd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let wheels_dff_buf = Buffer::from_file(wheels_dff_path).assume();
+  let wheels_txd_buf = Buffer::from_file(wheels_txd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let wheels_dff_len = wheels_dff_buf.byte_len();
+  let wheels_txd_len = wheels_txd_buf.byte_len();
+  let txd_dict = parse_txd(&txd, txd_len);
+  let wheels_txd = parse_txd(&wheels_txd_buf, wheels_txd_len);
+  let textures = Array::empty;
+  let ti = 0;
+  while ti < txd_dict.textures.len() {
+    textures.push_back(txd_dict.textures.get(ti).assume());
+    ti += 1;
+  }
+  ti = 0;
+  while ti < wheels_txd.textures.len() {
+    textures.push_back(wheels_txd.textures.get(ti).assume());
+    ti += 1;
+  }
+  let clump0 = parse_dff(&dff, dff_len, &textures);
+  let wheels_clump = parse_dff(&wheels_dff_buf, wheels_dff_len, &textures);
+
+  // reVC-style static preprocessing:
+  // - hide damaged variants (`*_dam`) and lower-detail chassis/LOD variants
+  // - attach the model's separate wheel clump geometry to the four wheel
+  //   dummy frames (Infernus: wheel model 237 = wheel_rim, scale 0.74 from
+  //   data/default.ide), scaling the wheel geometry positions about its center.
+  let visible_atomics = Array::empty;
+  let ai0 = 0;
+  while ai0 < clump0.atomics.len() {
+    let at = clump0.atomics.get(ai0).assume();
+    let name = frame_name(&clump0, at.frame);
+    let hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if !hidden {
+      visible_atomics.push_back(at);
+    }
+    ai0 += 1;
+  }
+  let geometries = clump0.geometries;
+  let wheel_geo_index = 0;
+  let wframe = find_frame(&wheels_clump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wheels_clump, wframe as N32);
+  if wgeo >= +0 and (wgeo as N32) < wheels_clump.geometries.len() {
+    let wg = wheels_clump.geometries.get(wgeo as N32).assume();
+    let wheel_geo = scale_geometry_positions(wg, 0.74);
+    wheel_geo_index = geometries.len();
+    geometries.push_back(wheel_geo);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rb_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lb_dummy", wheel_geo_index);
+  }
+  let clump = Clump({
+    version: clump0.version,
+    build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights,
+    num_cameras: clump0.num_cameras,
+    frames: clump0.frames,
+    frame_names: clump0.frame_names,
+    geometries,
+    atomics: visible_atomics,
+    num_materials: clump0.num_materials,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  let bounds = compute_bounds(&clump);
+
+  io.println("txd: {txd_dict.textures.len()} + {wheels_txd.textures.len()} wheel textures = {textures.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  ti = 0;
+  while ti < textures.len() {
+    let t = textures.get(ti).assume();
+    io.println("  tex[{ti}] {t.name} mask=\"{t.mask}\" {t.width}x{t.height} fmt={t.format.to_hex()} comp={t.compression} levels={t.num_levels} filter=0x{t.filter_addressing.to_hex_fixed(8)} level0_off={t.level0_offset} level0_size={t.level0_size}");
+    ti += 1;
+  }
+  io.println("dff: {clump.requested_atomics} atomics, {clump.frames.len()} frames, {clump.geometries.len()} geometries, {clump.num_materials} materials, {clump.num_lights} lights, {clump.num_cameras} cameras, version {clump.version.to_hex()}");
+  let gi = 0;
+  let total_tris = 0;
+  let total_verts = 0;
+  let total_tex_mats = 0;
+  while gi < clump.geometries.len() {
+    let g = clump.geometries.get(gi).assume();
+    total_tris += g.tris.len();
+    total_verts += g.positions.len();
+    let mi = 0;
+    while mi < g.materials.len() {
+      let m = g.materials.get(mi).assume();
+      if m.textured { total_tex_mats += 1; }
+      io.println("  geo[{gi}].mat[{mi}] color={m.color.to_hex()} textured={m.textured} tex={m.tex_name} mask=\"{m.tex_mask}\" idx={m.tex_index} surf=({m.surf_ambient},{m.surf_specular},{m.surf_diffuse})");
+      mi += 1;
+    }
+    io.println("  geo[{gi}] flags={g.flags.to_hex()} verts={g.positions.len()} tris={g.tris.len()} normals={g.normals.len()} uvs={g.uvs.len()} mats={g.materials.len()} sphere_r={g.bound_radius}");
+    gi += 1;
+  }
+  io.println("dff totals: verts={total_verts} tris={total_tris} textured_mats={total_tex_mats} bounds=({bounds.min.x},{bounds.min.y},{bounds.min.z})..({bounds.max.x},{bounds.max.y},{bounds.max.z}) center=({bounds.center.x},{bounds.center.y},{bounds.center.z}) radius={bounds.radius}");
+  let ai2 = 0;
+  while ai2 < clump.atomics.len() {
+    let at = clump.atomics.get(ai2).assume();
+    io.println("  atomic[{ai2}] frame={at.frame} geometry={at.geometry} flags={at.flags.to_hex()}");
+    ai2 += 1;
+  }
+
+  // Decode all TXD textures into one linear atlas Buffer and export previews.
+  let total_px = 0;
+  let i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    total_px += t.width * t.height;
+    i += 1;
+  }
+  let atlas = Buffer::alloc(total_px).assume();
+  let tex_offsets: Array[N32] = Array::empty;
+  let tex_alpha_kinds: Array[N32] = Array::empty;
+  let atlas_off = 0;
+  i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    let n = t.width * t.height;
+    let temp = Buffer::alloc(n).assume();
+    let kind = if i < txd_dict.textures.len() {
+      decode_texture(&txd, &temp, t)
+    } else {
+      decode_texture(&wheels_txd_buf, &temp, t)
+    };
+    let path = "vine-city/experiments/mesh-base/textures/" ++ t.name ++ ".ppm";
+    temp.export_ppm(path, t.width, t.height).or_use(());
+    // Alpha-composited preview over a dark checkerboard so DXT3 alpha masks are visible.
+    let preview = Buffer::alloc(n).assume();
+    let pi = 0;
+    while pi < n {
+      let src = temp.load_u32(pi).or_use(0);
+      let pa = (src >> 24) & 0xFF;
+      let pxx = pi % t.width;
+      let pyy = pi / t.width;
+      let bg = if ((((pxx >> 4) + (pyy >> 4)) & 1) == 0) { 48 } else { 96 };
+      let sr = (src >> 16) & 0xFF;
+      let sg = (src >> 8) & 0xFF;
+      let sb = src & 0xFF;
+      let inv = 255 - pa;
+      let pr = (sr * pa + bg * inv) >> 8;
+      let pg = (sg * pa + bg * inv) >> 8;
+      let pb = (sb * pa + bg * inv) >> 8;
+      preview.store_u32(pi, pack_rgb_n(pr, pg, pb)).or_use(());
+      pi += 1;
+    }
+    let apath = "vine-city/experiments/mesh-base/textures/" ++ t.name ++ "_alpha.ppm";
+    preview.export_ppm(apath, t.width, t.height).or_use(());
+    preview.free().or_use(());
+    let list = temp.read_u32s(0, n).assume();
+    atlas.write_u32s(atlas_off, list).or_use(());
+    tex_offsets.push_back(atlas_off);
+    tex_alpha_kinds.push_back(kind);
+    io.println("  decoded {t.name} {t.width}x{t.height} alpha_kind={kind} atlas_offset={atlas_off}");
+    atlas_off += n;
+    temp.free().or_use(());
+    i += 1;
+  }
+
+  // Render three camera views of the car.
+  let display = Display::take(&io).assume();
+  let params = display.params();
+  let width = params >> 16;
+  let height = params & 0xFFFF;
+  let color = Buffer::alloc(width * height).assume();
+  let depth = Buffer::alloc(width * height).assume();
+  let clear = 0x1b222c;
+  let center = bounds.center;
+  let dist = bounds.radius * 2.15;
+  let eye_side = Vec3::add(center, dir_scaled(-0.95, -1.15, 0.48, dist));
+  let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
+  let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
+
+  let empty_stats = RenderStats({ tris_considered: 0, tris_rasterized: 0, rows: 0, pass_opaque: 0, pass_blend: 0 });
+  let stats_side = empty_stats;
+  let stats_top = empty_stats;
+  let stats_front = empty_stats;
+  let checksum = 0;
+  if width >= 1600 {
+    stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots_1080p/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+    display.release();
+  } else {
+    stats_side = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_side, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/rear34.ppm", width, height).or_use(());
+    io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
+
+    stats_top = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_top, center, v3(0.0, 1.0, 0.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/top.ppm", width, height).or_use(());
+    io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
+
+    stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, v3(0.0, 0.0, 1.0), clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-base/screenshots/front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+
+    // Present the front view through the Surface + Display capabilities.
+    let surface = Surface::create(&io, width, height, Surface::format_rgb888).assume();
+    let flush_status = flush_color_to_surface(&surface, &color, width, height);
+    checksum = surface.checksum();
+    let present = display.present(&surface);
+    io.println("present: {width}x{height} flush={flush_status} present={present} checksum={checksum}");
+    surface.release();
+    display.release();
+  }
+
+  // Mesh / texture stats JSON (written with Vine's file API).
+  let tex_json = "";
+  let ti2 = 0;
+  while ti2 < textures.len() {
+    let t = textures.get(ti2).assume();
+    let kind = tex_alpha_kinds.get(ti2).assume();
+    let off = tex_offsets.get(ti2).assume();
+    if ti2 > 0 {
+      tex_json ++= ",";
+    }
+    tex_json ++= "\{\"name\":\"" ++ t.name ++ "\",\"mask\":\"" ++ t.mask ++ "\",\"width\":" ++ (t.width as String) ++ ",\"height\":" ++ (t.height as String) ++ ",\"format\":" ++ (t.format as String) ++ ",\"compression\":" ++ (t.compression as String) ++ ",\"levels\":" ++ (t.num_levels as String) ++ ",\"level0_size\":" ++ (t.level0_size as String) ++ ",\"filter_addressing\":" ++ (t.filter_addressing as String) ++ ",\"alpha_kind\":" ++ (kind as String) ++ ",\"atlas_offset\":" ++ (off as String) ++ "}";
+    ti2 += 1;
+  }
+  let geo_json = "";
+  let gi2 = 0;
+  while gi2 < clump.geometries.len() {
+    let g = clump.geometries.get(gi2).assume();
+    if gi2 > 0 {
+      geo_json ++= ",";
+    }
+    let mats_json = "";
+    let mi2 = 0;
+    while mi2 < g.materials.len() {
+      let m = g.materials.get(mi2).assume();
+      if mi2 > 0 {
+        mats_json ++= ",";
+      }
+      mats_json ++= "\{\"color\":" ++ (m.color as String) ++ ",\"textured\":" ++ (m.textured as String) ++ ",\"texture\":\"" ++ m.tex_name ++ "\",\"mask\":\"" ++ m.tex_mask ++ "\",\"tex_index\":" ++ (m.tex_index as String) ++ ",\"surface\":[" ++ (m.surf_ambient as String) ++ "," ++ (m.surf_specular as String) ++ "," ++ (m.surf_diffuse as String) ++ "]}";
+      mi2 += 1;
+    }
+    geo_json ++= "\{\"vertices\":" ++ (g.positions.len() as String) ++ ",\"triangles\":" ++ (g.tris.len() as String) ++ ",\"normals\":" ++ (g.normals.len() as String) ++ ",\"uvs\":" ++ (g.uvs.len() as String) ++ ",\"materials\":[" ++ mats_json ++ "]}";
+    gi2 += 1;
+  }
+  let json = "\{\"dff\":\{\"version\":" ++ (clump.version as String) ++ ",\"frames\":" ++ (clump.frames.len() as String) ++ ",\"geometries\":" ++ (clump.geometries.len() as String) ++ ",\"atomics\":" ++ (clump.atomics.len() as String) ++ ",\"materials\":" ++ (clump.num_materials as String) ++ ",\"vertices\":" ++ (total_verts as String) ++ ",\"triangles\":" ++ (total_tris as String) ++ ",\"bounds\":\{\"min\":[" ++ (bounds.min.x as String) ++ "," ++ (bounds.min.y as String) ++ "," ++ (bounds.min.z as String) ++ "],\"max\":[" ++ (bounds.max.x as String) ++ "," ++ (bounds.max.y as String) ++ "," ++ (bounds.max.z as String) ++ "],\"radius\":" ++ (bounds.radius as String) ++ "}},\"geometry_stats\":[" ++ geo_json ++ "],\"renders\":\{\"size\":[" ++ (width as String) ++ "," ++ (height as String) ++ "],\"rear34_tris\":" ++ (stats_side.tris_rasterized as String) ++ ",\"top_tris\":" ++ (stats_top.tris_rasterized as String) ++ ",\"front34_tris\":" ++ (stats_front.tris_rasterized as String) ++ ",\"present_checksum\":" ++ (checksum as String) ++ ",\"surface_alpha_kinds_note\":\"0=opaque,1=cutout,2=smooth\"},\"textures\":[" ++ tex_json ++ "]}";
+  let file = File::create(&io, "vine-city/experiments/mesh-base/mesh_info.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+
+  atlas.free().or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  txd.free().or_use(());
+  dff.free().or_use(());
+  wheels_txd_buf.free().or_use(());
+  wheels_dff_buf.free().or_use(());
+}

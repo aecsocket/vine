@@ -1,0 +1,274 @@
+/// RenderWare clump camera/light chunk parsing and conversion to render types.
+///
+/// Core `clump::parse_clump` records light/camera counts and frame references
+/// but skips object bodies; this module re-walks the clump's light/camera
+/// wrapper chunks and invokes the plugins camera/light readers, then converts
+/// them into `render::Camera` / `render::Light` with frame LTMs.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  Matrix, ID_CLUMP, ID_STRUCT, ID_FRAMELIST, ID_GEOMETRYLIST, ID_ATOMIC,
+  ID_LIGHT, ID_CAMERA,
+};
+use #librw::stream::{find_chunk, u32_at};
+use #librw::clump::{frame_ltm};
+use #librw::render;
+
+pub struct* CameraMeta(pub {
+  frame: N32,
+  projection: N32,
+  near_plane: F32,
+  far_plane: F32,
+  fog_plane: F32,
+  view_window_x: F32,
+  view_window_y: F32,
+  view_offset_x: F32,
+  view_offset_y: F32,
+});
+
+pub struct* SceneCamera(pub {
+  camera: render::Camera,
+  meta: CameraMeta,
+});
+
+pub struct* LightMeta(pub {
+  kind: N32,
+  frame: I32,
+  color_r: F32,
+  color_g: F32,
+  color_b: F32,
+  radius: F32,
+  minus_cos_angle: F32,
+  default_light: Bool,
+});
+
+pub struct* SceneLight(pub {
+  light: render::Light,
+  meta: LightMeta,
+});
+
+/// Convert a RenderWare row-vector Matrix (right/up/at/pos rows) to the
+/// renderer's column-vector M4: columns are right/up/at/pos.
+pub fn matrix_to_m4(&m: &Matrix) -> render::M4 {
+  render::M4((
+    render::V4::new(m.right.x, m.right.y, m.right.z, 0.0),
+    render::V4::new(m.up.x, m.up.y, m.up.z, 0.0),
+    render::V4::new(m.at.x, m.at.y, m.at.z, 0.0),
+    render::V4::new(m.pos.x, m.pos.y, m.pos.z, 1.0),
+  ))
+}
+
+fn find_after_atomics(
+  &src: &Buffer,
+  len: N32,
+  requested_atomics: N32,
+) -> (Bool, N32, N32) {
+  let top = find_chunk(&src, 0, len, ID_CLUMP);
+  if !top.ok { return (false, 0, 0); }
+  let st = find_chunk(&src, top.payload, top.end, ID_STRUCT);
+  if !st.ok { return (false, 0, 0); }
+  let fl = find_chunk(&src, st.end, top.end, ID_FRAMELIST);
+  let mut_cur = if fl.ok { fl.end } else { st.end };
+  if st.version >= 0x30400 {
+    let gl = find_chunk(&src, mut_cur, top.end, ID_GEOMETRYLIST);
+    if gl.ok { mut_cur = gl.end; }
+  }
+  let ai = 0;
+  let mut_i = ai;
+  while mut_i < requested_atomics {
+    let a = find_chunk(&src, mut_cur, top.end, ID_ATOMIC);
+    if !a.ok {
+      mut_i = requested_atomics;
+    } else {
+      mut_cur = a.end;
+      mut_i += 1;
+    }
+  }
+  (true, top.end, mut_cur)
+}
+
+fn light_from_rw(
+  &lw: &#librw::light::Light,
+  fidx: N32,
+  &ltm: &Matrix,
+) -> SceneLight {
+  let color = render::V3::new(lw.color.red, lw.color.green, lw.color.blue);
+  let pos = render::V3::new(ltm.pos.x, ltm.pos.y, ltm.pos.z);
+  let raw_dir = render::V3::new(ltm.at.x, ltm.at.y, ltm.at.z);
+  let dir = render::V3::normalize(raw_dir);
+  let kind = lw.sub_type;
+  let rlight = render::Light({
+    kind,
+    position: pos,
+    direction: dir,
+    color,
+    radius: lw.radius,
+    minus_cos_angle: lw.minus_cos_angle,
+  });
+  let meta = LightMeta({
+    kind,
+    frame: fidx as I32,
+    color_r: lw.color.red,
+    color_g: lw.color.green,
+    color_b: lw.color.blue,
+    radius: lw.radius,
+    minus_cos_angle: lw.minus_cos_angle,
+    default_light: false,
+  });
+  SceneLight({ light: rlight, meta })
+}
+
+/// Parse all ID_LIGHT wrapper chunks following the clump atomics.
+pub fn parse_rw_lights(
+  &src: &Buffer,
+  len: N32,
+  &clump: &#librw::clump::Clump,
+) -> Array[SceneLight] {
+  let out: Array[SceneLight] = Array::empty;
+  let mut_out = out;
+  let (ok, top_end, cur) = find_after_atomics(&src, len, clump.requested_atomics);
+  if !ok or clump.num_lights == 0 {
+    return mut_out;
+  }
+  let mut_cur = cur;
+  let li = 0;
+  while li < clump.num_lights {
+    let ls = find_chunk(&src, mut_cur, top_end, ID_STRUCT);
+    if !ls.ok {
+      li = clump.num_lights;
+    } else {
+      let fidx = u32_at(&src, ls.payload);
+      let lt = find_chunk(&src, ls.end, top_end, ID_LIGHT);
+      if lt.ok {
+        mut_cur = lt.end;
+        match #librw::light::read_light_chunk(&src, lt.start, lt.end) {
+          Err(_) {}
+          Ok(lw) {
+            let ltm = if fidx < clump.frames.len() {
+              frame_ltm(&clump, fidx as I32)
+            } else {
+              Matrix::identity()
+            };
+            mut_out.push_back(light_from_rw(&lw, fidx, &ltm));
+          }
+        }
+      } else {
+        mut_cur = ls.end;
+      }
+      li += 1;
+    }
+  }
+  mut_out
+}
+
+/// Parse all ID_CAMERA wrapper chunks following the clump atomics and convert
+/// them into renderer cameras at the requested target dimensions.
+pub fn parse_rw_cameras(
+  &src: &Buffer,
+  len: N32,
+  &clump: &#librw::clump::Clump,
+  width: N32,
+  height: N32,
+) -> Array[SceneCamera] {
+  let out: Array[SceneCamera] = Array::empty;
+  let mut_out = out;
+  let (ok, top_end, cur) = find_after_atomics(&src, len, clump.requested_atomics);
+  if !ok or clump.num_cameras == 0 {
+    return mut_out;
+  }
+  // Light chunks precede camera wrappers; skip them with the same walk used
+  // by clump::parse_clump so the cursor lands at the first camera wrapper.
+  let mut_cur = cur;
+  let li = 0;
+  while li < clump.num_lights {
+    let ls = find_chunk(&src, mut_cur, top_end, ID_STRUCT);
+    if !ls.ok {
+      li = clump.num_lights;
+    } else {
+      let lt = find_chunk(&src, ls.end, top_end, ID_LIGHT);
+      if lt.ok { mut_cur = lt.end; } else { mut_cur = ls.end; }
+      li += 1;
+    }
+  }
+  let w = if width > 0 { width } else { 1 };
+  let h = if height > 0 { height } else { 1 };
+  let ci = 0;
+  while ci < clump.num_cameras {
+    let cs = find_chunk(&src, mut_cur, top_end, ID_STRUCT);
+    if !cs.ok {
+      ci = clump.num_cameras;
+    } else {
+      let fidx = u32_at(&src, cs.payload);
+      let ct = find_chunk(&src, cs.end, top_end, ID_CAMERA);
+      if ct.ok {
+        mut_cur = ct.end;
+        match #librw::camera::read_camera_chunk(&src, ct.start, ct.end) {
+          Err(_) {}
+          Ok(rcam) {
+            let ltm = if fidx < clump.frames.len() {
+              frame_ltm(&clump, fidx as I32)
+            } else {
+              Matrix::identity()
+            };
+            let m4 = matrix_to_m4(&ltm);
+            let projection = if rcam.projection == render::RW_CAMERA_PARALLEL {
+              render::RW_CAMERA_PARALLEL
+            } else {
+              render::RW_CAMERA_PERSPECTIVE
+            };
+            let cam = render::Camera::from_rw(
+              m4,
+              rcam.view_window.x, rcam.view_window.y,
+              rcam.view_offset.x, rcam.view_offset.y,
+              rcam.near_plane, rcam.far_plane, rcam.fog_plane,
+              projection, w, h,
+            );
+            let meta = CameraMeta({
+              frame: fidx,
+              projection,
+              near_plane: rcam.near_plane,
+              far_plane: rcam.far_plane,
+              fog_plane: rcam.fog_plane,
+              view_window_x: rcam.view_window.x,
+              view_window_y: rcam.view_window.y,
+              view_offset_x: rcam.view_offset.x,
+              view_offset_y: rcam.view_offset.y,
+            });
+            mut_out.push_back(SceneCamera({ camera: cam, meta }));
+          }
+        }
+      } else {
+        mut_cur = cs.end;
+      }
+      ci += 1;
+    }
+  }
+  mut_out
+}
+
+/// Default RenderWare testbench lights (ambient 0.4, directional 0.7 rotated
+/// 150 degrees about X from the +Z frame axis).
+pub fn default_test_lights() -> Array[render::Light] {
+  let out: Array[render::Light] = Array::empty;
+  out.push_back(render::Light::ambient(render::V3::new(0.4, 0.4, 0.4)));
+  out.push_back(render::Light::directional(
+    render::V3::new(0.0, -0.5, -0.8660254),
+    render::V3::new(0.7, 0.7, 0.7),
+  ));
+  out
+}
+
+pub fn default_light_metas() -> Array[LightMeta] {
+  let out: Array[LightMeta] = Array::empty;
+  out.push_back(LightMeta({
+    kind: render::LIGHT_AMBIENT, frame: -1,
+    color_r: 0.4, color_g: 0.4, color_b: 0.4,
+    radius: 0.0, minus_cos_angle: 1.0, default_light: true,
+  }));
+  out.push_back(LightMeta({
+    kind: render::LIGHT_DIRECTIONAL, frame: -1,
+    color_r: 0.7, color_g: 0.7, color_b: 0.7,
+    radius: 0.0, minus_cos_angle: 1.0, default_light: true,
+  }));
+  out
+}

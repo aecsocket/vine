@@ -1,0 +1,242 @@
+use #hivm::caps::{
+  Asset, Clock, Keyboard, Mouse, Promise, Ring,
+};
+use #hivm::display::{Display, surface::Surface};
+
+/// Plain (copyable) result summary returned by the capability consumer.
+pub struct* Report({
+  ok: Bool,
+  asset_len: N32,
+  dff_header_ok: Bool,
+  display_w: N32,
+  display_h: N32,
+  surface_checksum: N32,
+  keyboard_popped: N32,
+  keyboard_overruns: N32,
+  mouse_popped: N32,
+  mouse_overruns: N32,
+  ring_ok: Bool,
+  frame_value: N32,
+  frame_tick: N32,
+  promise_value: N32,
+  first_frame: N32,
+  second_frame: N32,
+});
+
+pub mod Report {
+  pub fn .summary(&self: &Report) -> String {
+    "ok={self.ok.show()} asset_len={self.asset_len.show()} dff={self.dff_header_ok.show()} display={self.display_w.show()}x{self.display_h.show()} checksum={self.surface_checksum.show()} key_overruns={self.keyboard_overruns.show()} key_popped={self.keyboard_popped.show()} mouse_overruns={self.mouse_overruns.show()} mouse_popped={self.mouse_popped.show()} ring={self.ring_ok.show()} frame={self.first_frame.show()},{self.second_frame.show()} tick={self.frame_tick.show()} promise={self.promise_value.show()}"
+  }
+}
+
+fn fail(what: String) {
+  debug::error("librw-caps consumer check failed: {what}")
+}
+
+fn check(ok: Bool, what: String) {
+  if !ok {
+    fail(what)
+  }
+}
+
+/// Consumer library entry point: receives only minted capabilities, never
+/// `&IO`. Exercises Asset, Display/Surface, Input rings, generic Ring, async
+/// frame timing, and linear promise split/resolve/await.
+pub fn run(
+  asset: Asset,
+  display: Display,
+  surface: Surface,
+  keyboard: Keyboard,
+  mouse: Mouse,
+  clock: Clock,
+  promise: Promise,
+) -> Report {
+  // ---- Asset (read-only, rooted) ----
+  let len = asset.len().assume();
+  check(len > 12, "asset len");
+  let header = asset.read(0, 12).assume();
+  check(header.len() == 12, "asset header len");
+  let b0 = header.get(0).assume();
+  let b1 = header.get(1).assume();
+  let b4 = header.get(4).assume();
+  let b5 = header.get(5).assume();
+  let dff_header_ok = b0 == 0x10 and b1 == 0 and b4 == 0x55 and b5 == 0xDD;
+  check(dff_header_ok, "asset dff header bytes");
+
+  // ---- Display / Surface ----
+  let params = display.params();
+  let display_w = params >> 16;
+  let display_h = params & 0xFFFF;
+  check(display_w > 0 and display_h > 0, "display dims");
+  check(surface.clear(0x203040) == 0, "surface clear");
+  check(surface.write_span(
+    0, 0, 4,
+    0x112233, 0x445566, 0x778899, 0xAABBCC,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ) == 0, "surface write span");
+  check(surface.read_pixel(0, 0) == 0x112233, "surface read 0");
+  check(surface.read_pixel(3, 0) == 0xAABBCC, "surface read 3");
+  let surface_checksum = surface.checksum();
+  check(display.present(&surface) == 0, "display present");
+
+  // ---- Input: keyboard/mouse rings split from Input ----
+  // Capacity is 4; push 6 events => overwrite oldest, 2 overruns, queue holds
+  // events 2..=5. Then drain and wrap around after emptying.
+  let k = 0;
+  while k < 6 {
+    keyboard.inject(100 + k, 1, 64 + k, k).assume();
+    k += 1;
+  }
+  let keyboard_overruns = keyboard.overruns().assume();
+  check(keyboard_overruns == 2, "keyboard overruns");
+  check(keyboard.len().assume() == 4, "keyboard len after overrun");
+  check(keyboard.dropped().assume() == 2, "keyboard dropped");
+  let ksum = 0;
+  let ki = 0;
+  while ki < 4 {
+    let ev = keyboard.pop().assume();
+    check(ev.len() == 4, "keyboard event len");
+    ksum += ev.get(2).assume(); // code 66,67,68,69
+    ki += 1;
+  }
+  check(ksum == 66 + 67 + 68 + 69, "keyboard event codes/order");
+  let keyboard_empty = match keyboard.pop() {
+    Ok(_) { false }
+    Err(_) { true }
+  };
+  check(keyboard_empty, "keyboard empty");
+  // wrap: push at head after drain
+  keyboard.inject(7, 1, 65, 1).assume();
+  keyboard.inject(8, 1, 66, 0).assume();
+  let kev = keyboard.pop().assume();
+  check(kev.get(0).assume() == 7 and kev.get(2).assume() == 65, "keyboard wrap 1");
+  let kev2 = keyboard.pop().assume();
+  check(kev2.get(0).assume() == 8 and kev2.get(2).assume() == 66, "keyboard wrap 2");
+  let keyboard_popped = 6;
+
+  // Mouse ring: 3 events < capacity, wrap/drain.
+  mouse.inject(1, 2, 0, 10).assume();
+  mouse.inject(2, 2, 1, 0).assume();
+  mouse.inject(3, 2, 2, 20).assume();
+  let msum = 0;
+  let mi = 0;
+  while mi < 3 {
+    let ev = mouse.pop().assume();
+    check(ev.len() == 4, "mouse event len");
+    msum += ev.get(0).assume() + ev.get(3).assume();
+    mi += 1;
+  }
+  check(msum == (1 + 10) + (2 + 0) + (3 + 20), "mouse events");
+  let mouse_overruns = mouse.overruns().assume();
+  check(mouse_overruns == 0, "mouse no overruns");
+  let mouse_popped = 3;
+
+  // ---- Generic bounded ring abstraction (reject + overwrite policies) ----
+  let ring_ok = true;
+  let reject = Ring::create(3, 0).assume();
+  reject.push(10).assume();
+  reject.push(20).assume();
+  reject.push(30).assume();
+  let reject_push_ok = match reject.push(40) {
+    Ok(_) { true }
+    Err(_) { false }
+  };
+  if reject_push_ok {
+    ring_ok = false;
+  }
+  check(reject.overruns().assume() == 1, "ring reject overruns");
+  check(reject.pop().assume() == 10, "ring reject pop 1");
+  reject.push(40).assume();
+  check(reject.pop().assume() == 20, "ring reject pop 2");
+  reject.push(50).assume(); // wraps in storage
+  check(reject.pop().assume() == 30, "ring reject pop 3");
+  check(reject.pop().assume() == 40, "ring reject pop 4");
+  check(reject.pop().assume() == 50, "ring reject pop 5");
+  let reject_empty = match reject.pop() {
+    Ok(_) { false }
+    Err(_) { true }
+  };
+  check(reject_empty, "ring reject empty");
+  reject.release();
+
+  let over = Ring::create(3, 1).assume();
+  let ri = 1;
+  while ri <= 4 {
+    over.push(ri).assume();
+    ri += 1;
+  }
+  check(over.len().assume() == 3, "ring over len");
+  check(over.overruns().assume() == 1, "ring over overruns");
+  check(over.dropped().assume() == 1, "ring over dropped");
+  check(over.pop().assume() == 2, "ring over 2");
+  check(over.pop().assume() == 3, "ring over 3");
+  over.push(5).assume();
+  over.push(6).assume();
+  check(over.pop().assume() == 4, "ring over 4");
+  check(over.pop().assume() == 5, "ring over 5");
+  check(over.pop().assume() == 6, "ring over 6");
+  over.release();
+  check(ring_ok, "ring checks");
+
+  // ---- Async frame timing: await an unresolved wire, resolve via tick ----
+  // `next_frame` creates a pending frame cell and returns a linear awaiter.
+  // `wait` leaves its result wire dangling; `clock.tick` advances the frame and
+  // links the stored wire, which lets the dependent consumer continuation run.
+  let awaiter = clock.next_frame().assume();
+  let pending = awaiter.wait(); // unresolved until tick below
+  let frame = clock.tick().assume(); // resolves pending frame future with 1
+  let frame_value = pending.assume();
+  check(frame == 1, "first tick frame");
+  check(frame_value == 1, "awaited frame value");
+  let first_frame = frame_value;
+
+  // Second frame: request after frame 1, resolved by tick -> frame 2.
+  let awaiter2 = clock.next_frame().assume();
+  let pending2 = awaiter2.wait();
+  let frame2 = clock.tick().assume();
+  let frame_value2 = pending2.assume();
+  check(frame2 == 2 and frame_value2 == 2, "second frame");
+  let second_frame = frame_value2;
+  let frame_tick = frame2;
+  check(clock.frame().assume() == 2, "clock frame count");
+
+  // ---- Generic linear promise split/resolve/await ----
+  let (resolver_r, awaiter_r) = promise.split();
+  let resolver = resolver_r.assume();
+  let promise_awaiter = awaiter_r.assume();
+  // Resolve then await: value is stored by the promise cell and returned
+  // immediately by the waiter (the reverse order exercises the pending wire).
+  let promise_pending = promise_awaiter.wait();
+  match resolver.resolve(1234) {
+    Ok(()) {}
+    Err(_) { fail("promise resolve") }
+  }
+  let promise_value = promise_pending.assume();
+  check(promise_value == 1234, "promise value");
+
+  check(asset.release() == 0, "asset release");
+  check(surface.release() == 0, "surface release");
+  check(display.release() == 0, "display release");
+  check(keyboard.release() == 0, "keyboard release");
+  check(mouse.release() == 0, "mouse release");
+  check(clock.release() == 0, "clock release");
+
+  Report({
+    ok: true,
+    asset_len: len,
+    dff_header_ok,
+    display_w,
+    display_h,
+    surface_checksum,
+    keyboard_popped,
+    keyboard_overruns,
+    mouse_popped,
+    mouse_overruns,
+    ring_ok,
+    frame_value,
+    frame_tick,
+    promise_value,
+    first_frame,
+    second_frame,
+  })
+}

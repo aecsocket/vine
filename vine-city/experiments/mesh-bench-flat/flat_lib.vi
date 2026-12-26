@@ -1,0 +1,283 @@
+/// Flat (no-tiling) renderer benchmark for the Infernus workload.
+///
+/// Reuses the corrected DFF/TXD loader, vehicle preprocessing and flat band
+/// renderer from `../mesh-tiled/mesh_lib.vi`.  The timed path decodes the 16
+/// merged textures into one atlas and renders exactly three views
+/// (`rear34`, `top`, `front34`) through `render_view_bands`, with no preview
+/// exports, no mesh/stats JSON, no extra scenes and no Surface/Display present.
+/// A separate `run_verify` entrypoint renders the same views and writes PPMs
+/// for comparison against the verified reference screenshots.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::display::Display;
+use #mesh_lib::{
+  Vec3, TextureInfo, Clump, parse_txd, parse_dff, decode_texture, compute_bounds,
+  frame_name, find_frame, find_frame_atomic_geometry, scale_geometry_positions,
+  add_wheel_atomic, render_view_bands,
+};
+
+fn v3(x: F32, y: F32, z: F32) -> Vec3 {
+  Vec3({ x, y, z })
+}
+
+fn dir_scaled(dx: F32, dy: F32, dz: F32, scale: F32) -> Vec3 {
+  let n = Vec3::normalize(Vec3({ x: dx, y: dy, z: dz }));
+  Vec3({ x: n.x * scale, y: n.y * scale, z: n.z * scale })
+}
+
+// Host timing gates (same recorder used by mesh-tiled / mesh-base).
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+
+/// Data-dependent zero used to tie render work to a timing gate.  Always 0,
+/// but the compiler/IVM cannot fold away the dependency on `v`.
+fn dep_zero(v: N32) -> N32 {
+  if v == 0xFFFFFFFF {
+    0
+  } else {
+    v / (v + 1)
+  }
+}
+
+fn run_flat(&io: &IO, verify: Bool) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wheels_dff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wheels_txd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let wheels_dff_buf = Buffer::from_file(wheels_dff_path).assume();
+  let wheels_txd_buf = Buffer::from_file(wheels_txd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let wheels_dff_len = wheels_dff_buf.byte_len();
+  let wheels_txd_len = wheels_txd_buf.byte_len();
+  let txd_dict = parse_txd(&txd, txd_len);
+  let wheels_txd = parse_txd(&wheels_txd_buf, wheels_txd_len);
+  let textures = Array::empty;
+  let ti = 0;
+  while ti < txd_dict.textures.len() {
+    textures.push_back(txd_dict.textures.get(ti).assume());
+    ti += 1;
+  }
+  ti = 0;
+  while ti < wheels_txd.textures.len() {
+    textures.push_back(wheels_txd.textures.get(ti).assume());
+    ti += 1;
+  }
+  let clump0 = parse_dff(&dff, dff_len, &textures);
+  let wheels_clump = parse_dff(&wheels_dff_buf, wheels_dff_len, &textures);
+
+  // reVC-style static vehicle preprocessing (identical to mesh-tiled):
+  // hide damaged variants (`*_dam`) and lower-detail chassis/LOD variants
+  // (`*_vlo`, `*_lo`); attach wheel_rim_l0 (model 237) scaled by 0.74 from
+  // wheels.DFF to the four wheel dummy frames.
+  let visible_atomics = Array::empty;
+  let hidden_atomics = 0;
+  let ai0 = 0;
+  while ai0 < clump0.atomics.len() {
+    let at = clump0.atomics.get(ai0).assume();
+    let name = frame_name(&clump0, at.frame);
+    let hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if hidden {
+      hidden_atomics += 1;
+    } else {
+      visible_atomics.push_back(at);
+    }
+    ai0 += 1;
+  }
+  let geometries = clump0.geometries;
+  let wheel_geo_index = 0;
+  let wframe = find_frame(&wheels_clump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wheels_clump, wframe as N32);
+  if wgeo >= +0 and (wgeo as N32) < wheels_clump.geometries.len() {
+    let wg = wheels_clump.geometries.get(wgeo as N32).assume();
+    let wheel_geo = scale_geometry_positions(wg, 0.74);
+    wheel_geo_index = geometries.len();
+    geometries.push_back(wheel_geo);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rb_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lb_dummy", wheel_geo_index);
+  }
+  let clump = Clump({
+    version: clump0.version,
+    build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights,
+    num_cameras: clump0.num_cameras,
+    frames: clump0.frames,
+    frame_names: clump0.frame_names,
+    geometries,
+    atomics: visible_atomics,
+    num_materials: clump0.num_materials,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  let bounds = compute_bounds(&clump);
+
+  io.println("txd: {txd_dict.textures.len()} + {wheels_txd.textures.len()} wheel textures = {textures.len()} textures");
+  io.println("dff: {clump.atomics.len()} atomics ({hidden_atomics} hidden of {clump0.atomics.len()}), {clump.frames.len()} frames, {clump.geometries.len()} geometries (wheel {wheel_geo_index})");
+
+  // Decode all merged TXD textures into one linear atlas Buffer (Vine DXT
+  // decode; wheel textures decode from wheels.TXD).  No preview exports.
+  let total_px = 0;
+  let i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    total_px += t.width * t.height;
+    i += 1;
+  }
+  let atlas = Buffer::alloc(total_px).assume();
+  let tex_offsets: Array[N32] = Array::empty;
+  let tex_alpha_kinds: Array[N32] = Array::empty;
+  let atlas_off = 0;
+  i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    let n = t.width * t.height;
+    let temp = Buffer::alloc(n).assume();
+    let kind = if i < txd_dict.textures.len() {
+      decode_texture(&txd, &temp, t)
+    } else {
+      decode_texture(&wheels_txd_buf, &temp, t)
+    };
+    let list = temp.read_u32s(0, n).assume();
+    atlas.write_u32s(atlas_off, list).or_use(());
+    tex_offsets.push_back(atlas_off);
+    tex_alpha_kinds.push_back(kind);
+    atlas_off += n;
+    temp.free().or_use(());
+    i += 1;
+  }
+
+  let display = Display::take(&io).assume();
+  let params = display.params();
+  let width = params >> 16;
+  let height = params & 0xFFFF;
+  let color = Buffer::alloc(width * height).assume();
+  let depth = Buffer::alloc(width * height).assume();
+
+  let clear = 0x1b222c;
+  let center = bounds.center;
+  let dist = bounds.radius * 2.15;
+  let eye_side = Vec3::add(center, dir_scaled(-0.95, -1.15, 0.48, dist));
+  let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
+  let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
+  let up_z = v3(0.0, 0.0, 1.0);
+  let up_y = v3(0.0, 1.0, 0.0);
+
+  if verify {
+    // Separate verification path: render the same 3 views and export PPMs for
+    // pixel comparison against the verified mesh-tiled screenshots.
+    let stats_side = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_side, center, up_z, clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-bench-flat/results/verify_rear34.ppm", width, height).or_use(());
+    io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
+
+    let stats_top = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_top, center, up_y, clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-bench-flat/results/verify_top.ppm", width, height).or_use(());
+    io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
+
+    let stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, width, height, eye_front, center, up_z, clear,
+    );
+    color.export_ppm("vine-city/experiments/mesh-bench-flat/results/verify_front34.ppm", width, height).or_use(());
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+  } else {
+    // Timed benchmark: exactly 3 views, no preview exports, no present.
+    // Per-view host timing is bracketed by begin_dep/end with real data
+    // dependencies (Vine/IVM side-effecting ops are otherwise unordered):
+    // the begin gate feeds the render's width/height and clear color via an
+    // always-zero derived salt (`dep_zero`), and bench_end waits on final
+    // color+depth loads after the render's linear Buffer writes.  Gating also
+    // forces the three views to execute strictly in order rear34 -> top ->
+    // front34 rather than overlapping in the net.
+    let frame = 0;
+    let dep = (atlas.len() ^ total_px) + 1;
+
+    let gate0 = bench_begin_dep(frame, dep);
+    let zero0 = dep_zero(gate0);
+    let w0 = width ^ zero0;
+    let h0 = height ^ zero0;
+    let stats_side = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, w0, h0, eye_side, center, up_z, clear ^ zero0,
+    );
+    let sync0 = match color.load_u32(0) {
+      Ok(c) { c }
+      Err(_) { 0 }
+    } ^ match depth.load_u32(0) {
+      Ok(d) { d }
+      Err(_) { 0 }
+    };
+    frame = bench_end(frame, sync0 ^ stats_side.tris_considered ^ stats_side.tris_rasterized ^ stats_side.rows ^ stats_side.pass_opaque ^ stats_side.pass_blend);
+    io.println("view rear34: tris={stats_side.tris_rasterized} rows={stats_side.rows} opaque={stats_side.pass_opaque} blend={stats_side.pass_blend}");
+    dep = sync0;
+
+    let gate1 = bench_begin_dep(frame, dep);
+    let zero1 = dep_zero(gate1);
+    let w1 = width ^ zero1;
+    let h1 = height ^ zero1;
+    let stats_top = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, w1, h1, eye_top, center, up_y, clear ^ zero1,
+    );
+    let sync1 = match color.load_u32(0) {
+      Ok(c) { c }
+      Err(_) { 0 }
+    } ^ match depth.load_u32(0) {
+      Ok(d) { d }
+      Err(_) { 0 }
+    };
+    frame = bench_end(frame, sync1 ^ stats_top.tris_considered ^ stats_top.tris_rasterized ^ stats_top.rows ^ stats_top.pass_opaque ^ stats_top.pass_blend);
+    io.println("view top: tris={stats_top.tris_rasterized} rows={stats_top.rows} opaque={stats_top.pass_opaque} blend={stats_top.pass_blend}");
+    dep = sync1;
+
+    let gate2 = bench_begin_dep(frame, dep);
+    let zero2 = dep_zero(gate2);
+    let w2 = width ^ zero2;
+    let h2 = height ^ zero2;
+    let stats_front = render_view_bands(
+      &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas,
+      &color, &depth, w2, h2, eye_front, center, up_z, clear ^ zero2,
+    );
+    let sync2 = match color.load_u32(0) {
+      Ok(c) { c }
+      Err(_) { 0 }
+    } ^ match depth.load_u32(0) {
+      Ok(d) { d }
+      Err(_) { 0 }
+    };
+    frame = bench_end(frame, sync2 ^ stats_front.tris_considered ^ stats_front.tris_rasterized ^ stats_front.rows ^ stats_front.pass_opaque ^ stats_front.pass_blend);
+    io.println("view front34: tris={stats_front.tris_rasterized} rows={stats_front.rows} opaque={stats_front.pass_opaque} blend={stats_front.pass_blend}");
+  }
+
+  display.release();
+  atlas.free().or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  wheels_txd_buf.free().or_use(());
+  wheels_dff_buf.free().or_use(());
+  txd.free().or_use(());
+  dff.free().or_use(());
+}
+
+pub fn run_bench(&io: &IO) {
+  run_flat(&io, false);
+}
+
+pub fn run_verify(&io: &IO) {
+  run_flat(&io, true);
+}

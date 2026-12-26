@@ -1,0 +1,1073 @@
+/// RenderWare Clump / FrameList / Atomic core stream layer.
+///
+/// Ports `frame.cpp` FrameList_::streamRead, `clump.cpp` Clump::streamRead /
+/// Atomic::streamReadClump, including frame plugin extension chunks such as
+/// NodeName (`0x0253F2FE`), old (<0x30400) embedded-geometry atomics, and
+/// light/camera wrapper records.  Plugins are exposed via `plugins` on each
+/// frame/atomic/clump rather than function-pointer callbacks.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V3d, Matrix, PluginChunk, ID_CLUMP, ID_STRUCT, ID_FRAMELIST, ID_GEOMETRYLIST,
+  ID_GEOMETRY, ID_ATOMIC, ID_LIGHT, ID_CAMERA, ID_EXTENSION, ID_NODENAME,
+  RW_DEFAULT_VERSION, RW_DEFAULT_BUILD,
+};
+use #librw::stream::{
+  ChunkHdr, u32_at, i32_at, f32_at, find_chunk, find_struct, read_chunk_header,
+  cstr_at, plugin_chunks, plugin_chunk_from_hdr, list_chunks,
+  begin_chunk, end_chunk, begin_struct, set_u8_at, set_u32_at, set_f32_at,
+  write_chunk_header_at, write_extension_from_chunks_at,
+  extension_chunk_size_from_chunks, plugins_payload_size, write_plugin_chunk_at,
+};
+use #librw::geometry::{
+  Geometry, parse_geometry, empty_geometry, write_geometry_at, geometry_chunk_size,
+};
+use #librw::light::{
+  Light, light_create, read_light_payload, write_light_chunk, light_set_frame,
+};
+use #librw::camera::{
+  Camera, camera_create, read_camera_payload, write_camera_chunk, camera_set_frame,
+};
+
+pub struct* Frame(pub {
+  right: V3d,
+  up: V3d,
+  at: V3d,
+  pos: V3d,
+  parent: I32,
+  matrix_flags: N32,
+  matrix: Matrix,
+  name: String,
+  plugins: Array[PluginChunk],
+});
+
+pub struct* Atomic(pub {
+  frame: N32,
+  geometry: N32,
+  flags: N32,
+  plugins: Array[PluginChunk],
+});
+
+pub struct* Clump(pub {
+  version: N32,
+  build: N32,
+  requested_atomics: N32,
+  num_lights: N32,
+  num_cameras: N32,
+  frames: Array[Frame],
+  frame_names: Array[String],
+  geometries: Array[Geometry],
+  atomics: Array[Atomic],
+  num_materials: N32,
+  light_frames: Array[N32],
+  camera_frames: Array[N32],
+  plugins: Array[PluginChunk],
+  skipped_plugin_chunks: N32,
+});
+
+pub fn empty_clump() -> Clump {
+  Clump({
+    version: RW_DEFAULT_VERSION,
+    build: RW_DEFAULT_BUILD,
+    requested_atomics: 0,
+    num_lights: 0,
+    num_cameras: 0,
+    frames: Array::empty,
+    frame_names: Array::empty,
+    geometries: Array::empty,
+    atomics: Array::empty,
+    num_materials: 0,
+    light_frames: Array::empty,
+    camera_frames: Array::empty,
+    plugins: Array::empty,
+    skipped_plugin_chunks: 0,
+  })
+}
+
+/// A light parsed from a DFF clump (wrapper frame index + typed light payload +
+/// its trailing plugin chunks).  Uses the canonical `light::Light` type rather
+/// than duplicating light fields in the core clump reader.
+pub struct* LightRecord(pub {
+  frame: N32,
+  light: Light,
+  plugins: Array[PluginChunk],
+});
+
+/// A camera parsed from a DFF clump (wrapper frame index + typed camera payload
+/// + its trailing plugin chunks).  Uses the canonical `camera::Camera` type.
+pub struct* CameraRecord(pub {
+  frame: N32,
+  camera: Camera,
+  plugins: Array[PluginChunk],
+});
+
+/// Typed light/camera objects attached to a Clump.  Kept alongside Clump so
+/// existing Clump field/literal APIs stay source-compatible; parsed records are
+/// also surfaced through `parse_clump_with_plugins`.
+pub struct* ClumpObjects(pub {
+  lights: Array[LightRecord],
+  cameras: Array[CameraRecord],
+});
+
+pub fn empty_clump_objects() -> ClumpObjects {
+  ClumpObjects({ lights: Array::empty, cameras: Array::empty })
+}
+
+fn frame_empty() -> Frame {
+  Frame({
+    right: V3d({ x: 1.0, y: 0.0, z: 0.0 }),
+    up: V3d({ x: 0.0, y: 1.0, z: 0.0 }),
+    at: V3d({ x: 0.0, y: 0.0, z: 1.0 }),
+    pos: V3d({ x: 0.0, y: 0.0, z: 0.0 }),
+    parent: -1,
+    matrix_flags: 0,
+    matrix: Matrix::identity(),
+    name: "",
+    plugins: Array::empty,
+  })
+}
+
+/// Parse a Frame's trailing EXTENSION plugins and extract NodeName if present.
+fn parse_frame_plugins(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+) -> (String, Array[PluginChunk]) {
+  // `start` is the payload of an EXTENSION chunk; its children are plugin
+  // chunks directly (no nested EXTENSION wrapper).
+  let shdrs = list_chunks(&b, start, end);
+  let chunks: Array[PluginChunk] = Array::empty;
+  let mut_chunks = chunks;
+  let name = "";
+  let mut_name = "";
+  let i = 0;
+  while i < shdrs.len() {
+    let h = shdrs.get(i).assume();
+    let pc = plugin_chunk_from_hdr(h);
+    if pc.id == ID_NODENAME {
+      mut_name = cstr_at(&b, pc.payload, pc.length);
+    }
+    mut_chunks.push_back(pc);
+    i += 1;
+  }
+  (mut_name, mut_chunks)
+}
+
+/// Parse FRAMELIST chunk (including per-frame extension plugin chunks).
+pub fn parse_frame_list(&b: &Buffer, fl: ChunkHdr) -> Array[Frame] {
+  let frames: Array[Frame] = Array::empty;
+  let fs = find_struct(&b, fl.payload, fl.end);
+  if !fs.ok or fs.length < 4 {
+    return frames;
+  }
+  let nfr = u32_at(&b, fs.payload);
+  let base = fs.payload + 4;
+  let i = 0;
+  let mut_cur = fs.end;
+  while i < nfr {
+    if base + i * 56 + 56 > fs.end {
+      i = nfr;
+    } else {
+      let o = base + i * 56;
+      let right = V3d({ x: f32_at(&b, o), y: f32_at(&b, o + 4), z: f32_at(&b, o + 8) });
+      let up = V3d({ x: f32_at(&b, o + 12), y: f32_at(&b, o + 16), z: f32_at(&b, o + 20) });
+      let at = V3d({ x: f32_at(&b, o + 24), y: f32_at(&b, o + 28), z: f32_at(&b, o + 32) });
+      let pos = V3d({ x: f32_at(&b, o + 36), y: f32_at(&b, o + 40), z: f32_at(&b, o + 44) });
+      let parent = i32_at(&b, o + 48);
+      let matflag = u32_at(&b, o + 52);
+      // Trailing frame plugin extensions, one after another (frame.cpp).
+      let name = "";
+      let plugins: Array[PluginChunk] = Array::empty;
+      if mut_cur + 12 <= fl.end {
+        let eh = read_chunk_header(&b, mut_cur, fl.end);
+        if eh.ok {
+          if eh.typ == ID_EXTENSION {
+            let (nm, chunks) = parse_frame_plugins(&b, eh.payload, eh.end);
+            name = nm;
+            plugins = chunks;
+            mut_cur = eh.end;
+          } else {
+            // Defensive: skip unexpected plugin chunk.
+            mut_cur = eh.end;
+          }
+        } else {
+          mut_cur = fl.end;
+        }
+      }
+      let m = Matrix::optimize_default(Matrix({
+        right, flags: 0, up, pad1: 0, at, pad2: 0, pos, pad3: 0,
+      }));
+      // librw always removes IDENTITY flag after streaming in.
+      let m2 = Matrix({
+        right: m.right, flags: m.flags & !Matrix::IDENTITY,
+        up: m.up, pad1: m.pad1, at: m.at, pad2: m.pad2, pos: m.pos, pad3: m.pad3,
+      });
+      frames.push_back(Frame({
+        right, up, at, pos, parent, matrix_flags: matflag, matrix: m2,
+        name, plugins,
+      }));
+      i += 1;
+    }
+  }
+  frames
+}
+
+/// Parse an ATOMIC chunk.  For old (<0x30400) clumps the geometry is embedded
+/// in the atomic; `parse_atomic` returns it as a 0/1 element array so the
+/// caller can append it to the clump geometry list and reference its index.
+pub fn parse_atomic(
+  &b: &Buffer,
+  a: ChunkHdr,
+  version: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> (Atomic, Array[Geometry]) {
+  let embedded: Array[Geometry] = Array::empty;
+  let as_ = find_chunk(&b, a.payload, a.end, ID_STRUCT);
+  if !as_.ok {
+    return (Atomic({ frame: 0, geometry: 0, flags: 0, plugins: Array::empty }), embedded);
+  }
+  let mut_geo = embedded;
+  let mut_after = as_.end;
+  let frame = u32_at(&b, as_.payload);
+  let mut_flags = 0;
+  let mut_geom_index = 0;
+  if as_.version < 0x30400 or version < 0x30400 {
+    let flags_old = u32_at(&b, as_.payload + 8);
+    mut_flags = flags_old;
+    let gc = find_chunk(&b, as_.end, a.end, ID_GEOMETRY);
+    if gc.ok {
+      let geo = parse_geometry(&b, gc, &tex_names, &tex_masks);
+      mut_geo.push_back(geo);
+      mut_geom_index = 0;
+      mut_after = gc.end;
+    }
+  } else {
+    mut_geom_index = u32_at(&b, as_.payload + 4);
+    mut_flags = u32_at(&b, as_.payload + 8);
+  }
+  let (_, pchunks) = plugin_chunks(&b, mut_after, a.end);
+  (Atomic({ frame, geometry: mut_geom_index, flags: mut_flags, plugins: pchunks }), mut_geo)
+}
+
+/// Parse a DFF CLUMP stream plus typed light/camera records (librw
+/// Clump::streamRead including Light::streamRead / Camera::streamRead).
+pub fn parse_clump_with_objects(
+  &b: &Buffer,
+  len: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> (Clump, ClumpObjects) {
+  let top = find_chunk(&b, 0, len, ID_CLUMP);
+  if !top.ok {
+    return (empty_clump(), empty_clump_objects());
+  }
+  let st = find_chunk(&b, top.payload, top.end, ID_STRUCT);
+  if !st.ok or st.length < 4 {
+    return (empty_clump(), empty_clump_objects());
+  }
+  let req_atomics = u32_at(&b, st.payload);
+  let mut_lights = 0;
+  let mut_cameras = 0;
+  if st.version > 0x33000 and st.length >= 12 {
+    mut_lights = u32_at(&b, st.payload + 4);
+    mut_cameras = u32_at(&b, st.payload + 8);
+  }
+
+  let fl = find_chunk(&b, st.end, top.end, ID_FRAMELIST);
+  let frames = if fl.ok { parse_frame_list(&b, fl) } else { Array::empty };
+  let frame_names: Array[String] = Array::empty;
+  let mut_fnames = frame_names;
+  let fi = 0;
+  while fi < frames.len() {
+    mut_fnames.push_back(frames.get(fi).assume().name);
+    fi += 1;
+  }
+
+  let geometries: Array[Geometry] = Array::empty;
+  let mut_geoms = geometries;
+  let mut_cursor = if fl.ok { fl.end } else { st.end };
+  if st.version >= 0x30400 {
+    let gl = find_chunk(&b, mut_cursor, top.end, ID_GEOMETRYLIST);
+    if gl.ok {
+      let gls = find_struct(&b, gl.payload, gl.end);
+      if gls.ok {
+        let ngeo = u32_at(&b, gls.payload);
+        let mut_gcur = gls.end;
+        let gi = 0;
+        while gi < ngeo {
+          let g = find_chunk(&b, mut_gcur, gl.end, ID_GEOMETRY);
+          if !g.ok {
+            gi = ngeo;
+          } else {
+            mut_gcur = g.end;
+            mut_geoms.push_back(parse_geometry(&b, g, &tex_names, &tex_masks));
+            gi += 1;
+          }
+        }
+      }
+      mut_cursor = gl.end;
+    }
+  }
+
+  let atomics: Array[Atomic] = Array::empty;
+  let mut_atomics = atomics;
+  let ai = 0;
+  while ai < req_atomics {
+    let a = find_chunk(&b, mut_cursor, top.end, ID_ATOMIC);
+    if !a.ok {
+      ai = req_atomics;
+    } else {
+      mut_cursor = a.end;
+      let (at, emb) = parse_atomic(&b, a, st.version, &tex_names, &tex_masks);
+      if emb.len() > 0 {
+        let gg = emb.get(0).assume();
+        let gidx = mut_geoms.len();
+        mut_geoms.push_back(gg);
+        let mut_at = at;
+        mut_atomics.push_back(Atomic({
+          frame: mut_at.frame, geometry: gidx, flags: mut_at.flags, plugins: mut_at.plugins,
+        }));
+      } else {
+        mut_atomics.push_back(at);
+      }
+    }
+    ai += 1;
+  }
+
+  let light_frames: Array[N32] = Array::empty;
+  let mut_lf = light_frames;
+  let lights: Array[LightRecord] = Array::empty;
+  let mut_lights_objs = lights;
+  let li = 0;
+  while li < mut_lights {
+    let ls = find_chunk(&b, mut_cursor, top.end, ID_STRUCT);
+    if !ls.ok {
+      li = mut_lights;
+    } else {
+      let fidx = u32_at(&b, ls.payload);
+      let lt = find_chunk(&b, ls.end, top.end, ID_LIGHT);
+      if lt.ok {
+        mut_lf.push_back(fidx);
+        mut_cursor = lt.end;
+        let lst = find_struct(&b, lt.payload, lt.end);
+        if lst.ok {
+          let lr = read_light_payload(&b, lst.payload, lst.end, lst.version);
+          match lr {
+            Ok(light) {
+              light_set_frame(&light, fidx as I32);
+              let (_, lplugins) = plugin_chunks(&b, lst.end, lt.end);
+              mut_lights_objs.push_back(LightRecord({
+                frame: fidx, light, plugins: lplugins,
+              }));
+            }
+            Err(_) {}
+          }
+        }
+      } else {
+        mut_cursor = ls.end;
+      }
+      li += 1;
+    }
+  }
+
+  let camera_frames: Array[N32] = Array::empty;
+  let mut_cf = camera_frames;
+  let cameras: Array[CameraRecord] = Array::empty;
+  let mut_cameras_objs = cameras;
+  let ci = 0;
+  while ci < mut_cameras {
+    let cs = find_chunk(&b, mut_cursor, top.end, ID_STRUCT);
+    if !cs.ok {
+      ci = mut_cameras;
+    } else {
+      let fidx = u32_at(&b, cs.payload);
+      let ct = find_chunk(&b, cs.end, top.end, ID_CAMERA);
+      if ct.ok {
+        mut_cf.push_back(fidx);
+        mut_cursor = ct.end;
+        let cst = find_struct(&b, ct.payload, ct.end);
+        if cst.ok {
+          let cr = read_camera_payload(&b, cst.payload, cst.end);
+          match cr {
+            Ok(cam) {
+              camera_set_frame(&cam, fidx as I32);
+              let (_, cplugins) = plugin_chunks(&b, cst.end, ct.end);
+              mut_cameras_objs.push_back(CameraRecord({
+                frame: fidx, camera: cam, plugins: cplugins,
+              }));
+            }
+            Err(_) {}
+          }
+        }
+      } else {
+        mut_cursor = cs.end;
+      }
+      ci += 1;
+    }
+  }
+
+  // Clump extension plugins after atomics/lights/cameras.
+  let (found_ext, clump_plugins) = plugin_chunks(&b, mut_cursor, top.end);
+  let mut_skipped: N32 = 0;
+  if !found_ext {
+    // Count any remaining unknown sibling chunks as skipped plugin chunks.
+    let rest = list_chunks(&b, mut_cursor, top.end);
+    let k = 0;
+    while k < rest.len() {
+      let h = rest.get(k).assume();
+      if h.typ == ID_EXTENSION or h.typ == ID_GEOMETRYLIST {}
+      k += 1;
+    }
+  } else {
+    let k = 0;
+    while k < clump_plugins.len() {
+      mut_skipped += 1;
+      k += 1;
+    }
+  }
+
+  let num_materials: N32 = 0;
+  let mut_nm = num_materials;
+  let gi2 = 0;
+  while gi2 < mut_geoms.len() {
+    mut_nm += mut_geoms.get(gi2).assume().materials.len();
+    gi2 += 1;
+  }
+
+  let clump = Clump({
+    version: top.version,
+    build: top.build,
+    requested_atomics: req_atomics,
+    num_lights: mut_lights,
+    num_cameras: mut_cameras,
+    frames,
+    frame_names: mut_fnames,
+    geometries: mut_geoms,
+    atomics: mut_atomics,
+    num_materials: mut_nm,
+    light_frames: mut_lf,
+    camera_frames: mut_cf,
+    plugins: clump_plugins,
+    skipped_plugin_chunks: mut_skipped,
+  });
+  (clump, ClumpObjects({
+    lights: mut_lights_objs,
+    cameras: mut_cameras_objs,
+  }))
+}
+
+/// Parse a DFF CLUMP stream (backwards-compatible API; use
+/// `parse_clump_with_objects` to also obtain typed light/camera records).
+pub fn parse_clump(
+  &b: &Buffer,
+  len: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> Clump {
+  let (clump, _objects) = parse_clump_with_objects(&b, len, &tex_names, &tex_masks);
+  clump
+}
+
+/// Parse just the light/camera records from a DFF Clump stream.
+pub fn parse_clump_objects(&b: &Buffer, len: N32) -> ClumpObjects {
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let (_, objects) = parse_clump_with_objects(&b, len, &names, &masks);
+  objects
+}
+
+pub fn frame_name(&clump: &Clump, idx: N32) -> String {
+  if idx < clump.frame_names.len() {
+    clump.frame_names.get(idx).assume()
+  } else { "" }
+}
+
+pub fn find_frame(&clump: &Clump, name: String) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.frame_names.len() and found < +0 {
+    if clump.frame_names.get(i).assume() == name {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Local matrix of a frame's stored transform (librw Frame::matrix).
+pub fn frame_local_matrix(&f: &Frame) -> Matrix {
+  // Keep flags clear of IDENTITY: near-identity matrices must not be
+  // short-circuited by Matrix::mult (they still carry small transforms).
+  Matrix({
+    right: f.right, flags: 0, up: f.up, pad1: 0, at: f.at, pad2: 0, pos: f.pos, pad3: 0,
+  })
+}
+
+fn frame_ltm_rec(&frames: &Array[Frame], idx: I32, depth: N32) -> Matrix {
+  if idx < +0 or idx as N32 >= frames.len() or depth > 128 {
+    return Matrix::identity();
+  }
+  let f = frames.get(idx as N32).assume();
+  let local = frame_local_matrix(&f);
+  let par = f.parent;
+  if par >= +0 and par as N32 < frames.len() {
+    // librw syncLTMRecurse: child ltm = child.matrix * parent.ltm
+    Matrix::mult(local, frame_ltm_rec(&frames, par, depth + 1))
+  } else {
+    local
+  }
+}
+
+/// World-space local-to-world matrix (Frame::getLTM) for frame `idx`.
+pub fn frame_ltm(&clump: &Clump, idx: I32) -> Matrix {
+  frame_ltm_rec(&clump.frames, idx, 0)
+}
+
+pub fn frame_ltm_frames(&frames: &Array[Frame], idx: I32) -> Matrix {
+  frame_ltm_rec(&frames, idx, 0)
+}
+
+/// Find the geometry index used by the first atomic attached to `frame`.
+pub fn find_frame_atomic_geometry(&clump: &Clump, frame: N32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < clump.atomics.len() and found < +0 {
+    let a = clump.atomics.get(i).assume();
+    if a.frame == frame {
+      found = a.geometry as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Add a geometry reference atomic on frame `name` (if frame exists).
+/// Returns the new atomics array.
+pub fn add_named_atomic(
+  &atomics: &Array[Atomic],
+  &clump: &Clump,
+  name: String,
+  geometry: N32,
+) -> Array[Atomic] {
+  let out: Array[Atomic] = Array::empty;
+  let i = 0;
+  while i < atomics.len() {
+    out.push_back(atomics.get(i).assume());
+    i += 1;
+  }
+  let fidx = find_frame(&clump, name);
+  if fidx >= +0 {
+    out.push_back(Atomic({
+      frame: fidx as N32,
+      geometry,
+      flags: 0x5,
+      plugins: Array::empty,
+    }));
+  }
+  out
+}
+
+/// Copy all atomics except those whose frame name ends with `_dam`, `_vlo` or
+/// `_lo` (reVC-style static vehicle preprocessing filter).
+pub fn filter_visible_atomics(&clump: &Clump) -> (Array[Atomic], N32) {
+  let out: Array[Atomic] = Array::empty;
+  let hidden: N32 = 0;
+  let i = 0;
+  while i < clump.atomics.len() {
+    let a = clump.atomics.get(i).assume();
+    let name = frame_name(&clump, a.frame);
+    let is_hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if is_hidden {
+      hidden += 1;
+    } else {
+      out.push_back(a);
+    }
+    i += 1;
+  }
+  (out, hidden)
+}
+
+/// Compute model bounds over all visible atomics transformed by frame LTMs.
+pub fn compute_bounds(&clump: &Clump) -> (V3d, V3d, V3d, F32) {
+  let mn = V3d({ x: 1.0e30, y: 1.0e30, z: 1.0e30 });
+  let mx = V3d({ x: -1.0e30, y: -1.0e30, z: -1.0e30 });
+  let mut_mn = mn;
+  let mut_mx = mx;
+  let ai = 0;
+  while ai < clump.atomics.len() {
+    let at = clump.atomics.get(ai).assume();
+    if at.geometry < clump.geometries.len() and at.frame < clump.frames.len() {
+      let geo = clump.geometries.get(at.geometry).assume();
+      let m = frame_ltm(&clump, at.frame as I32);
+      let i = 0;
+      while i < geo.positions.len() {
+        let p = geo.positions.get(i).assume();
+        let w = Matrix::transform_point(m, p);
+        mut_mn = V3d({
+          x: if w.x < mut_mn.x { w.x } else { mut_mn.x },
+          y: if w.y < mut_mn.y { w.y } else { mut_mn.y },
+          z: if w.z < mut_mn.z { w.z } else { mut_mn.z },
+        });
+        mut_mx = V3d({
+          x: if w.x > mut_mx.x { w.x } else { mut_mx.x },
+          y: if w.y > mut_mx.y { w.y } else { mut_mx.y },
+          z: if w.z > mut_mx.z { w.z } else { mut_mx.z },
+        });
+        i += 1;
+      }
+    }
+    ai += 1;
+  }
+  let c = V3d({ x: (mut_mn.x + mut_mx.x) * 0.5, y: (mut_mn.y + mut_mx.y) * 0.5, z: (mut_mn.z + mut_mx.z) * 0.5 });
+  let dx = (mut_mx.x - mut_mn.x) * 0.5;
+  let dy = (mut_mx.y - mut_mn.y) * 0.5;
+  let dz = (mut_mx.z - mut_mn.z) * 0.5;
+  let r = (dx * dx + dy * dy + dz * dz).sqrt();
+  (mut_mn, mut_mx, c, r)
+}
+
+/// Clone a geometry with positions and bounds scaled (e.g. wheel scale 0.74).
+pub fn scale_geometry(&geo: &Geometry, scale: F32) -> Geometry {
+  let positions: Array[V3d] = Array::empty;
+  let mut_pos = positions;
+  let i = 0;
+  while i < geo.positions.len() {
+    let p = geo.positions.get(i).assume();
+    mut_pos.push_back(V3d({ x: p.x * scale, y: p.y * scale, z: p.z * scale }));
+    i += 1;
+  }
+  let morphs: Array[#librw::geometry::MorphTarget] = Array::empty;
+  let mut_morphs = morphs;
+  let mi = 0;
+  while mi < geo.morph_targets.len() {
+    let m = geo.morph_targets.get(mi).assume();
+    let vs: Array[V3d] = Array::empty;
+    let mut_vs = vs;
+    let vi = 0;
+    while vi < m.vertices.len() {
+      let p = m.vertices.get(vi).assume();
+      mut_vs.push_back(V3d({ x: p.x * scale, y: p.y * scale, z: p.z * scale }));
+      vi += 1;
+    }
+    mut_morphs.push_back(#librw::geometry::MorphTarget({
+      bounding_center: V3d({
+        x: m.bounding_center.x * scale,
+        y: m.bounding_center.y * scale,
+        z: m.bounding_center.z * scale,
+      }),
+      bounding_radius: m.bounding_radius * scale,
+      has_vertices: m.has_vertices,
+      has_normals: m.has_normals,
+      vertices: mut_vs,
+      normals: m.normals,
+    }));
+    mi += 1;
+  }
+  let tex: Array[Array[#librw::base::V2d]] = Array::empty;
+  let mut_tex = tex;
+  let ti = 0;
+  while ti < geo.tex_coords.len() {
+    mut_tex.push_back(geo.tex_coords.get(ti).assume());
+    ti += 1;
+  }
+  let mats: Array[#librw::material::Material] = Array::empty;
+  let mut_mats = mats;
+  let ti2 = 0;
+  while ti2 < geo.materials.len() {
+    mut_mats.push_back(geo.materials.get(ti2).assume());
+    ti2 += 1;
+  }
+  let tris: Array[#librw::geometry::Triangle] = Array::empty;
+  let mut_tris = tris;
+  let tri = 0;
+  while tri < geo.triangles.len() {
+    mut_tris.push_back(geo.triangles.get(tri).assume());
+    tri += 1;
+  }
+  #librw::geometry::Geometry({
+    version: geo.version,
+    build: geo.build,
+    flags_raw: geo.flags_raw,
+    flags: geo.flags,
+    num_triangles: geo.num_triangles,
+    num_vertices: geo.num_vertices,
+    num_morph_targets: geo.num_morph_targets,
+    num_tex_coord_sets: geo.num_tex_coord_sets,
+    has_prelit: geo.has_prelit,
+    native: geo.native,
+    positions: mut_pos,
+    normals: geo.normals,
+    tex_coords: mut_tex,
+    colors: geo.colors,
+    triangles: mut_tris,
+    materials: mut_mats,
+    morph_targets: mut_morphs,
+    bound_center: V3d({
+      x: geo.bound_center.x * scale,
+      y: geo.bound_center.y * scale,
+      z: geo.bound_center.z * scale,
+    }),
+    bound_radius: geo.bound_radius * scale,
+    legacy_surface_props: geo.legacy_surface_props,
+    mesh_header: geo.mesh_header,
+    plugins: geo.plugins,
+    skipped_plugins: geo.skipped_plugins,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Stream writers (Clump::streamWrite / FrameList_::streamWrite /
+// Atomic::streamWriteClump plus light/camera records)
+// ---------------------------------------------------------------------------
+
+fn frame_has_nodename(&f: &Frame) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < f.plugins.len() and !found {
+    if f.plugins.get(i).assume().id == ID_NODENAME { found = true; }
+    i += 1;
+  }
+  found
+}
+
+fn frame_extension_size(&f: &Frame) -> N32 {
+  let mut_size = extension_chunk_size_from_chunks(&f.plugins);
+  if !frame_has_nodename(&f) and f.name.len() > 0 {
+    mut_size += 12 + f.name.len();
+  }
+  mut_size
+}
+
+fn write_frame_extension_at(
+  &out: &Buffer,
+  off: N32,
+  &f: &Frame,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_EXTENSION, version, build);
+  let mut_p = payload;
+  let i = 0;
+  while i < f.plugins.len() {
+    mut_p = write_plugin_chunk_at(&out, mut_p, &src, f.plugins.get(i).assume());
+    i += 1;
+  }
+  if !frame_has_nodename(&f) and f.name.len() > 0 {
+    let nlen = f.name.len();
+    let ppayload = begin_chunk(&out, mut_p, ID_NODENAME, 0, 0);
+    let j = 0;
+    for c in f.name {
+      if j < nlen {
+        set_u8_at(&out, ppayload + j, c as N32);
+        j += 1;
+      }
+    }
+    mut_p = end_chunk(&out, mut_p, ppayload + nlen);
+  }
+  end_chunk(&out, start, mut_p)
+}
+
+fn frame_list_chunk_size(&clump: &Clump, &src: &Buffer) -> N32 {
+  let n = clump.frames.len();
+  let mut_total = 12 + (12 + 4 + n * 56);
+  let i = 0;
+  while i < n {
+    mut_total += frame_extension_size(&clump.frames.get(i).assume());
+    i += 1;
+  }
+  mut_total
+}
+
+fn write_frame_list_at(
+  &out: &Buffer,
+  off: N32,
+  &clump: &Clump,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_FRAMELIST, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let n = clump.frames.len();
+  set_u32_at(&out, sp, n);
+  let p = sp + 4;
+  let i = 0;
+  while i < n {
+    let f = clump.frames.get(i).assume();
+    let o = p + i * 56;
+    set_f32_at(&out, o, f.right.x);
+    set_f32_at(&out, o + 4, f.right.y);
+    set_f32_at(&out, o + 8, f.right.z);
+    set_f32_at(&out, o + 12, f.up.x);
+    set_f32_at(&out, o + 16, f.up.y);
+    set_f32_at(&out, o + 20, f.up.z);
+    set_f32_at(&out, o + 24, f.at.x);
+    set_f32_at(&out, o + 28, f.at.y);
+    set_f32_at(&out, o + 32, f.at.z);
+    set_f32_at(&out, o + 36, f.pos.x);
+    set_f32_at(&out, o + 40, f.pos.y);
+    set_f32_at(&out, o + 44, f.pos.z);
+    set_u32_at(&out, o + 48, f.parent as N32);
+    set_u32_at(&out, o + 52, f.matrix_flags);
+    i += 1;
+  }
+  let mut_p = end_chunk(&out, struct_start, p + n * 56);
+  i = 0;
+  while i < n {
+    mut_p = write_frame_extension_at(&out, mut_p, &clump.frames.get(i).assume(), &src, version, build);
+    i += 1;
+  }
+  end_chunk(&out, start, mut_p)
+}
+
+fn atomic_chunk_size(
+  &clump: &Clump,
+  &at: &Atomic,
+  &src: &Buffer,
+  version: N32,
+) -> N32 {
+  let struct_payload = if version < 0x30400 { 12 } else { 16 };
+  let mut_total = 12 + (12 + struct_payload);
+  if version < 0x30400 {
+    let geo = if at.geometry < clump.geometries.len() {
+      clump.geometries.get(at.geometry).assume()
+    } else {
+      empty_geometry()
+    };
+    mut_total += geometry_chunk_size(&geo, &src);
+  }
+  mut_total += extension_chunk_size_from_chunks(&at.plugins);
+  mut_total
+}
+
+fn write_atomic_at(
+  &out: &Buffer,
+  off: N32,
+  &clump: &Clump,
+  &at: &Atomic,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_ATOMIC, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let struct_payload = if version < 0x30400 { 12 } else { 16 };
+  set_u32_at(&out, sp, at.frame);
+  if version < 0x30400 {
+    set_u32_at(&out, sp + 4, 0);
+    set_u32_at(&out, sp + 8, at.flags);
+  } else {
+    set_u32_at(&out, sp + 4, at.geometry);
+    set_u32_at(&out, sp + 8, at.flags);
+    set_u32_at(&out, sp + 12, 0);
+  }
+  let mut_p = end_chunk(&out, struct_start, sp + struct_payload);
+  if version < 0x30400 {
+    let geo = if at.geometry < clump.geometries.len() {
+      clump.geometries.get(at.geometry).assume()
+    } else {
+      empty_geometry()
+    };
+    mut_p = write_geometry_at(&out, mut_p, &geo, &src);
+  }
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &at.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+fn light_chunk_size(&rec: &LightRecord) -> N32 {
+  // ID_LIGHT + ID_STRUCT + 24-byte LightChunkData + ID_EXTENSION
+  (12 + 12 + 24) + extension_chunk_size_from_chunks(&rec.plugins)
+}
+
+fn camera_chunk_size(&rec: &CameraRecord) -> N32 {
+  // ID_CAMERA + ID_STRUCT + 32-byte CameraChunkData + ID_EXTENSION
+  (12 + 12 + 32) + extension_chunk_size_from_chunks(&rec.plugins)
+}
+
+fn write_bytes_list_at(&out: &Buffer, off: N32, &bytes: &List[N32]) -> N32 {
+  let p = off;
+  let i = 0;
+  while i < bytes.len() {
+    set_u8_at(&out, p, bytes.get(i).assume());
+    p += 1;
+    i += 1;
+  }
+  p
+}
+
+fn write_light_record_at(
+  &out: &Buffer,
+  off: N32,
+  &rec: &LightRecord,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let wp = begin_chunk(&out, off, ID_STRUCT, version, build);
+  set_u32_at(&out, wp, rec.frame);
+  let mut_p = end_chunk(&out, off, wp + 4);
+  let lstart = mut_p;
+  let lw = write_light_chunk(&rec.light, version, build);
+  mut_p = write_bytes_list_at(&out, lstart, &lw.bytes);
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &rec.plugins, version, build);
+  set_u32_at(&out, lstart + 4, mut_p - (lstart + 12));
+  mut_p
+}
+
+fn write_camera_record_at(
+  &out: &Buffer,
+  off: N32,
+  &rec: &CameraRecord,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let wp = begin_chunk(&out, off, ID_STRUCT, version, build);
+  set_u32_at(&out, wp, rec.frame);
+  let mut_p = end_chunk(&out, off, wp + 4);
+  let cstart = mut_p;
+  let cw = write_camera_chunk(&rec.camera, version, build);
+  mut_p = write_bytes_list_at(&out, cstart, &cw.bytes);
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &rec.plugins, version, build);
+  set_u32_at(&out, cstart + 4, mut_p - (cstart + 12));
+  mut_p
+}
+
+/// Full DFF CLUMP stream size including typed light/camera records.
+pub fn clump_stream_size_with_objects(
+  &clump: &Clump,
+  &objects: &ClumpObjects,
+  &src: &Buffer,
+) -> N32 {
+  let version = clump.version;
+  let struct_length = if version > 0x33000 { 12 } else { 4 };
+  let mut_total = 12 + (12 + struct_length);
+  mut_total += frame_list_chunk_size(&clump, &src);
+  if version >= 0x30400 {
+    let mut_gl_size = 12 + (12 + 4);
+    let gi = 0;
+    while gi < clump.geometries.len() {
+      mut_gl_size += geometry_chunk_size(&clump.geometries.get(gi).assume(), &src);
+      gi += 1;
+    }
+    mut_total += mut_gl_size;
+  }
+  let ai = 0;
+  while ai < clump.atomics.len() {
+    mut_total += atomic_chunk_size(&clump, &clump.atomics.get(ai).assume(), &src, version);
+    ai += 1;
+  }
+  let li = 0;
+  while li < objects.lights.len() {
+    mut_total += (12 + 4) + light_chunk_size(&objects.lights.get(li).assume());
+    li += 1;
+  }
+  let ci = 0;
+  while ci < objects.cameras.len() {
+    mut_total += (12 + 4) + camera_chunk_size(&objects.cameras.get(ci).assume());
+    ci += 1;
+  }
+  mut_total += extension_chunk_size_from_chunks(&clump.plugins);
+  mut_total
+}
+
+/// Backwards-size helper for clumps without light/camera records.
+pub fn clump_stream_size(&clump: &Clump, &src: &Buffer) -> N32 {
+  let objs = empty_clump_objects();
+  clump_stream_size_with_objects(&clump, &objs, &src)
+}
+
+/// Write a DFF CLUMP stream at `off` including typed light/camera records.
+pub fn write_clump_with_objects_at(
+  &out: &Buffer,
+  off: N32,
+  &clump: &Clump,
+  &objects: &ClumpObjects,
+  &src: &Buffer,
+) -> N32 {
+  let version = clump.version;
+  let build = clump.build;
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_CLUMP, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  if version > 0x33000 {
+    set_u32_at(&out, sp, clump.atomics.len());
+    set_u32_at(&out, sp + 4, objects.lights.len());
+    set_u32_at(&out, sp + 8, objects.cameras.len());
+  } else {
+    set_u32_at(&out, sp, clump.atomics.len());
+  }
+  let struct_length = if version > 0x33000 { 12 } else { 4 };
+  let mut_p = end_chunk(&out, struct_start, sp + struct_length);
+
+  mut_p = write_frame_list_at(&out, mut_p, &clump, &src, version, build);
+
+  if version >= 0x30400 {
+    let gl_start = mut_p;
+    let gl_payload = begin_chunk(&out, mut_p, ID_GEOMETRYLIST, version, build);
+    let gl_struct_start = gl_payload;
+    let gl_sp = begin_struct(&out, gl_struct_start, version, build);
+    set_u32_at(&out, gl_sp, clump.geometries.len());
+    let gp = end_chunk(&out, gl_struct_start, gl_sp + 4);
+    let gi = 0;
+    let mut_g = gp;
+    while gi < clump.geometries.len() {
+      mut_g = write_geometry_at(&out, mut_g, &clump.geometries.get(gi).assume(), &src);
+      gi += 1;
+    }
+    mut_p = end_chunk(&out, gl_start, mut_g);
+  }
+
+  let ai = 0;
+  while ai < clump.atomics.len() {
+    mut_p = write_atomic_at(&out, mut_p, &clump, &clump.atomics.get(ai).assume(), &src, version, build);
+    ai += 1;
+  }
+
+  let li = 0;
+  while li < objects.lights.len() {
+    mut_p = write_light_record_at(&out, mut_p, &objects.lights.get(li).assume(), &src, version, build);
+    li += 1;
+  }
+  let ci = 0;
+  while ci < objects.cameras.len() {
+    mut_p = write_camera_record_at(&out, mut_p, &objects.cameras.get(ci).assume(), &src, version, build);
+    ci += 1;
+  }
+
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &clump.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Serialize a clump + typed light/camera records into a new linear Buffer.
+pub fn write_clump_with_objects(
+  &clump: &Clump,
+  &objects: &ClumpObjects,
+  &src: &Buffer,
+) -> Buffer {
+  let total = clump_stream_size_with_objects(&clump, &objects, &src);
+  let out = Buffer::alloc((total + 3) / 4).assume();
+  let end = write_clump_with_objects_at(&out, 0, &clump, &objects, &src);
+  let _unused_end = end;
+  out
+}
+
+/// Serialize a clump into a new linear Buffer.  For clumps with light/camera
+/// records, objects are recovered from the source clump stream (the typed
+/// `LightRecord`/`CameraRecord` path can also be driven explicitly through
+/// `write_clump_with_objects`).
+pub fn write_clump(&clump: &Clump, &src: &Buffer) -> Buffer {
+  let slen = src.byte_len();
+  let need_objects = clump.light_frames.len() > 0 or clump.camera_frames.len() > 0
+    or clump.num_lights > 0 or clump.num_cameras > 0;
+  let objects = if need_objects { parse_clump_objects(&src, slen) } else { empty_clump_objects() };
+  write_clump_with_objects(&clump, &objects, &src)
+}

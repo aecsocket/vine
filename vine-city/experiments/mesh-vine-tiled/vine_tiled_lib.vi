@@ -1,0 +1,899 @@
+/// Vine-native tiled renderer over generic linear memory.
+///
+/// Host layer: only mutable linear `Buffer`s and immutable read-only `Blob`s
+/// (plus Display/Bench).  Tiling policy, triangle binning, per-tile linear
+/// tile buffers, rasterization, depth test/blend and compositing are all Vine
+/// program logic.  Tile work is fanned out with `Array::map_unordered` so IVM
+/// workers can process disjoint linear tile extents in parallel.
+
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
+use #hivm::display::Display;
+use #mesh_lib::{
+  Vec2, Vec3, Vec4, Mat4, SV, TextureInfo, Clump, Bounds,
+  GeometryInfo, TriIdx, MaterialInfo,
+  parse_txd, parse_dff, decode_texture, frame_ltm, compute_bounds,
+  frame_name, find_frame, find_frame_atomic_geometry,
+  scale_geometry_positions, add_wheel_atomic,
+};
+
+pub const tile_size: N32 = 32;
+pub const tri_words: N32 = 29;
+
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn min_n32(a: N32, b: N32) -> N32 { if a < b { a } else { b } }
+fn max_n32(a: N32, b: N32) -> N32 { if a > b { a } else { b } }
+
+fn ceil_pos_f32(x: F32) -> N32 {
+  if x <= 0.0 { 0 } else {
+    let n = x as N32;
+    if (n as F32) < x { n + 1 } else { n }
+  }
+}
+
+fn clamp_lo_i(f: F32, limit: N32) -> N32 {
+  if f <= 0.0 { 0 } else {
+    let n = f as N32;
+    if n >= limit { limit } else { n }
+  }
+}
+
+fn clamp_hi_i(f: F32, limit: N32) -> N32 {
+  if f <= 0.0 { 0 } else {
+    if f >= limit as F32 { limit } else {
+      let n = f as N32;
+      if (n as F32) < f {
+        if n + 1 > limit { limit } else { n + 1 }
+      } else { n }
+    }
+  }
+}
+
+fn wrap01(x: F32) -> F32 {
+  let i = (x as I32) as F32;
+  let f = x - i;
+  if f < 0.0 { f + 1.0 } else { f }
+}
+
+fn grad_dx(a0: F32, a1: F32, a2: F32, y0: F32, y1: F32, y2: F32, invdet: F32) -> F32 {
+  ((a1 - a0) * (y2 - y0) - (a2 - a0) * (y1 - y0)) * invdet
+}
+
+fn grad_dy(a0: F32, a1: F32, a2: F32, x0: F32, x1: F32, x2: F32, invdet: F32) -> F32 {
+  ((x1 - x0) * (a2 - a0) - (x2 - x0) * (a1 - a0)) * invdet
+}
+
+fn pack_rgb_n(r: N32, g: N32, b: N32) -> N32 {
+  ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+fn v3(x: F32, y: F32, z: F32) -> Vec3 { Vec3({ x, y, z }) }
+
+fn dir_scaled(dx: F32, dy: F32, dz: F32, scale: F32) -> Vec3 {
+  let n = Vec3::normalize(Vec3({ x: dx, y: dy, z: dz }));
+  Vec3({ x: n.x * scale, y: n.y * scale, z: n.z * scale })
+}
+
+pub struct* TiledTri(pub {
+  q0: SV,
+  q1: SV,
+  q2: SV,
+  z_dx: F32,
+  z_dy: F32,
+  iw_dx: F32,
+  iw_dy: F32,
+  uw_dx: F32,
+  uw_dy: F32,
+  vw_dx: F32,
+  vw_dy: F32,
+  minx: N32,
+  maxx: N32,
+  miny: N32,
+  maxy: N32,
+  mat_r: N32,
+  mat_g: N32,
+  mat_b: N32,
+  mat_a: N32,
+  mat_rgb: N32,
+  has_tex: Bool,
+  tex_tw: N32,
+  tex_th: N32,
+  tex_offset: N32,
+  tex_alpha: N32,
+  is_blend: Bool,
+});
+
+fn make_tiled_tri(
+  geo: &GeometryInfo,
+  tri: TriIdx,
+  mat: &MaterialInfo,
+  mvp: Mat4,
+  model: Mat4,
+  width: N32,
+  height: N32,
+  has_tex: Bool,
+  tex_tw: N32,
+  tex_th: N32,
+  tex_offset: N32,
+  tex_alpha: N32,
+  is_blend: Bool,
+) -> Option[TiledTri] {
+  let nverts = geo.*.positions.len();
+  let p0 = geo.*.positions.get(tri.a).assume();
+  let p1 = geo.*.positions.get(tri.b).assume();
+  let p2 = geo.*.positions.get(tri.c).assume();
+  let c0 = Mat4::mul_vec4(mvp, Vec4({ x: p0.x, y: p0.y, z: p0.z, w: 1.0 }));
+  let c1 = Mat4::mul_vec4(mvp, Vec4({ x: p1.x, y: p1.y, z: p1.z, w: 1.0 }));
+  let c2 = Mat4::mul_vec4(mvp, Vec4({ x: p2.x, y: p2.y, z: p2.z, w: 1.0 }));
+  if c0.w <= 0.001 or c1.w <= 0.001 or c2.w <= 0.001 {
+    return None();
+  }
+  let wf = width as F32;
+  let hf = height as F32;
+  let iw0 = 1.0 / c0.w;
+  let iw1 = 1.0 / c1.w;
+  let iw2 = 1.0 / c2.w;
+  let sx0 = (c0.x * iw0 * 0.5 + 0.5) * wf;
+  let sy0 = (0.5 - c0.y * iw0 * 0.5) * hf;
+  let sz0 = (c0.z * iw0) * 0.5 + 0.5;
+  let sx1 = (c1.x * iw1 * 0.5 + 0.5) * wf;
+  let sy1 = (0.5 - c1.y * iw1 * 0.5) * hf;
+  let sz1 = (c1.z * iw1) * 0.5 + 0.5;
+  let sx2 = (c2.x * iw2 * 0.5 + 0.5) * wf;
+  let sy2 = (0.5 - c2.y * iw2 * 0.5) * hf;
+  let sz2 = (c2.z * iw2) * 0.5 + 0.5;
+  let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+  if area >= -0.000001 {
+    return None();
+  }
+  let mat_a = (mat.*.color >> 24) & 0xFF;
+  let mat_r = (mat.*.color >> 16) & 0xFF;
+  let mat_g = (mat.*.color >> 8) & 0xFF;
+  let mat_b = mat.*.color & 0xFF;
+
+  let has_normals = geo.*.normals.len() == nverts;
+  let nrm = if has_normals {
+    let n0 = geo.*.normals.get(tri.a).assume();
+    let n1 = geo.*.normals.get(tri.b).assume();
+    let n2 = geo.*.normals.get(tri.c).assume();
+    Vec3({ x: n0.x + n1.x + n2.x, y: n0.y + n1.y + n2.y, z: n0.z + n1.z + n2.z })
+  } else {
+    let e1 = Vec3::sub(p1, p0);
+    let e2 = Vec3::sub(p2, p0);
+    Vec3::cross(e1, e2)
+  };
+  let Mat4((mc0, mc1, mc2, _)) = model;
+  let wn = Vec3::normalize(Vec3({
+    x: mc0.x * nrm.x + mc1.x * nrm.y + mc2.x * nrm.z,
+    y: mc0.y * nrm.x + mc1.y * nrm.y + mc2.y * nrm.z,
+    z: mc0.z * nrm.x + mc1.z * nrm.y + mc2.z * nrm.z,
+  }));
+  let ndl = wn.x * -0.25 + wn.y * 0.55 + wn.z * 0.80;
+  let dcl = if ndl > 0.0 { ndl } else { 0.0 };
+  let shade = 0.62 + 0.38 * dcl;
+  let mr = ((mat_r as F32) * shade) as N32;
+  let mg = ((mat_g as F32) * shade) as N32;
+  let mb = ((mat_b as F32) * shade) as N32;
+  let mat_rgb = pack_rgb_n(mr, mg, mb);
+
+  let has_uvs = geo.*.uvs.len() == nverts;
+  let u0 = if has_tex and has_uvs { geo.*.uvs.get(tri.a).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let u1 = if has_tex and has_uvs { geo.*.uvs.get(tri.b).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let u2 = if has_tex and has_uvs { geo.*.uvs.get(tri.c).assume() } else { Vec2({ u: 0.0, v: 0.0 }) };
+  let uw0 = u0.u * iw0;
+  let vw0 = u0.v * iw0;
+  let uw1 = u1.u * iw1;
+  let vw1 = u1.v * iw1;
+  let uw2 = u2.u * iw2;
+  let vw2 = u2.v * iw2;
+
+  let q0 = SV({ x: sx0, y: sy0, z: sz0, iw: iw0, uw: uw0, vw: vw0 });
+  let q1 = SV({ x: sx1, y: sy1, z: sz1, iw: iw1, uw: uw1, vw: vw1 });
+  let q2 = SV({ x: sx2, y: sy2, z: sz2, iw: iw2, uw: uw2, vw: vw2 });
+  if q1.y < q0.y { let tmp = q0; q0 = q1; q1 = tmp; }
+  if q2.y < q1.y { let tmp = q1; q1 = q2; q2 = tmp; }
+  if q1.y < q0.y { let tmp = q0; q0 = q1; q1 = tmp; }
+  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+  if det > -0.000001 and det < 0.000001 {
+    return None();
+  }
+  let invdet = 1.0 / det;
+  let z_dx = grad_dx(q0.z, q1.z, q2.z, q0.y, q1.y, q2.y, invdet);
+  let z_dy = grad_dy(q0.z, q1.z, q2.z, q0.x, q1.x, q2.x, invdet);
+  let iw_dx = grad_dx(q0.iw, q1.iw, q2.iw, q0.y, q1.y, q2.y, invdet);
+  let iw_dy = grad_dy(q0.iw, q1.iw, q2.iw, q0.x, q1.x, q2.x, invdet);
+  let uw_dx = grad_dx(q0.uw, q1.uw, q2.uw, q0.y, q1.y, q2.y, invdet);
+  let uw_dy = grad_dy(q0.uw, q1.uw, q2.uw, q0.x, q1.x, q2.x, invdet);
+  let vw_dx = grad_dx(q0.vw, q1.vw, q2.vw, q0.y, q1.y, q2.y, invdet);
+  let vw_dy = grad_dy(q0.vw, q1.vw, q2.vw, q0.x, q1.x, q2.x, invdet);
+
+  let py0 = ceil_pos_f32(q0.y - 0.5);
+  let py1 = min_n32(ceil_pos_f32(q2.y - 0.5), height);
+  if py0 >= py1 { return None(); }
+  let min_xf = min_f32(q0.x, min_f32(q1.x, q2.x));
+  let max_xf = max_f32(q0.x, max_f32(q1.x, q2.x));
+  let minx = clamp_lo_i(min_xf, width);
+  let maxx = clamp_hi_i(max_xf, width);
+  if minx >= maxx { return None(); }
+  Some(TiledTri({
+    q0: q0, q1: q1, q2: q2,
+    z_dx: z_dx, z_dy: z_dy,
+    iw_dx: iw_dx, iw_dy: iw_dy,
+    uw_dx: uw_dx, uw_dy: uw_dy,
+    vw_dx: vw_dx, vw_dy: vw_dy,
+    minx: minx, maxx: maxx, miny: py0, maxy: py1,
+    mat_r: mr, mat_g: mg, mat_b: mb, mat_a: mat_a, mat_rgb: mat_rgb,
+    has_tex: has_tex, tex_tw: tex_tw, tex_th: tex_th,
+    tex_offset: tex_offset, tex_alpha: tex_alpha, is_blend: is_blend,
+  }))
+}
+
+fn append_tri(words: List[N32], t: &TiledTri) -> List[N32] {
+  words.push_back(t.*.q0.x.to_bits()); words.push_back(t.*.q0.y.to_bits()); words.push_back(t.*.q0.z.to_bits());
+  words.push_back(t.*.q0.iw.to_bits()); words.push_back(t.*.q0.uw.to_bits()); words.push_back(t.*.q0.vw.to_bits());
+  words.push_back(t.*.q1.x.to_bits()); words.push_back(t.*.q1.y.to_bits());
+  words.push_back(t.*.q2.x.to_bits()); words.push_back(t.*.q2.y.to_bits());
+  words.push_back(t.*.z_dx.to_bits()); words.push_back(t.*.z_dy.to_bits());
+  words.push_back(t.*.iw_dx.to_bits()); words.push_back(t.*.iw_dy.to_bits());
+  words.push_back(t.*.uw_dx.to_bits()); words.push_back(t.*.uw_dy.to_bits());
+  words.push_back(t.*.vw_dx.to_bits()); words.push_back(t.*.vw_dy.to_bits());
+  words.push_back(t.*.minx); words.push_back(t.*.maxx); words.push_back(t.*.miny); words.push_back(t.*.maxy);
+  let mat_rgba = ((t.*.mat_r & 0xFF) << 24) | ((t.*.mat_g & 0xFF) << 16) | ((t.*.mat_b & 0xFF) << 8) | (t.*.mat_a & 0xFF);
+  words.push_back(mat_rgba);
+  words.push_back(if t.*.has_tex { 1 } else { 0 });
+  words.push_back(t.*.tex_tw); words.push_back(t.*.tex_th); words.push_back(t.*.tex_offset); words.push_back(t.*.tex_alpha);
+  words.push_back(if t.*.is_blend { 1 } else { 0 });
+  words
+}
+
+fn bf(&blob: &Blob, index: N32) -> F32 { F32::from_bits(blob.load_u32(index)) }
+fn bi(&blob: &Blob, index: N32) -> N32 { blob.load_u32(index) }
+
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+
+fn dep_zero(v: N32) -> N32 {
+  if v == 0xFFFFFFFF { 0 } else { v / (v + 1) }
+}
+
+pub struct* ViewStats(pub {
+  width: N32,
+  height: N32,
+  tiles_x: N32,
+  tiles_y: N32,
+  tile_count: N32,
+  prepared_opaque: N32,
+  prepared_blend: N32,
+  bin_entries: N32,
+  max_tris_tile: N32,
+  bin_nonempty_tiles: N32,
+  nonempty_tiles: N32,
+  rows: N32,
+  fragments_tested: N32,
+  fragments_passed: N32,
+  fragments_rejected: N32,
+  cutout_discarded: N32,
+  blend_tested: N32,
+  blend_passed: N32,
+  blend_rejected: N32,
+  blend_alpha_discarded: N32,
+  end_dep: N32,
+});
+
+fn render_tile(
+  tile: N32,
+  width: N32,
+  height: N32,
+  tiles_x: N32,
+  ts: N32,
+  clear: N32,
+  tri_blob: Blob,
+  offsets_blob: Blob,
+  indices_blob: Blob,
+  atlas_blob: Blob,
+) -> Buffer {
+  let area = ts * ts;
+  let depth_off = area;
+  let stats_off = area * 2;
+  let total_words = stats_off + 8;
+  let b0 = offsets_blob.load_u32(tile);
+  let b1 = offsets_blob.load_u32(tile + 1);
+  if b1 <= b0 {
+    return Buffer::alloc(0).assume();
+  }
+  let buf = Buffer::alloc(total_words).assume();
+  buf.fill(0, area, clear).or_use(());
+  buf.fill(depth_off, area, 0xFFFFFFFF).or_use(());
+
+  let tx = tile % tiles_x;
+  let ty = tile / tiles_x;
+  let tx0 = tx * ts;
+  let ty0 = ty * ts;
+  let tx1 = min_n32(tx0 + ts, width);
+  let ty1 = min_n32(ty0 + ts, height);
+  let tx0f = tx0 as F32;
+  let tx1f = tx1 as F32;
+
+  let tested = 0;
+  let passed = 0;
+  let rejected = 0;
+  let cutout = 0;
+  let blend_tested = 0;
+  let blend_passed = 0;
+  let blend_rejected = 0;
+  let blend_discarded = 0;
+  let rows = 0;
+
+  let k = b0;
+  while k < b1 {
+    let tri_idx = indices_blob.load_u32(k);
+    let base = tri_idx * tri_words;
+    let q0x = bf(&tri_blob, base + 0);
+    let q0y = bf(&tri_blob, base + 1);
+    let q0z = bf(&tri_blob, base + 2);
+    let q0iw = bf(&tri_blob, base + 3);
+    let q0uw = bf(&tri_blob, base + 4);
+    let q0vw = bf(&tri_blob, base + 5);
+    let q1x = bf(&tri_blob, base + 6);
+    let q1y = bf(&tri_blob, base + 7);
+    let q2x = bf(&tri_blob, base + 8);
+    let q2y = bf(&tri_blob, base + 9);
+    let z_dx = bf(&tri_blob, base + 10);
+    let z_dy = bf(&tri_blob, base + 11);
+    let iw_dx = bf(&tri_blob, base + 12);
+    let iw_dy = bf(&tri_blob, base + 13);
+    let uw_dx = bf(&tri_blob, base + 14);
+    let uw_dy = bf(&tri_blob, base + 15);
+    let vw_dx = bf(&tri_blob, base + 16);
+    let vw_dy = bf(&tri_blob, base + 17);
+    let miny = bi(&tri_blob, base + 20);
+    let maxy = bi(&tri_blob, base + 21);
+    let mat_rgba = bi(&tri_blob, base + 22);
+    let tri_has_tex = bi(&tri_blob, base + 23);
+    let tex_tw = bi(&tri_blob, base + 24);
+    let tex_th = bi(&tri_blob, base + 25);
+    let tex_offset = bi(&tri_blob, base + 26);
+    let tex_alpha = bi(&tri_blob, base + 27);
+    let tri_is_blend = bi(&tri_blob, base + 28);
+    let has_tex = tri_has_tex != 0;
+    let is_blend = tri_is_blend != 0;
+    let mat_r = (mat_rgba >> 24) & 0xFF;
+    let mat_g = (mat_rgba >> 16) & 0xFF;
+    let mat_b = (mat_rgba >> 8) & 0xFF;
+    let mat_a = mat_rgba & 0xFF;
+    let mat_rgb = pack_rgb_n(mat_r, mat_g, mat_b);
+
+    let py_start = max_n32(miny, ty0);
+    let py_end = min_n32(maxy, ty1);
+    let py = py_start;
+    while py < py_end {
+      let cy = py as F32 + 0.5;
+      let x_main = q0x + (q2x - q0x) * ((cy - q0y) / (q2y - q0y));
+      let x_other = if cy < q1y {
+        q0x + (q1x - q0x) * ((cy - q0y) / (q1y - q0y))
+      } else {
+        q1x + (q2x - q1x) * ((cy - q1y) / (q2y - q1y))
+      };
+      let xl = min_f32(x_main, x_other);
+      let xr = max_f32(x_main, x_other);
+      if xr > tx0f and xl < tx1f {
+        let gpx0 = if xl <= 0.5 { 0 } else { ceil_pos_f32(xl - 0.5) };
+        let gpx1 = min_n32(ceil_pos_f32(xr - 0.5), width);
+        let px0 = max_n32(gpx0, tx0);
+        let px1 = min_n32(gpx1, tx1);
+        if px1 > px0 {
+          rows += 1;
+          let cgx = gpx0 as F32 + 0.5;
+          let bdx = cgx - q0x;
+          let bdy = cy - q0y;
+          let z = q0z + z_dx * bdx + z_dy * bdy;
+          let iw = q0iw + iw_dx * bdx + iw_dy * bdy;
+          let uw = q0uw + uw_dx * bdx + uw_dy * bdy;
+          let vw = q0vw + vw_dx * bdx + vw_dy * bdy;
+          let g = gpx0;
+          while g < px0 {
+            z += z_dx; iw += iw_dx; uw += uw_dx; vw += vw_dx; g += 1;
+          }
+          let px = px0;
+          while px < px1 {
+            let zc = z;
+            let zq = if zc < 0.0 { 0 } else { if zc > 1.0 { 0xFFFFFF } else { (zc * 16777215.0) as N32 } };
+            let local = (py - ty0) * ts + (px - tx0);
+            let didx = depth_off + local;
+            let old = buf.load_u32(didx).or_use(0xFFFFFFFF);
+            if zq < old {
+              if !is_blend {
+                if has_tex {
+                  let fu = wrap01(uw / iw);
+                  let fv = wrap01(vw / iw);
+                  let txp0 = (fu * (tex_tw as F32)) as N32;
+                  let typ0 = (fv * (tex_th as F32)) as N32;
+                  let txp = if txp0 >= tex_tw { tex_tw - 1 } else { txp0 };
+                  let typ = if typ0 >= tex_th { tex_th - 1 } else { typ0 };
+                  let texpix = atlas_blob.load_u32(tex_offset + typ * tex_tw + txp);
+                  let ta = (texpix >> 24) & 0xFF;
+                  let alpha = (ta * mat_a) >> 8;
+                  if tex_alpha == 0 or alpha >= 128 {
+                    let tr = (texpix >> 16) & 0xFF;
+                    let tg = (texpix >> 8) & 0xFF;
+                    let tb = texpix & 0xFF;
+                    let r = (tr * mat_r) >> 8;
+                    let gg = (tg * mat_g) >> 8;
+                    let b = (tb * mat_b) >> 8;
+                    buf.store_u32(didx, zq).or_use(());
+                    buf.store_u32(local, pack_rgb_n(r, gg, b)).or_use(());
+                    tested += 1;
+                    passed += 1;
+                  } else {
+                    cutout += 1;
+                  }
+                } else {
+                  buf.store_u32(didx, zq).or_use(());
+                  buf.store_u32(local, mat_rgb).or_use(());
+                  tested += 1;
+                  passed += 1;
+                }
+              } else {
+                let sr = 0;
+                let sg = 0;
+                let sb = 0;
+                let alpha = if has_tex {
+                  let fu = wrap01(uw / iw);
+                  let fv = wrap01(vw / iw);
+                  let txp0 = (fu * (tex_tw as F32)) as N32;
+                  let typ0 = (fv * (tex_th as F32)) as N32;
+                  let txp = if txp0 >= tex_tw { tex_tw - 1 } else { txp0 };
+                  let typ = if typ0 >= tex_th { tex_th - 1 } else { typ0 };
+                  let texpix = atlas_blob.load_u32(tex_offset + typ * tex_tw + txp);
+                  let ta = (texpix >> 24) & 0xFF;
+                  let tr = (texpix >> 16) & 0xFF;
+                  let tg = (texpix >> 8) & 0xFF;
+                  let tb = texpix & 0xFF;
+                  sr = (tr * mat_r) >> 8;
+                  sg = (tg * mat_g) >> 8;
+                  sb = (tb * mat_b) >> 8;
+                  (ta * mat_a) >> 8
+                } else {
+                  sr = mat_r;
+                  sg = mat_g;
+                  sb = mat_b;
+                  mat_a
+                };
+                if alpha > 0 {
+                  tested += 1;
+                  blend_tested += 1;
+                  if alpha >= 250 {
+                    buf.store_u32(local, pack_rgb_n(sr, sg, sb)).or_use(());
+                  } else {
+                    let dst = buf.load_u32(local).or_use(clear);
+                    let dr = (dst >> 16) & 0xFF;
+                    let dg = (dst >> 8) & 0xFF;
+                    let db = dst & 0xFF;
+                    let inv = 255 - alpha;
+                    let r = (sr * alpha + dr * inv) >> 8;
+                    let g = (sg * alpha + dg * inv) >> 8;
+                    let b = (sb * alpha + db * inv) >> 8;
+                    buf.store_u32(local, pack_rgb_n(r, g, b)).or_use(());
+                  }
+                  passed += 1;
+                  blend_passed += 1;
+                } else {
+                  blend_discarded += 1;
+                }
+              }
+            } else {
+              tested += 1;
+              rejected += 1;
+              if is_blend {
+                blend_tested += 1;
+                blend_rejected += 1;
+              }
+            }
+            z += z_dx; iw += iw_dx; uw += uw_dx; vw += vw_dx;
+            px += 1;
+          }
+        }
+      }
+      py += 1;
+    }
+    k += 1;
+  }
+
+  buf.store_u32(stats_off + 0, tested).or_use(());
+  buf.store_u32(stats_off + 1, passed).or_use(());
+  buf.store_u32(stats_off + 2, rejected).or_use(());
+  buf.store_u32(stats_off + 3, blend_tested).or_use(());
+  buf.store_u32(stats_off + 4, blend_passed).or_use(());
+  buf.store_u32(stats_off + 5, blend_rejected).or_use(());
+  buf.store_u32(stats_off + 6, rows).or_use(());
+  buf.store_u32(stats_off + 7, cutout + blend_discarded).or_use(());
+  buf
+}
+
+pub fn render_view_vine_tiled(
+  &clump: &Clump,
+  &textures: &Array[TextureInfo],
+  &tex_offsets: &Array[N32],
+  &tex_alpha_kinds: &Array[N32],
+  &atlas: &Blob,
+  &color_out: &Buffer,
+  width: N32,
+  height: N32,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3,
+  clear: N32,
+  view_id: N32,
+  dep_in: N32,
+  ts: N32,
+) -> ViewStats {
+  let tiles_x = (width + ts - 1) / ts;
+  let tiles_y = (height + ts - 1) / ts;
+  let total_tiles = tiles_x * tiles_y;
+  let area = ts * ts;
+  let stats_off = area * 2;
+
+  let gate = bench_begin_dep(view_id, dep_in);
+  let zero = dep_zero(gate);
+  let w = width ^ zero;
+  let h = height ^ zero;
+  let clr = clear ^ zero;
+
+  let view = Mat4::look_at(eye, target, up);
+  let projection = Mat4::perspective(2.1, w as F32 / h as F32, 0.5, 200.0);
+  let vp = Mat4::mul(projection, view);
+
+  let prepared: List[TiledTri] = [];
+  let prepared_opaque = 0;
+  let prepared_blend = 0;
+  let pass = 0;
+  while pass < 2 {
+    let ai = 0;
+    let na = clump.atomics.len();
+    while ai < na {
+      let at = clump.atomics.get(ai).assume();
+      if at.geometry < clump.geometries.len() and at.frame < clump.frames.len() and (at.flags & 0x04) != 0 {
+        let geo = clump.geometries.at(at.geometry).assume();
+        let ltm = frame_ltm(&clump.frames, at.frame as I32);
+        let mvp = Mat4::mul(vp, ltm);
+        let ntri = geo.*.tris.len();
+        let nmat = geo.*.materials.len();
+        let nverts = geo.*.positions.len();
+        let ti = 0;
+        while ti < ntri {
+          let tri = geo.*.tris.get(ti).assume();
+          if tri.mat < nmat and tri.a < nverts and tri.b < nverts and tri.c < nverts {
+            let mat = geo.*.materials.at(tri.mat).assume();
+            let mat_a = (mat.*.color >> 24) & 0xFF;
+            let has_tex = mat.*.textured and mat.*.tex_index >= +0 and (mat.*.tex_index as N32) < textures.len();
+            let tex_slot = if has_tex { mat.*.tex_index as N32 } else { 0 };
+            let tinfo = textures.at(tex_slot).assume();
+            let t_alpha = tex_alpha_kinds.get(tex_slot).assume();
+            let t_offset = tex_offsets.get(tex_slot).assume();
+            let is_blend = mat_a < 250 or (has_tex and t_alpha == 2);
+            let active = if pass == 0 { !is_blend } else { is_blend };
+            if active {
+              let tw = if has_tex { tinfo.*.width } else { 1 };
+              let th = if has_tex { tinfo.*.height } else { 1 };
+              let toff = if has_tex { t_offset } else { 0 };
+              let tkind = if has_tex { t_alpha } else { 0 };
+              if make_tiled_tri(
+                geo, tri, mat, mvp, ltm, w, h,
+                has_tex, tw, th, toff, tkind, is_blend,
+              ) is Some(p) {
+                prepared.push_back(p);
+                if pass == 0 { prepared_opaque += 1; } else { prepared_blend += 1; }
+              }
+            }
+          }
+          ti += 1;
+        }
+      }
+      ai += 1;
+    }
+    pass += 1;
+  }
+
+  let nprep = prepared.len();
+  let all_tris: Array[TiledTri] = prepared as Array;
+
+  // Pack triangles and per-tile bins into immutable read-only linear Blobs.
+  let words: List[N32] = [];
+  let idx = 0;
+  while idx < nprep {
+    let t = all_tris.at(idx).assume();
+    words = append_tri(words, t);
+    idx += 1;
+  }
+  let tri_buf = Buffer::alloc(nprep * tri_words).assume();
+  tri_buf.write_u32s(0, words).or_use(());
+  let tri_blob = Blob::freeze(tri_buf).assume();
+
+  let bin_offsets: List[N32] = [];
+  let bin_indices: List[N32] = [];
+  let total_bins = 0;
+  let max_bins = 0;
+  let bin_nonempty_tiles = 0;
+  let tile = 0;
+  while tile < total_tiles {
+    let tx = tile % tiles_x;
+    let ty = tile / tiles_x;
+    let tx0 = tx * ts;
+    let ty0 = ty * ts;
+    let tx1 = min_n32(tx0 + ts, w);
+    let ty1 = min_n32(ty0 + ts, h);
+    bin_offsets.push_back(total_bins);
+    let count = 0;
+    let j = 0;
+    while j < nprep {
+      let t = all_tris.at(j).assume();
+      if t.*.maxx > tx0 and t.*.minx < tx1 and t.*.maxy > ty0 and t.*.miny < ty1 {
+        bin_indices.push_back(j);
+        total_bins += 1;
+        count += 1;
+      }
+      j += 1;
+    }
+    if count > max_bins { max_bins = count; }
+    if count > 0 { bin_nonempty_tiles += 1; }
+    tile += 1;
+  }
+  bin_offsets.push_back(total_bins);
+
+  let off_buf = Buffer::alloc(total_tiles + 1).assume();
+  off_buf.write_u32s(0, bin_offsets).or_use(());
+  let offsets_blob = Blob::freeze(off_buf).assume();
+  let idx_buf = Buffer::alloc(total_bins).assume();
+  idx_buf.write_u32s(0, bin_indices).or_use(());
+  let indices_blob = Blob::freeze(idx_buf).assume();
+
+  color_out.fill(0, w * h, clr).or_use(());
+
+  let next_tile = 0;
+  let ids: Array[N32] = Array::from_fn(total_tiles, fn* () {
+    let v = next_tile;
+    next_tile += 1;
+    v
+  });
+
+  let atlas_local = atlas.fork();
+  let tri_local = tri_blob.fork();
+  let off_local = offsets_blob.fork();
+  let idx_local = indices_blob.fork();
+  let tile_bufs: Array[Buffer] = ids.map_unordered(fn* (tile_id: N32) -> Buffer {
+    render_tile(tile_id, w, h, tiles_x, ts, clr, tri_local, off_local, idx_local, atlas_local)
+  });
+
+  let tested = 0;
+  let passed = 0;
+  let rejected = 0;
+  let cutout = 0;
+  let blend_tested = 0;
+  let blend_passed = 0;
+  let blend_rejected = 0;
+  let blend_discarded = 0;
+  let rows = 0;
+  let nonempty_tiles = 0;
+  let current_tile = 0;
+  tile_bufs.for_each(fn* (tb: Buffer) {
+    let b0 = offsets_blob.load_u32(current_tile);
+    let b1 = offsets_blob.load_u32(current_tile + 1);
+    if b1 > b0 {
+      nonempty_tiles += 1;
+      tested += tb.load_u32(stats_off + 0).or_use(0);
+      passed += tb.load_u32(stats_off + 1).or_use(0);
+      rejected += tb.load_u32(stats_off + 2).or_use(0);
+      blend_tested += tb.load_u32(stats_off + 3).or_use(0);
+      blend_passed += tb.load_u32(stats_off + 4).or_use(0);
+      blend_rejected += tb.load_u32(stats_off + 5).or_use(0);
+      rows += tb.load_u32(stats_off + 6).or_use(0);
+      let extra = tb.load_u32(stats_off + 7).or_use(0);
+      // separate cutout vs alpha discard was not preserved separately; store
+      // combined count in cutout for now
+      cutout += extra;
+      let tx = current_tile % tiles_x;
+      let ty = current_tile / tiles_x;
+      let tx0 = tx * ts;
+      let ty0 = ty * ts;
+      let ly = 0;
+      while ly < ts and ty0 + ly < h {
+        let lx = 0;
+        while lx < ts and tx0 + lx < w {
+          let c = tb.load_u32(ly * ts + lx).or_use(clr);
+          color_out.store_u32((ty0 + ly) * w + tx0 + lx, c).or_use(());
+          lx += 1;
+        }
+        ly += 1;
+      }
+    }
+    tb.free().or_use(());
+    current_tile += 1;
+  });
+
+  let sync0 = color_out.load_u32(0).or_use(0);
+  let sync1 = color_out.load_u32(w * h - 1).or_use(0);
+  let end_dep = bench_end(view_id, sync0 ^ sync1 ^ tested ^ passed ^ rejected ^ rows ^ nonempty_tiles);
+
+  ViewStats({
+    width: width, height: height, tiles_x: tiles_x, tiles_y: tiles_y,
+    tile_count: total_tiles, prepared_opaque: prepared_opaque, prepared_blend: prepared_blend,
+    bin_entries: total_bins, max_tris_tile: max_bins, bin_nonempty_tiles: bin_nonempty_tiles,
+    nonempty_tiles: nonempty_tiles, rows: rows,
+    fragments_tested: tested, fragments_passed: passed, fragments_rejected: rejected,
+    cutout_discarded: cutout, blend_tested: blend_tested, blend_passed: blend_passed,
+    blend_rejected: blend_rejected, blend_alpha_discarded: 0, end_dep: end_dep,
+  })
+}
+
+pub fn bounds_for_view(clump: &Clump) -> Bounds {
+  compute_bounds(clump)
+}
+
+/// Shared setup: load infernus + wheels, merge 16 textures, preprocess vehicle
+/// parts/wheels, decode all textures into a linear Buffer and freeze as Blob.
+pub fn load_scene(&io: &IO) -> (Clump, Bounds, Array[TextureInfo], Array[N32], Array[N32], Blob) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wheels_dff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wheels_txd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let wheels_dff_buf = Buffer::from_file(wheels_dff_path).assume();
+  let wheels_txd_buf = Buffer::from_file(wheels_txd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let wheels_dff_len = wheels_dff_buf.byte_len();
+  let wheels_txd_len = wheels_txd_buf.byte_len();
+  let txd_dict = parse_txd(&txd, txd_len);
+  let wheels_txd = parse_txd(&wheels_txd_buf, wheels_txd_len);
+  let textures = Array::empty;
+  let ti = 0;
+  while ti < txd_dict.textures.len() {
+    textures.push_back(txd_dict.textures.get(ti).assume());
+    ti += 1;
+  }
+  ti = 0;
+  while ti < wheels_txd.textures.len() {
+    textures.push_back(wheels_txd.textures.get(ti).assume());
+    ti += 1;
+  }
+  let clump0 = parse_dff(&dff, dff_len, &textures);
+  let wheels_clump = parse_dff(&wheels_dff_buf, wheels_dff_len, &textures);
+
+  let visible_atomics = Array::empty;
+  let hidden_atomics = 0;
+  let ai0 = 0;
+  while ai0 < clump0.atomics.len() {
+    let at = clump0.atomics.get(ai0).assume();
+    let name = frame_name(&clump0, at.frame);
+    let hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if hidden { hidden_atomics += 1; } else { visible_atomics.push_back(at); }
+    ai0 += 1;
+  }
+  let geometries = clump0.geometries;
+  let wheel_geo_index = 0;
+  let wframe = find_frame(&wheels_clump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wheels_clump, wframe as N32);
+  if wgeo >= +0 and (wgeo as N32) < wheels_clump.geometries.len() {
+    let wg = wheels_clump.geometries.get(wgeo as N32).assume();
+    let wheel_geo = scale_geometry_positions(wg, 0.74);
+    wheel_geo_index = geometries.len();
+    geometries.push_back(wheel_geo);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rb_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lf_dummy", wheel_geo_index);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lb_dummy", wheel_geo_index);
+  }
+  let clump = Clump({
+    version: clump0.version,
+    build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights,
+    num_cameras: clump0.num_cameras,
+    frames: clump0.frames,
+    frame_names: clump0.frame_names,
+    geometries: geometries,
+    atomics: visible_atomics,
+    num_materials: clump0.num_materials,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  let bounds = compute_bounds(&clump);
+  io.println("txd: {txd_dict.textures.len()} + {wheels_txd.textures.len()} wheel textures = {textures.len()} textures (device {txd_dict.device}), version {txd_dict.version.to_hex()}");
+  io.println("dff: {clump.atomics.len()} atomics ({hidden_atomics} hidden of {clump0.atomics.len()} requested), {clump.frames.len()} frames, {clump.geometries.len()} geometries (wheel {wheel_geo_index}), {clump.num_materials} materials");
+
+  let total_px = 0;
+  let i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    total_px += t.width * t.height;
+    i += 1;
+  }
+  let atlas_buf = Buffer::alloc(total_px).assume();
+  let tex_offsets: Array[N32] = Array::empty;
+  let tex_alpha_kinds: Array[N32] = Array::empty;
+  let atlas_off = 0;
+  i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    let n = t.width * t.height;
+    let temp = Buffer::alloc(n).assume();
+    let kind = if i < txd_dict.textures.len() {
+      decode_texture(&txd, &temp, t)
+    } else {
+      decode_texture(&wheels_txd_buf, &temp, t)
+    };
+    let list = temp.read_u32s(0, n).assume();
+    atlas_buf.write_u32s(atlas_off, list).or_use(());
+    tex_offsets.push_back(atlas_off);
+    tex_alpha_kinds.push_back(kind);
+    atlas_off += n;
+    temp.free().or_use(());
+    i += 1;
+  }
+  let atlas_blob = Blob::freeze(atlas_buf).assume();
+  dff.free().or_use(());
+  txd.free().or_use(());
+  wheels_dff_buf.free().or_use(());
+  wheels_txd_buf.free().or_use(());
+  (clump, bounds, textures, tex_offsets, tex_alpha_kinds, atlas_blob)
+}
+
+fn print_stats(&io: &IO, label: String, s: ViewStats) {
+  io.println("{label}: tiles={s.tiles_x}x{s.tiles_y} prep={s.prepared_opaque}+{s.prepared_blend} bins={s.bin_entries} max/tile={s.max_tris_tile} bin_nonempty={s.bin_nonempty_tiles} nonempty={s.nonempty_tiles} tested={s.fragments_tested} passed={s.fragments_passed} rejected={s.fragments_rejected} blend={s.blend_tested}/{s.blend_passed} cutout={s.cutout_discarded}");
+}
+
+fn run_scene(&io: &IO, verify: Bool, ts: N32) {
+  let (clump, bounds, textures, tex_offsets, tex_alpha_kinds, atlas) = load_scene(&io);
+  let display = Display::take(&io).assume();
+  let params = display.params();
+  let width = params >> 16;
+  let height = params & 0xFFFF;
+  let clear = 0x1b222c;
+  let center = bounds.center;
+  let dist = bounds.radius * 2.15;
+  let eye_side = Vec3::add(center, dir_scaled(-0.95, -1.15, 0.48, dist));
+  let eye_top = Vec3::add(center, dir_scaled(0.0001, 0.0, 1.0, dist));
+  let eye_front = Vec3::add(center, dir_scaled(0.75, 1.25, 0.55, dist));
+  let up_z = v3(0.0, 0.0, 1.0);
+  let up_y = v3(0.0, 1.0, 0.0);
+
+  let color = Buffer::alloc(width * height).assume();
+  let dep0 = 1;
+  let s_rear = render_view_vine_tiled(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas, &color,
+    width, height, eye_side, center, up_z, clear, 0, dep0, ts,
+  );
+  print_stats(&io, "view rear34", s_rear);
+  if verify {
+    color.export_ppm("vine-city/experiments/mesh-vine-tiled/results/verify_rear34.ppm", width, height).or_use(());
+  }
+  let s_top = render_view_vine_tiled(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas, &color,
+    width, height, eye_top, center, up_y, clear, 1, s_rear.end_dep, ts,
+  );
+  print_stats(&io, "view top", s_top);
+  if verify {
+    color.export_ppm("vine-city/experiments/mesh-vine-tiled/results/verify_top.ppm", width, height).or_use(());
+  }
+  let s_front = render_view_vine_tiled(
+    &clump, &textures, &tex_offsets, &tex_alpha_kinds, &atlas, &color,
+    width, height, eye_front, center, up_z, clear, 2, s_top.end_dep, ts,
+  );
+  print_stats(&io, "view front34", s_front);
+  if verify {
+    color.export_ppm("vine-city/experiments/mesh-vine-tiled/results/verify_front34.ppm", width, height).or_use(());
+  }
+  color.free().or_use(());
+  display.release();
+}
+
+pub fn run_bench(&io: &IO) { run_scene(&io, false, tile_size); }
+pub fn run_bench_ts(&io: &IO, ts: N32) { run_scene(&io, false, ts); }
+pub fn run_verify(&io: &IO) { run_scene(&io, true, tile_size); }
+pub fn run_verify_ts(&io: &IO, ts: N32) { run_scene(&io, true, ts); }
