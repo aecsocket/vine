@@ -44,3 +44,12 @@ Current evidence:
 - **W3 renderer parity**: destination alpha/RGBA target, real mip selection, compressed/cube/volume/RTT/anisotropy if needed, world-sector visibility/culling/LOD, pipeline callback registry, im2d/im3d/charset gaps, tiled/parallel integration with abstraction.
 - **W4 oracle/testbench expansion**: new-port dump comparison, multi-pair/GL3 scenario capture and comparison runner, VC corpus extraction/fixtures, canonical scene in library test; keep evidence artifacts.
 - **W5 capabilities integration**: Asset cap-backed stream/file loader for RW library, Display cap present from Device target, Clock promise frame loop; kernel mints caps; no `&IO` in RW modules.
+
+## Integration regression gate
+
+`python3 vine-city/testbench/run_librw_port_tests.py` runs all current
+subsystem test entrypoints (core/oracle compare, renderer, plugins, caps,
+canonical bench) and writes `vine-city/testbench/librw_port_test_report.json`.
+
+Initial merged-baseline result: **all pass** (`ok: true`; core 28.83s,
+render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).

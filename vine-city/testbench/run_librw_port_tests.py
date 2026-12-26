@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Run all Vine librw-port subsystem test/verification entrypoints.
+
+This is the integration regression gate for the port.  It invokes each
+subsystem's own runner, captures exit codes and summaries, and writes
+`librw_port_test_report.json` next to this script.
+"""
+from __future__ import annotations
+import json, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+OUT = HERE / "librw_port_test_report.json"
+
+TESTS = [
+    ("core", ["python3", "vine-city/experiments/librw-port/run.py"]),
+    ("render", ["python3", "vine-city/experiments/librw-render/run_tests.py"]),
+    ("plugins", ["python3", "vine-city/experiments/librw-plugins/run.py"]),
+    ("caps", ["bash", "vine-city/experiments/librw-caps/run_tests.sh"]),
+    ("canonical_bench", ["python3", "vine-city/experiments/librw-render/run_bench.py"]),
+]
+
+
+def main() -> int:
+    rows = []
+    ok = True
+    for name, cmd in TESTS:
+        start = time.monotonic()
+        p = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+        elapsed = time.monotonic() - start
+        tail = "\n".join((p.stdout + p.stderr).splitlines()[-12:])
+        passed = p.returncode == 0
+        ok &= passed
+        rows.append({
+            "name": name,
+            "command": " ".join(cmd),
+            "returncode": p.returncode,
+            "passed": passed,
+            "elapsed_s": round(elapsed, 2),
+            "tail": tail,
+        })
+        print(f"{'PASS' if passed else 'FAIL'} {name} ({elapsed:.2f}s) rc={p.returncode}")
+        if not passed:
+            print(tail)
+    report = {"ok": ok, "tests": rows}
+    OUT.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"wrote {OUT} ok={ok}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
