@@ -289,3 +289,17 @@ Remaining documented reference limitations after core3:
   scope; exact reference nil/odd-width pal4 behavior documented/tested.
 - Scene/renderer/world gaps unchanged (per-material MatFX mixed binding,
   full-city streaming/effects, performance/tiled backend).
+
+## Fourth-wave completion and final parity audit
+
+Merged:
+- `ab38e4bf` scene4: per-material MatFX/UVAnim/dual/env state in renderer+scene, env mip LOD, combined skin+MatFX; scene 84/84; oracle wheels MAE 1.0173 -> 0.8856.
+- `3bf9f3f9` world2: shared geometry instance render hook, fast DXT world texture path, streaming/culling/LOD; 666 placements/103 sectors/54 drawn/61 instances/0 copies at 640x360; 42/42 checks.
+- `18a9ab52` oracle4: 17 deterministic GL3 corpus/scenario fixtures; 11-target scene parity runner; all pass (Infernus wheels IoU1 MAE0.8753, admiral/banshee IoU1, skinned peds IoU0.997, buildings IoU1).
+- `16242bac` core3: PS2/Xbox writers + native instance decode + GL3/D3D9 format parity + PNG reference semantics; 9/9 core3 checks + oracle diffs.
+
+Final gate: **15/15 suites pass** (`vine-city/testbench/librw_port_test_report.json ok=true`).
+Final full oracle parity (`run_parity.py --skip-build --skip-render`): **ok=true**;
+Infernus+wheels 5250/5250, corpus 27917/27917, 11/11 scene targets ok.
+See `slop/LIBRW_PARITY_STATUS.md` for the consolidated final audit and
+documented remaining librw-reference/game-side limitations.

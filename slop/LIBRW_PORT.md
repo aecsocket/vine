@@ -148,3 +148,11 @@ All subsystem checklist items are implemented and merged; integration gate
 `slop/ORACLE_PARITY_STATUS.md` / `experiments/librw-oracle/results/`.  See
 `slop/LIBRW_INTEGRATION.md` for final merged commits and remaining documented
 platform/native-format, mixed-material MatFX, full-city and game-side systems.
+
+
+## FINAL STATUS
+
+Port complete on `exp/librw-port`; final integration gate 15/15 suites pass,
+oracle data 5250/5250 + 27917/27917, scene parity 11/11 (17 GL3 fixtures).
+See `slop/LIBRW_PARITY_STATUS.md` for final evidence, commit map and documented
+remaining game-side/reference limitations.

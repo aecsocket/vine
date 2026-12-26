@@ -2,9 +2,7 @@
 
 Reference: `vine-city/references/librw/src` (~12.6k lines C++ core/backends).
 Mapping of every library source file to Vine modules and test/oracle evidence.
-(Status after third-wave merges: all six third-wave branches merged; integration
-gate 14/14 suites pass. See `slop/LIBRW_INTEGRATION.md` for final merged list
-and remaining documented gaps.)
+(Status final: fourth-wave merged; integration gate 15/15 suites pass; oracle data 5250+27917 checks and scene parity 11/11 targets pass. See `slop/LIBRW_PARITY_STATUS.md` for final audit and documented librw-reference/game-side limitations.)
 
 | librw source | Vine port module(s) | Evidence / status |
 |---|---|---|
