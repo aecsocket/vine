@@ -33,6 +33,16 @@ effort estimate.
 - `verify.py` independently checks library boundary, unit logs, real
   main.scm/handling.cfg oracle values, timeline state, nonblank/distinct PPM
   frames, and deterministic state hash.
+- `video.vi` + `run_video.py`: short driving clip capture. Renders 26 PPM
+  frames at **240×135** (ticks 0..75, step 3; stream 60 m / draw scale 0.35,
+  per-frame frustum culling, fresh target/Device per frame), then encodes:
+  - `out/infernus_drive.mp4` — 480×270 (2× nearest), 24 fps motion-interpolated
+    H.264, ~3.46 s (83 frames), CRF 18 yuv420p, ~349 KB
+  - `out/infernus_drive.gif` — 480×270 looping GIF, 26 source frames, ~1.25 MB
+  - `out/infernus_drive_contact_sheet.png` — 5-point contact sheet
+  - `out/video_stats.json`, `out/video_report.json`, `out/video.log`
+  Re-run/re-encode: `python3 vine-city/experiments/revc-slice/run_video.py`
+  (full render ~199 s; `--reuse-frames` rebuilds video from existing frames).
 
 ## Run
 
@@ -57,4 +67,9 @@ media hashes) and `slop/REVC_VERTICAL_SLICE.md`.
 - No audio, peds/AI, weapons, HUD/frontend, save/load, weather/timecycle/water,
   or collision queries in V0.
 - Frames use the software `#librw` rasterizer in a headless script (PPM
-  export); performance is prototype-level, not 30 fps gameplay.
+  export); performance is prototype-level, not 30 fps gameplay. The video
+  uses source 240×135 with fewer streamed/drawn placements (10 drawn/12
+  instances, ~3.4–4.0k triangles) because 480×270/full-scene frames took ~25 s
+  each and a 320×180 shared-target attempt OOMed; 26 frames at 240×135 took
+  ~196 s total on host. The clip covers acceleration + slight left steering
+  (ticks 0..75), contains no audio, and ends before the braking/reverse part.

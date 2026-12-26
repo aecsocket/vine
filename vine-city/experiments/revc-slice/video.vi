@@ -1,0 +1,503 @@
+/// reVC V0 vertical slice video capture: same real Littleha world + real
+/// Infernus + ported reVC core as slice.vi, but renders every 2nd tick to a
+/// PPM sequence for a short real-time (15 fps) driving clip. Lower source
+/// resolution + per-frame frustum culling keep host frame time practical.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, ipl, world};
+use #librw::gta::img::ByteSource;
+use #librw::gta::ide::IdeDB;
+use #librw::scene;
+use #librw::render;
+use #revc;
+
+const OUT: String = "vine-city/experiments/revc-slice/out/";
+const FRAMES_DIR: String = "vine-city/experiments/revc-slice/out/video_frames/";
+const W: N32 = 240;
+const H: N32 = 135;
+const STREAM_DISTANCE: F32 = 60.0;
+const DRAW_DISTANCE_SCALE: F32 = 0.35;
+const TICK_DELTA_MS: F32 = 33.333333;
+const TOTAL_TICKS: N32 = 75;
+const CAPTURE_STRIDE: N32 = 3;
+const FPS: N32 = 7;
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_text_asset(&a: &Asset) -> (Buffer, N32) {
+  let len = asset_len(&a);
+  let buf = img::source_read_all(&a, 0, len).assume();
+  (buf, len)
+}
+
+fn load_ide_file(&io: &IO, path: String, &db: &IdeDB) -> ide::IdeParseStats {
+  let a = kernel::open_asset(&io, path);
+  let (b, l) = read_text_asset(&a);
+  a.release();
+  let st = ide::parse_ide(&b, l, &db).assume();
+  b.free().or_use(());
+  st
+}
+
+fn load_ipl_file(&io: &IO, path: String, &idb: &ipl::IplDB) -> ipl::IplParseStats {
+  let a = kernel::open_asset(&io, path);
+  let (b, l) = read_text_asset(&a);
+  a.release();
+  let st = ipl::parse_ipl(&b, l, &idb).assume();
+  b.free().or_use(());
+  st
+}
+
+fn render_v3(v: #revc::math::Vec3) -> render::V3 {
+  render::V3::new(v.x, v.y, v.z)
+}
+
+fn mats_from_revc(&m: &#revc::math::Mat4) -> render::M4 {
+  let r = m.right;
+  let f = m.forward;
+  let u = m.up;
+  let p = m.pos;
+  render::M4((
+    render::V4::new(r.x, r.y, r.z, 0.0),
+    render::V4::new(f.x, f.y, f.z, 0.0),
+    render::V4::new(u.x, u.y, u.z, 0.0),
+    render::V4::new(p.x, p.y, p.z, 1.0),
+  ))
+}
+
+fn transform_scene_world(&sc: &scene::Scene, xf: render::M4) -> render::World {
+  let atomics: Array[render::Atomic] = Array::empty;
+  let i = 0;
+  while i < sc.atomics.len() {
+    let a = sc.atomics.get(i).assume();
+    atomics.push_back(render::Atomic({
+      geometry: a.geometry,
+      world: render::M4::mul(xf, a.world),
+      pipeline: a.pipeline,
+      flags: a.flags,
+      skin: a.skin,
+      matfx: a.matfx,
+    }));
+    i += 1;
+  }
+  render::World({ atomics, lights: sc.lights })
+}
+
+fn chase_camera(pos: render::V3, heading: F32) -> render::Camera {
+  let c = #revc::math::cos_f32(heading);
+  let s = #revc::math::sin_f32(heading);
+  let fx = -s;
+  let fy = c;
+  let eye = render::V3::new(pos.x - fx * 8.0, pos.y - fy * 8.0, pos.z + 4.2);
+  let target = render::V3::new(pos.x + fx * 2.0, pos.y + fy * 2.0, pos.z + 1.0);
+  scene::camera_look_at_focal(
+    eye, target, render::V3::new(0.0, 0.0, 1.0), 1.7, 0.5, 1000.0, W, H,
+  )
+}
+
+fn render_frame(
+  &cache: &world::WorldCache,
+  &iworld: &world::WorldInstances,
+  &car_xf: &render::M4,
+  &car_scene: &scene::Scene,
+  &cam: &render::Camera,
+  &opts: &scene::RenderOptions,
+  out_path: String,
+) -> (N32, N32, N32) {
+  let color = Buffer::alloc(W * H).assume();
+  let depth = Buffer::alloc(W * H).assume();
+  let stencil = Buffer::alloc(W * H).assume();
+  let dev = render::Device::new(W, H);
+  scene::configure_scene_device(&dev, &opts);
+  dev.reset_stats();
+  dev.begin_camera(cam);
+  dev.clear(&color, &depth, &stencil, opts.clear_rgba, opts.clear_mode);
+  let lights = render::LightSet::from_lights(&iworld.lights);
+  let env_matrix = scene::matfx_env_matrix_for_camera(&cam);
+  let visible: N32 = 0;
+  let pass = 0;
+  while pass < 2 {
+    let pass_filter = if pass == 0 { render::PASS_OPAQUE } else { render::PASS_BLEND };
+    let i = 0;
+    while i < iworld.instances.len() {
+      let inst = iworld.instances.get(i).assume();
+      if cam.frustum_test_sphere(inst.center, inst.radius) != 0 {
+        let lm = cache.models.at(inst.model_index).assume();
+        let ma = lm.*.model_atomics.get(inst.atomic_index).assume();
+        let geo = lm.*.geometries.at(ma.geometry_index).assume();
+        if (ma.flags & render::ATOMIC_RENDER) != 0 {
+          if pass == 0 or ma.has_blend {
+            if ma.pipeline == render::PIPELINE_MATFX {
+              let mfx = ma.matfx.with_env_matrix(env_matrix);
+              render::draw_geometry_instance_pass(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &mfx,
+              );
+            } else {
+              render::draw_geometry_instance_pass(
+                &dev, &color, &depth, &stencil, geo, inst.world, &lights,
+                pass_filter, ma.pipeline, &ma.skin, &ma.matfx,
+              );
+            }
+            if pass == 0 { visible += 1; }
+          }
+        }
+      }
+      i += 1;
+    }
+    pass += 1;
+  }
+  let atomics: Array[render::Atomic] = Array::empty;
+  let ci = 0;
+  while ci < car_scene.atomics.len() {
+    let a = car_scene.atomics.get(ci).assume();
+    let mfx = if a.pipeline == render::PIPELINE_MATFX {
+      a.matfx.with_env_matrix(env_matrix)
+    } else { a.matfx };
+    let atom = render::Atomic({
+      geometry: a.geometry,
+      world: render::M4::mul(car_xf, a.world),
+      pipeline: a.pipeline,
+      flags: a.flags,
+      skin: a.skin,
+      matfx: mfx,
+    });
+    if (atom.flags & render::ATOMIC_RENDER) != 0 {
+      let _p0 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &atom, &lights, render::PASS_OPAQUE);
+      let _p1 = render::draw_atomic_pass(&dev, &color, &depth, &stencil, &atom, &lights, render::PASS_BLEND);
+    }
+    ci += 1;
+  }
+  let rs = dev.stats();
+  color.export_ppm(out_path, W, H).or_use(());
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  (rs.pixels_written, rs.triangles, visible)
+}
+
+fn pad4(n: N32) -> String {
+  if n < 10 { "000" ++ (n as String)
+  } else { if n < 100 { "00" ++ (n as String)
+  } else { if n < 1000 { "0" ++ (n as String) } else { n as String } } }
+}
+
+fn fnv_u32(h: N32, v: N32) -> N32 {
+  (h ^ (v & 0xFFFFFFFF)) * 16777619
+}
+
+fn hash_f32_scaled(h: N32, v: F32, scale: F32, bias: F32) -> N32 {
+  let q = ((v * scale + bias) as I32) as N32;
+  fnv_u32(h, q)
+}
+
+fn join_json(&arr: &Array[String]) -> String {
+  let out = "[";
+  let i = 0;
+  while i < arr.len() {
+    if i > 0 { out = out ++ ","; }
+    out = out ++ arr.get(i).assume();
+    i += 1;
+  }
+  out ++ "]"
+}
+
+fn f3(v: render::V3) -> String {
+  "[" ++ (v.x as String) ++ "," ++ (v.y as String) ++ "," ++ (v.z as String) ++ "]"
+}
+
+fn chase_target(pos: render::V3, heading: F32) -> render::V3 {
+  render::V3::new(
+    pos.x + (-#revc::math::sin_f32(heading)) * 2.0,
+    pos.y + #revc::math::cos_f32(heading) * 2.0,
+    pos.z + 1.0,
+  )
+}
+
+fn timeline_entry(
+  tick: N32,
+  time_ms: N32,
+  clock_seconds: N32,
+  pos: render::V3,
+  heading: F32,
+  speed: F32,
+  gear: N32,
+  script_commands: N32,
+  script_unsupported: I32,
+  pixels: N32,
+  triangles: N32,
+  eye: render::V3,
+  target: render::V3,
+) -> String {
+  "\{\"tick\":" ++ (tick as String)
+    ++ ",\"time_ms\":" ++ (time_ms as String)
+    ++ ",\"clock_seconds\":" ++ (clock_seconds as String)
+    ++ ",\"pos\":" ++ f3(pos)
+    ++ ",\"heading\":" ++ (heading as String)
+    ++ ",\"speed\":" ++ (speed as String)
+    ++ ",\"gear\":" ++ (gear as String)
+    ++ ",\"script_commands\":" ++ (script_commands as String)
+    ++ ",\"script_unsupported\":" ++ (script_unsupported as String)
+    ++ ",\"pixels\":" ++ (pixels as String)
+    ++ ",\"triangles\":" ++ (triangles as String)
+    ++ ",\"eye\":" ++ f3(eye)
+    ++ ",\"target\":" ++ f3(target)
+    ++ "}"
+}
+
+fn make_input(tick: N32) -> #revc::pad::ControllerState {
+  let s = #revc::pad::controller_state_new();
+  if tick <= 60 {
+    s.cross = +255;
+  } else {
+    if tick <= 84 {
+      s.cross = +255;
+      s.left_stick_x = -64;
+    } else {
+      s.square = +255;
+    }
+  }
+  s
+}
+
+fn frame_entry(
+  tick: N32,
+  file: String,
+  pixels: N32,
+  triangles: N32,
+  pos: render::V3,
+  heading: F32,
+  speed: F32,
+  gear: N32,
+) -> String {
+  "\{\"tick\":" ++ (tick as String)
+    ++ ",\"file\":\"" ++ file ++ "\""
+    ++ ",\"pixels\":" ++ (pixels as String)
+    ++ ",\"triangles\":" ++ (triangles as String)
+    ++ ",\"pos\":" ++ f3(pos)
+    ++ ",\"heading\":" ++ (heading as String)
+    ++ ",\"speed\":" ++ (speed as String)
+    ++ ",\"gear\":" ++ (gear as String)
+    ++ "}"
+}
+
+pub fn main(&io: &IO) {
+  // ---- real main.scm script space/header + VM core ----
+  let scm_asset = kernel::open_asset(&io, "data/main.scm");
+  let scm_len = asset_len(&scm_asset);
+  let scm = img::source_read_all(&scm_asset, 0, scm_len).assume();
+  scm_asset.release();
+  let header = #revc::script::script_read_header(&scm, scm_len);
+  let nonempty_names = 0;
+  let ni = 0;
+  while ni < header.used_objects.len() {
+    if header.used_objects.get(ni).assume().len() > 0 { nonempty_names += 1; }
+    ni += 1;
+  }
+  let first_offset: N32 = if header.mission_offsets.len() > 0 { header.mission_offsets.get(0).assume() } else { 0 };
+  let last_offset: N32 = if header.mission_offsets.len() > 0 {
+    header.mission_offsets.get(header.mission_offsets.len() - 1).assume()
+  } else { 0 };
+  let script_eng = #revc::script::script_engine_new();
+  let script_loaded = #revc::script::script_load_main(&script_eng, &scm, scm_len);
+  let script_slot = #revc::script::script_start_test(&script_eng);
+  io.println("slice_script_main bytes={scm_len} var_space={header.var_space_size} used_objects={header.used_object_count} nonempty_names={nonempty_names} main_size={header.main_script_size} largest={header.largest_mission_script_size} missions={header.mission_count} exclusive={header.exclusive_count} first_offset={first_offset} last_offset={last_offset} loaded={script_loaded.show()} slot={script_slot}");
+
+  // ---- handling.cfg real data ----
+  let handling_asset = kernel::open_asset(&io, "data/handling.cfg");
+  let handling_len = asset_len(&handling_asset);
+  let handling_buf = img::source_read_all(&handling_asset, 0, handling_len).assume();
+  handling_asset.release();
+  let hdb = #revc::vehicle::handling_db_parse(&handling_buf, handling_len);
+  let handling_count = #revc::vehicle::handling_db_count(&hdb);
+  let hi = #revc::vehicle::handling_db_find_name(&hdb, "INFERNUS");
+  let ci = #revc::vehicle::handling_db_find_name(&hdb, "CHEETAH");
+  let hd_inf = #revc::vehicle::handling_db_get(&hdb, hi as N32).assume();
+  let hd_che = #revc::vehicle::handling_db_get(&hdb, ci as N32).assume();
+  io.println("slice_handling rows={handling_count} infernus_index={hi} cheetah_index={ci} inf_engine_accel={hd_inf.transmission.engine_acceleration} inf_max_vel={hd_inf.transmission.max_velocity} inf_cruise={hd_inf.transmission.max_cruise_velocity} inf_brake={hd_inf.brake_deceleration}");
+
+  // ---- real Littleha world ----
+  let db = ide::ide_db_new();
+  let _ = load_ide_file(&io, "data/default.ide", &db);
+  let _ = load_ide_file(&io, "data/maps/generic.ide", &db);
+  let _ = load_ide_file(&io, "data/maps/littleha/littleha.ide", &db);
+  let idb = ipl::ipl_db_new();
+  let _ = load_ipl_file(&io, "data/maps/littleha/littleha.ipl", &idb);
+  let _ = load_ipl_file(&io, "data/maps/cull.ipl", &idb);
+  let _ = load_ipl_file(&io, "data/occlu.ipl", &idb);
+  let pdb = world::placement_db_build(&db, &idb);
+  let grid = world::sector_grid_build(&pdb.placements);
+
+  // ---- real Infernus scene from IMG + loose wheels ----
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+  let (body_dff_entry, body_dff) = img::img_extract_named(&img_asset, &idx, "Infernus.DFF").assume();
+  let body_dff_len = body_dff_entry.size_bytes;
+  let (body_txd_entry, body_txd) = img::img_extract_named(&img_asset, &idx, "infernus.txd").assume();
+  let body_txd_len = body_txd_entry.size_bytes;
+  let wheels_dff_asset = kernel::open_asset(&io, "models/generic/wheels.DFF");
+  let wd_len = asset_len(&wheels_dff_asset);
+  let wheels_dff = img::source_read_all(&wheels_dff_asset, 0, wd_len).assume();
+  wheels_dff_asset.release();
+  let wheels_txd_asset = kernel::open_asset(&io, "models/generic/wheels.TXD");
+  let wt_len = asset_len(&wheels_txd_asset);
+  let wheels_txd = img::source_read_all(&wheels_txd_asset, 0, wt_len).assume();
+  wheels_txd_asset.release();
+  let car_cfg = scene::default_scene_config(W, H);
+  let car_scene = scene::load_vehicle_scene(
+    &body_dff, body_dff_len, &body_txd, body_txd_len,
+    &wheels_dff, wd_len, &wheels_txd, wt_len, &car_cfg,
+  );
+
+  // ---- initial game state ----
+  let timer = #revc::timer::timer_new();
+  #revc::timer::timer_init(&timer);
+  let clk = #revc::clock::clock_new();
+  #revc::clock::clock_init(&clk, 1000, &timer);
+  let pad_state = #revc::pad::pad_new();
+  #revc::pad::pad_set_mode(&pad_state, +0);
+  let world_state = #revc::world::world_new();
+  let vehicles: #revc::pool::Pool[#revc::vehicle::Vehicle] = #revc::pool::pool_new(
+    110, #revc::vehicle::vehicle_new(-1, #revc::math::vec3(0.0, 0.0, 0.0), 0.0),
+  );
+  let car_slot = #revc::pool::pool_alloc_slot(&vehicles);
+  let car_handle = #revc::pool::pool_handle_for_slot(&vehicles, car_slot);
+  let start_pos = #revc::math::vec3(-1080.0, -540.0, 11.5);
+  let car = #revc::vehicle::vehicle_new(hi, start_pos, 0.0);
+  vehicles.entries.at(car_slot as N32).assume().* = car;
+  let _ = #revc::world::world_add_entity(
+    &world_state, #revc::world::ENTITY_TYPE_VEHICLE, car_handle,
+    car.pos.x, car.pos.y, car.pos.z,
+  );
+
+  // Streaming camera looks along the drive direction so the initial frustum
+  // contains the road/buildings ahead. Render uses the actual chase camera.
+  let stream_cam = chase_camera(render_v3(car.pos), car.heading);
+  let cache = world::cache_new();
+  let sopts = world::default_stream_options(STREAM_DISTANCE);
+  sopts.strict_draw_distance = true;
+  sopts.draw_distance_scale = DRAW_DISTANCE_SCALE;
+  sopts.include_lods = false;
+  sopts.prefer_near_lods = true;
+  sopts.lod_near_distance = 180.0;
+  sopts.use_occlusion = false;
+  let res = world::assemble_instanced_world(
+    &img_asset, &idx, &db, &pdb.placements, &grid, &cache, &stream_cam,
+    &sopts, &idb.occlusions,
+  ).assume();
+  let iworld = res.0;
+  let astats = res.1;
+  io.println("slice_world placements={pdb.placements.len()} drawn={astats.placements_drawn} instances={astats.instances_added} models={cache.model_loads} txds={cache.txd_loads} tiles={astats.sectors_taken}");
+
+  let opts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x9FC5E8));
+
+  let state_hash: N32 = 2166136261;
+  let frame_count: N32 = 0;
+  let last_pixels: N32 = 0;
+  let last_tris: N32 = 0;
+  let last_vis: N32 = 0;
+
+  // Frame at tick 0.
+  let cam0 = chase_camera(render_v3(car.pos), car.heading);
+  let car_xf0 = mats_from_revc(&#revc::vehicle::vehicle_matrix(&car));
+  let fpath0 = FRAMES_DIR ++ "frame_" ++ pad4(0) ++ ".ppm";
+  let xy0 = render_frame(
+    &cache, &iworld, &car_xf0, &car_scene, &cam0, &opts, fpath0,
+  );
+  last_pixels = xy0.0;
+  last_tris = xy0.1;
+  last_vis = xy0.2;
+  frame_count = 1;
+  io.println("video_frame idx=0 tick=0 pos=({car.pos.x},{car.pos.y},{car.pos.z}) heading={car.heading} speed={car.speed} gear={car.gear} vis={last_vis} tris={last_tris} pixels={last_pixels}");
+
+  let tick: N32 = 0;
+  while tick < TOTAL_TICKS {
+    tick += 1;
+    let input = make_input(tick);
+    #revc::pad::pad_advance_input(&pad_state, input);
+    #revc::timer::timer_update(&timer, TICK_DELTA_MS);
+    #revc::clock::clock_update(&clk, &timer, #revc::pad::pad_get_right_shoulder1(&pad_state));
+    #revc::script::script_engine_process(
+      &script_eng,
+      #revc::timer::timer_get_time_ms(&timer),
+      #revc::timer::timer_get_time_step(&timer) * 20.0,
+    );
+    let old_x = car.pos.x;
+    let old_y = car.pos.y;
+    #revc::vehicle::vehicle_update_slice_pad(
+      &car, &hd_inf, &pad_state, #revc::timer::timer_get_time_step(&timer),
+    );
+    let _ = #revc::world::world_update_entity_position(
+      &world_state, #revc::world::ENTITY_TYPE_VEHICLE, car_handle,
+      old_x, old_y, car.pos.x, car.pos.y, car.pos.z,
+    );
+    state_hash = fnv_u32(state_hash, tick);
+    state_hash = hash_f32_scaled(state_hash, car.pos.x, 1000.0, 1000000.0);
+    state_hash = hash_f32_scaled(state_hash, car.pos.y, 1000.0, 1000000.0);
+    state_hash = hash_f32_scaled(state_hash, car.heading, 10000.0, 100000000.0);
+    state_hash = hash_f32_scaled(state_hash, car.speed, 10000.0, 1000000.0);
+    state_hash = fnv_u32(state_hash, car.gear);
+
+    if tick % CAPTURE_STRIDE == 0 {
+      let cam = chase_camera(render_v3(car.pos), car.heading);
+      let car_xf = mats_from_revc(&#revc::vehicle::vehicle_matrix(&car));
+      let fpath = FRAMES_DIR ++ "frame_" ++ pad4(frame_count) ++ ".ppm";
+      let xy = render_frame(
+        &cache, &iworld, &car_xf, &car_scene, &cam, &opts, fpath,
+      );
+      last_pixels = xy.0;
+      last_tris = xy.1;
+      last_vis = xy.2;
+      io.println("video_frame idx={frame_count} tick={tick} pos=({car.pos.x},{car.pos.y},{car.pos.z}) heading={car.heading} speed={car.speed} gear={car.gear} vis={last_vis} tris={last_tris} pixels={last_pixels}");
+      frame_count += 1;
+    }
+  }
+
+  let duration_ms = frame_count * 1000 / FPS;
+  let car_sector = #revc::world::world_sector_index(car.pos.x, car.pos.y);
+  let json = "\{\"schema\":\"revc-vslice-video/1\""
+    ++ ",\"width\":" ++ (W as String)
+    ++ ",\"height\":" ++ (H as String)
+    ++ ",\"fps\":" ++ (FPS as String)
+    ++ ",\"frame_count\":" ++ (frame_count as String)
+    ++ ",\"tick_count\":" ++ (TOTAL_TICKS as String)
+    ++ ",\"capture_stride\":" ++ (CAPTURE_STRIDE as String)
+    ++ ",\"duration_ms\":" ++ (duration_ms as String)
+    ++ ",\"state_hash\":" ++ (state_hash as String)
+    ++ ",\"world_placements\":" ++ (pdb.placements.len() as String)
+    ++ ",\"world_drawn_placements\":" ++ (astats.placements_drawn as String)
+    ++ ",\"world_instances\":" ++ (astats.instances_added as String)
+    ++ ",\"world_models_loaded\":" ++ (cache.model_loads as String)
+    ++ ",\"world_txds_loaded\":" ++ (cache.txd_loads as String)
+    ++ ",\"world_car_sector\":" ++ (car_sector as String)
+    ++ ",\"final_pos\":[" ++ (car.pos.x as String) ++ "," ++ (car.pos.y as String) ++ "," ++ (car.pos.z as String) ++ "]"
+    ++ ",\"final_heading\":" ++ (car.heading as String)
+    ++ ",\"final_speed\":" ++ (car.speed as String)
+    ++ ",\"final_gear\":" ++ (car.gear as String)
+    ++ ",\"final_pixels\":" ++ (last_pixels as String)
+    ++ ",\"final_tris\":" ++ (last_tris as String)
+    ++ ",\"state_hash_note\":\"FNV-1a32 over ticks+quantized pos/heading/speed+gear\""
+    ++ "}";
+  let file = File::create(&io, "{OUT}video_stats.json").assume();
+  file.write_string(&io, json).assume();
+  file.close(&io);
+  io.println("video_state frames={frame_count} tick={tick} frame_ms={duration_ms} final_pos=({car.pos.x},{car.pos.y},{car.pos.z}) heading={car.heading} speed={car.speed} gear={car.gear} hash={state_hash}");
+  io.println("ALL_REVC_VIDEO ok=true");
+
+  body_dff.free().or_use(());
+  body_txd.free().or_use(());
+  wheels_dff.free().or_use(());
+  wheels_txd.free().or_use(());
+  img_asset.release();
+  handling_buf.free().or_use(());
+  scm.free().or_use(());
+}
