@@ -67,3 +67,22 @@ canonical bench) and writes `vine-city/testbench/librw_port_test_report.json`.
 
 Initial merged-baseline result: **all pass** (`ok: true`; core 28.83s,
 render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).
+
+## Second-wave integration merges (all landed)
+
+- `5cfc799d` render2: RGBA target/dest alpha, border/LOD/anisotropy, cube/volume/RTT helpers, MatFX dual+UV transforms, PipelineRegistry, visibility/LOD draw, im2d/im3d widths/two-sided/texture binding, full 256-glyph VGA charset; 40/40 render2 tests + 64/64 render tests.
+- `4bf1c812` wire: `plugins/wire.vi` typed plugin resolution (`parse_clump_with_plugins`/`resolve_clump_plugins`), core DFF/geometry/material/TXD writers, typed light/camera clump objects; 89/89 wire tests; librw oracle loads written DFF/TXD pairs.
+- `d8c30034` + `036996ba` scene: `#librw::scene` module (`texture/geometry/rwparse/clump/draw/report`), real TXD mip levels, core→render conversion, vehicle+wheels preprocessing, matfx env, camera helpers; 43/43 scene checks; 16 textures/49 mip levels hash-match oracle; full Infernus+wheels coverage IoU 1.0, body-only oracle IoU 0.9148; multi-asset smoke admiral/banshee/player renders pass.
+- `5056828e` oracle2: new `#librw` core dumper + `compare_librw_core.py`; 3673/3673 Infernus+wheels checks and 20317/20317 checks across 16 corpus assets match oracle; 7 GL3 render fixtures/scenarios captured deterministically (Infernus raw, corrected wheels, alpha/lighting/fog/mip/im2d+charset). Known dumper gaps documented in `slop/ORACLE_CORPUS.md`/`parity_report.json`.
+- `16909654` + `14e59b51` caps: kernel caps + `#librw::caps` Asset/Display/Clock/Input adapters; `librw-caps-scene` 17/17 checks.
+- Integration gate now includes core, wire, scene, render, render2, plugins, caps, caps_scene, canonical_bench — all pass; see `vine-city/testbench/librw_port_test_report.json`.
+
+## Remaining gaps after second wave
+
+1. Wire typed scene plugins into `librw::scene` / renderer atomics: Skin/HAnim animation + palette binding, UVAnim material updates, UserData/2dfx/ExtraColors/rights pipeline hooks, actual MatFX coefficients/dual/UV rather than only env-map bool; BinMesh batch rendering/material assignment parity in scene (scene currently uses triangles for winding + metadata).
+2. Scene/generic model support: world/IDE/IPL loading and WorldSector streaming/culling/LOD integration; camera/light from DFF wired through scene (rwparse exists but clump scene uses default lights currently); cutscene/anim world; multiple clumps/instances, clump hierarchy transform; generic vehicle wheel lookup by IDE/id vs infernus-only path.
+3. Capabilities: replace `Buffer::from_file` in scene loader with Asset cap-backed loader; full scene render through `librw-caps-scene` (currently minimal bridge), Display present from scene/Device target (RGBA path), clock-wire frame loop integrated, async Asset loads/ring buffers if revisited.
+4. Renderer/scene parity details: destination alpha for scene (RGBA target), MatFX env LOD/V flip exactness vs oracle, per-fragment lighting if required, compressed/cube/volume/RTT upload semantics, mip/anisotropy/per-pixel parity differences vs GL3 (documented tolerance), performance fast path after new feature branches (~20% bench regression).
+5. Core/oracle known gaps: raw_extensions payload hashes, plugin metadata fields not dumped, skin RLE/HAnim hierarchies, light/camera in dumper, texture raw extensions/user_data/refcounts/pair dummy behavior, exotic platform/native formats, PNG interlace/16-bit.
+6. Oracle render comparisons currently compare against existing render experiment outputs for corrected wheels; add automated scene (`#librw::scene`) renders to the parity runner for Infernus+wheels/corpus and scenario fixtures; compare structural metrics/tolerances and track known differences.
+7. Feature parity definition still needs a consolidated **Vine City RenderWare API surface** (Engine/Driver/Device registry, base/stream/plugin lifecycle, all libw objects) rather than separate module APIs; ensure old `mesh_lib` is only legacy fallback for old experiments, not used by new port.
