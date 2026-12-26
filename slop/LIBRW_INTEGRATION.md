@@ -41,10 +41,20 @@ Current evidence:
    Asset cap (no &IO in consumer), core-parses, renders 2 clock-gated frames
    (RE viewer-style minimal bridge), consumes input ring, presents via
    Display cap; 17/17 checks pass incl boundary lint (no raw IO/host
-   from_file in library) and negative linear/policy tests. Remaining: wire
-   shared `librw/scene` full loader through Asset cap; legacy Display present
-   completion still sync token; bulk Buffer→Surface upload; no audio/ring
-   beyond abstract input; synthetic input events.
+   from_file in library) and negative linear/policy tests. **Updated on
+   `exp/librw-caps3`: replaces minimal bridge with real `#librw::scene`
+   Infernus+wheels load/draw, loads all four body/wheel DFF+TXD via Asset cap
+   (`read_span`/`read_all`; 296171 B/6 chunks/74043 words), real TXD mips +
+   MatFX env, 2 clock-wired frames with input ring right/left yaw change,
+   Display cap present byte-identical to `librw-scene` front34 reference
+   (checksum 2384160057; GL3 oracle IoU 0.9335/MAE 4.8725), RGBA target/
+   destination-alpha path (`Device::with_rgba_target`, export conversion,
+   `present_rgba_target`) matching RGB and passing synthetic dest-alpha test;
+   25/25 checks incl stale/linear/policy/unresolved-clock negatives and
+   librw-wide no-raw-IO boundary lint.** Remaining: legacy Display present
+   completion still sync token; bulk Buffer→Surface upload; no async Asset
+   read completion; no audio/ring beyond abstract input; synthetic input
+   events; scene plugin/culling/streaming gaps remain.
 7. **Oracle coverage**:
    - Oracle data compare currently uses old `mesh_lib` exporter (`run_vine_parser_dump.py`); update/additional exporter to compare `#librw` core dump directly (core agent already has `oracle_compare: ok` in experiment result using fixtures; formalize as testbench contract).
    - GL3 render oracle currently single Infernus DFF/TXD without wheels; add flags for wheels/secondary DFF-TXD pair, corrected preprocessing, camera/scene matrix, and scenario fixtures for states/lighting/alpha/mips/MatFX/skin/world/im2d; add stable tolerance metrics.
@@ -76,12 +86,18 @@ render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).
 - `5056828e` oracle2: new `#librw` core dumper + `compare_librw_core.py`; 3673/3673 Infernus+wheels checks and 20317/20317 checks across 16 corpus assets match oracle; 7 GL3 render fixtures/scenarios captured deterministically (Infernus raw, corrected wheels, alpha/lighting/fog/mip/im2d+charset). Known dumper gaps documented in `slop/ORACLE_CORPUS.md`/`parity_report.json`.
 - `16909654` + `14e59b51` caps: kernel caps + `#librw::caps` Asset/Display/Clock/Input adapters; `librw-caps-scene` 17/17 checks.
 - Integration gate now includes core, wire, scene, render, render2, plugins, caps, caps_scene, canonical_bench — all pass; see `vine-city/testbench/librw_port_test_report.json`.
+- **Caps3 branch (`exp/librw-caps3`, base `fd48cb6e`, not yet merged)**: full `#librw::scene` vehicle scene through Asset/Display caps + RGBA target/dest-alpha present path; `librw-caps-scene` 25/25 checks; see `slop/LIBRW_CAPS.md` § caps3. If merged, integration gate `caps_scene` will exercise full scene path.
 
 ## Remaining gaps after second wave
 
 1. Wire typed scene plugins into `librw::scene` / renderer atomics: Skin/HAnim animation + palette binding, UVAnim material updates, UserData/2dfx/ExtraColors/rights pipeline hooks, actual MatFX coefficients/dual/UV rather than only env-map bool; BinMesh batch rendering/material assignment parity in scene (scene currently uses triangles for winding + metadata).
 2. Scene/generic model support: world/IDE/IPL loading and WorldSector streaming/culling/LOD integration; camera/light from DFF wired through scene (rwparse exists but clump scene uses default lights currently); cutscene/anim world; multiple clumps/instances, clump hierarchy transform; generic vehicle wheel lookup by IDE/id vs infernus-only path.
-3. Capabilities: replace `Buffer::from_file` in scene loader with Asset cap-backed loader; full scene render through `librw-caps-scene` (currently minimal bridge), Display present from scene/Device target (RGBA path), clock-wire frame loop integrated, async Asset loads/ring buffers if revisited.
+3. Capabilities: full scene loader now consumes Asset cap buffers on
+   `exp/librw-caps3` (body/wheels DFF+TXD via `#librw::caps::asset`, real
+   `#librw::scene` render, RGBA target/display path verified; 25/25). Still open:
+   legacy `Display::present` sync host token, bulk Buffer→Surface upload,
+   async Asset loading/completion promises, scene-level RGBA/presentation
+   parity for all scenarios beyond the canonical front34 frame.
 4. Renderer/scene parity details: destination alpha for scene (RGBA target), MatFX env LOD/V flip exactness vs oracle, per-fragment lighting if required, compressed/cube/volume/RTT upload semantics, mip/anisotropy/per-pixel parity differences vs GL3 (documented tolerance), performance fast path after new feature branches (~20% bench regression).
 5. Core/oracle known gaps: raw_extensions payload hashes, plugin metadata fields not dumped, skin RLE/HAnim hierarchies, light/camera in dumper, texture raw extensions/user_data/refcounts/pair dummy behavior, exotic platform/native formats, PNG interlace/16-bit.
 6. Oracle render comparisons currently compare against existing render experiment outputs for corrected wheels; add automated scene (`#librw::scene`) renders to the parity runner for Infernus+wheels/corpus and scenario fixtures; compare structural metrics/tolerances and track known differences.

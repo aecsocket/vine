@@ -5,6 +5,10 @@ Status: **implemented and verified** for the host/HIVM simulation layer.
 Integration follow-up (`exp/librw-caps2`, base `d7c283bc`): **RenderWare
 capability adapters + core-parser→renderer→Display scene path implemented and
 verified** (see "Integration with RenderWare / Vine City" below).
+Third-wave follow-up (`exp/librw-caps3`, base `fd48cb6e`): **replaces the
+minimal bridge with the real `#librw::scene` Infernus+wheels load/draw, full
+Asset-cap scene loading, and RGBA target/destination-alpha Display path**
+(see "Full-scene capability integration (caps3)" below).
 Related notes: `slop/HANDOFF.md` (authoritative architecture decisions),
 `slop/DISPLAY.md` (Surface/Display capability split), `slop/MEMORY.md`
 (Buffer/Blob/Shared lifetime history).
@@ -553,3 +557,160 @@ Negative checks observed:
   scheduling only and this demo does not tile/parallelize frame rendering.
 - Headless `--screenshot` writes each presented frame to the same path
   (final frame evidence); display/CLI path policy stays outside library code.
+
+---
+
+# Full-scene capability integration (caps3, branch `exp/librw-caps3`, base `fd48cb6e`)
+
+Status: **implemented and verified** (25/25 `run_tests.py` checks pass).
+This closes the caps2 limitations: the experiment consumer now uses the real
+shared `#librw::scene` vehicle loader (Infernus+wheels preprocessing, real TXD
+mip levels, MatFX env pipeline) and renders/draws through `render::Device`,
+with all four assets loaded through kernel-minted `Asset` capabilities. No raw
+`&IO` or `Buffer::from_file`/host path exists in any `vine-city/librw/**/*.vi`
+library file or the consumer.
+
+## Owned changes in caps3
+
+- `vine-city/librw/caps/asset.vi`:
+  - added `words_for_bytes(len)` (word-rounded buffer size) and
+    `chunks_for_bytes(total_len)` (number of bounded `Asset::read` windows);
+    reused them in `read_into`/`read_all`;
+  - existing API `byte_len`, `read_span` (streaming bounded window),
+    `read_into`, `read_all`, `read_all_and_release` now drives full vehicle
+    scene loading for body+wheels DFF/TXD (4 assets);
+  - no `&IO`, no path parameter, no `from_file`; asset-root policy remains in
+    `hivm/src/caps.rs` (`VINE_ASSET_ROOT`, lexical+canonical containment).
+- `vine-city/librw/caps/present.vi`:
+  - added `present_rgba_target(&Display, &Surface, &Buffer, w, h)` using the
+    existing `FORMAT_RGBA8888` upload conversion (`0xAABBGGRR` target word ->
+    surface `0x00RRGGBB`) and Display cap present. Surface stays RGB888;
+    conversion is done during coarse span upload, no new host display table.
+- `vine-city/experiments/librw-caps-scene/`:
+  - `main.vi` (only `&IO`): policy checks (parent/absolute/missing), opens
+    `extracted/infernus.dff`, `extracted/infernus.txd`,
+    `models/generic/wheels.DFF`, `models/generic/wheels.TXD` as four separate
+    `Asset` caps; mints Display/Surface/Input/Clock/Promise; injects three
+    key events into capacity-2 ring (event 1 dropped; retained right then left
+    => frame 1 yaw +0.35, frame 2 yaw returns 0).
+  - `consumer.vi` (no `&IO`): waits pending Promise wire, reads all four assets
+    via `read_all` (and validates DFF header via `read_span`), resolves promise
+    with total bytes, releases all assets, calls
+    `scene::load_vehicle_scene(&dff,..,&wdff,..)`, computes metadata totals,
+    runs `scene::render_world_to_target` for two clock-gated frames on
+    `render::Device`, consumes `input::poll_key` per frame, presents each frame
+    through `Display`/`Surface` cap, then renders final frame to RGBA target via
+    `Device::with_rgba_target(true)`, compares RGBA conversion word-for-word to
+    RGB output, verifies `render::export_rgba_target_to_rgb888` in-place export,
+    and presents through `present::present_rgba_target`. Includes synthetic
+    32x16 destination-alpha test (clear alpha, opaque alpha, DESTALPHA,
+    INVDESTALPHA, SRCALPHA/INVSRCALPHA, BLEND_DESTALPHA, export conversion).
+  - removed `core_scene.vi` minimal bridge (replaced by `#librw::scene`).
+  - negative tests: `negative_missing.vi` (policy), `fork_cap.vi` (linear
+    Asset cannot fork), new `stale_cap.vi` (release consumes linear Asset;
+    later use rejected at compile time), new `unresolved_frame.vi` (pending
+    clock wire without tick never runs continuation).
+  - `run_tests.py`: 25 checks — boundary lint (all `librw/**/*.vi` + consumer:
+    no raw `&IO`, no `from_file`; consumer additionally no host path/export),
+    full scene metadata, clock/input ordering, RGB/RGBA/dest-alpha fields,
+    screenshot PPM checksum/dimensions/nonempty, **byte-identical** match to
+    `vine-city/experiments/librw-scene/out/infernus_wheels_front34.ppm`, GL3
+    oracle IoU/MAE, raw worker stats, negatives, host cargo tests + targeted
+    stale-asset host unit test.
+- No edits to `vine-city/librw/scene/**`, render, core or other subsystems.
+
+## Evidence (workers=16, `run_tests.py`)
+
+```
+librw-caps-scene: parent_denied=true abs_denied=true missing_err=4 ok=true
+display=320x240 asset_bytes=296171 ready_bytes=296171 asset_chunks=6
+asset_words=74043 read_span_ok=true textures=16 texture_levels=49
+geometries=13 atomics=10 base_atomics=6 wheel_atomics=4 hidden_atomics=6
+matfx_mats=21 matfx_resolved=21 unresolved_tex_refs=0 verts=2542 tris=2025
+mats=44 lights=2 default_lights=true frames=2 renders=3 ticks=2
+first_tick=1 last_tick=2 input_events=2 input_turns=2 overruns=1 dropped=1
+frame1_turns=1 frame2_turns=2 render_tris=6174 render_pixels=68625
+present_ok=true checksum=2384160057 frame1_checksum=3758250899
+rgb_checksum=2384160057 rgba_checksum=2384160057 rgba_match_rgb=true
+rgba_export_ok=true dest_alpha_ok=true
+```
+
+- `out/frame.ppm` (320x240 P6, 230415 B) FNV-1a `2384160057`; 12359 non-clear
+  pixels, 2397 unique colors; byte-identical to scene reference
+  `librw-scene/out/infernus_wheels_front34.ppm` (same checksum). GL3 oracle
+  fixture: non-bg IoU `0.9335`, MAE `4.8725`/channel (documented differences
+  inherited from scene/GL3: filtered/processed wheels vs raw oracle clump,
+  MatFX env/coverage/raster/mips).
+- Two clock ticks gate two frames; frame 1 (rotated yaw +0.35) checksum
+  `3758250899` differs from final canonical frame `2384160057`, proving input
+  state animation across wires; ring overrun=1/dropped=1.
+- Asset copy path measured: 296171 bytes across 4 assets, 6 bounded chunks
+  (64 KiB each where needed), 74043 packed little-endian words; header read via
+  `read_span`; host raw stats `interactions_total=923811478`,
+  `extrinsic=245525973`, heap peak 610988944 B, normalize wall 12277.57 ms,
+  process wall 13602.36 ms.
+- Negative results: `unresolved_frame.vi` exit 1 (`net did not return IO`,
+  no continuation output); `negative_missing.vi` prints `missing=4 parent=8
+  absolute=8`; `fork_cap.vi` compile error `cannot find impl of trait
+  Fork[Asset]`; `stale_cap.vi` compile error `cannot fork/drop Asset` on use
+  after release; host `cargo test -p hivm -p ivm --release` and targeted
+  `asset_policy_bounds_and_stale_rejection` pass.
+
+## Alternatives considered / selected for caps3
+
+- **Full-scene load through Asset caps -> linear Buffers (selected)**:
+  reuses existing core parsers and shared `#librw::scene` unchanged; all four
+  assets flow through `read_span`/`read_all`; no path/IO in library. Cost is
+  whole-file copy (296 KB / 74k words / 6 reads) and synchronous host file
+  reads, acceptable for current assets.
+- **Per-request streaming Asset callback into core stream readers (deferred)**:
+  would avoid whole-file Buffers for large IMG/world assets and cut copy, but
+  requires core stream parser changes owned by another subsystem and an
+  asset-range/cache lifetime design; `read_span` already exposes the needed
+  bounded-window primitive. Ring-backed Asset streaming remains future work.
+- **Asset cap direct-to-Buffer host read op (deferred)**: could replace the
+  per-byte Vine packing loop with one host read into a Buffer, cutting
+  interactions, but would add a host-side Buffer-aware capability intrinsic and
+  blur the generic capability boundary; current copy measured cheap relative
+  to render/parse.
+- **Reuse Display/Surface RGB888 format and convert RGBA target words during
+  upload via `FORMAT_RGBA8888` (selected)**: keeps Surface/Display capability
+  ownership and format unchanged (no edits to `hivm/src/display.rs` or
+  `surface.vi`), gives a real RGBA target/destination-alpha render path and
+  Display present with identical final checksum. Export compatibility uses
+  existing `render::export_rgba_target_to_rgb888`.
+- **New RGBA Surface format / host display table entry (deferred)**: would
+  preserve alpha through present/scanout but requires changing display
+  capability owner and format validation; not needed for current RGB888
+  surface/present contract.
+- **Two-frame input sequence right then left returning yaw to 0 (selected)**:
+  provides visible state change and checksum difference on frame 1 while final
+  frame stays canonical front34, enabling byte-exact comparison with the scene
+  reference through the Display screenshot without any host path/export in the
+  consumer. Alternative of exporting frame 1 from consumer to PPM was rejected
+  (would put host path/export in consumer and violated boundary).
+- **Synthetic destination-alpha test inside consumer (selected)**: exercises
+  RGBA target/destination-alpha and export conversion in the capability
+  experiment itself with no host files; existing render2 tests remain broader.
+- **Keep RGB final present only and isolate RGBA test offline (rejected)**:
+  would not prove the RGBA target -> Display cap path end-to-end; final RGBA
+  present with RGB/checksum equality covers both.
+
+## caps3 remaining limitations
+
+- Inherits `#librw::scene` limitations: Skin/HAnim/morph/UVAnim/2dfx plugins
+  not rendered, per-atomic single MatFX coefficient/frame, no world sector/
+  streaming/LOD, single scene material/geometry path.
+- Asset reads are synchronous host file IO under caps mutex, no async
+  completion promise; whole assets buffered into Buffers before parsing.
+- `Display::present` remains legacy synchronous host completion token;
+  frame gating itself is pure Clock/Promise wires with no host loop.
+- Buffer->Surface upload remains 16-pixel spans (4800 reads + 4800 spans per
+  320x240 frame); RGBA path adds one conversion per pixel during upload.
+- Three sequential render passes in one Vine task (2 frame draws + RGBA path
+  comparison); `--workers 16` host scheduling only, no tiled frame rendering.
+- Input events are kernel-injected simulation; mouse cap is threaded/released
+  only, no mouse animation/event source.
+- Stale handle use is rejected at compile time in safe Vine (`stale_cap.vi`);
+  generation-level stale errors are additionally covered by host Rust tests
+  because safe Vine cannot forge a stale ExtVal handle.
