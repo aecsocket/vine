@@ -1,0 +1,462 @@
+/// librw `skin.cpp` / `rwplugins.h` Skin data, split-mesh RLE data, legacy
+/// atomic skin and bone matrix palette construction.  Plugin ID: ID_SKIN 0x116.
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::animation::hanim::{HAnimHierarchy, hanim_get_index_by_id};
+use #librw::plugins::math::{
+  Vec3, Mat4, mat_identity, mat_mult, mat_invert_orthonormal, vec3,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u8, w_i32, w_f32, ld_u8, ld_i32, ld_f32, ID_SKIN,
+};
+
+use #librw::plugins::registry::{PluginList, register_plugin, register_stream};
+pub struct* SkinRleCount(pub { start: N32, size: N32 });
+pub struct* SkinRle(pub { start_bone: N32, n: N32 });
+
+pub struct* Skin(pub {
+  num_bones: N32,
+  num_used_bones: N32,
+  num_weights: N32,
+  num_vertices: N32,
+  used_bones: Array[N32],
+  inverse_matrices: Array[Mat4],
+  indices: Array[N32], // 4 per vertex
+  weights: Array[F32], // 4 per vertex
+  bone_limit: N32,
+  num_meshes: N32,
+  rle_size: N32,
+  remap_indices: Array[N32],
+  rle_count: Array[SkinRleCount],
+  rle: Array[SkinRle],
+  legacy_type: Bool,
+});
+
+pub fn skin_init(num_bones: N32, num_used_bones: N32, num_vertices: N32) -> Skin {
+  let used: Array[N32] = Array::empty;
+  let mats: Array[Mat4] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let w: Array[F32] = Array::empty;
+  let i = 0;
+  while i < num_used_bones { used.push_back(0); i += 1; }
+  i = 0;
+  while i < num_bones { mats.push_back(mat_identity()); i += 1; }
+  i = 0;
+  while i < num_vertices * 4 { idx.push_back(0); w.push_back(0.0); i += 1; }
+  Skin({
+    num_bones, num_used_bones, num_weights: 0, num_vertices,
+    used_bones: used, inverse_matrices: mats, indices: idx, weights: w,
+    bone_limit: 0, num_meshes: 0, rle_size: 0,
+    remap_indices: Array::empty, rle_count: Array::empty, rle: Array::empty,
+    legacy_type: false,
+  })
+}
+
+fn read_mat4(&b: &Buffer, off: N32) -> Mat4 {
+  Mat4({
+    right: Vec3({ x: ld_f32(&b, off), y: ld_f32(&b, off + 4), z: ld_f32(&b, off + 8) }),
+    up: Vec3({ x: ld_f32(&b, off + 16), y: ld_f32(&b, off + 20), z: ld_f32(&b, off + 24) }),
+    at: Vec3({ x: ld_f32(&b, off + 32), y: ld_f32(&b, off + 36), z: ld_f32(&b, off + 40) }),
+    pos: Vec3({ x: ld_f32(&b, off + 48), y: ld_f32(&b, off + 52), z: ld_f32(&b, off + 56) }),
+  })
+}
+
+fn write_mat4(&w: &ByteWriter, m: Mat4) {
+  w_f32(&w, m.right.x); w_f32(&w, m.right.y); w_f32(&w, m.right.z); w_f32(&w, 0.0);
+  w_f32(&w, m.up.x); w_f32(&w, m.up.y); w_f32(&w, m.up.z); w_f32(&w, 0.0);
+  w_f32(&w, m.at.x); w_f32(&w, m.at.y); w_f32(&w, m.at.z); w_f32(&w, 0.0);
+  w_f32(&w, m.pos.x); w_f32(&w, m.pos.y); w_f32(&w, m.pos.z); w_f32(&w, 1.0);
+}
+
+pub fn skin_find_num_weights(&skin: &Skin) -> N32 {
+  let nw = 1;
+  let i = 0;
+  let done = false;
+  while i < skin.num_vertices and !done {
+    let base = i * 4;
+    let j = 0;
+    while j < 4 and !done {
+      let wv = skin.weights.get(base + j).assume();
+      if wv != 0.0 and (j as N32) + 1 > nw {
+        nw = j as N32 + 1;
+        if nw >= 4 { done = true; }
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+  skin.num_weights = nw;
+  nw
+}
+
+pub fn skin_find_used_bones(&skin: &Skin) {
+  // mark[256] as fixed array via Array::new
+  let mark: Array[N32] = Array::new(256, 0);
+  let i = 0;
+  while i < skin.num_vertices {
+    let base = i * 4;
+    let k = 0;
+    while k < skin.num_weights and k < 4 {
+      let wv = skin.weights.get(base + k).assume();
+      if wv != 0.0 {
+        let bi = skin.indices.get(base + k).assume();
+        if bi < 256 {
+          mark.at(bi).assume().* = 1;
+        }
+      }
+      k += 1;
+    }
+    i += 1;
+  }
+  let used: Array[N32] = Array::empty;
+  let b = 0;
+  while b < 256 {
+    if mark.get(b).assume() != 0 { used.push_back(b); }
+    b += 1;
+  }
+  skin.used_bones = used;
+  skin.num_used_bones = used.len();
+}
+
+/// Parse an ID_SKIN chunk attached to a Geometry (payload).
+pub fn read_skin_payload(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  num_vertices: N32,
+) -> Result[Skin, String] {
+  if end < start or end - start < 4 {
+    return Err("skin: truncated header");
+  }
+  let nb = ld_u8(&b, start);
+  let nub = ld_u8(&b, start + 1);
+  let nw = ld_u8(&b, start + 2);
+  let old_format = nub == 0;
+  let used_alloc = if old_format { nb } else { nub };
+  let skin = skin_init(nb, used_alloc, num_vertices);
+  skin.num_weights = nw;
+  let p = start + 4;
+  // Need byte/element counts with bounds checks.
+  let need = (if old_format { 0 } else { nub })
+    + num_vertices * 4
+    + num_vertices * 16
+    + nb * (if old_format { 68 } else { 64 });
+  if p + need > end {
+    return Err("skin: truncated body");
+  }
+  if !old_format {
+    let i = 0;
+    while i < nub {
+      skin.used_bones.at(i).assume().* = ld_u8(&b, p + i);
+      i += 1;
+    }
+    p += nub;
+  }
+  let i = 0;
+  while i < num_vertices * 4 {
+    skin.indices.at(i).assume().* = ld_u8(&b, p + i);
+    i += 1;
+  }
+  p += num_vertices * 4;
+  i = 0;
+  while i < num_vertices * 4 {
+    skin.weights.at(i).assume().* = ld_f32(&b, p + i * 4);
+    i += 1;
+  }
+  p += num_vertices * 16;
+  let bi = 0;
+  while bi < nb {
+    if old_format { p += 4; } // skip 0xdeaddead
+    skin.inverse_matrices.at(bi).assume().* = read_mat4(&b, p);
+    p += 64;
+    bi += 1;
+  }
+  if old_format {
+    skin_find_num_weights(&skin);
+    skin_find_used_bones(&skin);
+  } else {
+    // split data: boneLimit, numMeshes, rleSize (+ payload)
+    if p + 12 > end {
+      return Err("skin: truncated split header");
+    }
+    skin.bone_limit = ld_i32(&b, p) as N32;
+    skin.num_meshes = ld_i32(&b, p + 4) as N32;
+    skin.rle_size = ld_i32(&b, p + 8) as N32;
+    p += 12;
+    if skin.num_meshes > 0 {
+      let sz = nb + 2 * (skin.num_meshes + skin.rle_size);
+      if p + sz > end {
+        return Err("skin: truncated split data");
+      }
+      let ri: Array[N32] = Array::empty;
+      let k = 0;
+      while k < nb {
+        ri.push_back(ld_u8(&b, p + k));
+        k += 1;
+      }
+      p += nb;
+      let rc: Array[SkinRleCount] = Array::empty;
+      let k2 = 0;
+      while k2 < skin.num_meshes {
+        rc.push_back(SkinRleCount({
+          start: ld_u8(&b, p + k2 * 2),
+          size: ld_u8(&b, p + k2 * 2 + 1),
+        }));
+        k2 += 1;
+      }
+      p += 2 * skin.num_meshes;
+      let rle: Array[SkinRle] = Array::empty;
+      let k3 = 0;
+      while k3 < skin.rle_size {
+        rle.push_back(SkinRle({
+          start_bone: ld_u8(&b, p + k3 * 2),
+          n: ld_u8(&b, p + k3 * 2 + 1),
+        }));
+        k3 += 1;
+      }
+      skin.remap_indices = ri;
+      skin.rle_count = rc;
+      skin.rle = rle;
+    }
+  }
+  Ok(skin)
+}
+
+/// Serialize an ID_SKIN geometry payload.  `version` selects old (<0x34000,
+/// writes 0xdeaddead per bone) or split new format.
+pub fn write_skin_payload(&skin: &Skin, version: N32) -> ByteWriter {
+  let w = writer_new();
+  let old_format = version < 0x34000;
+  w_u8(&w, skin.num_bones & 0xFF);
+  if old_format {
+    w_u8(&w, 0);
+    w_u8(&w, 0);
+  } else {
+    w_u8(&w, skin.num_used_bones & 0xFF);
+    w_u8(&w, skin.num_weights & 0xFF);
+  }
+  w_u8(&w, 0);
+  if !old_format {
+    let i = 0;
+    while i < skin.num_used_bones {
+      if i < skin.used_bones.len() {
+        w_u8(&w, skin.used_bones.get(i).assume());
+      } else {
+        w_u8(&w, 0);
+      }
+      i += 1;
+    }
+  }
+  let nverts = skin.num_vertices;
+  let i = 0;
+  while i < nverts * 4 {
+    w_u8(&w, skin.indices.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < nverts * 4 {
+    w_f32(&w, skin.weights.get(i).assume());
+    i += 1;
+  }
+  let bi = 0;
+  while bi < skin.num_bones {
+    if old_format { w_i32(&w, 0xdeaddead as I32); }
+    write_mat4(&w, skin.inverse_matrices.get(bi).assume());
+    bi += 1;
+  }
+  if !old_format {
+    w_i32(&w, skin.bone_limit as I32);
+    w_i32(&w, skin.num_meshes as I32);
+    w_i32(&w, skin.rle_size as I32);
+    if skin.num_meshes > 0 {
+      let k = 0;
+      while k < skin.num_bones {
+        let v = if k < skin.remap_indices.len() { skin.remap_indices.get(k).assume() } else { 0 };
+        w_u8(&w, v);
+        k += 1;
+      }
+      let k2 = 0;
+      while k2 < skin.num_meshes {
+        let rc = if k2 < skin.rle_count.len() {
+          skin.rle_count.get(k2).assume()
+        } else {
+          SkinRleCount({ start: 0, size: 0 })
+        };
+        w_u8(&w, rc.start); w_u8(&w, rc.size);
+        k2 += 1;
+      }
+      let k3 = 0;
+      while k3 < skin.rle_size {
+        let r = if k3 < skin.rle.len() {
+          skin.rle.get(k3).assume()
+        } else {
+          SkinRle({ start_bone: 0, n: 0 })
+        };
+        w_u8(&w, r.start_bone); w_u8(&w, r.n);
+        k3 += 1;
+      }
+    }
+  }
+  w
+}
+
+pub fn skin_split_data_size(&skin: &Skin) -> N32 {
+  if skin.num_meshes == 0 {
+    12
+  } else {
+    12 + skin.num_bones + 2 * (skin.num_meshes + skin.rle_size)
+  }
+}
+
+pub struct* LegacySkinResult(pub {
+  skin: Skin,
+  node_ids: Array[I32],
+  node_indices: Array[I32],
+  node_flags: Array[I32],
+});
+
+/// Parse legacy ID_SKIN attached to an Atomic (old VC/GTA3 skinned files).
+pub fn read_legacy_skin_payload(
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  geometry_num_vertices: N32,
+) -> Result[LegacySkinResult, String] {
+  if end < start or end - start < 8 {
+    return Err("skin(legacy): truncated header");
+  }
+  let num_bones = ld_i32(&b, start);
+  let num_vertices = ld_i32(&b, start + 4);
+  if num_bones < +0 or num_vertices < +0 {
+    return Err("skin(legacy): negative counts");
+  }
+  let nb = num_bones as N32;
+  let nv = num_vertices as N32;
+  if geom_expected_mismatch(nv, geometry_num_vertices) {
+    return Err("skin(legacy): vertex count mismatch");
+  }
+  let need = nb * 12 + nb * 64 + nv * 4 + nv * 16;
+  if start + 8 + need > end {
+    return Err("skin(legacy): truncated body");
+  }
+  let skin = skin_init(nb, nb, nv);
+  skin.legacy_type = true;
+  skin.num_weights = 4;
+  let i = 0;
+  while i < nb { skin.used_bones.at(i).assume().* = i; i += 1; }
+  let p = start + 8;
+  i = 0;
+  while i < nv * 4 {
+    skin.indices.at(i).assume().* = ld_u8(&b, p + i);
+    i += 1;
+  }
+  p += nv * 4;
+  i = 0;
+  while i < nv * 4 {
+    skin.weights.at(i).assume().* = ld_f32(&b, p + i * 4);
+    i += 1;
+  }
+  p += nv * 16;
+  let ids: Array[I32] = Array::empty;
+  let idxs: Array[I32] = Array::empty;
+  let flags: Array[I32] = Array::empty;
+  let bi = 0;
+  while bi < nb {
+    ids.push_back(ld_i32(&b, p));
+    idxs.push_back(ld_i32(&b, p + 4));
+    flags.push_back(ld_i32(&b, p + 8) & +3);
+    p += 12;
+    skin.inverse_matrices.at(bi).assume().* = read_mat4(&b, p);
+    p += 64;
+    bi += 1;
+  }
+  Ok(LegacySkinResult({ skin, node_ids: ids, node_indices: idxs, node_flags: flags }))
+}
+
+fn geom_expected_mismatch(nv: N32, expected: N32) -> Bool {
+  // librw asserts numVertices == geometry->numVertices; accept expected==0 as
+  // "not provided" for synthetic tests.
+  expected != 0 and nv != expected
+}
+
+pub fn write_legacy_skin_payload(&result: &LegacySkinResult) -> ByteWriter {
+  let w = writer_new();
+  let s = result.skin;
+  w_i32(&w, s.num_bones as I32);
+  w_i32(&w, s.num_vertices as I32);
+  let i = 0;
+  while i < s.num_vertices * 4 {
+    w_u8(&w, s.indices.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < s.num_vertices * 4 {
+    w_f32(&w, s.weights.get(i).assume());
+    i += 1;
+  }
+  let bi = 0;
+  while bi < s.num_bones {
+    w_i32(&w, if bi < result.node_ids.len() { result.node_ids.get(bi).assume() } else { +0 });
+    w_i32(&w, if bi < result.node_indices.len() { result.node_indices.get(bi).assume() } else { bi as I32 });
+    w_i32(&w, if bi < result.node_flags.len() { result.node_flags.get(bi).assume() } else { +0 });
+    write_mat4(&w, s.inverse_matrices.get(bi).assume());
+    bi += 1;
+  }
+  w
+}
+
+/// Return (bone index, weight) for vertex/influence.
+pub fn skin_get_influence(&skin: &Skin, vertex: N32, influence: N32) -> (N32, F32) {
+  if vertex >= skin.num_vertices or influence >= 4 {
+    (0, 0.0)
+  } else {
+    let i = vertex * 4 + influence;
+    (skin.indices.get(i).assume(), skin.weights.get(i).assume())
+  }
+}
+
+/// Compute the skin-to-world bone matrix palette used by the renderer:
+///   palette[b] = inverseBind[b] * boneWorld[b]
+/// In RenderWare matrix convention this is mat_mult(inv, world).  If
+/// `hierarchy` is empty/absent each palette entry is identity.
+pub fn skin_compute_bone_palette(
+  &skin: &Skin,
+  &hier: &HAnimHierarchy,
+  atomic_world: Mat4,
+  local_space: Bool,
+) -> Array[Mat4] {
+  let out: Array[Mat4] = Array::empty;
+  let nb = skin.num_bones;
+  let inv_atomic = mat_invert_orthonormal(atomic_world);
+  let i = 0;
+  while i < nb {
+    if i < hier.matrices.len() and i < skin.inverse_matrices.len() {
+      let inv_bind = skin.inverse_matrices.get(i).assume();
+      let bone_world = if local_space {
+        hier.matrices.get(i).assume()
+      } else {
+        // world bone = atomic^-1 * clump bone? librw: tmp = hier.matrix * invAtmMat
+        mat_mult(hier.matrices.get(i).assume(), inv_atomic)
+      };
+      out.push_back(mat_mult(inv_bind, bone_world));
+    } else {
+      out.push_back(mat_identity());
+    }
+    i += 1;
+  }
+  out
+}
+
+
+pub fn register_skin_geometry_plugin(&geometry_list: &PluginList) -> I32 {
+  let off = register_plugin(&geometry_list, 4, ID_SKIN);
+  let stream_off = register_stream(&geometry_list, ID_SKIN);
+  off
+}
+
+pub fn register_skin_atomic_plugin(&atomic_list: &PluginList) -> I32 {
+  let off = register_plugin(&atomic_list, 4, ID_SKIN);
+  let stream_off = register_stream(&atomic_list, ID_SKIN);
+  off
+}

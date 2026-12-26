@@ -1,0 +1,427 @@
+/// librw `matfx.cpp` / `rwplugins.h` material effect plugin (ID_MATFX 0x120).
+///
+/// Supports material payloads (overall type + two FX slots) and atomic payload
+/// (effect-enable flag).  Embedded ID_TEXTURE chunks are preserved as ranges
+/// into the source Buffer; the core texture reader owns decoding them.
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{
+  Mat4, RGBA, mat_identity,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u32, w_i32, w_f32, w_bytes,
+  ld_u32, ld_i32, ld_f32, read_chunk_hdr, find_chunk, ID_TEXTURE, ID_MATFX,
+};
+
+use #librw::plugins::registry::{PluginList, register_plugin, register_stream};
+pub const MATFX_NOTHING: N32 = 0;
+pub const MATFX_BUMPMAP: N32 = 1;
+pub const MATFX_ENVMAP: N32 = 2;
+pub const MATFX_BUMPENVMAP: N32 = 3;
+pub const MATFX_DUAL: N32 = 4;
+pub const MATFX_UVTRANSFORM: N32 = 5;
+pub const MATFX_DUALUVTRANSFORM: N32 = 6;
+
+pub struct* MatFXTextureRef(pub {
+  present: Bool,
+  chunk_start: N32,
+  chunk_end: N32,
+});
+
+pub fn matfx_texref_none() -> MatFXTextureRef {
+  MatFXTextureRef({ present: false, chunk_start: 0, chunk_end: 0 })
+}
+
+pub struct* MatFXEffect(pub {
+  typ: N32,
+  // bump
+  bump_frame: I32,
+  bump_bumped_tex: MatFXTextureRef,
+  bump_tex: MatFXTextureRef,
+  bump_coefficient: F32,
+  // env
+  env_frame: I32,
+  env_tex: MatFXTextureRef,
+  env_coefficient: F32,
+  env_fb_alpha: Bool,
+  // dual
+  dual_tex: MatFXTextureRef,
+  dual_src_blend: I32,
+  dual_dst_blend: I32,
+  // uv transform
+  uv_has_base: Bool,
+  uv_base: Mat4,
+  uv_has_dual: Bool,
+  uv_dual: Mat4,
+});
+
+pub fn matfx_effect_new(typ: N32) -> MatFXEffect {
+  let none = matfx_texref_none();
+  MatFXEffect({
+    typ,
+    bump_frame: -1,
+    bump_bumped_tex: none, bump_tex: none, bump_coefficient: 0.0,
+    env_frame: -1, env_tex: none, env_coefficient: 0.0, env_fb_alpha: false,
+    dual_tex: none, dual_src_blend: +0, dual_dst_blend: +0,
+    uv_has_base: false, uv_base: mat_identity(),
+    uv_has_dual: false, uv_dual: mat_identity(),
+  })
+}
+
+pub struct* MatFXMaterial(pub {
+  typ: N32,
+  fx0: MatFXEffect,
+  fx1: MatFXEffect,
+});
+
+pub struct* MatFXConfig(pub {
+  env_map_flip_u: Bool,
+  env_map_apply_light: Bool,
+  env_map_use_mat_color: Bool,
+  env_map_color: RGBA,
+});
+
+pub fn matfx_default_config() -> MatFXConfig {
+  MatFXConfig({
+    env_map_flip_u: false,
+    env_map_apply_light: false,
+    env_map_use_mat_color: false,
+    env_map_color: RGBA({ r: 255, g: 255, b: 255, a: 255 }),
+  })
+}
+
+fn matfx_effect_type_for(typ: N32, slot: N32) -> N32 {
+  when {
+    typ == MATFX_NOTHING { MATFX_NOTHING }
+    typ == MATFX_BUMPMAP { if slot == 0 { MATFX_BUMPMAP } else { MATFX_NOTHING } }
+    typ == MATFX_ENVMAP { if slot == 0 { MATFX_ENVMAP } else { MATFX_NOTHING } }
+    typ == MATFX_DUAL { if slot == 0 { MATFX_DUAL } else { MATFX_NOTHING } }
+    typ == MATFX_UVTRANSFORM { if slot == 0 { MATFX_UVTRANSFORM } else { MATFX_NOTHING } }
+    typ == MATFX_BUMPENVMAP {
+      if slot == 0 { MATFX_BUMPMAP } else { MATFX_ENVMAP }
+    }
+    typ == MATFX_DUALUVTRANSFORM {
+      if slot == 0 { MATFX_UVTRANSFORM } else { MATFX_DUAL }
+    }
+    _ { MATFX_NOTHING }
+  }
+}
+
+/// Equivalent of `MatFX::setEffects(mat, type)` at the data level.
+pub fn matfx_set_effects(typ: N32) -> MatFXMaterial {
+  MatFXMaterial({
+    typ,
+    fx0: matfx_effect_new(matfx_effect_type_for(typ, 0)),
+    fx1: matfx_effect_new(matfx_effect_type_for(typ, 1)),
+  })
+}
+
+pub fn matfx_material_new() -> MatFXMaterial { matfx_set_effects(MATFX_NOTHING) }
+
+pub fn matfx_get_effects(&mfx: &MatFXMaterial) -> N32 { mfx.typ }
+
+pub fn matfx_effect_index(&mfx: &MatFXMaterial, typ: N32) -> I32 {
+  if mfx.fx0.typ == typ { +0 } else {
+    if mfx.fx1.typ == typ { +1 } else { -1 }
+  }
+}
+
+pub fn matfx_get_effect(&mfx: &MatFXMaterial, typ: N32) -> Option[MatFXEffect] {
+  let i = matfx_effect_index(&mfx, typ);
+  when {
+    i == +0 { Some(mfx.fx0) }
+    i == +1 { Some(mfx.fx1) }
+    _ { None() }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Accessors mirroring MatFX methods (return defaults when effect absent).
+// ---------------------------------------------------------------------------
+
+pub fn matfx_set_bump_coefficient(&mfx: &MatFXMaterial, coef: F32) {
+  if mfx.fx0.typ == MATFX_BUMPMAP { mfx.fx0.bump_coefficient = coef; } else {
+    if mfx.fx1.typ == MATFX_BUMPMAP { mfx.fx1.bump_coefficient = coef; }
+  }
+}
+pub fn matfx_get_bump_coefficient(&mfx: &MatFXMaterial) -> F32 {
+  if mfx.fx0.typ == MATFX_BUMPMAP { mfx.fx0.bump_coefficient } else {
+    if mfx.fx1.typ == MATFX_BUMPMAP { mfx.fx1.bump_coefficient } else { 0.0 }
+  }
+}
+pub fn matfx_get_bump_texture(&mfx: &MatFXMaterial) -> MatFXTextureRef {
+  if mfx.fx0.typ == MATFX_BUMPMAP { mfx.fx0.bump_tex } else {
+    if mfx.fx1.typ == MATFX_BUMPMAP { mfx.fx1.bump_tex } else { matfx_texref_none() }
+  }
+}
+pub fn matfx_set_env_coefficient(&mfx: &MatFXMaterial, coef: F32) {
+  if mfx.fx0.typ == MATFX_ENVMAP { mfx.fx0.env_coefficient = coef; } else {
+    if mfx.fx1.typ == MATFX_ENVMAP { mfx.fx1.env_coefficient = coef; }
+  }
+}
+pub fn matfx_get_env_coefficient(&mfx: &MatFXMaterial) -> F32 {
+  if mfx.fx0.typ == MATFX_ENVMAP { mfx.fx0.env_coefficient } else {
+    if mfx.fx1.typ == MATFX_ENVMAP { mfx.fx1.env_coefficient } else { 0.0 }
+  }
+}
+pub fn matfx_get_env_texture(&mfx: &MatFXMaterial) -> MatFXTextureRef {
+  if mfx.fx0.typ == MATFX_ENVMAP { mfx.fx0.env_tex } else {
+    if mfx.fx1.typ == MATFX_ENVMAP { mfx.fx1.env_tex } else { matfx_texref_none() }
+  }
+}
+pub fn matfx_get_env_fb_alpha(&mfx: &MatFXMaterial) -> Bool {
+  if mfx.fx0.typ == MATFX_ENVMAP { mfx.fx0.env_fb_alpha } else {
+    if mfx.fx1.typ == MATFX_ENVMAP { mfx.fx1.env_fb_alpha } else { false }
+  }
+}
+pub fn matfx_get_dual_texture(&mfx: &MatFXMaterial) -> MatFXTextureRef {
+  if mfx.fx0.typ == MATFX_DUAL { mfx.fx0.dual_tex } else {
+    if mfx.fx1.typ == MATFX_DUAL { mfx.fx1.dual_tex } else { matfx_texref_none() }
+  }
+}
+pub fn matfx_get_dual_src_blend(&mfx: &MatFXMaterial) -> I32 {
+  if mfx.fx0.typ == MATFX_DUAL { mfx.fx0.dual_src_blend } else {
+    if mfx.fx1.typ == MATFX_DUAL { mfx.fx1.dual_src_blend } else { +0 }
+  }
+}
+pub fn matfx_get_dual_dst_blend(&mfx: &MatFXMaterial) -> I32 {
+  if mfx.fx0.typ == MATFX_DUAL { mfx.fx0.dual_dst_blend } else {
+    if mfx.fx1.typ == MATFX_DUAL { mfx.fx1.dual_dst_blend } else { +0 }
+  }
+}
+
+pub fn matfx_set_uv_matrices(&mfx: &MatFXMaterial, base: Mat4, dual: Mat4) {
+  if mfx.fx0.typ == MATFX_UVTRANSFORM {
+    mfx.fx0.uv_has_base = true; mfx.fx0.uv_base = base;
+    mfx.fx0.uv_has_dual = true; mfx.fx0.uv_dual = dual;
+  } else {
+    if mfx.fx1.typ == MATFX_UVTRANSFORM {
+      mfx.fx1.uv_has_base = true; mfx.fx1.uv_base = base;
+      mfx.fx1.uv_has_dual = true; mfx.fx1.uv_dual = dual;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stream read/write (payloads only; parent chunk header is written by caller)
+// ---------------------------------------------------------------------------
+
+fn read_texref(&b: &Buffer, cur: N32, end: N32) -> Result[(MatFXTextureRef, N32), String] {
+  if cur + 4 > end { return Err("matfx: truncated texture flag"); }
+  let present = ld_i32(&b, cur) != +0;
+  let p = cur + 4;
+  if !present {
+    Ok((matfx_texref_none(), p))
+  } else {
+    let tc = find_chunk(&b, p, end, ID_TEXTURE);
+    if !tc.ok {
+      Err("matfx: missing ID_TEXTURE")
+    } else {
+      Ok((MatFXTextureRef({
+        present: true, chunk_start: tc.payload - 12, chunk_end: tc.end,
+      }), tc.end))
+    }
+  }
+}
+
+fn read_effect(&b: &Buffer, &mfx: &MatFXMaterial, slot: N32, p_in: N32, end: N32) -> Result[N32, String] {
+  if p_in + 4 > end { return Err("matfx: truncated effect type"); }
+  let typ = ld_u32(&b, p_in);
+  let mut_p = p_in + 4;
+  // Rebuild the corresponding effect slot with parsed data.  We store into
+  // local variables and assign after branch.
+  let base = if slot == 0 { mfx.fx0 } else { mfx.fx1 };
+  // Preserve default matrix state from setEffects.
+  let eff = MatFXEffect({
+    typ,
+    bump_frame: base.bump_frame,
+    bump_bumped_tex: base.bump_bumped_tex,
+    bump_tex: base.bump_tex,
+    bump_coefficient: base.bump_coefficient,
+    env_frame: base.env_frame,
+    env_tex: base.env_tex,
+    env_coefficient: base.env_coefficient,
+    env_fb_alpha: base.env_fb_alpha,
+    dual_tex: base.dual_tex,
+    dual_src_blend: base.dual_src_blend,
+    dual_dst_blend: base.dual_dst_blend,
+    uv_has_base: base.uv_has_base,
+    uv_base: base.uv_base,
+    uv_has_dual: base.uv_has_dual,
+    uv_dual: base.uv_dual,
+  });
+  when {
+    typ == MATFX_BUMPMAP {
+      if mut_p + 8 > end { return Err("matfx: truncated bump"); }
+      let coef = ld_f32(&b, mut_p);
+      mut_p += 4;
+      let r1 = read_texref(&b, mut_p, end);
+      match r1 {
+        Err(e) { return Err(e); }
+        Ok(v) {
+          let (bumped, np) = v;
+          mut_p = np;
+          let r2 = read_texref(&b, mut_p, end);
+          match r2 {
+            Err(e) { return Err(e); }
+            Ok(v2) {
+              let (tex, np2) = v2;
+              mut_p = np2;
+              let updated = MatFXEffect({
+                typ: eff.typ, bump_frame: eff.bump_frame,
+                bump_bumped_tex: bumped, bump_tex: tex, bump_coefficient: coef,
+                env_frame: eff.env_frame, env_tex: eff.env_tex,
+                env_coefficient: eff.env_coefficient, env_fb_alpha: eff.env_fb_alpha,
+                dual_tex: eff.dual_tex, dual_src_blend: eff.dual_src_blend,
+                dual_dst_blend: eff.dual_dst_blend,
+                uv_has_base: eff.uv_has_base, uv_base: eff.uv_base,
+                uv_has_dual: eff.uv_has_dual, uv_dual: eff.uv_dual,
+              });
+              if slot == 0 { mfx.fx0 = updated; } else { mfx.fx1 = updated; }
+            }
+          }
+        }
+      }
+    }
+    typ == MATFX_ENVMAP {
+      if mut_p + 8 > end { return Err("matfx: truncated env"); }
+      let coef = ld_f32(&b, mut_p);
+      let fb = ld_i32(&b, mut_p + 4) != +0;
+      mut_p += 8;
+      let r = read_texref(&b, mut_p, end);
+      match r {
+        Err(e) { return Err(e); }
+        Ok(v) {
+          let (tex, np) = v;
+          mut_p = np;
+          let updated = MatFXEffect({
+            typ: eff.typ, bump_frame: eff.bump_frame,
+            bump_bumped_tex: eff.bump_bumped_tex, bump_tex: eff.bump_tex,
+            bump_coefficient: eff.bump_coefficient,
+            env_frame: eff.env_frame, env_tex: tex,
+            env_coefficient: coef, env_fb_alpha: fb,
+            dual_tex: eff.dual_tex, dual_src_blend: eff.dual_src_blend,
+            dual_dst_blend: eff.dual_dst_blend,
+            uv_has_base: eff.uv_has_base, uv_base: eff.uv_base,
+            uv_has_dual: eff.uv_has_dual, uv_dual: eff.uv_dual,
+          });
+          if slot == 0 { mfx.fx0 = updated; } else { mfx.fx1 = updated; }
+        }
+      }
+    }
+    typ == MATFX_DUAL {
+      if mut_p + 12 > end { return Err("matfx: truncated dual"); }
+      let src = ld_i32(&b, mut_p);
+      let dst = ld_i32(&b, mut_p + 4);
+      mut_p += 8;
+      let r = read_texref(&b, mut_p, end);
+      match r {
+        Err(e) { return Err(e); }
+        Ok(v) {
+          let (tex, np) = v;
+          mut_p = np;
+          let updated = MatFXEffect({
+            typ: eff.typ, bump_frame: eff.bump_frame,
+            bump_bumped_tex: eff.bump_bumped_tex, bump_tex: eff.bump_tex,
+            bump_coefficient: eff.bump_coefficient,
+            env_frame: eff.env_frame, env_tex: eff.env_tex,
+            env_coefficient: eff.env_coefficient, env_fb_alpha: eff.env_fb_alpha,
+            dual_tex: tex, dual_src_blend: src, dual_dst_blend: dst,
+            uv_has_base: eff.uv_has_base, uv_base: eff.uv_base,
+            uv_has_dual: eff.uv_has_dual, uv_dual: eff.uv_dual,
+          });
+          if slot == 0 { mfx.fx0 = updated; } else { mfx.fx1 = updated; }
+        }
+      }
+    }
+    _ {
+      // NOTHING / UVTRANSFORM carry no stream data here.
+      if slot == 0 { mfx.fx0 = eff; } else { mfx.fx1 = eff; }
+    }
+  }
+  Ok(mut_p)
+}
+
+pub fn read_matfx_material_chunk(&b: &Buffer, start: N32, end: N32) -> Result[MatFXMaterial, String] {
+  if end < start or end - start < 12 {
+    return Err("matfx: material payload too small");
+  }
+  let typ = ld_u32(&b, start);
+  let mfx = matfx_set_effects(typ);
+  let np = read_effect(&b, &mfx, 0, start + 4, end);
+  match np {
+    Err(e) { Err(e) }
+    Ok(p1) {
+      let np2 = read_effect(&b, &mfx, 1, p1, end);
+      match np2 {
+        Err(e) { Err(e) }
+        Ok(_) { Ok(mfx) }
+      }
+    }
+  }
+}
+
+pub fn read_matfx_atomic_chunk(&b: &Buffer, start: N32, end: N32) -> Bool {
+  if end < start or end - start < 4 { false } else { ld_i32(&b, start) != +0 }
+}
+
+fn write_texref(&w: &ByteWriter, &src: &Buffer, t: MatFXTextureRef) {
+  if t.present and t.chunk_end > t.chunk_start {
+    w_i32(&w, +1);
+    w_bytes(&w, &src, t.chunk_start, t.chunk_end - t.chunk_start);
+  } else {
+    w_i32(&w, +0);
+  }
+}
+
+fn write_effect(&w: &ByteWriter, &src: &Buffer, e: MatFXEffect) {
+  w_u32(&w, e.typ);
+  when {
+    e.typ == MATFX_BUMPMAP {
+      w_f32(&w, e.bump_coefficient);
+      write_texref(&w, &src, e.bump_bumped_tex);
+      write_texref(&w, &src, e.bump_tex);
+    }
+    e.typ == MATFX_ENVMAP {
+      w_f32(&w, e.env_coefficient);
+      w_i32(&w, if e.env_fb_alpha { +1 } else { +0 });
+      write_texref(&w, &src, e.env_tex);
+    }
+    e.typ == MATFX_DUAL {
+      w_i32(&w, e.dual_src_blend);
+      w_i32(&w, e.dual_dst_blend);
+      write_texref(&w, &src, e.dual_tex);
+    }
+    _ {}
+  }
+}
+
+/// Serialize a material MatFX payload, copying any embedded ID_TEXTURE chunks
+/// verbatim from the original source Buffer.
+pub fn write_matfx_material_chunk(&mfx: &MatFXMaterial, &src: &Buffer) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, mfx.typ);
+  write_effect(&w, &src, mfx.fx0);
+  write_effect(&w, &src, mfx.fx1);
+  w
+}
+
+pub fn write_matfx_atomic_chunk(enabled: Bool) -> ByteWriter {
+  let w = writer_new();
+  w_i32(&w, if enabled { +1 } else { +0 });
+  w
+}
+
+
+pub fn register_matfx_atomic_plugin(&atomic_list: &PluginList) -> I32 {
+  let off = register_plugin(&atomic_list, 4, ID_MATFX);
+  let stream_off = register_stream(&atomic_list, ID_MATFX);
+  off
+}
+
+pub fn register_matfx_material_plugin(&material_list: &PluginList) -> I32 {
+  let off = register_plugin(&material_list, 8, ID_MATFX);
+  let stream_off = register_stream(&material_list, ID_MATFX);
+  off
+}

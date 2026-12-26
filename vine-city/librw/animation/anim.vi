@@ -1,0 +1,500 @@
+/// librw `anim.cpp` / `rwanim.h`: Animation database, interpolator info and
+/// HAnim/UVAnim keyframe streams.  Interpolator IDs match librw:
+///   1      HAnim (quaternion + translation)
+///   0x1C0  UVAnim linear
+///   0x1C1  UVAnim parameter (theta/s0/s1/skew/x/y)
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{
+  Vec3, Quat, Mat4, quat_identity, quat_conj, quat_slerp, quat_normalize,
+  vec3_lerp, pi, mat_identity, mat_translate, mat_rotate_axis, vec3,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u32, w_i32, w_f32, w_cstr, w_chunk_hdr,
+  ld_u32, ld_i32, ld_f32, find_chunk, ID_ANIMANIMATION,
+};
+
+pub const INTERP_HANIM: N32 = 1;
+pub const INTERP_UV_LINEAR: N32 = 0x1C0;
+pub const INTERP_UV_PARAM: N32 = 0x1C1;
+
+pub struct* UV6(pub { u0: F32, u1: F32, u2: F32, u3: F32, u4: F32, u5: F32 });
+
+pub struct* AnimKeyFrame(pub {
+  time: F32,
+  quat: Quat,
+  trans: Vec3,
+  uv: UV6,
+  prev: I32,
+});
+
+pub struct* Animation(pub {
+  interp_id: N32,
+  num_frames: N32,
+  flags: N32,
+  duration: F32,
+  frames: Array[AnimKeyFrame],
+  // UVAnim custom data (rgUVAnimCustomData)
+  uv_name: String,
+  node_to_uv_channel: Array[I32],
+});
+
+pub fn uv6_zero() -> UV6 { UV6({ u0: 0.0, u1: 0.0, u2: 0.0, u3: 0.0, u4: 0.0, u5: 0.0 }) }
+
+fn keyframe_default() -> AnimKeyFrame {
+  AnimKeyFrame({
+    time: 0.0,
+    quat: quat_identity(),
+    trans: Vec3({ x: 0.0, y: 0.0, z: 0.0 }),
+    uv: uv6_zero(),
+    prev: -1,
+  })
+}
+
+pub fn animation_create(interp_id: N32, num_frames: N32, flags: N32, duration: F32) -> Animation {
+  let frames: Array[AnimKeyFrame] = Array::empty;
+  let i = 0;
+  while i < num_frames {
+    frames.push_back(keyframe_default());
+    i += 1;
+  }
+  Animation({
+    interp_id, num_frames, flags, duration, frames,
+    uv_name: "", node_to_uv_channel: Array::empty,
+  })
+}
+
+/// Port of librw `Animation::getNumNodes`: count initial keyframes until the
+/// `prev` chain points back to frame 0.
+pub fn animation_num_nodes(&anim: &Animation) -> N32 {
+  let n = anim.frames.len();
+  if n == 0 { return 0; }
+  let count = 0;
+  let i = 0;
+  let done = false;
+  while i < n and !done {
+    let f = anim.frames.get(i).assume();
+    if i > 0 and f.prev == +0 {
+      done = true;
+    } else {
+      count += 1;
+      i += 1;
+    }
+  }
+  if count == 0 { 1 } else { count }
+}
+
+pub fn animation_get_frame(&anim: &Animation, n: N32) -> Option[AnimKeyFrame] {
+  if n >= anim.frames.len() { None() } else { Some(anim.frames.get(n).assume()) }
+}
+
+/// Find the keyframe pair bracketing `time` for a given node, where frames are
+/// laid out in blocks of `num_nodes` frames per keyframe (librw layout).
+pub fn animation_find_pair(&anim: &Animation, node: N32, num_nodes: N32, time: F32) -> (N32, N32) {
+  if num_nodes == 0 or node >= num_nodes or anim.frames.len() < num_nodes {
+    return (0, 0);
+  }
+  let blocks = anim.frames.len() / num_nodes;
+  if blocks == 0 { return (0, 0); }
+  let mut_k = 0;
+  let mut_prev = 0;
+  while mut_k < blocks {
+    let idx = mut_k * num_nodes + node;
+    let f = anim.frames.get(idx).assume();
+    if f.time <= time {
+      mut_prev = mut_k;
+      mut_k += 1;
+    } else {
+      mut_k = blocks; // stop
+    }
+  }
+  let k1 = mut_prev;
+  let mut_k2 = k1 + 1;
+  if mut_k2 >= blocks { mut_k2 = k1; }
+  (k1 * num_nodes + node, mut_k2 * num_nodes + node)
+}
+
+pub struct* HAnimSample(pub { quat: Quat, trans: Vec3, alpha: F32 });
+
+pub fn anim_sample_hanim(&anim: &Animation, node: N32, num_nodes: N32, time: F32) -> HAnimSample {
+  let (i1, i2) = animation_find_pair(&anim, node, num_nodes, time);
+  let f1 = anim.frames.get(i1).assume();
+  let f2 = anim.frames.get(i2).assume();
+  let a = if i1 == i2 or f2.time == f1.time {
+    0.0
+  } else {
+    (time - f1.time) / (f2.time - f1.time)
+  };
+  HAnimSample({
+    quat: quat_normalize(quat_slerp(f1.quat, f2.quat, a)),
+    trans: vec3_lerp(f1.trans, f2.trans, a),
+    alpha: a,
+  })
+}
+
+pub fn anim_sample_uv_linear(&anim: &Animation, node: N32, num_nodes: N32, time: F32) -> UV6 {
+  let (i1, i2) = animation_find_pair(&anim, node, num_nodes, time);
+  let f1 = anim.frames.get(i1).assume();
+  let f2 = anim.frames.get(i2).assume();
+  let t = if i1 == i2 or f2.time == f1.time {
+    0.0
+  } else {
+    (time - f1.time) / (f2.time - f1.time)
+  };
+  let a = f1.uv;
+  let b = f2.uv;
+  UV6({
+    u0: a.u0 + (b.u0 - a.u0) * t,
+    u1: a.u1 + (b.u1 - a.u1) * t,
+    u2: a.u2 + (b.u2 - a.u2) * t,
+    u3: a.u3 + (b.u3 - a.u3) * t,
+    u4: a.u4 + (b.u4 - a.u4) * t,
+    u5: a.u5 + (b.u5 - a.u5) * t,
+  })
+}
+
+pub fn anim_sample_uv_param(&anim: &Animation, node: N32, num_nodes: N32, time: F32) -> UV6 {
+  let (i1, i2) = animation_find_pair(&anim, node, num_nodes, time);
+  let f1 = anim.frames.get(i1).assume();
+  let f2 = anim.frames.get(i2).assume();
+  let t = if i1 == i2 or f2.time == f1.time {
+    0.0
+  } else {
+    (time - f1.time) / (f2.time - f1.time)
+  };
+  let a = f1.uv;
+  let b = f2.uv;
+  // shortest angular delta for theta (u0) in [-pi,pi]
+  let mut_d = b.u0 - a.u0;
+  let guard = 0;
+  while mut_d < -pi and guard < 100 { mut_d += 2.0 * pi; }
+  while mut_d > pi and guard < 100 { mut_d -= 2.0 * pi; }
+  UV6({
+    u0: a.u0 + mut_d * t,
+    u1: a.u1 + (b.u1 - a.u1) * t,
+    u2: a.u2 + (b.u2 - a.u2) * t,
+    u3: a.u3 + (b.u3 - a.u3) * t,
+    u4: a.u4 + (b.u4 - a.u4) * t,
+    u5: a.u5 + (b.u5 - a.u5) * t,
+  })
+}
+
+/// Portable AnimInterpolator (one per animated hierarchy/material).
+pub struct* AnimInterpolator(pub {
+  anim: Animation,
+  has_anim: Bool,
+  current_time: F32,
+  num_nodes: N32,
+});
+
+pub fn anim_interpolator_create(num_nodes: N32) -> AnimInterpolator {
+  AnimInterpolator({
+    anim: animation_create(INTERP_HANIM, 0, 0, 1.0),
+    has_anim: false,
+    current_time: 0.0,
+    num_nodes,
+  })
+}
+
+pub fn anim_interpolator_set_anim(&ip: &AnimInterpolator, anim: Animation) -> Bool {
+  ip.anim = anim;
+  ip.current_time = 0.0;
+  ip.has_anim = true;
+  true
+}
+
+pub fn anim_interpolator_add_time(&ip: &AnimInterpolator, dt: F32) {
+  if !ip.has_anim or dt <= 0.0 { return; }
+  ip.current_time += dt;
+  if ip.current_time > ip.anim.duration {
+    ip.current_time = 0.0;
+  }
+}
+
+pub fn anim_interpolator_sample_hanim(&ip: &AnimInterpolator, node: N32) -> HAnimSample {
+  anim_sample_hanim(&ip.anim, node, ip.num_nodes, ip.current_time)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+fn parse_hanim_frames(&anim: &Animation, &b: &Buffer, start: N32, end: N32) -> Result[(), String] {
+  // Modern HAnim frame: time f32, quat (x,y,z,w), trans (x,y,z), prev i32/0x24
+  if end < start { return Err("anim: bad range"); }
+  if (end - start) < anim.num_frames * 36 {
+    return Err("anim: truncated HAnim frames");
+  }
+  let p = start;
+  let i = 0;
+  while i < anim.num_frames {
+    let time = ld_f32(&b, p);
+    let qx = ld_f32(&b, p + 4);
+    let qy = ld_f32(&b, p + 8);
+    let qz = ld_f32(&b, p + 12);
+    let qw = ld_f32(&b, p + 16);
+    let tx = ld_f32(&b, p + 20);
+    let ty = ld_f32(&b, p + 24);
+    let tz = ld_f32(&b, p + 28);
+    let prev_raw = ld_i32(&b, p + 32);
+    let f = AnimKeyFrame({
+      time,
+      quat: Quat({ x: qx, y: qy, z: qz, w: qw }),
+      trans: Vec3({ x: tx, y: ty, z: tz }),
+      uv: uv6_zero(),
+      prev: prev_raw / +36,
+    });
+    anim.frames.at(i).assume().* = f;
+    p += 36;
+    i += 1;
+  }
+  Ok(())
+}
+
+fn parse_uv_custom(&anim: &Animation, &b: &Buffer, start: N32, end: N32) -> Result[N32, String] {
+  // 4 bytes unknown/zero + name[32] + nodeToUVChannel[8]
+  if end < start or end - start < 4 + 32 + 32 {
+    return Err("anim: truncated UV custom data");
+  }
+  let p = start + 4;
+  let name_chars = [];
+  let i = 0;
+  let stop = false;
+  while i < 32 and !stop {
+    let c = ld_u32(&b, p + i) & 0xFF;
+    if c == 0 { stop = true; } else { name_chars.push_back(c as Char); i += 1; }
+  }
+  anim.uv_name = name_chars as String;
+  // read nodeToUVChannel as 8 i32 (unaligned byte offsets p+32+k*4)
+  let chans: Array[I32] = Array::empty;
+  let j = 0;
+  while j < 8 {
+    chans.push_back(ld_i32(&b, p + 32 + j * 4));
+    j += 1;
+  }
+  anim.node_to_uv_channel = chans;
+  Ok(start + 4 + 32 + 32)
+}
+
+fn parse_uv_frames(&anim: &Animation, &b: &Buffer, start: N32, end: N32) -> Result[(), String] {
+  if end < start or end - start < anim.num_frames * 32 {
+    return Err("anim: truncated UV frames");
+  }
+  let p = start;
+  let i = 0;
+  while i < anim.num_frames {
+    let time = ld_f32(&b, p);
+    let uv = UV6({
+      u0: ld_f32(&b, p + 4),
+      u1: ld_f32(&b, p + 8),
+      u2: ld_f32(&b, p + 12),
+      u3: ld_f32(&b, p + 16),
+      u4: ld_f32(&b, p + 20),
+      u5: ld_f32(&b, p + 24),
+    });
+    let prev = ld_i32(&b, p + 28);
+    anim.frames.at(i).assume().* = AnimKeyFrame({
+      time,
+      quat: quat_identity(),
+      trans: Vec3({ x: 0.0, y: 0.0, z: 0.0 }),
+      uv,
+      prev,
+    });
+    p += 32;
+    i += 1;
+  }
+  Ok(())
+}
+
+/// Parse the payload of an `ID_ANIMANIMATION` chunk (after its 12-byte header).
+pub fn read_animation_payload(&b: &Buffer, start: N32, end: N32) -> Result[Animation, String] {
+  if end < start or end - start < 20 {
+    return Err("anim: truncated animation header");
+  }
+  let magic = ld_u32(&b, start);
+  if magic != 0x100 {
+    return Err("anim: unsupported animation version");
+  }
+  let interp_id = ld_u32(&b, start + 4);
+  let num_frames = ld_u32(&b, start + 8);
+  let flags = ld_u32(&b, start + 12);
+  let duration = ld_f32(&b, start + 16);
+  let anim = animation_create(interp_id, num_frames, flags, duration);
+  let p = start + 20;
+  when {
+    interp_id == INTERP_HANIM {
+      let r = parse_hanim_frames(&anim, &b, p, end);
+      match r { Err(e) { Err(e) } Ok(_) { Ok(anim) } }
+    }
+    interp_id == INTERP_UV_LINEAR or interp_id == INTERP_UV_PARAM {
+      let rc = parse_uv_custom(&anim, &b, p, end);
+      match rc {
+        Err(e) { Err(e) }
+        Ok(p2) {
+          let r = parse_uv_frames(&anim, &b, p2, end);
+          match r { Err(e) { Err(e) } Ok(_) { Ok(anim) } }
+        }
+      }
+    }
+    _ {
+      Ok(anim)
+    }
+  }
+}
+
+/// Parse a full chunk starting at an `ID_ANIMANIMATION` header (finds header).
+pub fn read_animation_chunk(&b: &Buffer, start: N32, end: N32) -> Result[Animation, String] {
+  let h = find_chunk(&b, start, end, ID_ANIMANIMATION);
+  if !h.ok { return Err("anim: missing ANIMANIMATION chunk"); }
+  read_animation_payload(&b, h.payload, h.end)
+}
+
+/// Legacy HAnim animation payload (pre-3.4): numFrames, flags, duration,
+/// frames quat(conjugated), trans, time, prev/0x24.
+pub fn read_animation_legacy_payload(&b: &Buffer, start: N32, end: N32) -> Result[Animation, String] {
+  if end < start or end - start < 12 {
+    return Err("anim: truncated legacy header");
+  }
+  let num_frames = ld_u32(&b, start);
+  let flags = ld_u32(&b, start + 4);
+  let duration = ld_f32(&b, start + 8);
+  if (end - start - 12) < num_frames * 36 {
+    return Err("anim: truncated legacy frames");
+  }
+  let anim = animation_create(INTERP_HANIM, num_frames, flags, duration);
+  let p = start + 12;
+  let i = 0;
+  while i < num_frames {
+    let qx = ld_f32(&b, p);
+    let qy = ld_f32(&b, p + 4);
+    let qz = ld_f32(&b, p + 8);
+    let qw = ld_f32(&b, p + 12);
+    let tx = ld_f32(&b, p + 16);
+    let ty = ld_f32(&b, p + 20);
+    let tz = ld_f32(&b, p + 24);
+    let time = ld_f32(&b, p + 28);
+    let prev = ld_i32(&b, p + 32);
+    anim.frames.at(i).assume().* = AnimKeyFrame({
+      time,
+      quat: quat_conj(Quat({ x: qx, y: qy, z: qz, w: qw })),
+      trans: Vec3({ x: tx, y: ty, z: tz }),
+      uv: uv6_zero(),
+      prev: prev / +36,
+    });
+    p += 36;
+    i += 1;
+  }
+  Ok(anim)
+}
+
+fn write_hanim_frames(&w: &ByteWriter, &anim: &Animation, legacy: Bool) {
+  let i = 0;
+  while i < anim.num_frames {
+    let f = anim.frames.get(i).assume();
+    if legacy {
+      let q = quat_conj(f.quat);
+      w_f32(&w, q.x); w_f32(&w, q.y); w_f32(&w, q.z); w_f32(&w, q.w);
+      w_f32(&w, f.trans.x); w_f32(&w, f.trans.y); w_f32(&w, f.trans.z);
+      w_f32(&w, f.time);
+      w_i32(&w, f.prev * +36);
+    } else {
+      w_f32(&w, f.time);
+      w_f32(&w, f.quat.x); w_f32(&w, f.quat.y); w_f32(&w, f.quat.z); w_f32(&w, f.quat.w);
+      w_f32(&w, f.trans.x); w_f32(&w, f.trans.y); w_f32(&w, f.trans.z);
+      w_i32(&w, f.prev * +36);
+    }
+    i += 1;
+  }
+}
+
+fn write_uv_frames(&w: &ByteWriter, &anim: &Animation) {
+  let i = 0;
+  while i < anim.num_frames {
+    let f = anim.frames.get(i).assume();
+    w_f32(&w, f.time);
+    w_f32(&w, f.uv.u0); w_f32(&w, f.uv.u1); w_f32(&w, f.uv.u2);
+    w_f32(&w, f.uv.u3); w_f32(&w, f.uv.u4); w_f32(&w, f.uv.u5);
+    w_i32(&w, f.prev);
+    i += 1;
+  }
+}
+
+pub fn write_animation_payload(&anim: &Animation) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, 0x100);
+  w_u32(&w, anim.interp_id);
+  w_u32(&w, anim.num_frames);
+  w_u32(&w, anim.flags);
+  w_f32(&w, anim.duration);
+  when {
+    anim.interp_id == INTERP_HANIM {
+      write_hanim_frames(&w, &anim, false);
+    }
+    anim.interp_id == INTERP_UV_LINEAR or anim.interp_id == INTERP_UV_PARAM {
+      w_i32(&w, +0);
+      w_cstr(&w, anim.uv_name, 32);
+      let j = 0;
+      while j < 8 {
+        if j < anim.node_to_uv_channel.len() {
+          w_i32(&w, anim.node_to_uv_channel.get(j).assume());
+        } else {
+          w_i32(&w, +0);
+        }
+        j += 1;
+      }
+      write_uv_frames(&w, &anim);
+    }
+    _ {}
+  }
+  w
+}
+
+pub fn write_animation_chunk(&anim: &Animation, version: N32, build: N32) -> ByteWriter {
+  let payload = write_animation_payload(&anim);
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_ANIMANIMATION, payload.bytes.len(), version, build);
+  let i = 0;
+  while i < payload.bytes.len() {
+    w.bytes.push_back(payload.bytes.get(i).assume());
+    i += 1;
+  }
+  w
+}
+
+pub fn write_animation_legacy_payload(&anim: &Animation) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, anim.num_frames);
+  w_u32(&w, anim.flags);
+  w_f32(&w, anim.duration);
+  write_hanim_frames(&w, &anim, true);
+  w
+}
+
+/// UVAnim parameter apply: converts uv6 to a 2D affine matrix matching
+/// `uvAnimParamApplyCB` (rotate about 0.5,0.5 plus scale/skew/translate).
+pub fn uv_param_to_matrix(uv: UV6) -> Mat4 {
+  let theta = uv.u0;
+  let s0 = uv.u1;
+  let s1 = uv.u2;
+  let skew = uv.u3;
+  let x = uv.u4;
+  let y = uv.u5;
+  let mut_m = mat_identity();
+  mut_m.right = vec3(s0, skew, 0.0);
+  mut_m.up = vec3(0.0, s1, 0.0);
+  mut_m.pos = vec3(x, y, 0.0);
+  mut_m = mat_translate(mut_m, vec3(-0.5, -0.5, 0.0));
+  mut_m = mat_rotate_axis(mut_m, vec3(0.0, 0.0, 1.0), theta * 180.0 / pi);
+  mut_m = mat_translate(mut_m, vec3(0.5, 0.5, 0.0));
+  mut_m
+}
+
+pub fn uv_linear_to_matrix(uv: UV6) -> Mat4 {
+  let mut_m = mat_identity();
+  mut_m.right = vec3(uv.u0, uv.u1, 0.0);
+  mut_m.up = vec3(uv.u2, uv.u3, 0.0);
+  mut_m.at = vec3(0.0, 0.0, 0.0);
+  mut_m.pos = vec3(uv.u4, uv.u5, 0.0);
+  mut_m
+}

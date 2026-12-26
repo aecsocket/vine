@@ -1,2 +1,330 @@
-/// librw light module — stub created for subsystem owners.
-pub const module_name: String = "light";
+/// librw `light.cpp` / `rwobjects.h`: Ambient, Directional, Point, Spot and
+/// SoftSpot lights, stream read/write (ID_LIGHT 0x12), and renderer lighting
+/// hook records (interface only — the core renderer consumes these).
+
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::plugins::math::{
+  Vec3, RGBAf, Mat4, rgbaf, vec3, vec3_normalize, acos_f32, cos_f32, sin_f32, mat_identity,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u32, w_f32, w_chunk_hdr, ld_u32, ld_i32, ld_f32,
+  find_chunk, read_chunk_hdr, ID_LIGHT, ID_STRUCT,
+};
+
+pub const LIGHT_DIRECTIONAL: N32 = 1;
+pub const LIGHT_AMBIENT: N32 = 2;
+pub const LIGHT_POINT: N32 = 0x80;
+pub const LIGHT_SPOT: N32 = 0x81;
+pub const LIGHT_SOFTSPOT: N32 = 0x82;
+
+pub const LIGHT_FLAG_ATOMICS: N32 = 1;
+pub const LIGHT_FLAG_WORLD: N32 = 2;
+
+pub struct* Light(pub {
+  type_id: N32,
+  sub_type: N32,
+  flags: N32,
+  private_flags: N32,
+  frame: I32,
+  world: I32,
+  clump: I32,
+  radius: F32,
+  color: RGBAf,
+  minus_cos_angle: F32,
+  inner_cos_angle: F32,
+  linked: Bool,
+});
+
+pub fn light_create(typ: N32) -> Light {
+  Light({
+    type_id: 3, // Light::ID
+    sub_type: typ,
+    flags: LIGHT_FLAG_ATOMICS | LIGHT_FLAG_WORLD,
+    private_flags: 1,
+    frame: -1,
+    world: -1,
+    clump: -1,
+    radius: 0.0,
+    color: rgbaf(1.0, 1.0, 1.0, 1.0),
+    minus_cos_angle: 1.0,
+    inner_cos_angle: 1.0,
+    linked: false,
+  })
+}
+
+pub fn light_set_frame(&light: &Light, frame: I32) { light.frame = frame; }
+pub fn light_get_frame(&light: &Light) -> I32 { light.frame }
+pub fn light_get_type(&light: &Light) -> N32 { light.sub_type }
+pub fn light_set_flags(&light: &Light, flags: N32) { light.flags = flags; }
+pub fn light_get_flags(&light: &Light) -> N32 { light.flags }
+pub fn light_set_radius(&light: &Light, r: F32) { light.radius = r; }
+pub fn light_get_radius(&light: &Light) -> F32 { light.radius }
+
+pub fn light_set_color(&light: &Light, r: F32, g: F32, b: F32) {
+  light.color.red = r;
+  light.color.green = g;
+  light.color.blue = b;
+  light.private_flags = if r == g and r == b { 1 } else { 0 };
+}
+pub fn light_set_color_rgba(&light: &Light, color: RGBAf) {
+  light_set_color(&light, color.red, color.green, color.blue);
+  light.color.alpha = color.alpha;
+}
+pub fn light_set_angle(&light: &Light, angle_rad: F32) {
+  light.minus_cos_angle = -cos_f32(angle_rad);
+}
+pub fn light_get_angle(&light: &Light) -> F32 {
+  acos_f32(-light.minus_cos_angle)
+}
+pub fn light_set_cone_angle(&light: &Light, angle_rad: F32) { light_set_angle(&light, angle_rad); }
+pub fn light_get_cone_angle(&light: &Light) -> F32 { light_get_angle(&light) }
+/// Inner spot cone (renderer hook parameter; RW stream only stores outer cone).
+pub fn light_set_inner_angle(&light: &Light, angle_rad: F32) {
+  light.inner_cos_angle = cos_f32(angle_rad);
+}
+pub fn light_get_inner_angle(&light: &Light) -> F32 {
+  acos_f32(light.inner_cos_angle)
+}
+
+// ---------------------------------------------------------------------------
+// Stream read/write (ID_LIGHT 0x12 + ID_STRUCT 0x01)
+// ---------------------------------------------------------------------------
+
+pub fn read_light_payload(&b: &Buffer, start: N32, end: N32, version: N32) -> Result[Light, String] {
+  if end < start or end - start < 24 {
+    return Err("light: truncated payload");
+  }
+  let radius = ld_f32(&b, start);
+  let red = ld_f32(&b, start + 4);
+  let green = ld_f32(&b, start + 8);
+  let blue = ld_f32(&b, start + 12);
+  let raw_angle = ld_f32(&b, start + 16);
+  let type_flags = ld_u32(&b, start + 20);
+  let typ = type_flags >> 16;
+  let light = light_create(typ);
+  light.radius = radius;
+  light_set_color(&light, red, green, blue);
+  if version >= 0x30300 {
+    light.minus_cos_angle = raw_angle;
+  } else {
+    // old stream stored tan(angle); convert to -cos(angle)
+    light.minus_cos_angle = -1.0 / (raw_angle * raw_angle + 1.0).sqrt();
+  }
+  light.flags = type_flags & 0xFF;
+  Ok(light)
+}
+
+pub fn read_light_chunk(&b: &Buffer, start: N32, end: N32) -> Result[Light, String] {
+  let top = find_chunk(&b, start, end, ID_LIGHT);
+  if !top.ok { return Err("light: missing ID_LIGHT chunk"); }
+  let st = find_chunk(&b, top.payload, top.end, ID_STRUCT);
+  if !st.ok { return Err("light: missing STRUCT chunk"); }
+  read_light_payload(&b, st.payload, st.end, st.version)
+}
+
+fn write_light_payload(&light: &Light, version: N32) -> ByteWriter {
+  let w = writer_new();
+  w_f32(&w, light.radius);
+  w_f32(&w, light.color.red);
+  w_f32(&w, light.color.green);
+  w_f32(&w, light.color.blue);
+  if version >= 0x30300 {
+    w_f32(&w, light.minus_cos_angle);
+  } else {
+    // tan(acos(-minusCosAngle))
+    let angle = acos_f32(-light.minus_cos_angle);
+    let s = sin_f32(angle);
+    let c = cos_f32(angle);
+    w_f32(&w, if c == 0.0 { 0.0 } else { s / c });
+  }
+  let type_flags = (light.flags & 0xFF) | (light.sub_type << 16);
+  w_u32(&w, type_flags);
+  w
+}
+
+pub fn write_light_chunk(&light: &Light, version: N32, build: N32) -> ByteWriter {
+  let payload = write_light_payload(&light, version);
+  let total_len = 12 + payload.bytes.len();
+  let w = writer_new();
+  w_chunk_hdr(&w, ID_LIGHT, total_len, version, build);
+  w_chunk_hdr(&w, ID_STRUCT, payload.bytes.len(), version, build);
+  let i = 0;
+  while i < payload.bytes.len() {
+    w.bytes.push_back(payload.bytes.get(i).assume());
+    i += 1;
+  }
+  w
+}
+
+pub fn light_stream_get_size(&light: &Light, version: N32) -> N32 {
+  // ID_LIGHT hdr + ID_STRUCT hdr + 24 byte LightChunkData + plugin extension
+  12 + 12 + 24
+}
+
+// ---------------------------------------------------------------------------
+// Renderer lighting interface / hooks
+// ---------------------------------------------------------------------------
+
+pub struct* LightingState(pub {
+  num_ambients: N32,
+  ambient: RGBAf,
+  directionals: Array[Light],
+  locals: Array[Light],
+});
+
+pub fn lighting_state_new() -> LightingState {
+  LightingState({
+    num_ambients: 0,
+    ambient: rgbaf(0.0, 0.0, 0.0, 1.0),
+    directionals: Array::empty,
+    locals: Array::empty,
+  })
+}
+
+pub const LIGHT_HOOK_AMBIENT: N32 = 0;
+pub const LIGHT_HOOK_DIRECTIONAL: N32 = 1;
+pub const LIGHT_HOOK_POINT: N32 = 2;
+pub const LIGHT_HOOK_SPOT: N32 = 3;
+
+pub struct* LightingRenderHook(pub {
+  kind: N32,
+  level: N32, // index in lighting order
+  color: RGBAf,
+  direction: Vec3,
+  position: Vec3,
+  radius: F32,
+  minus_cos_angle: F32,
+  inner_cos_angle: F32,
+  specular: RGBAf,
+});
+
+pub fn light_direction_from_ltm(ltm: Mat4) -> Vec3 {
+  vec3_normalize(ltm.at)
+}
+
+/// Build renderer-facing lighting parameters for a light state.  The core
+/// renderer is expected to upload these to its lighting stage (no GPU/host
+/// lighting logic lives here).
+pub fn light_build_renderer_hooks(
+  &state: &LightingState,
+  &frame_ltms: &Array[Mat4],
+) -> Array[LightingRenderHook] {
+  let hooks: Array[LightingRenderHook] = Array::empty;
+  if state.num_ambients > 0 {
+    hooks.push_back(LightingRenderHook({
+      kind: LIGHT_HOOK_AMBIENT,
+      level: 0,
+      color: state.ambient,
+      direction: vec3(0.0, 0.0, 0.0),
+      position: vec3(0.0, 0.0, 0.0),
+      radius: 0.0,
+      minus_cos_angle: 1.0,
+      inner_cos_angle: 1.0,
+      specular: state.ambient,
+    }));
+  }
+  let i = 0;
+  while i < state.directionals.len() {
+    let l = state.directionals.get(i).assume();
+    let ltm = if l.frame >= +0 and (l.frame as N32) < frame_ltms.len() {
+      frame_ltms.get(l.frame as N32).assume()
+    } else {
+      mat_identity()
+    };
+    hooks.push_back(LightingRenderHook({
+      kind: LIGHT_HOOK_DIRECTIONAL,
+      level: i,
+      color: l.color,
+      direction: light_direction_from_ltm(ltm),
+      position: ltm.pos,
+      radius: l.radius,
+      minus_cos_angle: l.minus_cos_angle,
+      inner_cos_angle: l.inner_cos_angle,
+      specular: l.color,
+    }));
+    i += 1;
+  }
+  i = 0;
+  while i < state.locals.len() {
+    let l = state.locals.get(i).assume();
+    let ltm = if l.frame >= +0 and (l.frame as N32) < frame_ltms.len() {
+      frame_ltms.get(l.frame as N32).assume()
+    } else {
+      mat_identity()
+    };
+    let kind = if l.sub_type == LIGHT_POINT { LIGHT_HOOK_POINT } else { LIGHT_HOOK_SPOT };
+    hooks.push_back(LightingRenderHook({
+      kind,
+      level: i,
+      color: l.color,
+      direction: light_direction_from_ltm(ltm),
+      position: ltm.pos,
+      radius: l.radius,
+      minus_cos_angle: l.minus_cos_angle,
+      inner_cos_angle: l.inner_cos_angle,
+      specular: l.color,
+    }));
+    i += 1;
+  }
+  hooks
+}
+
+/// Compute a simple vertex light contribution (ambient + directional +
+/// local falloff) using the same conventions the renderer hook expects.
+/// This is a pure reference helper; the production renderer consumes the
+/// hook list above.
+pub fn light_evaluate_vertex(
+  &state: &LightingState,
+  &hooks: &Array[LightingRenderHook],
+  &frame_ltms: &Array[Mat4],
+  position: Vec3,
+  normal: Vec3,
+) -> RGBAf {
+  let r = state.ambient.red;
+  let g = state.ambient.green;
+  let b = state.ambient.blue;
+  let mut_r = r;
+  let mut_g = g;
+  let mut_b = b;
+  let i = 0;
+  while i < hooks.len() {
+    let h = hooks.get(i).assume();
+    if h.kind == LIGHT_HOOK_DIRECTIONAL {
+      let ndl = normal.x * h.direction.x + normal.y * h.direction.y + normal.z * h.direction.z;
+      if ndl > 0.0 {
+        mut_r += h.color.red * ndl;
+        mut_g += h.color.green * ndl;
+        mut_b += h.color.blue * ndl;
+      }
+    } else {
+      if h.kind == LIGHT_HOOK_POINT or h.kind == LIGHT_HOOK_SPOT {
+        let dx = h.position.x - position.x;
+      let dy = h.position.y - position.y;
+      let dz = h.position.z - position.z;
+      let d2 = dx * dx + dy * dy + dz * dz;
+      if d2 < h.radius * h.radius and d2 > 0.0 {
+        let d = d2.sqrt();
+        let nx = dx / d;
+        let ny = dy / d;
+        let nz = dz / d;
+        let ndl = normal.x * nx + normal.y * ny + normal.z * nz;
+        let mut_att = 1.0 - d / h.radius;
+        if h.kind == LIGHT_HOOK_SPOT {
+          // spot axis is stored in direction; dot of point->light with dir
+          let spot = nx * h.direction.x + ny * h.direction.y + nz * h.direction.z;
+          if -spot < h.minus_cos_angle { mut_att = 0.0; }
+        }
+        if ndl > 0.0 and mut_att > 0.0 {
+          let k = ndl * mut_att;
+          mut_r += h.color.red * k;
+          mut_g += h.color.green * k;
+          mut_b += h.color.blue * k;
+        }
+      }
+      }
+    }
+    i += 1;
+  }
+  rgbaf(mut_r, mut_g, mut_b, 1.0)
+}
