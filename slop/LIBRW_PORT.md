@@ -72,13 +72,18 @@ and topic notes.
       cube/volume formats. See `slop/LIBRW_CORE.md`.
 - [ ] **World/camera/light**: WorldSector loading/streaming/culling, sector
       plugins/prelit, cameras/frustum/clear, ambient/dir/omni/spot lights.
-- [ ] **Render pipeline/Device**: full render states (ztest/zwrite/compare,
-      cull, blend modes, alpha test, fog, stencil, shade, filter/addressing),
-      material/vertex lighting/specular/prelit, clipping, perspective UV,
-      default/skin/matfx pipeline hooks, software Device backend, output
-      capture, 64x64 tiling optional/abstract.
-- [ ] **Immediate mode/fonts**: im2d/im3d primitives/lines/triangles/sprites,
-      RwCharset/fonts, framebuffer/raster handling, canonical scene/UI tests.
+- [x] **Render pipeline/Device + immediate/fonts subsystem ported** (merged
+      `6f6e5a04`, from `exp/librw-render` `d6e4bdb6`; 64/64 checks in
+      `experiments/librw-render/run_tests.py`): full render states (depth/
+      z-bias/fog/cull/blend/alpha-test/stencil/shade/filter/addressing),
+      mipmaps/filtering, 6-plane clipping, perspective UV, ambient/dir/point/
+      spot Gouraud lighting/specular/prelit, default/Skin/MatFX env pipelines,
+      software Device, im2d/im3d/VGA charset/primitives; canonical 192x144
+      byte-identical; Infernus+wheels coverage matches; Infernus-only oracle
+      IoU 0.9148/MAE 4.14. Open: destination alpha, compressed/cube/volume/
+      RTT textures/anisotropy, per-fragment lighting/extra MatFX modes, world
+      sector culling in renderer, tiled/parallel backend wiring; see
+      `slop/LIBRW_RENDER.md` and `slop/LIBRW_INTEGRATION.md`.
 - [x] **Plugins/animation subsystem ported** (merged `22106c78`, from
       `exp/librw-plugins` `dc91e078`; 97/97 tests pass in
       `experiments/librw-plugins/run.py`): World/WorldSector streaming/render
