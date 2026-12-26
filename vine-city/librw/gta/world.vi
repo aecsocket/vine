@@ -16,7 +16,7 @@ use #librw::gta::img::{
   ByteSource, ImgIndex, ImgEntry, img_find, img_read_entry, ERR_BOUNDS,
 };
 use #librw::gta::ide::{
-  IdeDB, IdeModel, ide_find_by_id, ide_find_by_name, ide_model_is_building,
+  IdeDB, ide_find_id_index, ide_find_name_index, ide_model_is_building,
 };
 use #librw::gta::ipl::{IplDB, IplInstance, IplCullZone, IplOcclusion};
 use #librw::plugins::math::{
@@ -71,11 +71,9 @@ fn vec4_from_axis(x: F32, y: F32, z: F32, w: F32) -> render::V4 {
   render::V4::new(x, y, z, w)
 }
 
-fn starts_lod(name: String) -> Bool {
-  let low = ascii_lower(name);
+fn starts_lod_lower(low: String) -> Bool {
   if low.len() < 3 { return false; }
-  let (prefix, _) = low.split_at(3);
-  prefix == "lod"
+  low.starts_with(&"lod")
 }
 
 /// IPL instance transform matching reVC `LoadObjectInstance`:
@@ -117,63 +115,63 @@ pub fn placement_db_build(&ide: &IdeDB, &ipl: &IplDB) -> PlacementDB {
   let i = 0;
   while i < ipl.instances.len() {
     let inst = ipl.instances.get(i).assume();
-    match ide_find_by_id(&ide, inst.id) {
-      Some(m) {
-        if !ide_model_is_building(&m) {
+    let mi = ide_find_id_index(&ide, inst.id);
+    if mi < +0 {
+      // Some IPLs reference IDs not declared in the loaded IDE subset; fall
+      // back to name lookup when possible.
+      let ni = ide_find_name_index(&ide, inst.name_lower);
+      if ni < +0 {
+        db.skipped_missing_model += 1;
+      } else {
+        let m = ide.models.at(ni as N32).assume();
+        if !ide_model_is_building(m) {
           db.skipped_non_building += 1;
         } else {
           let (gx, gy, sid) = sector_coords_for_pos(inst.x, inst.y);
           if sid < +0 {
             db.skipped_out_of_grid += 1;
           } else {
-            let xf = instance_transform(&inst);
             db.placements.push_back(Placement({
               instance_index: i,
-              model_id: m.id,
-              model_name: m.name,
-              model_lower: m.name_lower,
-              txd_lower: m.txd_lower,
+              model_id: m.*.id,
+              model_name: m.*.name,
+              model_lower: m.*.name_lower,
+              txd_lower: m.*.txd_lower,
               x: inst.x, y: inst.y, z: inst.z,
               sx: inst.sx, sy: inst.sy, sz: inst.sz,
-              transform: xf,
-              draw_distance: m.dist0,
-              is_lod: starts_lod(m.name),
+              transform: instance_transform(&inst),
+              draw_distance: m.*.dist0,
+              is_lod: starts_lod_lower(m.*.name_lower),
               sector_id: sid,
               gx, gy,
             }));
           }
         }
       }
-      None() {
-        // Some IPLs reference IDs not declared in the loaded IDE subset; fall
-        // back to name lookup when possible.
-        match ide_find_by_name(&ide, inst.name) {
-          Some(m) {
-            if !ide_model_is_building(&m) {
-              db.skipped_non_building += 1;
-            } else {
-              let (gx, gy, sid) = sector_coords_for_pos(inst.x, inst.y);
-              if sid < +0 {
-                db.skipped_out_of_grid += 1;
-              } else {
-                db.placements.push_back(Placement({
-                  instance_index: i,
-                  model_id: m.id,
-                  model_name: m.name,
-                  model_lower: m.name_lower,
-                  txd_lower: m.txd_lower,
-                  x: inst.x, y: inst.y, z: inst.z,
-                  sx: inst.sx, sy: inst.sy, sz: inst.sz,
-                  transform: instance_transform(&inst),
-                  draw_distance: m.dist0,
-                  is_lod: starts_lod(m.name),
-                  sector_id: sid,
-                  gx, gy,
-                }));
-              }
-            }
-          }
-          None() { db.skipped_missing_model += 1; }
+    } else {
+      let m = ide.models.at(mi as N32).assume();
+      if !ide_model_is_building(m) {
+        db.skipped_non_building += 1;
+      } else {
+        let (gx, gy, sid) = sector_coords_for_pos(inst.x, inst.y);
+        if sid < +0 {
+          db.skipped_out_of_grid += 1;
+        } else {
+          let xf = instance_transform(&inst);
+          db.placements.push_back(Placement({
+            instance_index: i,
+            model_id: m.*.id,
+            model_name: m.*.name,
+            model_lower: m.*.name_lower,
+            txd_lower: m.*.txd_lower,
+            x: inst.x, y: inst.y, z: inst.z,
+            sx: inst.sx, sy: inst.sy, sz: inst.sz,
+            transform: xf,
+            draw_distance: m.*.dist0,
+            is_lod: starts_lod_lower(m.*.name_lower),
+            sector_id: sid,
+            gx, gy,
+          }));
         }
       }
     }
@@ -222,27 +220,20 @@ pub struct* SectorGrid(pub {
   buckets: Array[SectorBucket],
   nonempty_sectors: N32,
   max_per_sector: N32,
+  // Sector id -> bucket index (-1 when empty); VC grid is 80x80 sectors.
+  by_sector: Array[I32],
 });
-
-fn bucket_find(&buckets: &Array[SectorBucket], sector_id: N32) -> I32 {
-  let i = 0;
-  let found: I32 = -1;
-  while i < buckets.len() and found < +0 {
-    if buckets.get(i).assume().sector_id == sector_id { found = i as I32; }
-    i += 1;
-  }
-  found
-}
 
 pub fn sector_grid_build(&placements: &Array[Placement]) -> SectorGrid {
   let buckets: Array[SectorBucket] = Array::empty;
+  let by_sector: Array[I32] = Array::new(NUM_SECTORS_X * NUM_SECTORS_Y, -1);
   let mut_max: N32 = 0;
   let i = 0;
   while i < placements.len() {
     let p = placements.get(i).assume();
-    if p.sector_id >= +0 {
+    if p.sector_id >= +0 and (p.sector_id as N32) < by_sector.len() {
       let sid = p.sector_id as N32;
-      let bi = bucket_find(&buckets, sid);
+      let bi = by_sector.get(sid).assume();
       if bi < +0 {
         let plist: Array[N32] = Array::empty;
         plist.push_back(i);
@@ -251,6 +242,7 @@ pub fn sector_grid_build(&placements: &Array[Placement]) -> SectorGrid {
           min_x: p.x, max_x: p.x, min_y: p.y, max_y: p.y,
           min_z: p.z, max_z: p.z,
         }));
+        by_sector.at(sid).assume().* = (buckets.len() - 1) as I32;
       } else {
         let b = buckets.get(bi as N32).assume();
         b.placements.push_back(i);
@@ -270,6 +262,7 @@ pub fn sector_grid_build(&placements: &Array[Placement]) -> SectorGrid {
     buckets,
     nonempty_sectors: buckets.len(),
     max_per_sector: mut_max,
+    by_sector,
   })
 }
 
@@ -602,16 +595,15 @@ pub fn cache_load_model[S; ByteSource[S]](
     cache.reused_models += 1;
     return Ok(existing as N32);
   }
-  let m = match ide_find_by_name(&ide, model_name) {
-    Some(m) { m }
-    None() { return Err(ERR_MISSING_MODEL); }
-  };
-  let txd_idx = match cache_get_txd(&src, &index, &cache, m.txd, m.txd_lower) {
+  let mi_idx = ide_find_name_index(&ide, lower);
+  if mi_idx < +0 { return Err(ERR_MISSING_MODEL); }
+  let m = ide.models.at(mi_idx as N32).assume();
+  let txd_idx = match cache_get_txd(&src, &index, &cache, m.*.txd, m.*.txd_lower) {
     Ok(v) { v }
     Err(code) { return Err(code); }
   };
   let tex_set = cache.txds.get(txd_idx).assume().set;
-  let dff_name = m.name ++ ".dff";
+  let dff_name = m.*.name ++ ".dff";
   let di = img_find(&index, dff_name);
   if di < +0 { return Err(ERR_MISSING_ASSET); }
   let entry = index.entries.get(di as N32).assume();
@@ -630,7 +622,7 @@ pub fn cache_load_model[S; ByteSource[S]](
   let bcenter = render::V3::new(sc.bounds_center.x, sc.bounds_center.y, sc.bounds_center.z);
   let lm = LoadedModel({
     name_lower: lower,
-    txd_lower: m.txd_lower,
+    txd_lower: m.*.txd_lower,
     geometries: geoms,
     model_atomics,
     bounds_center: bcenter,

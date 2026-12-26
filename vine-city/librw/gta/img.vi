@@ -64,12 +64,18 @@ pub fn source_read_all[S; ByteSource[S]](&src: &S, offset: N32, len: N32) -> Res
   if offset < 0 or len < 0 or offset > total or len > total - offset {
     return Err(ERR_BOUNDS);
   }
+  let chunk_cap: N32 = 16 * 1024 * 1024;
+  // Fast path: one provider read already returns a freshly packed linear
+  // Buffer with the requested bytes; return it directly instead of copying
+  // through an intermediate List.
+  if len <= chunk_cap {
+    return src.read_chunk(offset, len);
+  }
   let words = (len + 3) / 4;
   let out = match Buffer::alloc(words) {
     Ok(b) { b }
     Err(_) { return Err(ERR_ALLOC); }
   };
-  let chunk_cap: N32 = 65536;
   let off = 0;
   while off < len {
     let remain = len - off;
@@ -116,26 +122,11 @@ pub struct* ImgIndex(pub {
   entry_bytes: N32,
 });
 
-fn name_from_dir(&dir: &Buffer, off: N32) -> String {
-  let chars: List[Char] = [];
-  let i = 0;
-  while i < IMG_NAME_BYTES {
-    let b = match dir.load_u8(off + i) { Ok(v) { v } Err(_) { 0 } };
-    if b == 0 { i = IMG_NAME_BYTES; } else {
-      chars.push_back(b as Char);
-      i += 1;
-    }
-  }
-  chars as String
-}
-
 fn find_in_index(&entries: &Array[ImgEntry], lower: String) -> I32 {
-  let i = 0;
   let found: I32 = -1;
+  let i = 0;
   while i < entries.len() and found < +0 {
-    if entries.get(i).assume().name_lower == lower {
-      found = i as I32;
-    }
+    if entries.get(i).assume().name_lower == lower { found = i as I32; }
     i += 1;
   }
   found
@@ -155,29 +146,60 @@ pub fn parse_img_dir(
   let entries: Array[ImgEntry] = Array::empty;
   let max_sector = (img_size_bytes + IMG_SECTOR_BYTES - 1) / IMG_SECTOR_BYTES;
   let count = dir_len / IMG_DIR_ENTRY_BYTES;
+  let nwords = (dir_len + 3) / 4;
+  let mut_words: List[N32] = match dir.read_u32s(0, nwords) {
+    Ok(l) { l }
+    Err(_) { return Err("img: failed to read dir"); }
+  };
   let i = 0;
   while i < count {
-    let off = i * IMG_DIR_ENTRY_BYTES;
-    let offset_sectors = match dir.load_u32_le(off) { Ok(v) { v } Err(_) { 0xFFFFFFFF } };
-    let size_sectors = match dir.load_u32_le(off + 4) { Ok(v) { v } Err(_) { 0xFFFFFFFF } };
-    let name = name_from_dir(&dir, off + 8);
-    if name.len() > 0 and offset_sectors != 0xFFFFFFFF and size_sectors != 0xFFFFFFFF {
-      let mut_bad = false;
-      if img_size_bytes > 0 {
-        // size/offset are stored in sectors; reject entries past the file.
-        if offset_sectors > max_sector or size_sectors > max_sector - offset_sectors {
-          mut_bad = true;
+    let offset_sectors = match mut_words.pop_front() { Some(v) { v } None() { 0xFFFFFFFF } };
+    let size_sectors = match mut_words.pop_front() { Some(v) { v } None() { 0xFFFFFFFF } };
+    let name_chars: List[Char] = [];
+    let lower_chars: List[Char] = [];
+    let terminated = false;
+    let wi = 0;
+    while wi < 6 {
+      let w = match mut_words.pop_front() { Some(v) { v } None() { 0 } };
+      let bi = 0;
+      while bi < 4 {
+        let b = (w >> (bi * 8)) & 0xFF;
+        if b == 0 {
+          terminated = true;
+        } else {
+          if !terminated {
+            name_chars.push_back(b as Char);
+            let lc = if b >= 65 and b <= 90 { b + 32 } else { b };
+            lower_chars.push_back(lc as Char);
+          }
         }
+        bi += 1;
       }
-      if !mut_bad {
-        entries.push_back(ImgEntry({
-          name,
-          name_lower: ascii_lower(name),
-          offset_sectors,
-          size_sectors,
-          offset_bytes: offset_sectors * IMG_SECTOR_BYTES,
-          size_bytes: size_sectors * IMG_SECTOR_BYTES,
-        }));
+      wi += 1;
+    }
+    let name: String = name_chars as String;
+    let name_lower: String = lower_chars as String;
+    if !terminated or name.len() > 0 {
+      // fallthrough validation
+    }
+    if name.len() > 0 or !terminated {
+      if name.len() > 0 and offset_sectors != 0xFFFFFFFF and size_sectors != 0xFFFFFFFF {
+        let mut_bad = false;
+        if img_size_bytes > 0 {
+          if offset_sectors > max_sector or size_sectors > max_sector - offset_sectors {
+            mut_bad = true;
+          }
+        }
+        if !mut_bad {
+          entries.push_back(ImgEntry({
+            name,
+            name_lower,
+            offset_sectors,
+            size_sectors,
+            offset_bytes: offset_sectors * IMG_SECTOR_BYTES,
+            size_bytes: size_sectors * IMG_SECTOR_BYTES,
+          }));
+        }
       }
     }
     i += 1;
