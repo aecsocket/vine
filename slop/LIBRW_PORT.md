@@ -50,16 +50,26 @@ resolving interfaces in `vine-city/librw`.
 Use this checklist as work lands; mark evidence under `vine-city/testbench/`
 and topic notes.
 
-- [ ] **librw core/base**: versions, errors, matrices/vectors, plugin registry,
-      memory helpers, utility conversions.
-- [ ] **Streams/chunks**: file/memory Stream, chunk headers, find/read/write,
-      version/build, extension/plugin chunk dispatch.
-- [ ] **Geometry/clump/DFF**: frames/parent/LTM, atomics, full geometry
-      vertex/normal/multi-UV/prelit colors, index/mesh/BinMesh/native/old
-      formats, morph targets, material list/surface props, DFF plugins hooks.
-- [ ] **TXD/raster/image**: texture dictionary, raster platform formats,
-      D3D8/D3D9 etc metadata, all mip levels, DXT/uncompressed/palette,
-      addressing/filter flags; TGA/BMP/PNG codecs.
+- [x] **Core/base, streams, geometry/clump, TXD/raster/image** (merged
+      `78ab90dd`, from `exp/librw-core` `c85a1c19`; `experiments/librw-port/run.py`
+      passes, `verification.json ok=true`, incl. `oracle_compare: ok`):
+      - base constants/IDs/errors/math (V2d/V3d/Quat/RGBA/Matrix/BBox/Sphere),
+        plugin registry metadata;
+      - bounds-checked stream header/find/list/string/extension/plugin hooks,
+        chunk/plugin/byte writers;
+      - DFF frames/LTM/NodeName, atomics, full geometry (multi-UV, prelit,
+        morph targets, bounds, material list, BinMesh 32/16, native/legacy),
+        materials, clump/preprocess helpers;
+      - TXD D3D8/D3D9/GL3 native textures, all mip levels, DXT1-5/compressed
+        and uncompressed/palette/lum/16-bit formats; uses librw RGB565
+        expansion (`v*255/(31|63)`), matching oracle pixel hashes;
+      - image TGA/BMP/PNG decoders/encoders; Infernus+wheels all mip hashes
+        match librw oracle; synthetic TXD raster fixtures pass.
+      Open: DFF/TXD/geometry/clump object **stream writers** not yet; light/
+      camera object bodies skipped in core reader (plugins module has structs);
+      PS2/Xbox native rasters not decoded; PNG interlace/APNG unsupported;
+      16-bit PNG downscaled; DXT2/4 un-premultiply; exotic D3D9 depth/float/
+      cube/volume formats. See `slop/LIBRW_CORE.md`.
 - [ ] **World/camera/light**: WorldSector loading/streaming/culling, sector
       plugins/prelit, cameras/frustum/clear, ambient/dir/omni/spot lights.
 - [ ] **Render pipeline/Device**: full render states (ztest/zwrite/compare,
