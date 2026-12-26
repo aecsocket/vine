@@ -139,3 +139,12 @@ and topic notes.
   vendored/available GL context; document exact blockers.
 - librw itself is partial; use it as behavioral/asset-semantics oracle, not
   absolute ground truth for pixel-exact GPU output.
+
+
+## Status after third wave
+
+All subsystem checklist items are implemented and merged; integration gate
+14/14 suites pass and oracle parity evidence is recorded in
+`slop/ORACLE_PARITY_STATUS.md` / `experiments/librw-oracle/results/`.  See
+`slop/LIBRW_INTEGRATION.md` for final merged commits and remaining documented
+platform/native-format, mixed-material MatFX, full-city and game-side systems.

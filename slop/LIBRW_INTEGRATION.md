@@ -216,3 +216,25 @@ Remaining gaps after this wave:
   opcode/skin/MatFX/world streaming gaps remain as listed above.
 - D3D9 depth/float/cube/volume conversion remains rejected (matches librw).
 - PNG 16-bit precision/APNG frames remain out of canonical 8-bit scope.
+
+## Third-wave integration completed (all six branches merged)
+
+Merged commits on `exp/librw-port`:
+- `eed76055` caps3 (`exp/librw-caps3` `011bdaa5`): real `#librw::scene` through Asset/Display caps, RGBA target/dest-alpha, Clock/Input; caps-scene **26/26** checks.
+- `4251e78e` engine (`exp/librw-engine` `5e5cde97`): Engine/Driver/Device/Pipeline/plugin lifecycle facade; **61/61** checks, canonical golden byte-identical, scene facade parity.
+- `a7045db6` oracle3 (`exp/librw-oracle3` `88262598`): scene parity runner, expanded data checks (Infernus+wheels 5250, corpus 27917), 10 GL3 fixtures incl skinned peds/MatFX env; scene wheels IoU 1.0, MAE ~1.007.
+- `ffbdc570` world (`exp/librw-world` `a01b8cae`): IMG/IDE/IPL/DAT parsers, VC sector grid/cache/culling, real littleha cluster render; **30/30** checks.
+- `3c2953db` scene3 (`exp/librw-scene3` `a63038dc`): typed plugin resolution, Skin/HAnim rigs+animation, MatFX dual, UVAnim time, extra colours/2dfx metadata, parsed lights/cameras, RGBA option; **66/66** scene checks; real player skin animation.
+- `b7b3fd16` core2 (`exp/librw-core2` `14545325`): tristrips oracle parity, PS2/Xbox/GL3/D3D9 raster formats, DXT2/4, PNG Adam7/APNG-default/16-bit handling, image masks/palette/ColorQuant, material refcount, native geometry; **11** core2 checks + oracle diffs.
+
+Integration fixes on merge:
+- `d68e6857`: scene `with_rgba_target` helper + caps-scene uses opts_rgba (fix RGBA-device option overwrite after scene3), oracle `scene_render.vi` options include `rgba_target`; expanded integration gate list.
+
+Final integration gate (`python3 vine-city/testbench/run_librw_port_tests.py`) result:
+**14/14 suites PASS** (`librw_port_test_report.json ok=true`): core, core2, wire, scene, render, render2, plugins, caps, caps_scene, engine, world, oracle_data, oracle_scene, canonical_bench.
+
+Remaining documented parity gaps to track (not blockers for VC PC assets):
+- Per-material MatFX mixed-material binding in scene (renderer Atomic currently holds single env/dual/UV material state; scene preserves full per-material metadata), env LOD/V-flip differences vs GL3, combined skin+MatFX pipeline.
+- Full-city GTA streaming/LOD/collision/water/sky/timecycle/weather and game-side effects beyond current curated world cluster; IDE/IPL/IMG core loaders done; geometry instance sharing (renderer Atomic owns Geometry).
+- PS2/Xbox native writers / instance vertex stream decode / multi-level PS2 fixtures / PSMZ depth / non-C8888 palettes; PNG 16-bit precision/APNG extra frames; D3D9 depth/float/cube/volume conversion rejected (matching librw documented unsupported).
+- Renderer performance fast path after feature additions (~20% canonical bench regression), tiled/parallel device backend not wired into engine.

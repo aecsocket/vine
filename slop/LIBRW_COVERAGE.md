@@ -2,9 +2,9 @@
 
 Reference: `vine-city/references/librw/src` (~12.6k lines C++ core/backends).
 Mapping of every library source file to Vine modules and test/oracle evidence.
-(Status as of second-wave merges; third-wave agents in progress for core2,
-scene plugins/skin/UVAnim, capabilities full scene, engine/API, oracle scene
-parity, GTA world loading.)
+(Status after third-wave merges: all six third-wave branches merged; integration
+gate 14/14 suites pass. See `slop/LIBRW_INTEGRATION.md` for final merged list
+and remaining documented gaps.)
 
 | librw source | Vine port module(s) | Evidence / status |
 |---|---|---|
@@ -14,22 +14,22 @@ parity, GTA world loading.)
 | `frame.cpp`, `clump.cpp` | `librw/clump/clump.vi`, `librw/stream` | Oracle: frames/LTM/NodeName/atomics match on Infernus+wheels+corpus |
 | `geometry.cpp` (Geometry/Material/MaterialList) | `librw/geometry/geometry.vi`, `librw/material/material.vi` | Oracle geometry/material/mesh hashes match; writers + oracle loads written DFF/TXD |
 | `geometry.cpp` BinMesh + `geoplg.cpp` | `librw/plugins/geoplg.vi`, `librw/geometry/geometry.vi`, `librw/plugins/wire.vi` | BinMesh/Skin/MatFX/UVAnim/VertexFormat/NativeData parsed/resolved; oracle parity |
-| `tristrip.cpp` | core2 agent (in progress) | `buildTristrips`/strip parity planned/being implemented |
-| `world.cpp` | `librw/world/world.vi`; GTA `ide/ipl/img` world agent (W5) | World/sector/culling/LOD hooks + 97 plugin tests; GTA world pipeline in progress |
+| `tristrip.cpp` | `librw/geometry/geometry.vi` (core2) | `build_tristrips`/winding/verify + C++ oracle diff (12 synthetic + 4 real meshes) pass |
+| `world.cpp` | `librw/world/world.vi`; `librw/gta/{img,ide,ipl,dat,world,text}.vi` | World/sector/culling/LOD hooks; GTA IMG/IDE/IPL parsers + real littleha cluster render, 30/30 tests |
 | `camera.cpp` | `librw/camera/camera.vi`, `librw/scene/rwparse.vi` | Camera stream/frustum/device hooks; scene parses camera chunks |
 | `light.cpp` | `librw/light/light.vi`, `librw/scene/rwparse.vi` | Light stream/renderer hooks; scene parses lights/defaults |
 | `pipeline.cpp`, `render.cpp`, `rwrender.h` | `librw/render/render.vi`, `librw/engine/**` (W3) | Renderer tests 64/64 + render2 40/40; canonical bench byte-identical; engine facade in progress |
 | `raster.cpp` | `librw/raster/raster.vi`, `librw/texture/texture.vi` | Oracle TXD/mip hashes match; DXT1 librw RGB565 expansion parity; core2 closing PS2/Xbox/etc |
 | `texture.cpp` | `librw/texture/texture.vi` | Oracle metadata + all mip levels match; writers roundtrip; oracle loads written TXD |
 | `image.cpp`, `bmp.cpp`, `tga.cpp`, `png.cpp` | `librw/image/image.vi` | TGA/BMP/PNG decode/encode tests vs Pillow; VC player.bmp hash match; core2 closing interlace/16-bit/mask/quantize gaps |
-| `anim.cpp`, `hanim.cpp`, `skin.cpp` | `librw/animation/{anim,hanim,skin,morph}.vi` | Plugins tests + oracle Skin/HAnim inventory; scene3 wiring skin/animation into scene/render pipeline in progress |
+| `anim.cpp`, `hanim.cpp`, `skin.cpp` | `librw/animation/{anim,hanim,skin,morph}.vi`, `librw/scene/rig.vi` | Plugins tests + oracle Skin/HAnim inventory; scene3 wires rigs/palettes/skin animation (player 24-bone test) |
 | `matfx.cpp`, `uvanim.cpp` | `librw/plugins/{matfx,uvanim}.vi`, `librw/render` MatFX, `librw/scene` | MatFX envmap byte-exact payload/oracle; renderer env+dual+UV hooks; scene3 wiring scene materials/UVAnim in progress |
 | `prim.cpp` | `librw/immediate/immediate.vi` | Box/sphere/cylinder/plane tests pass |
 | `charset.cpp`, `vgafont.inc` | `librw/immediate/{immediate,vgafont}.vi` | ASCII + all 256 VGA glyphs match librw vgafont pixel-exact; im2d/im3d tests |
-| `engine.cpp`, `rwengine.h` | `librw/engine/**` (W3) | Engine/Driver/Device lifecycle facade in progress |
+| `engine.cpp`, `rwengine.h` | `librw/engine/**` | Engine/Driver/Device/Pipeline/plugin lifecycle facade 61/61 checks; canonical byte-identical; scene facade parity |
 | backends `gl/*` | Vine software `librw/render` + `librw/immediate`; GL3 oracle harness | Renderer parity tests + oracle GL3 fixtures; scene/scene3 parity comparing to GL3 |
 | backends `d3d/*` | `librw/raster` formats + core2 native format parity | D3D8/D3D9 header/raster decode; core2 improving DXT2/4/Xbox |
-| backends `ps2/*` | core2 native raster/PS2 formats (in progress) | PSMCT/PSMZ/etc decode/conversion in core2 |
+| backends `ps2/*` | `librw/raster`/`texture` (core2) | PSMCT32/24/16S, PSMT8/4/CSM1/alpha decode + GL3/D3D9/Xbox formats; remaining PSMZ/depth writers/etc documented |
 | `tools/*` examples/viewers | Not library; canonical scene + oracle tools replace | `testbench/librw`, `testbench/scene.json`, oracle render_capture |
 
 ## Oracle / parity evidence
