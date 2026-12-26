@@ -155,7 +155,7 @@ fn run_headless(
     display::extrinsics(config, &buffers),
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
-    caps::extrinsics(),
+    caps::extrinsics_with_buffers(&buffers),
     hivm::native_render::extrinsics(&buffers),
   );
   #[cfg(not(feature = "native-render"))]
@@ -165,7 +165,7 @@ fn run_headless(
     display::extrinsics(config, &buffers),
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
-    caps::extrinsics(),
+    caps::extrinsics_with_buffers(&buffers),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
@@ -247,7 +247,7 @@ fn main() -> Result<()> {
       platform::all(args, std::io::stdin, std::io::stdout),
       display::extrinsics(config, &buffers),
       buffers.extrinsics(),
-      caps::extrinsics_with_feed(worker_feed),
+      caps::extrinsics_with_feed_and_buffers(worker_feed, &buffers),
       hivm::native_render::extrinsics(&buffers),
     );
     #[cfg(not(feature = "native-render"))]
@@ -256,7 +256,7 @@ fn main() -> Result<()> {
       platform::all(args, std::io::stdin, std::io::stdout),
       display::extrinsics(config, &buffers),
       buffers.extrinsics(),
-      caps::extrinsics_with_feed(worker_feed),
+      caps::extrinsics_with_feed_and_buffers(worker_feed, &buffers),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);

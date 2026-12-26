@@ -32,6 +32,7 @@ use ivm::{
 };
 use vine_util::register::Register;
 
+pub const ERR_OK: u32 = 0;
 pub const ERR_INVALID: u32 = 1;
 pub const ERR_BOUNDS: u32 = 2;
 pub const ERR_LEN: u32 = 3;
@@ -41,6 +42,26 @@ pub const ERR_STALE: u32 = 5;
 const MAX_WORDS: u32 = 1 << 28;
 const MAX_SLOTS: usize = 4096;
 const MAX_BLOBS: usize = 4096;
+
+// Packed `CursorHandle` ExtVal payload layout (45 bits total):
+//   bits  0..28 : word offset into the owned Buffer (u32, 28 bits)
+//   bits 28..37 : cursor slot generation (9 bits, 1..=511)
+//   bits 37..45 : cursor slot index (8 bits, slots 1..=255; 0 invalid)
+// The cursor slot in `BufferRuntime` holds ownership of the linear
+// `BufferHandle` and a sticky error code; the hot word offset lives in the
+// ExtVal itself so seek/read_next/write_next never mutate cursor metadata for
+// positioning and never allocate a `Pair` for multi-input/multi-output calls.
+const CURSOR_SLOT_BITS: u32 = 8;
+const CURSOR_GEN_BITS: u32 = 9;
+const CURSOR_OFF_BITS: u32 = 28;
+const CURSOR_SLOT_MASK: u64 = (1 << CURSOR_SLOT_BITS) - 1;
+const CURSOR_GEN_MASK: u64 = (1 << CURSOR_GEN_BITS) - 1;
+const CURSOR_OFF_MASK: u64 = (1 << CURSOR_OFF_BITS) - 1;
+const CURSOR_GEN_SHIFT: u32 = CURSOR_OFF_BITS;
+const CURSOR_SLOT_SHIFT: u32 = CURSOR_OFF_BITS + CURSOR_GEN_BITS;
+const MAX_CURSORS: usize = 1 << CURSOR_SLOT_BITS;
+const MAX_CURSOR_OFF: u32 = CURSOR_OFF_MASK as u32;
+const MAX_CURSOR_GEN: u16 = CURSOR_GEN_MASK as u16;
 
 /// Flat growable Buffer growth policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +128,69 @@ impl<'ivm> ExtTyCastStatic<'ivm> for BufferHandle {
   }
 }
 
+/// Opaque linear sequential cursor over an owned `Buffer`.
+///
+/// The 45-bit ExtVal payload packs the cursor slot/generation and current word
+/// offset. `CursorHandle` is linear (`COPY = false`); creating a cursor
+/// consumes the `Buffer` handle and transfers exclusive ownership to the
+/// cursor slot, so the buffer cannot be freed while the cursor exists. Use
+/// `into_buffer` or `free` to end the cursor's ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorHandle(u64);
+
+impl CursorHandle {
+  fn new(slot: u8, generation: u16, offset: u32) -> Self {
+    Self(
+      (offset as u64 & CURSOR_OFF_MASK)
+        | ((generation as u64 & CURSOR_GEN_MASK) << CURSOR_GEN_SHIFT)
+        | ((slot as u64 & CURSOR_SLOT_MASK) << CURSOR_SLOT_SHIFT),
+    )
+  }
+
+  fn slot(self) -> usize {
+    ((self.0 >> CURSOR_SLOT_SHIFT) & CURSOR_SLOT_MASK) as usize
+  }
+
+  fn generation(self) -> u16 {
+    ((self.0 >> CURSOR_GEN_SHIFT) & CURSOR_GEN_MASK) as u16
+  }
+
+  fn offset(self) -> u32 {
+    (self.0 & CURSOR_OFF_MASK) as u32
+  }
+
+  fn with_offset(self, offset: u32) -> Self {
+    Self((self.0 & !CURSOR_OFF_MASK) | (offset as u64 & CURSOR_OFF_MASK))
+  }
+
+  fn is_zero(self) -> bool {
+    self.0 == 0
+  }
+}
+
+impl<'ivm> ExtTyRegister<'ivm> for CursorHandle {
+  type With<'x> = Self;
+}
+
+impl<'ivm> ExtTyCastStatic<'ivm> for CursorHandle {
+  // Linear sequential stream capability: duplication/erasure is flagged.
+  const COPY: bool = false;
+
+  fn into_payload_static(value: Self) -> Word {
+    debug_assert!(
+      value.0
+        <= (CURSOR_OFF_MASK
+          | (CURSOR_GEN_MASK << CURSOR_GEN_SHIFT)
+          | (CURSOR_SLOT_MASK << CURSOR_SLOT_SHIFT))
+    );
+    Word::from_bits(value.0 << 3)
+  }
+
+  unsafe fn from_payload_static(payload: Word) -> Self {
+    Self((payload.bits() >> 3) & ((1u64 << 45) - 1))
+  }
+}
+
 /// Opaque immutable read-only handle to a frozen Blob slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlobHandle(u32);
@@ -166,6 +250,13 @@ pub struct BufferStats {
   pub extend_buffer_words: u64,
   pub extend_blob_words: u64,
   pub bytes_written: u64,
+  // Direct byte-range ingest (e.g. Asset -> Buffer read/DMA, no List staging).
+  pub read_into_calls: u64,
+  pub read_into_bytes: u64,
+  // Packed sequential cursor primitive diagnostics.
+  pub cursor_reads: u64,
+  pub cursor_writes: u64,
+  pub cursor_seeks: u64,
 }
 
 struct SlotData {
@@ -173,11 +264,29 @@ struct SlotData {
   generation: u16,
   data: Vec<u32>,
   byte_len: usize,
+  cursor_owned: bool,
   stats: BufferStats,
 }
 
 struct BufferSlot {
   data: UnsafeCell<SlotData>,
+}
+
+struct CursorState {
+  active: bool,
+  generation: u16,
+  buffer: BufferHandle,
+  error: u32,
+}
+
+struct CursorSlot {
+  state: UnsafeCell<CursorState>,
+}
+
+impl Default for CursorState {
+  fn default() -> Self {
+    Self { active: false, generation: 0, buffer: BufferHandle(0), error: ERR_OK }
+  }
 }
 
 struct FrozenData {
@@ -188,6 +297,8 @@ struct FrozenData {
 struct AllocState {
   free: Vec<u16>,
   next_slot: u16,
+  cursor_free: Vec<u8>,
+  cursor_next: usize,
   blob_next: u32,
   alloc_words: u64,
   free_words: u64,
@@ -204,6 +315,8 @@ impl AllocState {
     Self {
       free: Vec::new(),
       next_slot: 1,
+      cursor_free: Vec::new(),
+      cursor_next: 1,
       blob_next: 0,
       alloc_words: 0,
       free_words: 0,
@@ -239,6 +352,7 @@ impl AllocState {
 
 pub struct BufferRuntime {
   slots: Box<[BufferSlot]>,
+  cursors: Box<[CursorSlot]>,
   blobs: Box<[OnceLock<FrozenData>]>,
   alloc: Mutex<AllocState>,
   blob_refs: AtomicU32,
@@ -273,14 +387,20 @@ impl BufferRuntime {
           generation: 1,
           data: Vec::new(),
           byte_len: 0,
+          cursor_owned: false,
           stats: BufferStats::default(),
         }),
       })
       .collect::<Vec<_>>()
       .into_boxed_slice();
+    let cursors = (0..MAX_CURSORS)
+      .map(|_| CursorSlot { state: UnsafeCell::new(CursorState::default()) })
+      .collect::<Vec<_>>()
+      .into_boxed_slice();
     let blobs = (0..MAX_BLOBS).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
     Self {
       slots,
+      cursors,
       blobs,
       // slot 0 is reserved so a zero handle is always invalid.
       alloc: Mutex::new(AllocState::new()),
@@ -291,10 +411,48 @@ impl BufferRuntime {
 
   #[inline]
   unsafe fn slot_mut(&self, handle: BufferHandle) -> Result<&mut SlotData, u32> {
+    let data = unsafe { self.slot_raw_mut(handle)? };
+    if data.cursor_owned {
+      // A live cursor owns the buffer exclusively until into_buffer/free.
+      return Err(ERR_STALE);
+    }
+    Ok(data)
+  }
+
+  #[inline]
+  unsafe fn slot_shared(&self, handle: BufferHandle) -> Result<&SlotData, u32> {
+    let data = unsafe { self.slot_raw_shared(handle)? };
+    if data.cursor_owned {
+      return Err(ERR_STALE);
+    }
+    Ok(data)
+  }
+
+  /// Buffer slot access ignoring cursor ownership (used by the cursor that
+  /// owns this buffer; linear cursor ownership guarantees exclusivity).
+  #[inline]
+  unsafe fn slot_raw_shared(&self, handle: BufferHandle) -> Result<&SlotData, u32> {
+    if handle.generation() == 0 {
+      return Err(ERR_INVALID);
+    }
     let slot = self.slots.get(handle.slot()).ok_or(ERR_INVALID)?;
     // SAFETY: see `unsafe impl Sync for BufferRuntime` above.  A live linear
     // handle is the unique owner of this slot; alloc/free only touch inactive
     // slots or slots whose handle has been consumed.
+    let data = unsafe { &*slot.data.get() };
+    if !data.active || data.generation != handle.generation() {
+      return Err(ERR_STALE);
+    }
+    Ok(data)
+  }
+
+  #[inline]
+  unsafe fn slot_raw_mut(&self, handle: BufferHandle) -> Result<&mut SlotData, u32> {
+    if handle.generation() == 0 {
+      return Err(ERR_INVALID);
+    }
+    let slot = self.slots.get(handle.slot()).ok_or(ERR_INVALID)?;
+    // SAFETY: see `unsafe impl Sync for BufferRuntime` above.
     let data = unsafe { &mut *slot.data.get() };
     if !data.active || data.generation != handle.generation() {
       return Err(ERR_STALE);
@@ -303,13 +461,34 @@ impl BufferRuntime {
   }
 
   #[inline]
-  unsafe fn slot_shared(&self, handle: BufferHandle) -> Result<&SlotData, u32> {
-    let slot = self.slots.get(handle.slot()).ok_or(ERR_INVALID)?;
-    let data = unsafe { &*slot.data.get() };
-    if !data.active || data.generation != handle.generation() {
+  unsafe fn cursor_state(&self, handle: CursorHandle) -> Result<&CursorState, u32> {
+    if handle.is_zero() || handle.generation() == 0 {
+      return Err(ERR_INVALID);
+    }
+    let slot = self.cursors.get(handle.slot()).ok_or(ERR_INVALID)?;
+    let state = unsafe { &*slot.state.get() };
+    if !state.active || state.generation != handle.generation() {
       return Err(ERR_STALE);
     }
-    Ok(data)
+    Ok(state)
+  }
+
+  #[inline]
+  unsafe fn cursor_state_mut(&self, handle: CursorHandle) -> Result<&mut CursorState, u32> {
+    if handle.is_zero() || handle.generation() == 0 {
+      return Err(ERR_INVALID);
+    }
+    let slot = self.cursors.get(handle.slot()).ok_or(ERR_INVALID)?;
+    let state = unsafe { &mut *slot.state.get() };
+    if !state.active || state.generation != handle.generation() {
+      return Err(ERR_STALE);
+    }
+    Ok(state)
+  }
+
+  fn cursor_gen_next(generation: u16) -> u16 {
+    let next = generation.wrapping_add(1) & MAX_CURSOR_GEN;
+    if next == 0 { 1 } else { next }
   }
 
   fn check_range(data: &[u32], offset: u32, len: u32) -> Result<Range<usize>, u32> {
@@ -358,7 +537,7 @@ impl BufferRuntime {
     }
   }
 
-  fn new_buffer_impl(&self, capacity: u32) -> Result<BufferHandle, u32> {
+  pub(crate) fn new_buffer_impl(&self, capacity: u32) -> Result<BufferHandle, u32> {
     if capacity > MAX_WORDS { return Err(ERR_LEN); }
     let mut data: Vec<u32> = Vec::new();
     data.try_reserve_exact(capacity as usize).map_err(|_| ERR_LEN)?;
@@ -371,6 +550,7 @@ impl BufferRuntime {
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
+    d.cursor_owned = false;
     d.data = data;
     d.byte_len = 0;
     d.stats = BufferStats::default();
@@ -380,7 +560,7 @@ impl BufferRuntime {
     Ok(BufferHandle::new(slot, d.generation))
   }
 
-  fn alloc_impl(&self, len: u32) -> Result<BufferHandle, u32> {
+  pub(crate) fn alloc_impl(&self, len: u32) -> Result<BufferHandle, u32> {
     if len > MAX_WORDS {
       return Err(ERR_LEN);
     }
@@ -402,9 +582,11 @@ impl BufferRuntime {
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
+    d.cursor_owned = false;
     let cap = vec.capacity() as u64;
     d.data = vec;
     d.byte_len = (len as usize).saturating_mul(4);
+    d.stats = BufferStats::default();
     d.stats.ext_calls += 1;
     d.stats.allocs += 1;
     st.note_alloc(cap);
@@ -436,29 +618,35 @@ impl BufferRuntime {
     let d = unsafe { &mut *self.slots[slot as usize].data.get() };
     debug_assert!(!d.active);
     d.active = true;
+    d.cursor_owned = false;
     let cap = data.capacity() as u64;
     d.data = data;
     d.byte_len = bytes.len();
+    d.stats = BufferStats::default();
     d.stats.ext_calls += 1;
     d.stats.allocs += 1;
     st.note_alloc(cap);
     Ok(BufferHandle::new(slot, d.generation))
   }
 
-  fn free_impl(&self, handle: BufferHandle) -> Result<(), u32> {
-    let mut st = self.alloc.lock().unwrap();
+  fn free_buffer_locked(&self, st: &mut AllocState, handle: BufferHandle) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };
     let words = d.data.capacity() as u64;
     d.active = false;
+    d.cursor_owned = false;
     d.data = Vec::new();
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
     d.stats.ext_calls += 1;
     d.stats.frees += 1;
     st.note_free(words);
-    let slot = handle.slot() as u16;
-    st.free.push(slot);
+    st.free.push(handle.slot() as u16);
     Ok(())
+  }
+
+  pub(crate) fn free_impl(&self, handle: BufferHandle) -> Result<(), u32> {
+    let mut st = self.alloc.lock().unwrap();
+    self.free_buffer_locked(&mut st, handle)
   }
 
   fn freeze_impl(&self, handle: BufferHandle) -> Result<BlobHandle, u32> {
@@ -473,6 +661,7 @@ impl BufferRuntime {
     let byte_len = d.byte_len;
     let old_cap = data.capacity() as u64;
     d.active = false;
+    d.cursor_owned = false;
     d.byte_len = 0;
     d.generation = if d.generation == u16::MAX { 1 } else { d.generation + 1 };
     d.stats.ext_calls += 1;
@@ -500,11 +689,6 @@ impl BufferRuntime {
   fn blob_load_u32_impl(&self, handle: BlobHandle, index: u32) -> Result<u32, u32> {
     let data = self.blob_data(handle).ok_or(ERR_INVALID)?;
     data.words.get(index as usize).copied().ok_or(ERR_BOUNDS)
-  }
-
-  fn blob_id_impl(&self, handle: BlobHandle) -> Result<u32, u32> {
-    self.blob_data(handle).ok_or(ERR_INVALID)?;
-    Ok(handle.0 + 1)
   }
 
   /// Copy the immutable blob words (used by isolated native-backend uploads).
@@ -791,17 +975,17 @@ impl BufferRuntime {
     Ok(d.words[range].to_vec())
   }
 
-  fn len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
+  pub(crate) fn len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     Ok(d.data.len() as u32)
   }
 
-  fn byte_len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
+  pub(crate) fn byte_len_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     Ok(d.byte_len as u32)
   }
 
-  fn load_u32_impl(&self, handle: BufferHandle, index: u32) -> Result<u32, u32> {
+  pub(crate) fn load_u32_impl(&self, handle: BufferHandle, index: u32) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     d.data.get(index as usize).copied().ok_or(ERR_BOUNDS)
   }
@@ -865,6 +1049,286 @@ impl BufferRuntime {
     Ok(())
   }
 
+  /// Fill `len` logical bytes at `byte_off` by invoking `fill` on the buffer's
+  /// backing storage directly (no intermediate copy on little-endian hosts).
+  ///
+  /// Byte semantics are always little-endian packed into u32 words: byte `i`
+  /// at logical byte offset `p` occupies bits `(p % 4) * 8 .. +8` of word
+  /// `p / 4`. The range must lie within the buffer's logical `byte_len`;
+  /// bytes outside the range are preserved. Returns buffer error codes
+  /// (`ERR_INVALID`, `ERR_BOUNDS`, `ERR_STALE`, or the closure's error).
+  pub fn write_bytes_with<F>(
+    &self,
+    handle: BufferHandle,
+    byte_off: u32,
+    len: u32,
+    fill: F,
+  ) -> Result<(), u32>
+  where
+    F: FnOnce(&mut [u8]) -> Result<(), u32>,
+  {
+    let d = unsafe { self.slot_mut(handle)? };
+    let range = Self::check_byte_range(d.byte_len, byte_off, len)?;
+    if range.end > d.data.len().saturating_mul(4) {
+      return Err(ERR_BOUNDS);
+    }
+    let written = len as usize;
+    if written > 0 {
+      #[cfg(target_endian = "little")]
+      {
+        let base = d.data.as_mut_ptr() as *mut u8;
+        // SAFETY: `range` is in bounds of the owned `Vec<u32>` byte span and
+        // no other reference to `d.data` is used while `slice` is live.  On
+        // little-endian targets the raw bytes are already little-endian packed
+        // words (the buffer's documented byte layout).
+        let slice = unsafe { std::slice::from_raw_parts_mut(base.add(range.start), written) };
+        fill(slice)?;
+      }
+      #[cfg(not(target_endian = "little"))]
+      {
+        let mut tmp = Vec::new();
+        tmp.try_reserve_exact(written).map_err(|_| ERR_LEN)?;
+        tmp.resize(written, 0);
+        fill(&mut tmp)?;
+        for (i, &byte) in tmp.iter().enumerate() {
+          let pos = range.start + i;
+          let idx = pos / 4;
+          let shift = (pos % 4) * 8;
+          d.data[idx] = (d.data[idx] & !(0xFFu32 << shift)) | ((byte as u32) << shift);
+        }
+      }
+    }
+    d.stats.ext_calls += 1;
+    d.stats.read_into_calls += 1;
+    d.stats.read_into_bytes += written as u64;
+    d.stats.bytes_written += written as u64;
+    Ok(())
+  }
+
+  fn cursor_new_impl(&self, buffer: BufferHandle, word_off: u32) -> Result<CursorHandle, u32> {
+    let len = {
+      let d = unsafe { self.slot_raw_shared(buffer)? };
+      if d.cursor_owned {
+        return Err(ERR_STALE);
+      }
+      if d.data.len() > MAX_CURSOR_OFF as usize {
+        return Err(ERR_LEN);
+      }
+      d.data.len() as u32
+    };
+    if word_off > len || word_off > MAX_CURSOR_OFF {
+      return Err(ERR_BOUNDS);
+    }
+    let mut st = self.alloc.lock().unwrap();
+    let cursor_slot = if let Some(slot) = st.cursor_free.pop() {
+      slot as usize
+    } else {
+      if st.cursor_next >= MAX_CURSORS {
+        return Err(ERR_LEN);
+      }
+      let slot = st.cursor_next;
+      st.cursor_next += 1;
+      slot
+    };
+    let c = unsafe { &mut *self.cursors[cursor_slot].state.get() };
+    debug_assert!(!c.active);
+    let generation = Self::cursor_gen_next(c.generation);
+    c.active = true;
+    c.generation = generation;
+    c.buffer = buffer;
+    c.error = ERR_OK;
+    let d = unsafe { self.slot_raw_mut(buffer)? };
+    d.cursor_owned = true;
+    Ok(CursorHandle::new(cursor_slot as u8, generation, word_off))
+  }
+
+  fn cursor_into_buffer_impl(&self, cursor: CursorHandle) -> Result<BufferHandle, u32> {
+    let mut st = self.alloc.lock().unwrap();
+    let (buffer, cursor_slot) = {
+      let c = unsafe { self.cursor_state_mut(cursor)? };
+      let buffer = c.buffer;
+      c.active = false;
+      c.generation = Self::cursor_gen_next(c.generation);
+      c.error = ERR_OK;
+      (buffer, cursor.slot())
+    };
+    let d = unsafe { self.slot_raw_mut(buffer)? };
+    if !d.cursor_owned {
+      return Err(ERR_STALE);
+    }
+    d.cursor_owned = false;
+    st.cursor_free.push(cursor_slot as u8);
+    Ok(buffer)
+  }
+
+  fn cursor_free_impl(&self, cursor: CursorHandle) -> Result<(), u32> {
+    let mut st = self.alloc.lock().unwrap();
+    let (buffer, cursor_slot) = {
+      let c = unsafe { self.cursor_state_mut(cursor)? };
+      let buffer = c.buffer;
+      c.active = false;
+      c.generation = Self::cursor_gen_next(c.generation);
+      c.error = ERR_OK;
+      (buffer, cursor.slot())
+    };
+    {
+      let d = unsafe { self.slot_raw_mut(buffer)? };
+      if !d.cursor_owned {
+        return Err(ERR_STALE);
+      }
+      d.cursor_owned = false;
+    }
+    st.cursor_free.push(cursor_slot as u8);
+    self.free_buffer_locked(&mut st, buffer)
+  }
+
+  fn cursor_status_impl(&self, cursor: CursorHandle) -> u32 {
+    match unsafe { self.cursor_state(cursor) } {
+      Ok(c) => c.error,
+      Err(code) => code,
+    }
+  }
+
+  fn cursor_position_impl(&self, cursor: CursorHandle) -> u32 {
+    match unsafe { self.cursor_state(cursor) } {
+      Ok(_) => cursor.offset(),
+      Err(_) => 0,
+    }
+  }
+
+  fn cursor_len_impl(&self, cursor: CursorHandle) -> u32 {
+    let buffer = match unsafe { self.cursor_state(cursor) } {
+      Ok(c) => c.buffer,
+      Err(_) => return 0,
+    };
+    match unsafe { self.slot_raw_shared(buffer) } {
+      Ok(d) if d.cursor_owned => d.data.len() as u32,
+      _ => 0,
+    }
+  }
+
+  fn cursor_read_next_inner(&self, cursor: CursorHandle) -> Result<(u32, CursorHandle), u32> {
+    let c = unsafe { self.cursor_state_mut(cursor) }?;
+    let buffer = c.buffer;
+    let off = cursor.offset();
+    let result = (|| -> Result<(u32, CursorHandle), u32> {
+      let d = unsafe { self.slot_raw_mut(buffer) }?;
+      if !d.cursor_owned {
+        return Err(ERR_STALE);
+      }
+      let index = off as usize;
+      if index >= d.data.len() {
+        return Err(ERR_BOUNDS);
+      }
+      if off == MAX_CURSOR_OFF {
+        return Err(ERR_BOUNDS);
+      }
+      let value = d.data[index];
+      d.stats.cursor_reads += 1;
+      d.stats.words_read += 1;
+      Ok((value, cursor.with_offset(off + 1)))
+    })();
+    match result {
+      Ok((value, next)) => {
+        c.error = ERR_OK;
+        Ok((value, next))
+      }
+      Err(code) => {
+        c.error = code;
+        Err(code)
+      }
+    }
+  }
+
+  /// Sequential read: returns the word at the cursor offset and advances the
+  /// cursor by one word. On error returns 0 and leaves the offset unchanged,
+  /// recording the error for `cursor_status_impl`.
+  fn cursor_read_next_impl(&self, cursor: CursorHandle) -> (u32, CursorHandle) {
+    match self.cursor_read_next_inner(cursor) {
+      Ok((value, next)) => (value, next),
+      Err(_) => (0, cursor),
+    }
+  }
+
+  fn cursor_write_next_inner(
+    &self,
+    cursor: CursorHandle,
+    value: u32,
+  ) -> Result<CursorHandle, u32> {
+    let c = unsafe { self.cursor_state_mut(cursor) }?;
+    let buffer = c.buffer;
+    let off = cursor.offset();
+    let result = (|| -> Result<CursorHandle, u32> {
+      let d = unsafe { self.slot_raw_mut(buffer) }?;
+      if !d.cursor_owned {
+        return Err(ERR_STALE);
+      }
+      let index = off as usize;
+      if index >= d.data.len() {
+        return Err(ERR_BOUNDS);
+      }
+      if off == MAX_CURSOR_OFF {
+        return Err(ERR_BOUNDS);
+      }
+      d.data[index] = value;
+      d.stats.cursor_writes += 1;
+      d.stats.words_written += 1;
+      Ok(cursor.with_offset(off + 1))
+    })();
+    match result {
+      Ok(next) => {
+        c.error = ERR_OK;
+        Ok(next)
+      }
+      Err(code) => {
+        c.error = code;
+        Err(code)
+      }
+    }
+  }
+
+  /// Sequential write: stores `value` at the cursor offset and advances by one
+  /// word. On error leaves the offset unchanged and records the error.
+  fn cursor_write_next_impl(&self, cursor: CursorHandle, value: u32) -> CursorHandle {
+    match self.cursor_write_next_inner(cursor, value) {
+      Ok(next) => next,
+      Err(_) => cursor,
+    }
+  }
+
+  fn cursor_seek_inner(&self, cursor: CursorHandle, word_off: u32) -> Result<CursorHandle, u32> {
+    let c = unsafe { self.cursor_state_mut(cursor) }?;
+    let buffer = c.buffer;
+    let result = (|| -> Result<CursorHandle, u32> {
+      let d = unsafe { self.slot_raw_mut(buffer) }?;
+      if !d.cursor_owned {
+        return Err(ERR_STALE);
+      }
+      if word_off as usize > d.data.len() || word_off > MAX_CURSOR_OFF {
+        return Err(ERR_BOUNDS);
+      }
+      d.stats.cursor_seeks += 1;
+      Ok(cursor.with_offset(word_off))
+    })();
+    match result {
+      Ok(next) => {
+        c.error = ERR_OK;
+        Ok(next)
+      }
+      Err(code) => {
+        c.error = code;
+        Err(code)
+      }
+    }
+  }
+
+  fn cursor_seek_impl(&self, cursor: CursorHandle, word_off: u32) -> CursorHandle {
+    match self.cursor_seek_inner(cursor, word_off) {
+      Ok(next) => next,
+      Err(_) => cursor,
+    }
+  }
+
   fn hash_fnv1a32_impl(&self, handle: BufferHandle, offset: u32, len: u32) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     let range = Self::check_range(&d.data, offset, len)?;
@@ -907,7 +1371,7 @@ impl BufferRuntime {
     Ok(offset.checked_add(len).ok_or(ERR_BOUNDS)?)
   }
 
-  fn load_u8_impl(&self, handle: BufferHandle, offset: u32) -> Result<u32, u32> {
+  pub(crate) fn load_u8_impl(&self, handle: BufferHandle, offset: u32) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     let off = offset as usize;
     if off >= d.byte_len {
@@ -997,6 +1461,11 @@ impl BufferRuntime {
       total.extend_buffer_words += d.stats.extend_buffer_words;
       total.extend_blob_words += d.stats.extend_blob_words;
       total.bytes_written += d.stats.bytes_written;
+      total.read_into_calls += d.stats.read_into_calls;
+      total.read_into_bytes += d.stats.read_into_bytes;
+      total.cursor_reads += d.stats.cursor_reads;
+      total.cursor_writes += d.stats.cursor_writes;
+      total.cursor_seeks += d.stats.cursor_seeks;
       if d.active {
         total.live_buffers += 1;
         total.live_words += d.data.capacity() as u64;
@@ -1195,9 +1664,65 @@ impl BufferRuntime {
           self.blob_load_u32_impl(handle, index).unwrap_or(0)
         },
       ),
-      ExtFn("hivm:buffer:blob_id", move |handle: BlobHandle| -> (Result<u32, u32>, BlobHandle) {
-        (self.blob_id_impl(handle), handle)
-      }),
+      // Packed sequential BufferCursor primitives.  New cursor (consumes the
+      // linear Buffer handle) and lifecycle calls return Results; hot
+      // seek/read_next/write_next use raw 1/2-input, 1/2-output static ExtVals
+      // with zero Pair allocations/interactions and a sticky error code in the
+      // cursor slot inspected by cursor_status.
+      ExtFn(
+        "hivm:buffer:cursor_new",
+        move |(handle, word_off): (BufferHandle, u32)| -> Result<CursorHandle, u32> {
+          self.cursor_new_impl(handle, word_off)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_into_buffer",
+        move |cursor: CursorHandle| -> Result<BufferHandle, u32> {
+          self.cursor_into_buffer_impl(cursor)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_free",
+        move |cursor: CursorHandle| -> Result<Nil, u32> {
+          self.cursor_free_impl(cursor).map(|()| Nil)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_status",
+        move |cursor: CursorHandle| -> (u32, CursorHandle) {
+          (self.cursor_status_impl(cursor), cursor)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_position",
+        move |cursor: CursorHandle| -> (u32, CursorHandle) {
+          (self.cursor_position_impl(cursor), cursor)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_len",
+        move |cursor: CursorHandle| -> (u32, CursorHandle) {
+          (self.cursor_len_impl(cursor), cursor)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_read_next",
+        move |cursor: CursorHandle| -> (u32, CursorHandle) {
+          self.cursor_read_next_impl(cursor)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_write_next",
+        move |(cursor, value): (CursorHandle, u32)| -> CursorHandle {
+          self.cursor_write_next_impl(cursor, value)
+        },
+      ),
+      ExtFn(
+        "hivm:buffer:cursor_seek",
+        move |(cursor, word_off): (CursorHandle, u32)| -> CursorHandle {
+          self.cursor_seek_impl(cursor, word_off)
+        },
+      ),
     )
   }
 }
@@ -1271,6 +1796,133 @@ mod tests {
     assert_eq!(rt.load_u32_impl(h, 0).unwrap_err(), ERR_STALE);
     assert_eq!(rt.stats().live_buffers, 0);
   }
+  #[test]
+  fn cursor_stream_roundtrip_bounds_and_ownership() {
+    let rt = BufferRuntime::new();
+    let b = rt.alloc_impl(4).unwrap();
+    // while cursor owns the buffer, other Buffer handles must not access it
+    let c = rt.cursor_new_impl(b, 0).unwrap();
+    assert_eq!(rt.load_u32_impl(b, 0).unwrap_err(), ERR_STALE);
+    assert_eq!(rt.free_impl(b).unwrap_err(), ERR_STALE);
+    assert_eq!(rt.cursor_new_impl(b, 0).unwrap_err(), ERR_STALE);
+    assert_eq!(rt.cursor_len_impl(c), 4);
+    assert_eq!(rt.cursor_position_impl(c), 0);
+    let c = rt.cursor_write_next_impl(c, 11);
+    let c = rt.cursor_write_next_impl(c, 22);
+    let c = rt.cursor_write_next_impl(c, 33);
+    let c = rt.cursor_write_next_impl(c, 44);
+    assert_eq!(rt.cursor_status_impl(c), ERR_OK);
+    assert_eq!(rt.cursor_position_impl(c), 4);
+    let c = rt.cursor_write_next_impl(c, 55);
+    assert_eq!(rt.cursor_status_impl(c), ERR_BOUNDS);
+    assert_eq!(rt.cursor_position_impl(c), 4);
+    let c = rt.cursor_seek_impl(c, 0);
+    assert_eq!(rt.cursor_status_impl(c), ERR_OK);
+    let (v, c) = rt.cursor_read_next_impl(c);
+    assert_eq!(v, 11);
+    let (v, c) = rt.cursor_read_next_impl(c);
+    assert_eq!(v, 22);
+    assert_eq!(rt.cursor_position_impl(c), 2);
+    let c = rt.cursor_seek_impl(c, 99);
+    assert_eq!(rt.cursor_status_impl(c), ERR_BOUNDS);
+    assert_eq!(rt.cursor_position_impl(c), 2);
+    let c = rt.cursor_seek_impl(c, 4);
+    assert_eq!(rt.cursor_status_impl(c), ERR_OK);
+    let (v, c) = rt.cursor_read_next_impl(c);
+    assert_eq!(v, 0);
+    assert_eq!(rt.cursor_status_impl(c), ERR_BOUNDS);
+    // seeking to the end is valid; reading/writing there is bounds error
+    let b = rt.cursor_into_buffer_impl(c).unwrap();
+    assert_eq!(rt.len_impl(b).unwrap(), 4);
+    assert_eq!(rt.load_u32_impl(b, 1).unwrap(), 22);
+    // creating a cursor at end/out-of-range
+    let c = rt.cursor_new_impl(b, 4).unwrap();
+    let (v, c) = rt.cursor_read_next_impl(c);
+    assert_eq!(v, 0);
+    assert_eq!(rt.cursor_status_impl(c), ERR_BOUNDS);
+    let b = rt.cursor_into_buffer_impl(c).unwrap();
+    assert_eq!(rt.cursor_new_impl(b, 5).unwrap_err(), ERR_BOUNDS);
+    let c = rt.cursor_new_impl(b, 0).unwrap();
+    rt.cursor_free_impl(c).unwrap();
+    assert_eq!(rt.len_impl(b).unwrap_err(), ERR_STALE);
+    assert_eq!(rt.stats().live_buffers, 0);
+  }
+
+  #[test]
+  fn cursor_stale_generation_and_slot_reuse() {
+    let rt = BufferRuntime::new();
+    let b = rt.alloc_impl(2).unwrap();
+    let c1 = rt.cursor_new_impl(b, 0).unwrap();
+    let b = rt.cursor_into_buffer_impl(c1).unwrap();
+    let (v, _) = rt.cursor_read_next_impl(c1);
+    assert_eq!(v, 0);
+    assert_eq!(rt.cursor_status_impl(c1), ERR_STALE);
+    assert_eq!(rt.cursor_write_next_impl(c1, 9), c1);
+    assert_eq!(rt.cursor_seek_impl(c1, 0), c1);
+    assert_eq!(rt.cursor_into_buffer_impl(c1).unwrap_err(), ERR_STALE);
+    assert_eq!(rt.cursor_free_impl(c1).unwrap_err(), ERR_STALE);
+    // cursor slot reuse bumps generation: old handle remains stale
+    let c2 = rt.cursor_new_impl(b, 0).unwrap();
+    assert_ne!(c1, c2);
+    rt.cursor_write_next_impl(c2, 123);
+    assert_eq!(rt.cursor_status_impl(c1), ERR_STALE);
+    let (v, c2) = rt.cursor_read_next_impl(c2);
+    assert_eq!(v, 123);
+    let b = rt.cursor_into_buffer_impl(c2).unwrap();
+    // buffer slot generation bump after free makes old buffer handle stale
+    let old = b;
+    rt.free_impl(old).unwrap();
+    assert_eq!(rt.load_u32_impl(old, 0).unwrap_err(), ERR_STALE);
+    let b2 = rt.alloc_impl(1).unwrap();
+    let c3 = rt.cursor_new_impl(b2, 0).unwrap();
+    assert_eq!(rt.cursor_status_impl(c1), ERR_STALE);
+    rt.cursor_free_impl(c3).unwrap();
+  }
+
+  #[test]
+  fn cursor_handle_is_linear_in_ivm() {
+    use ivm::{
+      host::{Host, IVM},
+      runtime::{NoopHooks, heap::Heap, port::Port},
+    };
+    let mut ivm = IVM::new();
+    let mut host = Host::new(&mut ivm);
+    let ty = host.register_ext_ty::<CursorHandle>();
+    assert!(!ty.id().is_copy());
+    let heap = host.heap(Heap::with_size(4096).unwrap());
+    let mut rt = host.init(heap);
+    let handle = ty.wrap_static(CursorHandle::new(1, 1, 0));
+    let (dup_principal, _aux0, _aux1) = unsafe { rt.new_node(ivm::runtime::port::Tag::Comb, 1) };
+    rt.link(dup_principal, Port::new_ext_val(handle));
+    rt.normalize(NoopHooks);
+    assert!(rt.flags.ext_copy, "IVM must flag duplication of a CursorHandle");
+  }
+
+  #[test]
+  fn write_bytes_with_little_endian_packing_and_bounds() {
+    let rt = BufferRuntime::new();
+    let h = rt.alloc_impl(3).unwrap();
+    rt.write_bytes_with(h, 1, 6, |slice| {
+      for (i, b) in slice.iter_mut().enumerate() {
+        *b = 0x20 + i as u8;
+      }
+      Ok(())
+    })
+    .unwrap();
+    // bytes 1..6 => word0 bytes 0..3 = [00,20,21,22] => 0x22212000
+    assert_eq!(rt.load_u32_impl(h, 0).unwrap(), 0x22212000);
+    // word1 bytes = [23,24,25,00] => 0x00252423
+    assert_eq!(rt.load_u32_impl(h, 1).unwrap(), 0x00252423);
+    assert_eq!(rt.byte_len_impl(h).unwrap(), 12);
+    assert_eq!(rt.write_bytes_with(h, 10, 3, |_| Ok(())).unwrap_err(), ERR_BOUNDS);
+    assert_eq!(rt.write_bytes_with(h, 0, 2, |_| Err(ERR_IO)).unwrap_err(), ERR_IO);
+    let st = rt.stats();
+    assert_eq!(st.read_into_calls, 1);
+    assert_eq!(st.read_into_bytes, 6);
+    rt.free_impl(h).unwrap();
+    assert_eq!(rt.write_bytes_with(h, 0, 1, |_| Ok(())).unwrap_err(), ERR_STALE);
+  }
+
   #[test]
   fn growable_flat_buffer_append_extend_freeze() {
     let rt = BufferRuntime::with_growth_policy(GrowthPolicy::Double);

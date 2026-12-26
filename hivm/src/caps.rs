@@ -49,6 +49,8 @@ use ivm::{
 use ivy::name::Table as IvyTable;
 use vine_util::register::Register;
 
+use crate::buffer::{BufferHandle, BufferRuntime};
+
 pub const ERR_OK: u32 = 0;
 pub const ERR_BAD_HANDLE: u32 = 1;
 pub const ERR_STALE: u32 = 2;
@@ -58,6 +60,7 @@ pub const ERR_IO: u32 = 5;
 pub const ERR_FULL: u32 = 6;
 pub const ERR_EMPTY: u32 = 7;
 pub const ERR_DENIED: u32 = 8;
+pub const ERR_BOUNDS: u32 = 9;
 
 const MAX_CAPS: usize = 4096;
 const MAX_RING_CAPACITY: u32 = 1 << 20;
@@ -508,6 +511,47 @@ impl CapsTable {
     }
   }
 
+  fn map_buffer_error(code: u32) -> u32 {
+    match code {
+      crate::buffer::ERR_INVALID => ERR_BAD_HANDLE,
+      crate::buffer::ERR_BOUNDS => ERR_BOUNDS,
+      crate::buffer::ERR_LEN => ERR_BAD_PARAMS,
+      crate::buffer::ERR_IO => ERR_IO,
+      crate::buffer::ERR_STALE => ERR_STALE,
+      other => other,
+    }
+  }
+
+  /// Direct Asset -> Buffer byte copy: reads `len` bytes at `byte_off` from the
+  /// open asset into the owned linear Buffer's backing words starting at word
+  /// offset `word_off`, little-endian byte packed with no List/repack staging.
+  fn asset_read_into_buffer(
+    &mut self,
+    handle: u32,
+    byte_off: u32,
+    len: u32,
+    buffers: Option<&BufferRuntime>,
+    buf: BufferHandle,
+    word_off: u32,
+  ) -> Result<(), u32> {
+    let buffers = buffers.ok_or(ERR_BAD_PARAMS)?;
+    let asset = self.assets.get_mut(handle)?;
+    let end = byte_off.checked_add(len).ok_or(ERR_BAD_PARAMS)?;
+    if end > asset.len {
+      return Err(ERR_BAD_PARAMS);
+    }
+    let dst_byte_off = word_off.checked_mul(4).ok_or(ERR_BOUNDS)?;
+    let result = buffers.write_bytes_with(buf, dst_byte_off, len, |slice| {
+      if slice.is_empty() {
+        return Ok(());
+      }
+      asset.file.seek(SeekFrom::Start(byte_off as u64)).map_err(|_| crate::buffer::ERR_IO)?;
+      asset.file.read_exact(slice).map_err(|_| crate::buffer::ERR_IO)?;
+      Ok(())
+    });
+    result.map_err(Self::map_buffer_error)
+  }
+
   fn ring_create(&mut self, capacity: u32, overwrite: u32) -> Result<u32, u32> {
     if overwrite > 1 {
       return Err(ERR_BAD_PARAMS);
@@ -779,12 +823,35 @@ fn link_waiter<'ivm>(
 }
 
 pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
-  extrinsics_with_feed(InputFeed::new())
+  extrinsics_with_feed_and_optional_buffers(InputFeed::new(), None)
 }
 
 /// Build the capabilities extrinsics with an explicit host/OS input feed
 /// (used by the real window loop; tests use a private default feed).
 pub fn extrinsics_with_feed<'ivm>(feed: InputFeed) -> impl Register<Host<'ivm>> {
+  extrinsics_with_feed_and_optional_buffers(feed, None)
+}
+
+/// Capability extrinsics with the shared linear-memory runtime attached so
+/// `Asset::read_into_buffer` can read host asset bytes directly into Buffer
+/// backing words.
+pub fn extrinsics_with_buffers<'ivm>(buffers: &'ivm BufferRuntime) -> impl Register<Host<'ivm>> {
+  extrinsics_with_feed_and_optional_buffers(InputFeed::new(), Some(buffers))
+}
+
+/// Capability extrinsics with both the explicit input feed (window loop) and
+/// the shared linear-memory runtime (direct Asset -> Buffer reads).
+pub fn extrinsics_with_feed_and_buffers<'ivm>(
+  feed: InputFeed,
+  buffers: &'ivm BufferRuntime,
+) -> impl Register<Host<'ivm>> {
+  extrinsics_with_feed_and_optional_buffers(feed, Some(buffers))
+}
+
+fn extrinsics_with_feed_and_optional_buffers<'ivm>(
+  feed: InputFeed,
+  buffers: Option<&'ivm BufferRuntime>,
+) -> impl Register<Host<'ivm>> {
   let caps: Shared = Arc::new(Mutex::new(CapsTable { feed, ..Default::default() }));
 
   macro_rules! shared {
@@ -796,6 +863,7 @@ pub fn extrinsics_with_feed<'ivm>(feed: InputFeed) -> impl Register<Host<'ivm>> 
   shared!(s_asset_open);
   shared!(s_asset_len);
   shared!(s_asset_read);
+  shared!(s_asset_read_into_buffer);
   shared!(s_asset_release);
   shared!(s_input_take);
   shared!(s_input_split);
@@ -852,6 +920,24 @@ pub fn extrinsics_with_feed<'ivm>(feed: InputFeed) -> impl Register<Host<'ivm>> 
       move |(handle, offset, len): (AssetHandle, u32, u32)| -> (Result<Vec<u32>, u32>, AssetHandle) {
         let result = s_asset_read.lock().unwrap().asset_read(handle.0, offset, len);
         (result, handle)
+      },
+    ),
+    ExtFn(
+      "hivm:caps:asset:read_into_buffer",
+      move |(handle, byte_off, len, buf, word_off): (AssetHandle, u32, u32, BufferHandle, u32)| -> (
+        Result<Nil, u32>,
+        AssetHandle,
+        BufferHandle,
+      ) {
+        let result = s_asset_read_into_buffer.lock().unwrap().asset_read_into_buffer(
+          handle.0,
+          byte_off,
+          len,
+          buffers,
+          buf,
+          word_off,
+        );
+        (result.map(|()| Nil), handle, buf)
       },
     ),
     ExtFn("hivm:caps:asset:release", move |handle: AssetHandle| -> u32 {
@@ -1269,6 +1355,72 @@ mod tests {
     assert_eq!(ring.pop(), Some(5));
     assert_eq!(ring.pop(), Some(6));
     assert_eq!(ring.pop(), None);
+  }
+
+  #[test]
+  fn asset_read_into_buffer_is_direct_packed_and_bounded() {
+    let mut caps = CapsTable::default();
+    let path = std::env::temp_dir()
+      .join(format!("vine-caps-asset-dma-{}.bin", std::process::id()));
+    let file_bytes = [0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0];
+    std::fs::write(&path, file_bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    let handle = caps.assets.insert(AssetState { file, len: 10 }).unwrap();
+    let rt = BufferRuntime::new();
+    let buf = rt.alloc_impl(3).unwrap();
+
+    // unaligned asset offset + partial trailing word: surrounding bytes preserved
+    caps
+      .asset_read_into_buffer(handle, 1, 6, Some(&rt), buf, 0)
+      .unwrap();
+    assert_eq!(rt.load_u32_impl(buf, 0).unwrap(), 0x50403020);
+    assert_eq!(rt.load_u32_impl(buf, 1).unwrap(), 0x00007060);
+    // word offset targeting the middle of the buffer
+    caps
+      .asset_read_into_buffer(handle, 0, 4, Some(&rt), buf, 1)
+      .unwrap();
+    assert_eq!(rt.load_u32_impl(buf, 1).unwrap(), 0x40302010);
+    // zero length at exact end is valid
+    caps
+      .asset_read_into_buffer(handle, 10, 0, Some(&rt), buf, 3)
+      .unwrap();
+    // asset source out of bounds -> ERR_BAD_PARAMS
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 9, 2, Some(&rt), buf, 0).unwrap_err(),
+      ERR_BAD_PARAMS
+    );
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, u32::MAX, 2, Some(&rt), buf, 0).unwrap_err(),
+      ERR_BAD_PARAMS
+    );
+    // destination buffer byte range out of bounds -> ERR_BOUNDS
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 0, 5, Some(&rt), buf, 2).unwrap_err(),
+      ERR_BOUNDS
+    );
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 0, 1, Some(&rt), buf, u32::MAX).unwrap_err(),
+      ERR_BOUNDS
+    );
+    // missing attached BufferRuntime -> ERR_BAD_PARAMS
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 0, 1, None, buf, 0).unwrap_err(),
+      ERR_BAD_PARAMS
+    );
+    // stale buffer handle -> ERR_STALE (distinct from caps ERR_IO)
+    let stale_buf = buf;
+    rt.free_impl(stale_buf).unwrap();
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 0, 1, Some(&rt), stale_buf, 0).unwrap_err(),
+      ERR_STALE
+    );
+    // stale asset handle after release -> ERR_STALE
+    assert_eq!(caps.asset_release(handle), ERR_OK);
+    assert_eq!(
+      caps.asset_read_into_buffer(handle, 0, 1, Some(&rt), stale_buf, 0).unwrap_err(),
+      ERR_STALE
+    );
+    let _ = std::fs::remove_file(&path);
   }
 
   #[test]

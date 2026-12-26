@@ -290,7 +290,12 @@ pub fn write_raw_json(
   writeln!(&mut out, "    \"copies\": {},", b.copies).unwrap();
   writeln!(&mut out, "    \"exports\": {},", b.exports).unwrap();
   writeln!(&mut out, "    \"words_read\": {},", b.words_read).unwrap();
-  writeln!(&mut out, "    \"words_written\": {}", b.words_written).unwrap();
+  writeln!(&mut out, "    \"words_written\": {},", b.words_written).unwrap();
+  writeln!(&mut out, "    \"read_into_calls\": {},", b.read_into_calls).unwrap();
+  writeln!(&mut out, "    \"read_into_bytes\": {},", b.read_into_bytes).unwrap();
+  writeln!(&mut out, "    \"cursor_reads\": {},", b.cursor_reads).unwrap();
+  writeln!(&mut out, "    \"cursor_writes\": {},", b.cursor_writes).unwrap();
+  writeln!(&mut out, "    \"cursor_seeks\": {}", b.cursor_seeks).unwrap();
   writeln!(&mut out, "  }},").unwrap();
   writeln!(&mut out, "  \"rss_final_bytes\": {},", rss_bytes).unwrap();
   writeln!(&mut out, "  \"rss_peak_bytes\": {}", rss_peak_bytes).unwrap();

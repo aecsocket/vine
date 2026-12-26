@@ -1,0 +1,484 @@
+/// Generic data-movement benchmarks for HivM:
+///  1. Asset -> Buffer direct packed read (`Asset::read_into_buffer`) vs the
+///     legacy List-repack path (`Asset::read` + Vine byte pack + write_u32s).
+///  2. Packed `BufferCursor` sequential stream (`seek/read_next/write_next`)
+///     vs `load_u32`/`store_u32` and bulk `read_u32s`/`write_u32s` (List path).
+///
+/// Every measured phase is bracketed by hivm:bench begin_dep/end markers so
+/// the host `--bench-raw` JSON records wall time, interactions, intrinsic/
+/// extrinsic counts, heap allocation/peak and Buffer counters.
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Cursor};
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::img;
+
+const CHUNK_BYTES: N32 = 65536;
+
+/// Runtime-zero derived from a marker output so phase work is ordered after
+/// the host `begin_dep` snapshot without altering measured values.
+fn gate_zero(g: N32) -> N32 {
+  if g == 0xF00D5EED { 1 } else { 0 }
+}
+
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+
+fn words_for_bytes(len: N32) -> N32 {
+  if len <= 0 { 0 } else { (len + 3) / 4 }
+}
+
+fn asset_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+/// Exact pre-change List path: chunked `asset.read` -> byte pack into
+/// `List[N32]` -> `buf.write_u32s`.
+fn legacy_read_into(&a: &Asset, &buf: &Buffer, total_len: N32) -> N32 {
+  let off = 0;
+  let status = 0;
+  while off < total_len and status == 0 {
+    let remaining = total_len - off;
+    let chunk = if remaining < CHUNK_BYTES { remaining } else { CHUNK_BYTES };
+    match a.read(off, chunk) {
+      Ok(bytes) {
+        let words: List[N32] = [];
+        let acc = 0;
+        let bi = 0;
+        let count = 0;
+        for byte in bytes {
+          acc |= (byte & 0xFF) << (bi * 8);
+          bi += 1;
+          count += 1;
+          if bi == 4 {
+            words.push_back(acc);
+            acc = 0;
+            bi = 0;
+          }
+        }
+        if bi > 0 { words.push_back(acc); }
+        if count != chunk {
+          status = Asset::err_io;
+        } else {
+          match buf.write_u32s(off / 4, words) {
+            Ok(()) {}
+            Err(_) { status = 100; }
+          }
+        }
+        off += chunk;
+      }
+      Err(code) { status = code; }
+    }
+  }
+  status
+}
+
+fn direct_read_into(&a: &Asset, &buf: &Buffer, total_len: N32) -> N32 {
+  match a.read_into_buffer(0, total_len, &buf, 0) {
+    Ok(()) { 0 }
+    Err(code) { code }
+  }
+}
+
+/// Legacy chunked List path for a byte range source (mirrors the old
+/// `img::source_read_all` over an Asset ByteSource).
+fn legacy_source_read_all(&a: &Asset, offset: N32, len: N32) -> Result[Buffer, N32] {
+  let total = match a.len() { Ok(v) { v } Err(_) { 0 } };
+  if offset < 0 or len < 0 or offset > total or len > total - offset {
+    return Err(203);
+  }
+  let out = match Buffer::alloc(words_for_bytes(len)) {
+    Ok(b) { b }
+    Err(_) { return Err(202); }
+  };
+  let off = 0;
+  while off < len {
+    let remain = len - off;
+    let mut_n = if remain < CHUNK_BYTES { remain } else { CHUNK_BYTES };
+    if remain > CHUNK_BYTES and (mut_n % 4) != 0 { mut_n -= mut_n % 4; }
+    let chunk = match a.read(offset + off, mut_n) {
+      Ok(bytes) {
+        let words: List[N32] = [];
+        let acc = 0;
+        let bi = 0;
+        for byte in bytes {
+          acc |= (byte & 0xFF) << (bi * 8);
+          bi += 1;
+          if bi == 4 {
+            words.push_back(acc);
+            acc = 0;
+            bi = 0;
+          }
+        }
+        if bi > 0 { words.push_back(acc); }
+        if words.len() != words_for_bytes(mut_n) {
+          out.free().or_use(());
+          return Err(201);
+        }
+        match out.write_u32s(off / 4, words) {
+          Ok(()) { Ok(()) }
+          Err(_) { Err(201) }
+        }
+      }
+      Err(code) { Err(code) }
+    };
+    match chunk {
+      Ok(()) {}
+      Err(code) { out.free().or_use(()); return Err(code); }
+    }
+    off += mut_n;
+  }
+  Ok(out)
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("DATA_DMA {name} ok=true"); true }
+  else { io.println("DATA_DMA {name} ok=false"); false }
+}
+
+fn value_at(i: N32) -> N32 {
+  (i & 0xFFF) * 3 + 1
+}
+
+fn mix(acc: N32, v: N32) -> N32 {
+  let x = acc ^ v;
+  x + ((x << 1) & 0xFFFFFFFF)
+}
+
+fn basic_checks(&io: &IO) -> Bool {
+  let mut_ok = true;
+  // Direct packed read into an unaligned word offset + partial trailing word.
+  let a = kernel::open_asset(&io, "extracted/infernus.dff");
+  let alen = asset_len(&a);
+  let reference = a.read(3, 17).assume();
+  let b = Buffer::alloc(8).assume();
+  let _ = b.fill(0, 8, 0xA5A5A5A5);
+  let r = a.read_into_buffer(3, 17, &b, 1);
+  let direct_ok = match r { Ok(()) { true } Err(_) { false } };
+  let mut_match = true;
+  let i = 0;
+  while i < 17 {
+    let word = b.load_u32(1 + i / 4).or_use(0);
+    let got = (word >> ((i % 4) * 8)) & 0xFF;
+    let want = reference.get(i).assume() & 0xFF;
+    if got != want { mut_match = false; }
+    i += 1;
+  }
+  mut_ok = check(&io, "asset_direct_packed_unaligned",
+    direct_ok and mut_match and b.load_u8(0).or_use(0) == 0xA5
+      and b.load_u8(3).or_use(0) == 0xA5) and mut_ok;
+  // Bad asset range, bad destination bounds, source-of-truth error codes.
+  let bad_src = match a.read_into_buffer(alen - 1, 2, &b, 0) {
+    Err(code) { code } Ok(()) { 0 }
+  };
+  let bad_dst = match a.read_into_buffer(0, 40, &b, 0) {
+    Err(code) { code } Ok(()) { 0 }
+  };
+  mut_ok = check(&io, "asset_direct_errors",
+    bad_src == Asset::err_bad_params and bad_dst == Asset::err_bounds) and mut_ok;
+  let _ = b.free();
+  a.release();
+
+  // Packed cursor correctness/linear ownership (Rust tests cover stale).
+  let cb = Buffer::alloc(4).assume();
+  let c = Cursor::from_buffer(cb, 0).assume();
+  c.write_next(7);
+  c.write_next(9);
+  c.seek(0);
+  let v0 = c.read_next();
+  let v1 = c.read_next();
+  let v2 = c.read_next();
+  let v3 = c.read_next();
+  let v4 = c.read_next();
+  let st = c.status();
+  let b2 = c.into_buffer().assume();
+  mut_ok = check(&io, "cursor_bindings",
+    v0 == 7 and v1 == 9 and v2 == 0 and v3 == 0 and v4 == 0
+      and st == Cursor::err_bounds
+      and b2.load_u32(0).or_use(0) == 7 and b2.load_u32(1).or_use(0) == 9) and mut_ok;
+  let _ = b2.free();
+  mut_ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = basic_checks(&io);
+  let mut_dep = 1;
+  let mut_frame = 100;
+
+  // ------------------------------------------------------------------
+  // 1. Asset -> Buffer direct packed read vs legacy List-repack path
+  // ------------------------------------------------------------------
+  let paths: Array[String] = [
+    "data/handling.cfg",
+    "data/weapon.dat",
+    "models/hud.txd",
+    "models/fonts.txd",
+    "anim/ped.ifp",
+    "models/generic.txd",
+    "models/generic/wheels.DFF",
+    "models/generic/wheels.TXD",
+  ] as Array;
+  let pi = 0;
+  while pi < paths.len() {
+    let path = paths.get(pi).assume();
+    let a = kernel::open_asset(&io, path);
+    let total = asset_len(&a);
+    let words = words_for_bytes(total);
+    let reps = if total > 400000 { 1 } else { 4 };
+
+    // Legacy List path
+    let b_old = Buffer::alloc(words).assume();
+    let init_old = b_old.len();
+    let gate = bench_begin_dep(mut_frame, mut_dep ^ init_old);
+    let reps_old = reps + gate_zero(gate);
+    let status = 0;
+    let r = 0;
+    while r < reps_old {
+      let s = legacy_read_into(&a, &b_old, total);
+      if s != 0 { status = s; }
+      r += 1;
+    }
+    let hash_old = b_old.hash_fnv1a32_words(0, words).or_use(0);
+    mut_dep = bench_end(mut_frame, hash_old ^ status);
+    mut_frame += 1;
+    let _ = b_old.free();
+
+    // Direct packed path
+    let b_new = Buffer::alloc(words).assume();
+    let init_new = b_new.len();
+    let gate2 = bench_begin_dep(mut_frame, mut_dep ^ init_new);
+    let reps_new = reps + gate_zero(gate2);
+    let status2 = 0;
+    let r2 = 0;
+    while r2 < reps_new {
+      let s = direct_read_into(&a, &b_new, total);
+      if s != 0 { status2 = s; }
+      r2 += 1;
+    }
+    let hash_new = b_new.hash_fnv1a32_words(0, words).or_use(0);
+    mut_dep = bench_end(mut_frame, hash_new ^ status2);
+    mut_frame += 1;
+    let _ = b_new.free();
+    ok = check(&io, "asset_direct_matches_{total}", status == 0 and status2 == 0 and hash_old == hash_new) and ok;
+    io.println("asset_pair path={path} bytes={total} reps={reps} hash_old={hash_old} hash_new={hash_new}");
+    a.release();
+    pi += 1;
+  }
+
+  // IMG entry load via the real ByteSource adapter (`img::source_read_all`)
+  // new direct `read_into` path vs legacy chunked List path.
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = asset_len(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+  let entry_i = img::img_find(&idx, "Infernus.DFF");
+  let entry = img::img_entry(&idx, entry_i as N32);
+  let eoff = entry.offset_bytes;
+  let elen = entry.size_bytes;
+  let ewords = words_for_bytes(elen);
+
+  let gate3 = bench_begin_dep(mut_frame, mut_dep);
+  let eoff_old = eoff ^ gate_zero(gate3);
+  let old_buf = legacy_source_read_all(&img_asset, eoff_old, elen).assume();
+  let hash_img_old = old_buf.hash_fnv1a32_words(0, ewords).or_use(0);
+  old_buf.free().or_use(());
+  mut_dep = bench_end(mut_frame, hash_img_old);
+  mut_frame += 1;
+
+  let gate4 = bench_begin_dep(mut_frame, mut_dep);
+  let eoff_new = eoff ^ gate_zero(gate4);
+  let new_buf = img::source_read_all(&img_asset, eoff_new, elen).assume();
+  let hash_img_new = new_buf.hash_fnv1a32_words(0, ewords).or_use(0);
+  new_buf.free().or_use(());
+  mut_dep = bench_end(mut_frame, hash_img_new);
+  mut_frame += 1;
+  ok = check(&io, "img_entry_direct_matches", hash_img_old == hash_img_new) and ok;
+  io.println("asset_pair path=img:Infernus.DFF bytes={elen} reps=1 hash_old={hash_img_old} hash_new={hash_img_new}");
+  img_asset.release();
+  let _ = idx;
+
+  // ------------------------------------------------------------------
+  // 2. Packed BufferCursor sequential stream microbenchmarks
+  // ------------------------------------------------------------------
+  let n = 65536;
+  let bulk = 1024;
+
+  // store_u32 N words
+  let w1 = Buffer::alloc(n).assume();
+  let init1 = w1.len();
+  let gate5 = bench_begin_dep(mut_frame, mut_dep ^ init1);
+  let bound5 = n + gate_zero(gate5);
+  let i = 0;
+  while i < bound5 {
+    w1.store_u32(i, value_at(i)).or_use(());
+    i += 1;
+  }
+  let h_store = w1.hash_fnv1a32_words(0, bound5).or_use(0);
+  mut_dep = bench_end(mut_frame, h_store);
+  mut_frame += 1;
+  let _ = w1.free();
+
+  // cursor_write_next N words
+  let w2 = Buffer::alloc(n).assume();
+  let c2 = Cursor::from_buffer(w2, 0).assume();
+  let init2 = c2.len();
+  let gate6 = bench_begin_dep(mut_frame, mut_dep ^ init2);
+  let bound6 = n + gate_zero(gate6);
+  let j = 0;
+  while j < bound6 {
+    c2.write_next(value_at(j));
+    j += 1;
+  }
+  let cpos = c2.position();
+  let cst = c2.status();
+  mut_dep = bench_end(mut_frame, cpos ^ cst ^ 1);
+  mut_frame += 1;
+  let w2b = c2.into_buffer().assume();
+  let h_cursor_w = w2b.hash_fnv1a32_words(0, bound6).or_use(0);
+  let _ = w2b.free();
+
+  // load_u32 N words (buffer filled before timing)
+  let r1 = Buffer::alloc(n).assume();
+  let i2 = 0;
+  while i2 < n {
+    r1.store_u32(i2, value_at(i2)).or_use(());
+    i2 += 1;
+  }
+  let pre1 = r1.hash_fnv1a32_words(0, n).or_use(0);
+  let gate7 = bench_begin_dep(mut_frame, mut_dep ^ pre1);
+  let bound7 = n + gate_zero(gate7);
+  let i3 = 0;
+  let acc_load = 0;
+  while i3 < bound7 {
+    let v = r1.load_u32(i3).or_use(0);
+    acc_load = mix(acc_load, v);
+    i3 += 1;
+  }
+  mut_dep = bench_end(mut_frame, acc_load);
+  mut_frame += 1;
+  let _ = r1.free();
+
+  // cursor_read_next N words (buffer filled before timing)
+  let r2 = Buffer::alloc(n).assume();
+  let i4 = 0;
+  while i4 < n {
+    r2.store_u32(i4, value_at(i4)).or_use(());
+    i4 += 1;
+  }
+  let cr = Cursor::from_buffer(r2, 0).assume();
+  let pre2 = cr.len();
+  let gate8 = bench_begin_dep(mut_frame, mut_dep ^ pre2);
+  let bound8 = n + gate_zero(gate8);
+  let i5 = 0;
+  let acc_cursor_r = 0;
+  while i5 < bound8 {
+    let v = cr.read_next();
+    acc_cursor_r = mix(acc_cursor_r, v);
+    i5 += 1;
+  }
+  let cst2 = cr.status();
+  let cpos2 = cr.position();
+  mut_dep = bench_end(mut_frame, acc_cursor_r ^ cst2 ^ cpos2);
+  mut_frame += 1;
+  let r2b = cr.into_buffer().assume();
+  let _ = r2b.free();
+
+  // bulk write_u32s: 64 chunks x 1024 words (List build included per call)
+  let wb = Buffer::alloc(n).assume();
+  let init3 = wb.len();
+  let gate9 = bench_begin_dep(mut_frame, mut_dep ^ init3);
+  let chunks9 = n / bulk + gate_zero(gate9);
+  let chunk = 0;
+  while chunk < chunks9 {
+    let base = chunk * bulk;
+    let vals: List[N32] = [];
+    let k = 0;
+    while k < bulk {
+      vals.push_back(value_at(base + k));
+      k += 1;
+    }
+    wb.write_u32s(base, vals).or_use(());
+    chunk += 1;
+  }
+  let h_bulk_w = wb.hash_fnv1a32_words(0, n).or_use(0);
+  mut_dep = bench_end(mut_frame, h_bulk_w);
+  mut_frame += 1;
+  let _ = wb.free();
+
+  // bulk read_u32s: 64 chunks x 1024 words
+  let rb = Buffer::alloc(n).assume();
+  let i6 = 0;
+  while i6 < n {
+    rb.store_u32(i6, value_at(i6)).or_use(());
+    i6 += 1;
+  }
+  let pre3 = rb.hash_fnv1a32_words(0, n).or_use(0);
+  let gate10 = bench_begin_dep(mut_frame, mut_dep ^ pre3);
+  let chunks10 = n / bulk + gate_zero(gate10);
+  let chunk2 = 0;
+  let acc_bulk = 0;
+  while chunk2 < chunks10 {
+    let words = rb.read_u32s(chunk2 * bulk, bulk).assume();
+    for v in words {
+      acc_bulk = mix(acc_bulk, v);
+    }
+    chunk2 += 1;
+  }
+  mut_dep = bench_end(mut_frame, acc_bulk);
+  mut_frame += 1;
+  let _ = rb.free();
+
+  // Verify read accumulators match and write hashes match.
+  ok = check(&io, "cursor_write_matches_store", h_cursor_w == h_store) and ok;
+  ok = check(&io, "cursor_read_matches_load", acc_cursor_r == acc_load) and ok;
+  ok = check(&io, "bulk_write_matches_store", h_bulk_w == h_store) and ok;
+  ok = check(&io, "bulk_read_matches_cursor", acc_bulk == acc_cursor_r) and ok;
+
+  // Packed cursor seek micro: N seeks + reads vs load_u32 stride-ish
+  let rs = Buffer::alloc(n).assume();
+  let i7 = 0;
+  while i7 < n {
+    rs.store_u32(i7, value_at(i7)).or_use(());
+    i7 += 1;
+  }
+  let pre4a = rs.hash_fnv1a32_words(0, n).or_use(0);
+  let cs = Cursor::from_buffer(rs, 0).assume();
+  let pre4 = pre4a ^ cs.len();
+  let gate11 = bench_begin_dep(mut_frame, mut_dep ^ pre4);
+  let bound11 = n + gate_zero(gate11);
+  let i8 = 0;
+  let acc_seek = 0;
+  while i8 < bound11 {
+    cs.seek((i8 * 7 + 13) & 0xFFFF);
+    let v = cs.read_next();
+    acc_seek = mix(acc_seek, v);
+    i8 += 1;
+  }
+  mut_dep = bench_end(mut_frame, acc_seek ^ cs.status());
+  mut_frame += 1;
+  let rsb = cs.into_buffer().assume();
+  let _ = rsb.free();
+
+  // Pure loop/accumulator control (same arithmetic as read loops, no Buffer).
+  let gate12 = bench_begin_dep(mut_frame, mut_dep);
+  let bound12 = n + gate_zero(gate12);
+  let i9 = 0;
+  let acc_ctrl = 0;
+  while i9 < bound12 {
+    let v = value_at(i9);
+    acc_ctrl = mix(acc_ctrl, v);
+    i9 += 1;
+  }
+  mut_dep = bench_end(mut_frame, acc_ctrl);
+  mut_frame += 1;
+
+  io.println("cursor_hashes load={acc_load} cursor_read={acc_cursor_r} bulk_read={acc_bulk} seek={acc_seek} store={h_store} cursor_write={h_cursor_w} bulk_write={h_bulk_w}");
+  io.println("ALL_DATA_DMA_BENCH ok={ok}");
+}
