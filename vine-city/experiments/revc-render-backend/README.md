@@ -16,6 +16,20 @@ Architecture/results note: `slop/REVC_RENDER_BACKEND.md`.
   linear target Buffers, emits PPMs + `hivm:bench` frame timings.
 - `run_experiment.py` — runs `bench.vi` and writes parity diffs + timing/FPS/
   speedup summary to `out/benchmark.json` (and `out/bench_raw.json`).
+- `drive_demo.vi` — full-city free-roam driving demo (native selector):
+  streams the real gta_vc city data, spawns the Infernus on the Littleha road
+  (`-1094.5,-448.0`, north end of Littleha), drives north then east along the
+  cross street (`y~-335..-340`) and north on the `x~-1031.7` connector,
+  crossing the Littleha (`y < -319`) -> Little Haiti (`y > -319`) boundary
+  with the chase camera, collision, sector streaming (75 m load / 120 m
+  unload, 128/80 model/TXD cache so large ground collision meshes stay
+  active) and HUD enabled, and captures one `frame_N.ppm` every tick.
+- `run_drive_demo.py` — runs `drive_demo.vi` with the native backend,
+  encodes `out/drive/drive_littleha_haiti.mp4` (640x360 H.264, 30 fps from
+  one captured frame per tick, no frame interpolation), an animated GIF
+  (`480x270`, 10 fps) and a 6-frame contact sheet PNG, and verifies route
+  crossing, sector/collision streaming, streaming cleanliness and media
+  integrity in `out/drive/drive_demo_report.json`.
 
 ## Run
 

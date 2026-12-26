@@ -231,6 +231,27 @@ Measured on this host (`target/release/hivm --headless`,
   pure-Vine path (`tests_hud`/`tests_buffer` with `select_vine.vi`, no
   `native_backend` lib) successfully; default build then restored.
 
+### Full-city drive demo on native backend (Littleha -> Little Haiti)
+
+Added `drive_demo.vi` + `run_drive_demo.py` (see `slop/REVC_DRIVE_DEMO.md`):
+the full `gta_vc.dat` city is streamed while an Infernus drives from the
+Littleha road (`-1094.5,-448.0`) north, east along the cross street, and
+north on the `x~-1031.7` connector across `y=-319` into Little Haiti, with
+chase camera, collision, HUD and sector streaming on the native selector.
+Fast route validation (`route_probe9.vi`, same route/controller and
+`time_step=1.66665`) completed in 350 ticks with health 1000 and no
+collisions; the full native demo captures one frame per tick, encodes
+MP4/GIF/contact sheet and verifies crossing + streaming in
+`out/drive/drive_demo_report.json` — 343 frames / 350 ticks, route
+`(-1094.5,-447.6) -> (-1032.0,-307.6)` (Littleha -> Little Haiti, first
+Little Haiti frame 319), `waypoint_index=14/14`, health 1000, streaming
+loaded 24 / unloaded 10 sectors, collision instances added 168 / removed 78,
+warnings 0, MP4 H.264 640x360 30 fps 343 frames 11.43 s (3.99 MB), GIF
+480x270 10 fps (7.97 MB); render elapsed 755 s. A first full attempt with
+the old 55/70 m streaming window fell through the road after a huge ground
+mesh (`miamiland039`) was unloaded; widening to 75/120 m + cache 128/80
+fixed it (details in `slop/REVC_DRIVE_DEMO.md`).
+
 ### Remaining tests / limits
 
 - Geometry `id` is a bounded fingerprint, not a full cryptographic content
