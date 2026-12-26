@@ -199,3 +199,91 @@ compared with the tick-120 car position instead of the final car position).
 Legacy V0 `run.py` was rerun after restructure: **exit 0**, `verify.py`
 **45/45 PASS** (`state_hash=1848565296`, golden match; slice 72 drawn/78
 instances/80 models/31 TXDs, PPM hashes unchanged).
+
+## Follow-up fixes after screenshot review
+
+User feedback on the first free-roam screenshots: (1) player model looked tiny
+and (2) large white gaps in the pavement.
+
+### Player model tiny / flat
+
+- Root cause: `player.dff` has no default standing idle pose in its bind pose.
+  Raw geometry is a Y-up T-pose lying flat in Z-up world space (bbox
+  `1.746 x 1.836 x 0.355`, radius 1.279): `scene_update_rig_time` skinning with
+  the bind rig cancels the bind matrices (palette identity), so rendered
+  pixels were a foreshortened lying figure and appeared small/squat. This is
+  also what the original librw oracle fixture shows (`player_skinned_front34`
+  has the same flat T-pose).
+- Fix: added pure-library IFP package parser `librw/animation/ifp.vi`
+  (`ifp_find_animation`, `ifp_sample`; supports KR00/KRT0/KRTS, applies reVC
+  `CQuaternion::Invert`, bone tags, sequence names, roundsize/skip of
+  unrelated clips) and `scene::rig_pose_from_ifp` (maps sequences to HAnim
+  nodes by bone tag, fills rotation-only nodes with bind-local translations
+  reconstructed from bind matrices/parent stack, builds a one-pose HAnim
+  animation). `freeroam.vi` loads `anim/ped.ifp` through the Asset cap and
+  applies real `IDLE_stance` / `IDLE_armed` poses (armed while aiming/shooting,
+  stance otherwise). Posed skinned bbox is `0.643 x 0.388 x 1.835` with feet
+  at z=-1.014735, so `pl_matrix` lifts the mesh by `+1.014735` to stand on
+  `pl.pos`.
+- Alternatives considered:
+  - Static axis rotation/scale of bind pose (e.g. X+90°): rejected because
+    it would leave a T-pose with arms spread, not a natural standing pose.
+  - Hard-coded bone matrix edits: rejected, brittle; real IFP gives authentic
+    pose and is reusable for future walk/run animations.
+  - Full animation blend graph / locomotion transitions: deferred; current
+    captures apply a static pose at capture ticks (walk/run movement still
+    uses simplified ped physics; no animated blend cycles yet).
+- Verification: new `tests_assets.vi` checks IFP parse (22 sequences
+  `IDLE_stance`, root 76 frames, 21 `IDLE_armed`) and posed height/feet;
+  scenario `player_ifp idle_seqs=22 armed_seqs=21`; new screenshots show a
+  normal-height player (`freeroam_shoot/run/exit.png`).
+
+### White pavement gaps
+
+- Root cause: `miamiland176`/`177`/`178`/`039` etc. use IDE TXD `generic` and
+  reference `pavebsand256` + `road2_256`. `world::cache_get_txd` only read
+  `Generic.txd` entries inside `gta3.img`; both embedded copies lack
+  `pavebsand256` (they are not the loose VC `models/generic.txd`), so one
+  material per land mesh resolved to `None` and rendered flat white. Debug
+  script showed `miamiland176 unresolved=1` and mat0 textured=0 before the
+  fix.
+- Fix: added `world::cache_register_txd(&cache, name, &buf, len, source)` to
+  load an externally supplied TXD into `WorldCache.txds` as a `pinned` entry.
+  `TxCacheEntry` gained `pinned`; `streaming.vi` evict_txds skips pinned
+  entries and `streaming_reset` preserves them. `freeroam.vi`, `slice.vi`,
+  `video.vi` load loose `models/generic.txd` via the kernel `Asset` cap and
+  pin it before world assembly/streaming. Architecture stays pure: library
+  parses/owns decoded immutable textures; host glue supplies bytes.
+- Alternatives considered:
+  - Patch/rename IMG assets or references tree: rejected (references are
+    read-only and assets must not be edited).
+  - Load all external `models/*.txd`: broader than needed and ambiguous
+    override policy; deferred for a manifest-driven TXD resolver.
+  - Merge only missing textures from external generic.txd into embedded copy:
+    possible, but full loose `generic.txd` override matches VC's loose-file
+    precedence and avoids texture selection drift.
+  - Disable white material rendering or tint fallback: rejected as hiding a
+    content-resolution bug.
+- Verification: `tests_assets.vi` registers generic.txd and loads
+  `miamiland176` from IMG: `pinned=true reg=0 pave_idx=17 road_idx=16
+  unresolved=0 mats_tex=2`, and `ALL_REVC_ASSET_TESTS ok=true`. New scenario
+  PPMs contain **0 pure-white (255,255,255) pixels** (previously 11,784 in
+  the run frame) and show textured pavement/road; scenario state hash remains
+  `249653925`.
+
+
+### Follow-up verification
+
+- `run_freeroam.py`: **exit 0**, `verify_freeroam.py` **60/60 PASS** (new
+  `tests_assets` marker + 2 checks; timings: tests_assets 11.73s, freeroam
+  402.38s; state hash unchanged `249653925`).
+- `tests_assets.vi`: `ALL_REVC_ASSET_TESTS ok=true` (IFP parse, posed player
+  height 1.835m, generic.txd pinned override + `miamiland176 unresolved=0`);
+  scenario log `player_ifp idle_seqs=22 armed_seqs=21`; new PPMs contain 0
+  pure-white pixels.
+- Legacy V0 `run.py`: **exit 0**, `verify.py` **45/45 PASS** after the fix;
+  slice PPMs also have 0 pure-white pixels. `run_video.py`: **exit 0**,
+  26 frames re-rendered/encoded (`infernus_drive.mp4` hash updated, report
+  ok=true).
+- New screenshots synced to main `slop/screenshots/revc-freeroam/` and V0
+  slice/video refreshed in `slop/screenshots/revc-vslice/`.

@@ -398,3 +398,17 @@ eviction/compaction/remap under tight budgets (models_evicted=7,
 txds_evicted=9, cache 5/3, deterministic snapshot equal).
 
 Full scenario results and verification are in `slop/REVC_FREEROAM.md`.
+
+## Follow-up: loose `models/generic.txd` override
+
+`cache_get_txd` only searches `gta3.img`; its embedded `Generic.txd` copies
+lack `pavebsand256`, making `miamiland*` pavement render flat white. Added
+`world::cache_register_txd` + `TxCacheEntry.pinned`: experiments load loose
+`models/generic.txd` via Asset and pin it before streaming/assembly;
+`evict_txds` skips pinned entries and `streaming_reset` preserves them. In the
+scenario the external TXD counts in cache/loaded stats via `cache.txds`
+(`generic` index 0); no eviction policy changes for normal TXDs. Verified by
+`tests_assets.vi` (`miamiland176 unresolved=0`) and zero pure-white pixels in
+new scenario PPMs. Alternatives (patching references, merging only missing
+textures, loading all loose TXDs, hiding white materials) documented in
+`slop/REVC_FREEROAM.md`.

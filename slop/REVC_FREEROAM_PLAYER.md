@@ -519,3 +519,14 @@ workstream):
   step up >0.2, swimming/climbing/carjacking, NPC AI.
 - Host input/mouse/gamepad events and key bindings beyond `Pad` mapping;
   reload control is a documented deviation (Select).
+
+## Follow-up: player pose (screenshot review)
+
+Player.dff bind pose is a flat Y-up T-pose; rendering it without an animation
+made the player look tiny/squat. Added `librw/animation/ifp.vi` IFP reader +
+`scene::rig_pose_from_ifp`, and `freeroam.vi` now applies real `ped.ifp`
+`IDLE_stance` / `IDLE_armed` poses with a `+1.014735` feet-to-ground lift.
+Posed skinned bbox: `0.643 x 0.388 x 1.835`, feet z `-1.014735` -> standing
+1.835 m tall. Checked by `tests_assets.vi` and new screenshots. See
+`slop/REVC_FREEROAM.md` for alternatives (static rotation/T-pose, hard-coded
+bones rejected; locomotion blend graph deferred).

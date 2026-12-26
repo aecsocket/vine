@@ -45,6 +45,7 @@ UNIT_MARKERS = [
     ("tests_ped", "ALL_REVC_PED_TESTS ok=true"),
     ("tests_hud", "ALL_REVC_HUD_TESTS ok=true"),
     ("tests_camera", "ALL_REVC_CAMERA_TESTS ok=true"),
+    ("tests_assets", "ALL_REVC_ASSET_TESTS ok=true"),
     ("tests_streaming", "ALL_REVC_STREAMING_TESTS ok=true"),
     ("freeroam", "ALL_REVC_FREEROAM ok=true"),
 ]

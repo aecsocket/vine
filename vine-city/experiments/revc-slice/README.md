@@ -47,6 +47,9 @@ no shared mutable globals/threads. Experiments load assets through the kernel
   movement/action tests.
 - `tests_hud.vi`, `tests_camera.vi`: HUD render tests across resolutions and
   camera mode/collision/determinism tests.
+- `tests_assets.vi`: IFP animation parsing (`ped.ifp` `IDLE_stance` /
+  `IDLE_armed`), upright skinned player pose height/ground checks, and loose
+  `models/generic.txd` override resolving `miamiland176` pavement materials.
 - `tests_streaming.vi`: full-city manifest/IDE/IPL/COL load, sector load/unload
   hysteresis, bounded refcount/LRU cache eviction/compaction, collision
   instance streaming, deterministic repeated focus trajectories.
@@ -114,8 +117,12 @@ Notes in the main workspace `slop/REVC_VERTICAL_SLICE.md`,
   no wheel spin visuals/buoyancy/detailed damage; legacy kinematic slice API
   retained for V0 compatibility.
 - Player/weapons: subset of on-foot actions (walk/run/sprint/crouch/jump/aim/
-  shoot/melee/reload/switch/enter/exit); no ragdoll/swimming/special fire
-  modes; simplified ped animation/state.
+  shoot/melee/reload/switch/enter/exit); the skinned player uses static real
+  `ped.ifp` poses (`IDLE_stance` / `IDLE_armed`) with a feet-to-ground lift,
+  not a full locomotion animation/blend graph; no ragdoll/swimming/special
+  fire modes. The loose `models/generic.txd` is registered as a pinned cache
+  override so generic world pavement textures resolve (the legacy
+  `Generic.txd` copies inside `gta3.img` lack `pavebsand256`).
 - HUD: real glyphs/disc/arrow/north/blip assets but radar uses fallback
   disc/grid instead of real `gta3.img` radar map tiles; no full Radar.cpp tile
   streaming.

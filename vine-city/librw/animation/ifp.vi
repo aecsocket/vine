@@ -1,0 +1,219 @@
+/// RenderWare IFP animation package reader (reVC `CAnimManager::LoadAnimFile`)
+/// for skeletal (HAnim) clips such as `anim/ped.ifp`.  Pure library: reads a
+/// caller-supplied Buffer with explicit byte length; no host IO.
+use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #librw::gta::text::ascii_lower;
+use #librw::plugins::math::{Vec3, Quat, quat, quat_conj, quat_normalize, quat_slerp, vec3, vec3_lerp};
+use #librw::plugins::stream::{ld_u32, ld_i32, ld_f32, ld_u8};
+
+const ID_ANPK: N32 = 0x4B504E41; // "ANPK"
+const ID_INFO: N32 = 0x4F464E49; // "INFO"
+const ID_NAME: N32 = 0x454D414E; // "NAME"
+const ID_DGAN: N32 = 0x4E414744; // "DGAN"
+const ID_CPAN: N32 = 0x4E415043; // "CPAN"
+const ID_ANIM: N32 = 0x4D494E41; // "ANIM"
+const ID_KRTS: N32 = 0x5354524B; // "KRTS"
+const ID_KRT0: N32 = 0x3054524B; // "KRT0"
+const ID_KR00: N32 = 0x3030524B; // "KR00"
+
+pub struct* IfpKey(pub {
+  time: F32,
+  quat: Quat,
+  trans: Vec3,
+  has_trans: Bool,
+});
+
+pub struct* IfpSequence(pub {
+  name: String,
+  bone_tag: I32,
+  frames: Array[IfpKey],
+});
+
+pub struct* IfpAnimation(pub {
+  name: String,
+  sequences: Array[IfpSequence],
+});
+
+fn round4(n: N32) -> N32 {
+  if (n & 3) != 0 { n + (4 - (n & 3)) } else { n }
+}
+
+fn read_cstr(&b: &Buffer, start: N32, max_len: N32) -> String {
+  let chars = [];
+  let i = 0;
+  let stop = false;
+  while i < max_len and !stop {
+    let c = ld_u8(&b, start + i);
+    if c == 0 { stop = true; } else { chars.push_back(c as Char); i += 1; }
+  }
+  chars as String
+}
+
+fn read_f32_at(&b: &Buffer, off: N32) -> F32 { ld_f32(&b, off) }
+
+fn parse_dgan(&b: &Buffer, payload: N32, end: N32) -> Result[Array[IfpSequence], String] {
+  let sequences: Array[IfpSequence] = Array::empty;
+  if payload + 8 > end { return Err("ifp: truncated INFO"); }
+  if ld_u32(&b, payload) != ID_INFO { return Err("ifp: missing DGAN.INFO"); }
+  let isz = ld_u32(&b, payload + 4);
+  if payload + 8 + isz > end or isz < 4 { return Err("ifp: bad INFO size"); }
+  let nseq = ld_u32(&b, payload + 8);
+  let mut_p = payload + 8 + round4(isz);
+  let k = 0;
+  while k < nseq {
+    if mut_p + 16 > end { return Err("ifp: truncated sequence header"); }
+    if ld_u32(&b, mut_p) != ID_CPAN { return Err("ifp: missing CPAN"); }
+    // CPAN size spans the whole sequence subtree in IFP; the ANIM child
+    // follows immediately after the 8-byte header.
+    mut_p += 8;
+    if mut_p + 8 > end or ld_u32(&b, mut_p) != ID_ANIM {
+      return Err("ifp: missing ANIM");
+    }
+    let asz = ld_u32(&b, mut_p + 4);
+    let apay = mut_p + 8;
+    if asz < 32 or apay + round4(asz) > end { return Err("ifp: bad ANIM size"); }
+    let seq_name = read_cstr(&b, apay, 28);
+    let num_frames = ld_u32(&b, apay + 28);
+    let bone_tag: I32 = if asz >= 44 { ld_i32(&b, apay + 40) } else { -1 };
+    mut_p = apay + round4(asz);
+    let frames: Array[IfpKey] = Array::empty;
+    if num_frames > 0 {
+      if mut_p + 8 > end { return Err("ifp: truncated keys header"); }
+      let kident = ld_u32(&b, mut_p);
+      mut_p += 8;
+      let step = if kident == ID_KRTS { 44 } else {
+        if kident == ID_KRT0 { 32 } else {
+          if kident == ID_KR00 { 20 } else { return Err("ifp: unknown keyframe chunk"); }
+        }
+      };
+      let total = num_frames * step;
+      if mut_p + total > end { return Err("ifp: truncated keyframes"); }
+      let fi = 0;
+      while fi < num_frames {
+        let o = mut_p + fi * step;
+        let qraw = quat(
+          read_f32_at(&b, o), read_f32_at(&b, o + 4),
+          read_f32_at(&b, o + 8), read_f32_at(&b, o + 12),
+        );
+        // reVC CQuaternion::Invert negates x/y/z on IFP load.
+        let q = quat_normalize(quat_conj(qraw));
+        if kident == ID_KR00 {
+          frames.push_back(IfpKey({
+            time: read_f32_at(&b, o + 16),
+            quat: q,
+            trans: vec3(0.0, 0.0, 0.0),
+            has_trans: false,
+          }));
+        } else {
+          if kident == ID_KRT0 {
+            frames.push_back(IfpKey({
+              time: read_f32_at(&b, o + 28),
+              quat: q,
+              trans: vec3(read_f32_at(&b, o + 16), read_f32_at(&b, o + 20), read_f32_at(&b, o + 24)),
+              has_trans: true,
+            }));
+          } else {
+            frames.push_back(IfpKey({
+              time: read_f32_at(&b, o + 40),
+              quat: q,
+              trans: vec3(read_f32_at(&b, o + 16), read_f32_at(&b, o + 20), read_f32_at(&b, o + 24)),
+              has_trans: true,
+            }));
+          }
+        }
+        fi += 1;
+      }
+      mut_p += total;
+    }
+    sequences.push_back(IfpSequence({ name: seq_name, bone_tag, frames }));
+    k += 1;
+  }
+  Ok(sequences)
+}
+
+/// Find and parse one animation clip (case-insensitive name match) from an
+/// IFP package buffer, skipping unrelated animation DGAN blocks.
+pub fn ifp_find_animation(
+  &b: &Buffer,
+  len: N32,
+  name: String,
+) -> Result[IfpAnimation, String] {
+  if len < 24 or ld_u32(&b, 0) != ID_ANPK {
+    return Err("ifp: missing ANPK header");
+  }
+  if ld_u32(&b, 8) != ID_INFO {
+    return Err("ifp: missing file INFO");
+  }
+  let info_sz = ld_u32(&b, 12);
+  if 16 + info_sz > len { return Err("ifp: truncated file INFO"); }
+  let num_anims = ld_u32(&b, 16);
+  let mut_p = 16 + round4(info_sz);
+  let target = ascii_lower(name);
+  let j = 0;
+  while j < num_anims {
+    if mut_p + 8 > len { break; }
+    if ld_u32(&b, mut_p) != ID_NAME {
+      return Err("ifp: missing NAME");
+    }
+    let nsz = ld_u32(&b, mut_p + 4);
+    let anim_name = read_cstr(&b, mut_p + 8, nsz);
+    mut_p += 8 + round4(nsz);
+    if mut_p + 8 > len { break; }
+    if ld_u32(&b, mut_p) != ID_DGAN {
+      return Err("ifp: missing DGAN");
+    }
+    let dsz = ld_u32(&b, mut_p + 4);
+    let dstart = mut_p + 8;
+    let dend = dstart + round4(dsz);
+    if dend > len { return Err("ifp: truncated DGAN"); }
+    if ascii_lower(anim_name) == target {
+      let sequences = match parse_dgan(&b, dstart, dend) {
+        Ok(s) { s }
+        Err(e) { return Err(e); }
+      };
+      return Ok(IfpAnimation({ name: anim_name, sequences }));
+    }
+    mut_p = dend;
+    j += 1;
+  }
+  Err("ifp: animation not found")
+}
+
+
+pub struct* IfpSample(pub {
+  quat: Quat,
+  trans: Vec3,
+  has_trans: Bool,
+});
+
+/// Sample a sequence at an absolute time (seconds); clamps outside the clip.
+pub fn ifp_sample(&seq: &IfpSequence, time: F32) -> Option[IfpSample] {
+  let n = seq.frames.len();
+  if n == 0 { return None(); }
+  let f0 = seq.frames.get(0).assume();
+  if time <= f0.time or n == 1 {
+    return Some(IfpSample({ quat: f0.quat, trans: f0.trans, has_trans: f0.has_trans }));
+  }
+  let mut_k: N32 = 0;
+  let mut_i = 1;
+  while mut_i < n {
+    let f = seq.frames.get(mut_i).assume();
+    if f.time <= time { mut_k = mut_i; }
+    mut_i += 1;
+  }
+  let a = seq.frames.get(mut_k).assume();
+  if mut_k + 1 >= n {
+    return Some(IfpSample({ quat: a.quat, trans: a.trans, has_trans: a.has_trans }));
+  }
+  let b = seq.frames.get(mut_k + 1).assume();
+  let dt = b.time - a.time;
+  let alpha = if dt > 0.0 { (time - a.time) / dt } else { 0.0 };
+  let q = quat_normalize(quat_slerp(a.quat, b.quat, alpha));
+  if a.has_trans and b.has_trans {
+    return Some(IfpSample({
+      quat: q, trans: vec3_lerp(a.trans, b.trans, alpha), has_trans: true,
+    }));
+  }
+  Some(IfpSample({ quat: q, trans: a.trans, has_trans: a.has_trans }))
+}

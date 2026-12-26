@@ -2,7 +2,8 @@
 """Run the reVC free-roam suites + integrated free-roam scenario, then verify.
 
 Runs all unit suites (core, script, vehicle, collision, weapon, ped, HUD,
-camera, streaming) and the full-city streaming free-roam scenario, writes
+camera, assets/IFP/TXD override, streaming) and the full-city streaming
+free-roam scenario, writes
 logs/PPMs/stats under out/, converts preview PNGs/contact sheet if ImageMagick
 is available, and invokes verify_freeroam.py.
 """
@@ -40,6 +41,7 @@ RUNS = [
     ("tests_ped", "tests_ped.vi", CORE_LIBS),
     ("tests_hud", "tests_hud.vi", CORE_LIBS),
     ("tests_camera", "tests_camera.vi", CORE_LIBS),
+    ("tests_assets", "tests_assets.vi", SLICE_LIBS),
     ("tests_streaming", "tests_streaming.vi", SLICE_LIBS),
     ("freeroam", "freeroam.vi", SLICE_LIBS),
 ]
