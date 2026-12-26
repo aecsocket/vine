@@ -182,3 +182,162 @@ Verified via `python3 vine-city/testbench/librw/run_oracle.py` and
    framing, not pixels).
 5. Decide DXT RGB565 rounding policy in Vine port and update fixtures/report
    once port matches.
+
+---
+
+## Expansion — new Vine librw-core oracle, corpus & GL3 scenarios (`exp/librw-oracle2`, Dec 2026)
+
+Status: **implemented and verified** on branch `exp/librw-oracle2` (base
+`d7c283bc`, all subsystems merged).  Detailed corpus note:
+`slop/ORACLE_CORPUS.md`.  Experiment summary/report:
+`vine-city/experiments/librw-oracle/{README.md,results/parity_report.json}`.
+Owned testbench files updated/added under `vine-city/testbench/librw/**`;
+`vine-city/librw/**` was **not modified**.
+
+### What changed
+
+- **Generic Vine core dumper (`vine_librw_dump.vi` + `run_vine_librw_dump.py`)**:
+  uses `#librw` core modules (`clump`, `geometry`, `material`, `texture`,
+  `raster`, `animation/hanim+skin`, `plugins/matfx`) — not `mesh_lib` — and
+  emits `vine-librw-dump/1` JSON with the oracle FNV-1a 64 hashing contract.
+  `run_vine_librw_dump.py` generates a temp entrypoint with asset jobs and
+  runs `hivm` with `--lib vine-city/librw`.
+- **New comparator (`compare_librw_core.py`)**: compares oracle vs new Vine
+  dumper for all TXD texture metadata/levels (raw + decoded RGBA hashes/alpha
+  stats, all mips), frame/atomic/geometry/morph/mesh/material/skin/matfx/hanim
+  records, bounds/totals and plugin ID inventory; records not-yet-emitted
+  fields as `known_gaps` (never silently ignores actual mismatches).  Old
+  `compare.py` (legacy `mesh_lib` parser) kept available and still works.
+- **Corpus (`corpus_manifest.json` + `run_corpus.py`)**: stable 16-asset
+  manifest (relative sources/`gta3.dir` entries + feature tags, no game
+  bytes), temp extraction under `/tmp/opencode/librw-oracle-corpus`, oracle +
+  Vine dumps + comparison.  Covers vehicles (`infernus`, `admiral`, `banshee`,
+  `taxi`), generic wheels, skinned peds (`player`, `wmyri`), world/LOD
+  (`lh_haiblockc1`, `gf_clubhouse1`+`golf_clubhouse1.txd`, `LODbuildws07`),
+  loose TXDs (`generic.txd`, `hud.txd`, `MISC.TXD`, `particle.txd`), and
+  standalone generic DFFs (`arrow.DFF`, `zonecylb.DFF`).
+- **GL3 render oracle scenarios (`src/render_capture.cpp` + fixtures)**:
+  - model options for camera/FOV (`--fov`, `--eye/--target/--up`),
+    lights (`--ambient`, `--directional`, `--dir-angle`), fog (`--fog-start`,
+    `--fog-color`), states (`--cull`, `--ztest`, `--zwrite`, `--filter`), and
+    `--filter-hidden`;
+  - corrected wheels assembly via `--wheels-dff/--wheels-txd`: raw NodeName
+    frame mapping finds `wheel_rim_l0`, scales geometry 0.74, attaches four
+    atomics to Infernus `wheel_rf/rb/lf/lb_dummy` frames; `--filter-hidden`
+    removes `_dam/_vlo/_lo` atomics;
+  - synthetic scenarios: `synthetic_alpha` (opaque/semi-alpha/alpha-0 +
+    texture checker cutout), `synthetic_lighting` (3 normals + ambient/
+    directional light), `synthetic_fog` (4 depths, fog start/far/color),
+    `synthetic_mip` (64x64 autogen-mip checker with nearest/linear/
+    mipnearest/miplinear + wrap/clamp), `synthetic_im2d_charset` (im2d rects/
+    line + VGA Charset text);
+  - 7 deterministic PPM+JSON fixtures committed under `fixtures/`:
+    Infernus raw no-wheels, corrected Infernus+wheels, and the five synthetic
+    scenarios (model 320x240; synthetic 160x120).
+- **End-to-end runner (`run_parity.py`)**: builds oracle binaries (outside
+  repo in `/tmp/opencode/librw-oracle-build`), runs Infernus+wheels + corpus
+  data comparisons, runs each render scenario twice for determinism and
+  compares to committed fixtures, records informational Vine-vs-oracle render
+  diffs, writes `vine-city/experiments/librw-oracle/results/parity_report.json`.
+  `--update-fixtures` writes committed fixtures; temp work dir default
+  `/tmp/opencode/librw-oracle-parity`.
+
+### Findings / verification
+
+- `python3 vine-city/testbench/librw/run_parity.py` → **`summary.ok=true`**:
+  - Infernus+wheels data: **3673/3673 checks match**, 0 mismatches; all
+    decoded mip pixel hashes match (new core already uses librw
+    `v*255/(31|63)` RGB565 expansion).
+  - Corpus data: **20317/20317 checks match**, 0 mismatches across 16
+    manifest assets (14 TXD + 12 clump records).
+  - Render: 7/7 scenarios deterministic + fixture hash match.  Corrected
+    Infernus+wheels oracle fixture `fnv1a64=5214576c650defba`, non-bg 12359,
+    matches existing Vine corrected render coverage exactly (non-bg 12359,
+    IoU 1.0, MAE 0.5227/channel, 1.689% pixels diff >8 — expected backend
+    shading difference).  Raw no-wheels oracle fixture unchanged
+    (`66b46821bd33b6de`); vs Vine filtered no-wheels known diff IoU 0.9148.
+- Bugs/issues found and handled without editing `librw`:
+  - Vine/hivm linear ordering: calling `b.byte_len()` inline while also
+    borrowing `&b` in the same call creates latent net-cycle runtime failure
+    (`Error: the net did not return its IO handle / vicious circle`).  Compute
+    `len` in a local first.
+  - Vine shadowing inside a loop (`let h = h8(h,...)` then later `h = ...`)
+    leaves outer `h` unchanged; fixed `hash_colors`.  This initially made all
+    prelit color hashes FNV-empty; world corpus caught it.
+  - Old skin format has `0xdeaddead` 4-byte tag before each 64-byte inverse
+    matrix; fixed skin inverse-matrix hash for `player`/`wmyri` to match
+    oracle (all four skin hashes now compared).
+  - `LODbuildws07` pair: librw `--pair` appends 3 raster-less dummy textures
+    for unresolved DFF material refs (29 TXD -> 32 dumped), Vine core leaves
+    dictionary at 29; comparator validates trailing extras are raster-less and
+    compares all 29 real textures (documented `txd.pair_dummy_textures`).
+  - Synthetic unlit geometry in librw GL3 rendered black without `PRELIT`
+    vertex colors because the default vertex shader always reads `in_color`
+    (GL default attribute 0,0,0,1); synthetic quads now provide opaque-white
+    prelit colors so material/texture modulation behaves as intended.
+- `python3 vine-city/testbench/librw/compare.py --skip-run --skip-vine`
+  still runs the legacy parser compare (`structural_ok=true`, 34 expected old
+  `mesh_lib` DXT1 RGB565 failures recorded in old report); old fixtures kept.
+- Corpus scan of all 4617 DFF entries in `models/gta3.img` found **no**
+  2dfx (`0x0253F2F8`), extra-color (`0x0253F2F9`) or collision (`0x0253F2FA`)
+  plugin signatures; those raw-preservation paths remain known gaps/untested.
+  `lh_*`/`LOD*` world samples do exercise SKYMIPMAP/DXT/mip and many
+  materials; `player`/`wmyri` exercise Skin/HAnim/Rights.
+
+### Alternatives considered (new work)
+
+1. **Use an independent Vine raw exporter per corpus asset / patch
+   `mesh_lib.vi`** — rejected: new port must use `#librw` core modules;
+   temp generated entrypoint + reusable `vine_librw_dump.vi` avoids touching
+   tracked library and scales to arbitrary jobs.
+2. **Hash only structural fields or skip decoded pixels** — rejected:
+   requirement is structural *and* pixel-hash parity; full mip raw+decoded
+   hashing passed corpus (and deduplicated level0 decode saved ~half the
+   runtime).
+3. **Patch `vine-city/librw` to add missing fields (unique_rgba, raw
+   scanner, hierarchy tables)** — deferred/rejected for this experiment
+   (avoid edits owned by other agents; no core bug found in compared fields).
+   Dumper omissions are recorded as known gaps instead.
+4. **Render wheels as a separate `World` clump at origin or only wheel-only
+   capture** — rejected in favor of corrected static attachment (raw NodeName
+   frame map + 4 scaled geometry atomics on dummy frames) because it matches
+   Vine preprocessing and gives exact coverage/IoU comparison; still cheap in
+   the existing GL3 harness (no new build dependency).
+5. **Use `sk::InitRW`/skeleton for GL3 scenarios** — rejected: render_capture
+   already has minimal Engine open/start and SDL2 offscreen setup; synthetic
+   scenario helpers construct Raster/Texture/Geometry/Clump/World directly,
+   and `Charset::open()` is called explicitly for im2d/charset.
+6. **Make synthetic textures from PNG files / assets** — rejected: procedural
+   Raster upload keeps scenarios deterministic and asset-free; checker/mip
+   patterns are generated in C++ and uploaded via `Raster::lock/unlock`.
+7. **Write fresh fixtures unconditionally from `run_parity.py`** — rejected
+   by default (would mask fixture drift); default compares to committed
+   fixtures and fails on mismatch, `--update-fixtures` is explicit.
+
+### Known gaps / limitations
+
+See `slop/ORACLE_CORPUS.md` for the full list; main ones: Vine dumper does
+not emit `unique_rgba`, raw extension paths/payload hashes, typed UVAnim/
+UserData/MatFX embedded texture refs, HAnim hierarchy tables, skin RLE/split
+data, light/camera objects, or 2dfx/collision/extra-color blob summaries;
+GL3 render parity is deterministic-oracle + coverage/metrics comparison, not
+byte-exact against Vine's software renderer; corpus full data run ~2 min;
+no Vine implementation of the synthetic render suite yet (Vine render
+library tests exist separately in `experiments/librw-render`).
+
+### Open questions / next experiments
+
+1. Wire `#librw::plugins` typed parsers (UVAnim/UserData/MatFX embedded
+   textures/Skin split/HAnim hierarchy) into core/dumper path and compare
+   those fields; add a synthetic fixture containing 2dfx/extra-colors/
+   collision chunks (or raw-scan preservation tests) since VC archive DFFs
+   lacked them.
+2. Add Vine-renderer scenario runner matching the five synthetic GL3 fixtures
+   with tolerance metrics (alpha/blend, lighting, fog, mip/filter, im2d/
+   charset) and canonicalize cross-backend tolerance thresholds.
+3. Optimize corpus dumping (parallelize per-asset jobs or cache decoded
+   texture hashes) so full parity runs are < 30 s; keep `unique_rgba` deferred
+   unless a use case needs it.
+4. Investigate/remove latent hivm linear-net post-flush warning for
+   generated string-heavy dumpers (valid JSON is currently accepted with
+   warning).

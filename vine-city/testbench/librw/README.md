@@ -11,13 +11,30 @@ Artifacts:
   Emits deterministic JSON with exact values/hashes for clumps, frames,
   atomics, geometries, materials, plugins, and TXD dictionaries/textures.
 - `src/render_capture.cpp` — GL3 offscreen rendering oracle.  Uses SDL2's
-  `offscreen` EGL driver (Mesa llvmpipe) to render a DFF(+TXD) and write a P6
+  `offscreen` EGL driver (Mesa llvmpipe) to render a DFF(+TXD) model scene
+  (with optional corrected wheels attachment / hidden-atomic filtering and
+  configurable camera/lights/fog/render states) or a synthetic scenario
+  (alpha/blend, lighting, fog, texture filter/mip, im2d+charset), writing a P6
   PPM + JSON metadata.  No X11/Wayland server needed.
 - `build.sh`, `Makefile` — direct `g++`/`gcc` build (no cmake/premake needed).
-- `compare.py` — compares the librw oracle against the Vine parser (via a
-  temporary appended harness over the tracked `mesh-base/mesh_lib.vi`) and
-  against the existing `mesh_info.json`/`verification.json` references.
-- `run_oracle.py` — one-command build + dump + compare + render capture.
+- `compare.py` — legacy Vine `mesh_lib` parser comparison (temporary appended
+  exporter over tracked `mesh-base/mesh_lib.vi`, plus existing
+  `mesh_info.json`/`verification.json` references); kept available.
+- `vine_librw_dump.vi` + `run_vine_librw_dump.py` — generic Vine dumper using
+  the new `#librw` core modules (clump/geometry/material/texture/raster/
+  plugins) for `librw-oracle-dump/1`-shape JSON with FNV-1a 64 hashes.
+- `compare_librw_core.py` — compares `librw_dump` JSON against the new Vine
+  dumper JSON (structural fields, mesh/skin/matfx hashes, all mip raw+decoded
+  RGBA hashes, plugin ID inventory), reporting known-gap fields separately.
+- `corpus_manifest.json` + `run_corpus.py` — stable VC corpus manifest
+  (relative install sources/archive entry names only, no game bytes) and
+  extractor/oracle/Vine/compare runner.  Extracts archive entries to a temp
+  work dir (default `/tmp/opencode/librw-oracle-corpus`).
+- `run_parity.py` — end-to-end parity runner: builds oracle binaries, runs
+  Infernus+wheels and corpus data comparisons, captures all render scenarios
+  twice for determinism/fixture match, writes `parity_report.json`.
+- `run_oracle.py` — legacy one-command build + NULL dump + old parser compare +
+  single render capture (kept working; `run_parity.py` is the new full runner).
 - `vine_dump_body.vi` + `run_vine_parser_dump.py` — read-only harness that
   concatenates an exporter body into a temporary copy of the tracked Vine
   `mesh_lib.vi` (keeping module-private struct access) and runs `hivm`.
@@ -32,18 +49,32 @@ cd /var/home/boris/Projects/worktrees/vine-city/exp-librw-oracle
 # Build both oracle binaries (NULL dump + GL3 renderer).
 ./vine-city/testbench/librw/build.sh all
 
-# Run everything: build, oracle dump, Vine parser dump, compare, render fixture.
+# New full parity run: builds, Infernus+wheels + corpus data compare,
+# render scenario determinism/fixture checks, writes results/parity_report.json.
+python3 vine-city/testbench/librw/run_parity.py
+
+# Legacy run (mesh_lib parser compare + single Infernus render fixture).
 python3 vine-city/testbench/librw/run_oracle.py
 
 # Or separately:
 ./vine-city/testbench/librw/build.sh dump
 ./vine-city/testbench/librw/build.sh render
-python3 vine-city/testbench/librw/compare.py
+python3 vine-city/testbench/librw/compare.py                  # old parser compare
+python3 vine-city/testbench/librw/run_corpus.py               # corpus only
+python3 vine-city/testbench/librw/compare_librw_core.py \
+    --oracle /tmp/opencode/librw-oracle-parity/librw_oracle_infernus_wheels.json \
+    --vine /tmp/opencode/librw-oracle-parity/vine_librw_infernus_wheels.json
 ./target/release/hivm vine-city/testbench/librw/vine_dump_main.vi \
     --lib /tmp/opencode/librw-oracle-build/vine/mesh_lib.vi \
     --lib hivm/hivm --headless
 # (run_vine_parser_dump.py creates that temporary combined mesh_lib.vi)
 ```
+
+`run_parity.py` accepts `--skip-build`, `--skip-corpus`, `--skip-render`,
+`--update-fixtures`, `--work-dir DIR`, `--report FILE`.  All generated dumps,
+extracted corpus entries, and builds live under `/tmp/opencode` (override with
+`LIBRW_ORACLE_BUILD` / `LIBRW_PARITY_WORK`); only small fixtures/reports are
+committed.
 
 `build.sh` auto-detects:
 
@@ -57,8 +88,8 @@ python3 vine-city/testbench/librw/compare.py
   lib64/lib paths).
 
 `make` convenience targets: `make dump`, `make render`, `make compare`,
-`make oracle`, `make render-fixture`, `make clean` (removes only the external
-build dir).
+`make oracle`, `make render-fixture`, `make parity`, `make corpus`, `make
+clean` (removes only the external build dir).
 
 ## `librw_dump` CLI and output schema
 
@@ -177,6 +208,129 @@ All `*_hash` fields are **FNV-1a 64-bit** (`offset=1469598103934665603`,
   `Image` after `Raster::toImage()`/`convertTo32()`.
 
 Float JSON values use `%.9g` (round-trip for float32); NaN/Inf emit `null`.
+
+## New Vine librw-core data oracle compare
+
+`vine_librw_dump.vi` parses assets with the new `#librw` core modules
+(`clump`, `geometry`, `material`, `texture`, `raster`, `animation`, `plugins`)
+and emits `vine-librw-dump/1` JSON mirroring the NULL oracle hashing contract.
+`run_vine_librw_dump.py` generates a temporary entrypoint with asset jobs baked
+in (the dumper itself takes no CLI args), runs `hivm --lib vine-city/librw
+--lib vine-city/testbench/librw/vine_librw_dump.vi`, and validates the JSON.
+
+```sh
+A=vine-city/references/gtavc
+python3 vine-city/testbench/librw/run_vine_librw_dump.py \
+  --pair $A/extracted/infernus.dff,$A/extracted/infernus.txd \
+  --pair $A/models/generic/wheels.DFF,$A/models/generic/wheels.TXD \
+  --out /tmp/opencode/vine_librw_infernus_wheels.json
+python3 vine-city/testbench/librw/compare_librw_core.py \
+  --oracle vine-city/testbench/librw/fixtures/librw_oracle_infernus_wheels.json \
+  --vine /tmp/opencode/vine_librw_infernus_wheels.json \
+  --report /tmp/opencode/core_cmp_inf.json
+```
+
+`compare_librw_core.py` checks TXD metadata/levels (raw level hashes and
+decoded RGBA hashes/alpha stats for **every** mip level, level0 hash),
+clump/frame/atomic/geometry/morph/mesh/material records, MatFX type/effect
+coefficients/blends, Skin counts and all four hashes (including legacy
+`0xdeaddead`-prefixed inverse matrix hashes), HAnim per-frame id/hierarchy
+flags, world bounds/totals, and plugin chunk ID inventory.  It reports fields
+not emitted/modeled yet as `known_gaps` rather than failures (unique RGBA
+count, texture refcounts/raw_stride, embedded MatFX texture refs, raw
+extension payload hashes/paths, UVAnim/UserData/pipeline, HAnim hierarchy
+tables/matrices, skin RLE split data, light/camera objects, 2dfx/extra-color/
+collision raw payloads).  Infernus+wheels: **3673/3673 checks match**; the new
+core already uses librw's `v*255/(31|63)` RGB565 expansion, so all decoded
+pixel hashes match.
+
+## VC corpus (`corpus_manifest.json` + `run_corpus.py`)
+
+`corpus_manifest.json` is a stable list of 16 representative assets with
+relative install sources or `models/gta3.dir` entry names and feature tags:
+vehicles (`infernus`, `admiral`, `banshee`, `taxi`), generic wheels, skinned
+peds (`player`, `wmyri` with Skin + HAnim hierarchy), world samples
+(`lh_haiblockc1` lh building, `gf_clubhouse1` paired with
+`golf_clubhouse1.txd`, `LODbuildws07` LOD), loose TXDs (`generic.txd`,
+`hud.txd`, `MISC.TXD`, `particle.txd`), and standalone generic DFFs
+(`arrow.DFF`, `zonecylb.DFF`).  No game bytes are committed; `run_corpus.py`
+extracts archive entries into a temp work dir, runs both NULL oracle and Vine
+dumpers on the identical job order, and calls `compare_librw_core.py`.
+
+```sh
+python3 vine-city/testbench/librw/run_corpus.py \
+  --summary-out /tmp/opencode/corpus_summary.json
+```
+
+Result (current corpus): **20317/20317 checks match**, 14 TXD + 12 clump
+comparisons, 0 mismatches.  Known gaps are listed in
+`parity_report.json` / `slop/ORACLE_CORPUS.md`; note that
+`LODbuildws07.txd` has 29 TXD textures but paired DFF material refs for 3
+missing names cause librw `--pair` to append 3 raster-less dummy textures to
+the dumped dictionary (Vine core does not mutate the dictionary); the
+comparator treats those trailing dummy entries as an oracle pair-loading
+artifact and matches all 29 real textures.  No 2dfx/collision/extra-color
+plugin chunks were present in the selected VC corpus (an archive-wide DFF scan
+for those plugin IDs found none), so that raw-preservation path remains a
+documented gap/untested area.
+
+## GL3 render oracle scenarios
+
+`render_capture` keeps the original model invocation and adds:
+
+- model options: `--fov DEG`, custom camera `--eye/--target/--up x,y,z`,
+  `--ambient r,g,b`, `--directional r,g,b`, `--dir-angle DEG`, `--fog-start F`,
+  `--fog-color RRGGBB`, `--cull none|back|front`, `--ztest 0|1`,
+  `--zwrite 0|1`, `--filter NAME`, `--filter-hidden`;
+- corrected wheels assembly: `--wheels-dff FILE --wheels-txd FILE` loads a
+  second DFF/TXD pair, finds `wheel_rim_l0` via raw NodeName frame mapping,
+  scales its geometry vertices/bounds by `0.74`, and attaches four atomics to
+  the Infernus `wheel_rf/rb/lf/lb_dummy` frames; `--filter-hidden` removes
+  `_dam`/`_vlo`/`_lo` atomics before framing/rendering (mirrors reVC/Vine
+  static vehicle preprocessing);
+- synthetic scenarios via `--scenario`:
+  - `synthetic_alpha` (160x120): opaque red, semi-transparent blue, alpha-0
+    green quads + checker texture alpha cutout; depth test/write off.
+  - `synthetic_lighting`: three quads with different vertex normals and
+    ambient+directional world lights, material surface props.
+  - `synthetic_fog`: four quads at z=2,0,-2,-4; fog start/far/color configured
+    (`--far 12 --fog-start 3 --fog-color 806040 --clear 101018`).
+  - `synthetic_mip`: 64x64 autogen-mipmap checker texture panels for
+    NEAREST/LINEAR/MIPNEAREST/MIPLINEAR with WRAP/CLAMP addressing.
+  - `synthetic_im2d_charset`: im2d blended rects + line + VGA Charset text.
+- Every capture writes PPM P6 + JSON metadata (`scenario`, hash, non-bg
+  pixels, unique colors, camera/lights/fog/clear/preprocessing fields).
+
+Committed fixtures in `fixtures/` (deterministic across repeated runs on
+SDL2 offscreen + Mesa llvmpipe):
+
+| fixture | size | fnv1a64 | non-bg / colors |
+| --- | --- | --- | --- |
+| `librw_render_infernus_front34` | 320x240 | `66b46821bd33b6de` | 12875 / 3748 |
+| `librw_render_infernus_wheels_front34` | 320x240 | `5214576c650defba` | 12359 / 3164 |
+| `librw_render_synthetic_alpha` | 160x120 | `96bbf3b4990fb90a` | 5247 / 5 |
+| `librw_render_synthetic_lighting` | 160x120 | `8bf0435cf3fa7889` | 7434 / 4 |
+| `librw_render_synthetic_fog` | 160x120 | `19566968cdf50690` | 6745 / 5 |
+| `librw_render_synthetic_mip` | 160x120 | `0fe1c95e256f5b0b` | 9604 / 598 |
+| `librw_render_synthetic_im2d_charset` | 160x120 | `bb842d8a3c057cab` | 5765 / 6 |
+
+The corrected wheels oracle coverage matches the existing Vine corrected
+render (`librw-render/out/infernus_front34.ppm`) exactly: non-bg 12359, IoU
+1.0, MAE 0.5227/channel, 1.689% pixels diff >8 (GL3 vs Vine shading/alpha
+differences are expected; fixed pixel exactness is not expected across
+backends).  The raw-atomic no-wheels fixture differs from Vine's filtered
+no-wheels output as expected (IoU 0.9148).
+
+## `run_parity.py` report
+
+`run_parity.py` writes `vine-city/experiments/librw-oracle/results/
+parity_report.json` with pass/fail, per-asset checks, known gaps, render
+scenario hashes/determinism/fixture checks, and informational Vine-vs-oracle
+render diffs.  Current run: `ok=true`, data 3673/3673 + corpus 20317/20317
+checks, 7/7 render scenarios deterministic and fixture-matching.  Known
+differences are documented in the report (backend shading differences; data
+dumper known-gap fields; DXT RGB565 now matches).  Temp dirs:
+`/tmp/opencode/librw-oracle-build` and `/tmp/opencode/librw-oracle-parity`.
 
 ## Comparison results (current fixtures)
 
