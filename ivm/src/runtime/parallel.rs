@@ -11,6 +11,7 @@ use crate::runtime::{Runtime, port::Port};
 
 impl<'ivm> Runtime<'ivm, '_> {
   pub fn normalize_parallel(&mut self, threads: usize) {
+    self.single_threaded = true;
     self.do_fast();
 
     let shared = Vec::from_iter((0..threads).map(|_| Shared::default()));
@@ -21,6 +22,7 @@ impl<'ivm> Runtime<'ivm, '_> {
         let alloc = self.alloc_pool.pop().unwrap_or(self.alloc.fork(i, threads));
         let shared = &shared[i];
         let mut ivm = Runtime::new(alloc, self.extrinsics);
+        ivm.single_threaded = threads <= 1;
         if i == 0 {
           ivm.active_slow = mem::take(&mut self.active_slow);
         }
@@ -36,14 +38,18 @@ impl<'ivm> Runtime<'ivm, '_> {
     }
     for mut shared in shared {
       let ivm = shared.ivm_return.take().unwrap();
+      let stats = ivm.stats;
       self.stats.workers_spawned += 1;
-      if ivm.stats.interactions() != 0 {
+      if stats.interactions() != 0 {
         self.alloc_pool.push(ivm.alloc);
         self.stats.workers_used += 1;
-        self.stats.worker_max = self.stats.worker_max.max(ivm.stats.interactions());
-        self.stats.worker_min = self.stats.worker_min.min(ivm.stats.interactions());
-        self.stats += ivm.stats;
+        self.stats.worker_max = self.stats.worker_max.max(stats.interactions());
+        self.stats.worker_min = self.stats.worker_min.min(stats.interactions());
       }
+      // Always aggregate: a worker may have performed only incomplete
+      // merge-extrinsic interactions (no counted interaction) yet linked/freed
+      // wires, so skipping its counters would make mem_alloc/mem_free drift.
+      self.stats += stats;
     }
   }
 }

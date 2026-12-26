@@ -1,0 +1,287 @@
+/// Runtime microbenchmark for HIVM/IVM hot operations.
+///
+/// Measures isolated costs of arithmetic, sqrt, generic linear Buffer
+/// load/store, immutable Blob load, and a raster-like per-pixel kernel with
+/// and without Buffer traffic.  Phases are ordered and bracketed with
+/// `hivm:bench:begin_dep/end` so host `frame_durations_ms` reports per-phase
+/// wall time with real data dependencies.
+///
+/// Run all phases:
+///   ./target/release/hivm vine-city/experiments/revc-perf-runtime/micro_ops.vi \
+///     --lib hivm/hivm --headless --workers 1 --bench-raw out.json
+/// Run one phase (0..7) by passing its number after `--`:
+///   ./target/release/hivm .../micro_ops.vi --lib hivm/hivm --headless -- 5
+use #hivm::buffer::Buffer;
+use #hivm::buffer::Blob;
+
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+
+fn dep_zero(v: N32) -> N32 {
+  if v == 0xFFFFFFFF { 0 } else { v / (v + 1) }
+}
+
+fn load_or(&buf: &Buffer, idx: N32) -> N32 {
+  match buf.load_u32(idx) {
+    Ok(v) { v }
+    Err(_) { 0 }
+  }
+}
+
+fn store_or(&buf: &Buffer, idx: N32, value: N32) {
+  buf.store_u32(idx, value).or_use(());
+}
+
+const N: N32 = 200000;
+const SIZE: N32 = 1024;
+const W: N32 = 320;
+const PIXELS: N32 = 57600;
+
+pub fn main(&io: &IO) {
+  let phase: N32 = 255;
+  let args = io.args();
+  if args.len() > 0 {
+    match args.get(0) {
+      Some(s) {
+        match N32::parse(s) {
+          Some(v) { phase = v; }
+          None() {}
+        }
+      }
+      None() {}
+    }
+  }
+
+  let frame = 0;
+  let dep: N32 = 0x1234;
+  let acc: N32 = 0;
+  let facc: F32 = 1.5;
+
+  // 0: pure loop control + n32 add
+  if phase == 255 or phase == 0 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n0 = N + salt;
+    let i = 0;
+    let sum = 0;
+    while i < n0 {
+      sum = sum + (i ^ salt);
+      i += 1;
+    }
+    acc = sum;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P0 pure_loop sum={sum}");
+  }
+
+  // 1: f32 add sqrt dependency chain
+  if phase == 255 or phase == 1 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n1 = N + salt;
+    let x: F32 = 1.5 + (salt as F32);
+    let i = 0;
+    while i < n1 {
+      x = (x + 1.0).sqrt();
+      i += 1;
+    }
+    facc = x;
+    frame = bench_end(frame, facc as N32);
+    dep = (facc as N32) ^ frame;
+    io.println("P1 f32_sqrt_chain x={facc}");
+  }
+
+  // 2: f32 add/mul chain
+  if phase == 255 or phase == 2 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n2 = N + salt;
+    let y: F32 = 1.0 + (salt as F32);
+    let i = 0;
+    while i < n2 {
+      y = y * 1.000001 + 0.0001;
+      i += 1;
+    }
+    facc = y;
+    frame = bench_end(frame, facc as N32);
+    dep = (facc as N32) ^ frame;
+    io.println("P2 f32_muladd_chain y={facc}");
+  }
+
+  // 3: Buffer load + store per iteration (linear generic Buffer)
+  if phase == 255 or phase == 3 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n3 = N + salt;
+    let buf = Buffer::alloc(SIZE).assume();
+    let seed = (dep ^ frame ^ salt) & 0xFFFF;
+    let i = 0;
+    let s3 = seed;
+    while i < n3 {
+      let idx = i & (SIZE - 1);
+      let v = load_or(&buf, idx);
+      store_or(&buf, idx, v + 1);
+      s3 = s3 + v;
+      i += 1;
+    }
+    let tail = load_or(&buf, 0);
+    buf.free().or_use(());
+    acc = s3 ^ tail;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P3 buffer_load_store acc={acc}");
+  }
+
+  // 4: immutable Blob load chain
+  if phase == 255 or phase == 4 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n4 = N + salt;
+    let bbuf = Buffer::alloc(SIZE).assume();
+    let i = 0;
+    while i < SIZE {
+      store_or(&bbuf, i, i * 2654435761 + (i ^ 35));
+      i += 1;
+    }
+    let blob = Blob::freeze(bbuf).assume();
+    let i = 0;
+    let s4 = salt;
+    while i < n4 {
+      s4 = s4 + blob.load_u32(i & (SIZE - 1));
+      i += 1;
+    }
+    acc = s4 ^ blob.load_u32(0);
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P4 blob_load acc={acc}");
+  }
+
+  // 5: raster-like per-pixel kernel WITHOUT Buffer traffic (math only)
+  if phase == 255 or phase == 5 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let passes = 6 + salt;
+    let limit = PIXELS + salt;
+    let p = 0;
+    let s5 = salt;
+    while p < passes {
+      let idx = 0;
+      while idx < limit {
+        let fx = (idx % W) as F32;
+        let fy = (idx / W) as F32;
+        let z = fx * 0.0001 + fy * 0.0003 + 0.1;
+        let u = (fx * 0.01 + z * 0.5) * 255.0;
+        let v = (fy * 0.01 + z * 0.25) * 255.0;
+        let tu = (u as N32) & 255;
+        let tv = (v as N32) & 255;
+        let r = (tu * 3 + tv) & 255;
+        let g = (tu + tv * 5) & 255;
+        let b = (tu ^ tv) & 255;
+        s5 = s5 + (r ^ (g << 8) ^ (b << 16) ^ (z as N32));
+        idx += 1;
+      }
+      p += 1;
+    }
+    acc = s5;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P5 pixel_math acc={acc}");
+  }
+
+  // 6: raster-like per-pixel kernel WITH depth load + conditional color/depth store
+  if phase == 255 or phase == 6 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let passes = 6 + salt;
+    let limit = PIXELS + salt;
+    let color = Buffer::alloc(PIXELS).assume();
+    let depth = Buffer::alloc(PIXELS).assume();
+    color.fill(0, PIXELS, 0x112233).or_use(());
+    depth.fill(0, PIXELS, 0xFFFFFFFF).or_use(());
+    let p = 0;
+    let written = 0;
+    while p < passes {
+      let idx = 0;
+      while idx < limit {
+        let fx = (idx % W) as F32;
+        let fy = (idx / W) as F32;
+        let z = fx * 0.0001 + fy * 0.0003 + 0.1 + (p as F32) * 0.01;
+        let zq = (z * 100000.0) as N32;
+        let old = load_or(&depth, idx);
+        if zq < old {
+          let u = (fx * 0.01 + z * 0.5) * 255.0;
+          let v = (fy * 0.01 + z * 0.25) * 255.0;
+          let tu = (u as N32) & 255;
+          let tv = (v as N32) & 255;
+          let r = (tu * 3 + tv) & 255;
+          let g = (tu + tv * 5) & 255;
+          let b = (tu ^ tv) & 255;
+          store_or(&color, idx, (r << 16) | (g << 8) | b);
+          store_or(&depth, idx, zq);
+          written += 1;
+        }
+        idx += 1;
+      }
+      p += 1;
+    }
+    let out0 = load_or(&color, 0);
+    let out1 = load_or(&depth, 0);
+    color.free().or_use(());
+    depth.free().or_use(());
+    acc = written ^ out0 ^ out1;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P6 pixel_buffer acc={acc} written={written}");
+  }
+
+  // 7: bulk fill/copy on a larger buffer (generic host memcpy/fill path)
+  if phase == 255 or phase == 7 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let big = Buffer::alloc(1048576).assume();
+    let reps = 50 + salt;
+    let p = 0;
+    while p < reps {
+      big.fill(0, 1048576, p ^ 0x55AA55AA).or_use(());
+      big.copy(524288, 0, 524288).or_use(());
+      p += 1;
+    }
+    let last = load_or(&big, 524287);
+    big.free().or_use(());
+    acc = last ^ salt;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P7 bulk_fill_copy acc={acc}");
+  }
+
+  // 8: Buffer raw scalar load+store roundtrip (no Result decode)
+  if phase == 255 or phase == 8 {
+    let gate = bench_begin_dep(frame, dep);
+    let salt = dep_zero(gate);
+    let n8 = N + salt;
+    let buf = Buffer::alloc(SIZE).assume();
+    let seed = (dep ^ frame ^ salt) & 0xFFFF;
+    let i = 0;
+    let s8 = seed;
+    while i < n8 {
+      let idx = i & (SIZE - 1);
+      let v = buf.load_u32_raw(idx);
+      let e = buf.store_u32_raw(idx, v + 1);
+      s8 = s8 + v + e;
+      i += 1;
+    }
+    let tail = buf.load_u32_raw(0);
+    buf.free().or_use(());
+    acc = s8 ^ tail;
+    frame = bench_end(frame, acc);
+    dep = acc ^ frame;
+    io.println("P8 buffer_raw_load_store acc={acc}");
+  }
+
+  io.println("MICRO_OPS ok=true phase={phase} acc={acc} facc={facc}");
+}

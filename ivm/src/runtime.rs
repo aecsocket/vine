@@ -28,6 +28,10 @@ pub struct Runtime<'ivm, 'ext> {
   /// Execution statistics of this runtime.
   pub stats: Stats,
 
+  /// True when only this runtime accesses its heap (single-worker or
+  /// in-thread normalization).  Enables non-atomic wire/pair fast paths.
+  pub(crate) single_threaded: bool,
+
   /// Error flags set during interactions.
   pub flags: Flags,
 
@@ -58,6 +62,7 @@ impl<'ivm, 'ext> Runtime<'ivm, 'ext> {
       active_slow: Vec::new(),
       stats: Stats::default(),
       flags: Flags::default(),
+      single_threaded: true,
     }
   }
 

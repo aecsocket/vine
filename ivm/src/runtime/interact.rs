@@ -15,34 +15,48 @@ macro_rules! sym {
 
 impl<'ivm> Runtime<'ivm, '_> {
   /// Link two ports.
+  #[inline]
   pub fn link(&mut self, a: Port<'ivm>, b: Port<'ivm>) {
     use Tag::*;
-    match (a.tag(), b.tag()) {
-      (Wire, _) => self.link_wire(unsafe { a.as_wire() }, b),
-      (_, Wire) => self.link_wire(unsafe { b.as_wire() }, a),
-      sym!(Graft | Erase) => self.stats.erase += 1,
-      sym!(ExtVal | Erase) => {
-        if (a.tag() == ExtVal && !unsafe { a.as_ext_val() }.ty_id().is_copy())
-          || (b.tag() == ExtVal && !unsafe { b.as_ext_val() }.ty_id().is_copy())
+    let ta = a.tag();
+    if ta == Wire {
+      return self.link_wire(unsafe { a.as_wire() }, b);
+    }
+    let tb = b.tag();
+    if tb == Wire {
+      return self.link_wire(unsafe { b.as_wire() }, a);
+    }
+    match (ta, tb) {
+      (Graft, Graft | Erase) | (Erase, Graft | Erase) => self.stats.erase += 1,
+      (ExtVal, ExtVal | Erase) | (Erase, ExtVal) => {
+        if (ta == ExtVal && !unsafe { a.as_ext_val() }.ty_id().is_copy())
+          || (tb == ExtVal && !unsafe { b.as_ext_val() }.ty_id().is_copy())
         {
           self.flags.ext_erase = true;
         }
         self.stats.erase += 1
       }
-      sym!(Comb) | sym!(ExtFn) if a.label() == b.label() => self.active_fast.push((a, b)),
-      sym!(Graft, _) | sym!(Comb | ExtFn) => self.active_slow.push((a, b)),
-      sym!(Erase, _) | sym!(ExtVal, _) => self.active_fast.push((a, b)),
+      (Comb, Comb) | (ExtFn, ExtFn) if a.label() == b.label() => self.active_fast.push((a, b)),
+      (Graft, _) | (_, Graft) | (Comb | ExtFn, Comb | ExtFn) => self.active_slow.push((a, b)),
+      (Erase, _) | (_, Erase) | (ExtVal, _) | (_, ExtVal) => self.active_fast.push((a, b)),
+      (Wire, _) | (_, Wire) => unreachable!(),
     }
   }
 
   /// Link a wire and a port.
+  #[inline]
   pub fn link_wire(&mut self, a: Wire<'ivm>, b: Port<'ivm>) {
     let b = self.follow(b);
-    if unsafe { Port::new_wire(a.clone()).bits() == b.bits() } {
+    if unsafe { Port::new_wire(a.clone()).bits() } == b.bits() {
       self.free_wire(a);
       return;
     }
-    if let Some(s) = a.swap_target(Some(unsafe { b.clone() })) {
+    let old = if self.single_threaded {
+      a.swap_target_single(Some(unsafe { b.clone() }))
+    } else {
+      a.swap_target(Some(unsafe { b.clone() }))
+    };
+    if let Some(s) = old {
       self.free_wire(a);
       self.link(s, b);
     }

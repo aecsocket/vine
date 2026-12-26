@@ -217,8 +217,14 @@ pub fn write_raw_json(
   writeln!(&mut out, "  \"frame_durations_ms\": [").unwrap();
   for (index, (&frame, rec)) in records.iter().enumerate() {
     let comma = if index + 1 == records.len() { "" } else { "," };
-    writeln!(&mut out, "    {{\"frame\": {frame}, \"render_ms\": {:.6}}}{comma}", rec.render_ms)
-      .unwrap();
+    let interactions = rec.end.interactions.saturating_sub(rec.begin.interactions);
+    let extrinsic = rec.end.extrinsic.saturating_sub(rec.begin.extrinsic);
+    writeln!(
+      &mut out,
+      "    {{\"frame\": {frame}, \"render_ms\": {:.6}, \"interactions\": {interactions}, \"extrinsic\": {extrinsic}}}{comma}",
+      rec.render_ms
+    )
+    .unwrap();
   }
   writeln!(&mut out, "  ],").unwrap();
   writeln!(&mut out, "  \"frame_memory\": [").unwrap();
