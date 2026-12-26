@@ -170,3 +170,49 @@ interface; no changes were made to those modules.
   section): per-atomic single MatFX coefficient/dual/UV matrix (mixed-material
   split deferred), env sampler LOD 0/no V flip, skin+MatFX combined pipeline
   not available in renderer (skin priority), no `.ifp`/ANPK loading.
+
+## Core2 parity wave (`exp/librw-core2`, base `fd48cb6e`)
+
+Status: **merged into branch `exp/librw-core2`** (owned core paths + new
+`vine-city/experiments/librw-core2/**`; not yet merged to main).  Details and
+alternative analysis: `slop/LIBRW_CORE.md` core2 addendum.
+
+Closed / improved gaps from list above:
+- **Geometry/strips**: full `buildTristrips`/`correctTristripWinding`/
+  `generateTriangles` port; exact oracle comparison vs unmodified librw on 12
+  synthetic + real Infernus/wheels geometries (`tristrip_oracle.cpp`);
+  robust `GEO_TRISTRIP` / `MESH_TRISTRIP` expansion for geometry lacking a
+  triangle list; `triangles_from_meshes` legacy alias preserved for renderer.
+- **Raster/texture formats**: DXT2/DXT4 premultiplied alias behavior +
+  optional unpremultiply helper; PS2 PSMCT32/24/16S + PSMT8/PSMT4 swizzled
+  palette decode with CSM1/alpha; Xbox swizzle/DXT/C8888/C888/C1555/C555/P8;
+  GL3 RGBA/BGR byte order + RGBA5551 + bottom-up row flip (incl DXT1); D3D9
+  A8P8/G16R16/A16B16G16R16/L16 + support matrix/rejection of depth/float/
+  cube; palette byte-order/alpha fixtures; texture `ref_count` + raw extension
+  retention.
+- **Image parity**: PNG Adam7 all passes/color types/bit depths, APNG default
+  image, palette tRNS alpha, 16-bit high-byte handling; librw helpers
+  `make_mask`/`apply_mask`/`remove_mask`/`extract_mask`/`compress_palette`/
+  `unpalletize`/`palettize` (exact ColorQuant)/`convert_to32` and RGB565/
+  A1555 conversions, verified against independent Python/Pillow expectations.
+- **Object/core**: material duplicate reference refcounts, light/camera core
+  `ClumpObjects` parse/write/old API, native geometry with WarDrum 16-bit
+  BinMesh + VertexFormat + NativeData plugin roundtrip, stream writer padding/
+  empty extensions/plugin copies/Unicode header edges.
+
+Verification (commands in `slop/LIBRW_CORE.md` / experiment README):
+- `librw-core2/run.py` → `verification.json ok=true` (11 checks).
+- `librw-port/run.py` (`verification ok`, oracle compare ok), `librw-wire/run.py`
+  (89 pass), `librw-plugins/run.py` (97 pass), `librw-scene/run.py` (43/43).
+- `testbench/librw/run_parity.py --skip-build --skip-render` → `ok=True`,
+  3673/3673 Infernus+wheels and 20317/20317 corpus checks.
+
+Remaining gaps after this wave:
+- PS2/Xbox native **writers** and multi-level PS2 fixtures; PSMZ/depth and
+  non-C8888 PS2 palette formats; PS2/Xbox native **geometry instancing**
+  (D3D8/D3D9/GL3/Xbox instance data buffers are exposed as raw NativeData /
+  VertexFormat plugin metadata, not decoded into renderer vertex streams).
+- Scene/renderer still use legacy `triangles_from_meshes` ordering by design;
+  opcode/skin/MatFX/world streaming gaps remain as listed above.
+- D3D9 depth/float/cube/volume conversion remains rejected (matches librw).
+- PNG 16-bit precision/APNG frames remain out of canonical 8-bit scope.

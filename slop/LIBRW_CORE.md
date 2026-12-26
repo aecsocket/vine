@@ -314,3 +314,186 @@ Latest result (`verification.json` `ok: true`, run ~28 s default 1 worker):
   MatFX/UVAnim/UserData/2dfx; compare frame LTM hashes and raw plugin
   extension hashes against oracle; add more D3D9/GL3 raster fixtures and
   stream round-trip DFF/TXD tests.
+
+---
+
+## Core2 parity addendum — branch `exp/librw-core2` (base `fd48cb6e`)
+
+Status: **implemented and verified** on branch `exp/librw-core2` (owned
+`vine-city/librw/{base,stream,geometry,clump,material,texture,raster,image}`
+plus new experiment `vine-city/experiments/librw-core2/**`; no edits to
+renderer/plugins/world/scene/caps except none needed).  Cross-links:
+`slop/LIBRW_WIRE.md`, `slop/LIBRW_INTEGRATION.md`, `slop/ORACLE_CORPUS.md`.
+
+### Added / changed library APIs
+
+- **Geometry/tristrips (`geometry/geometry.vi`)**
+  - Ported `tristrip.cpp` `Geometry::buildTristrips` (`build_tristrips`),
+    `makeMesh` strip generation/stitching, `verifyMesh`
+    (`verify_tristrip_mesh`), `Geometry::correctTristripWinding`
+    (`correct_tristrip_winding`), `Geometry::generateTriangles`
+    (`generate_triangles`), and non-strip `Geometry::buildMeshes`
+    (`build_meshes`).  Node graph is a flat `Array[N32]` per material
+    (`NS_STRIDE=20`: v0..v2, edge node/conn/other/strip, parent/visited/
+    stripVisited/isEnd/stripId) mirroring `StripNode`/`GraphEdge`.
+  - `generate_triangles` expands TRISTRIP and list BinMesh exactly like librw
+    (alternating window, degenerate strips skipped); `triangles_from_meshes`
+    remains a backwards-compatible alias with the original odd-window vertex
+    ordering so existing scene/render experiment output is unchanged.
+  - Robust empty-material handling (zero-index mesh) and degenerate/short strip
+    guards beyond librw's `verifyMesh` unsigned underflow; `tunnel()` is
+    disabled/commented in reference `buildTristrips` and intentionally not
+    ported.
+- **Raster/texture formats (`raster/raster.vi`, `texture/texture.vi`)**
+  - DXT2/DXT4: decode remains DXT3/DXT5 block-layout with **no** colour
+    un-premultiply, matching librw (which does not un-premultiply and has no
+    DXT2/4 `d3d::rasterToImage` branch; Xbox aliases DXT2=0x0E DXT3 and
+    DXT4=0x0F DXT5).  Added explicit `dxt_has_premultiplied_alpha` and
+    `unpremultiply_rgba` helper for callers wanting S3TC DXT2/4 semantics.
+  - D3D9: added constants/decoders for A8P8(40), G16R16(34),
+    A16B16G16R16(36), L16(81); depth/float/packed-normal formats now return
+    `ok=false` (instead of magenta) matching librw image-conversion rejection
+    (`ERR_INVRASTER`/`ERR_FORMAT_UNSUPPORTED` semantics); exported
+    `d3d9_format_image_support` (0 supported / 1 raw-only / 2 unknown).
+    D3D9 `flags & 2` cube maps parse metadata but `decode_level` rejects with
+    `ok=false` (librw d3d9 reader asserts "Can't have cube maps yet").
+  - Xbox native TXD header parser (`parse_texture_xbox`, BGRA palette ->
+    canonical RGBA, 92-byte header + levels) plus `decode_xbox_level` using
+    `xbox.cpp unswizzle`: DXT1/3/5 custom formats (DXT1 `hasAlpha=false`
+    removeMask), C8888/C888/C1555/C555, P8 palette, non-power-of-two swizzle
+    dimensions; C565/C4444/LUM8/PAL4 reject like / instead of librw's broken
+    palette aliasing.  `XBOX_D3DFMT_*` constants added.
+  - PS2 native TXD nested header parser (`parse_texture_ps2`: `StreamRasterExt`
+    64-byte struct, nested STRUCT/data chunks, oldstyle version<2 and
+    newstyle version>=2 data layouts, `StreamRasterExt` metadata stored on
+    `Texture`) plus `decode_ps2_level`: PSMCT32 (RGBA bytes, alpha `/128`), PSMCT24
+    (4-byte slots, alpha 255), PSMCT16S C1555/C555 (ABGR1555 byte order),
+    PSMT8/PSMT4 palette textures with `swizzle`/`unswizzleRaster` GS swizzle
+    (SWIZZLED8/SWIZZLED4), CSM1 palette index swap, palette alpha `/128` ->
+    `*255/128 & 0xFF`.  PSMZ depth/unsupported pixel formats reject.
+  - GL3 native layouts corrected: C8888 RGBA bytes, C888 RGB888 bytes,
+    C1555 RGBA5551 (alpha bit0/red bits11-15), bottom-up row order for
+    uncompressed levels and compressed `decode_dxt` outputs (vertical flip
+    matching `d3d_to_gl3`/`gl3raster.cpp`).
+  - `Texture` gained `ref_count` (1 for freshly streamed/created objects) plus
+    PS2/Xbox metadata fields; raw plugin/extension chunks remain in `plugins`
+    and synthetic texture extension retention is tested.
+- **Image parity (`image/image.vi`)**
+  - PNG unified Adam7 pass decoder: all 7 interlace passes, color types
+    0/2/3/4/6, bit depths 1/2/4/8/16, filters 0-4, palette/tRNS (tRNS now
+    updates palette alpha as well as canonical pixels), APNG default image
+    (`acTL`/`fdAT` ignored).  16-bit samples still downscale to high byte.
+  - Added librw `image.cpp` helpers (free functions + `Image::` methods):
+    `make_mask`/`with_mask` (indexed palette entries vs RGBA pixels),
+    `apply_mask` (palette/32-bit mask alpha, 16/24-bit mask rejection),
+    `remove_mask`/`with_alpha_removed`, `extract_mask` (now librw 8-bit
+    indexed grayscale + alpha-index semantics), `compress_palette`,
+    `unpalletize`, `palettize` (exact ColorQuant octree port), `convert_to32`;
+    palette/tRNS resolution is recomputed from indices+palette after mutations.
+  - Exported RGB565/RGB555/ARGB1555 conversion helpers
+    (`rgb565_to_rgba`, `rgb555_to_rgba`, `argb1555_to_rgba`,
+    `rgba_to_rgb565`, `rgba_to_argb1555`).
+- **Material/object/stream**
+  - `Material.ref_count` field; `parse_matlist` computes per-logical-material
+    reference counts from negative/duplicate index tables (matching librw
+    `addRef`/`destroy` net counts).
+  - `Texture.ref_count`; stream writer edge tests cover string padding
+    `(len+4)&~3` for lengths 0..8, unconditional empty plugin EXTENSION,
+    plugin chunk copy, fixed strings and `ID_UNICODESTRING` header retention
+    (librw has no Unicode string codec beyond the constant).  Core object
+    light/camera `ClumpObjects` parse/write/old-API checks and native geometry
+    with WarDrum 16-bit BinMesh + Xbox VertexFormat + PS2 NativeData plugin
+    chunks are covered by the new experiment.
+
+### Verification (commands / results)
+
+`python3 vine-city/experiments/librw-core2/run.py` — **verification ok=true**:
+- C++ `oracle/tristrip_oracle.cpp` compiled against unmodified reference
+  `librw_null.a` (NULL platform) and exact line diff on 12 synthetic + 4 real
+  mesh transcripts (`lines=...`, 0 diff) covering `buildTristrips`,
+  `correctTristripWinding`, generated strips/expansion vs librw oracle.
+- 9 PNG fixtures (Adam7 RGBA/RGB/gray4/gray1/LA/pal8/pal4/RGB16 + APNG) hashes /
+  metadata match independent expected pixels; 17 image-helper checks match
+  independent Python formulas including octree `palettize`.
+- 4 DXT2/3/4/5 fixtures: default hashes match premultiplied aliases; explicit
+  `unpremultiply_rgba` hashes match Python formula.
+- 32 TXD fixtures: D3D8/9 palette/alpha/format edge cases, D3D9 rejects /
+  support matrix, GL3 RGBA/BGRA/RGBA5551/row-flip/DXT1, PS2 PSMCT32 new+old,
+  PSMCT24, C1555/C555, PAL8 new+old swizzle+CSM1, PAL4 new swizzle, Xbox
+  DXT1 alpha/no-alpha/DXT5/swizzled C8888/C1555/P8 and rejects all match
+  expected hashes/ok flags; texture raw extension/ref_count checks pass.
+- Object/stream checks: material duplicate refcounts, light/camera objects,
+  native geometry BinMesh/VertexFormat/NativeData writer roundtrip, writer edge
+  cases all true; `fails=0`.
+- Existing regressions re-run on this branch:
+  - `experiments/librw-port/run.py`: `verification ok`, all checks incl
+    `oracle_compare: ok`.
+  - `experiments/librw-wire/run.py`: 89 passed / 0 failed.
+  - `experiments/librw-plugins/run.py`: 97 passed / 0 failed.
+  - `experiments/librw-scene/run.py`: 43/43 checks pass.
+  - `python3 vine-city/testbench/librw/run_parity.py --skip-build --skip-render
+    --report /tmp/opencode/librw-core2/parity_report.json`: `ok=True`,
+    Infernus+wheels 3673/3673 and corpus 20317/20317 data checks.
+
+### Alternatives considered / rejected / deferred (core2)
+
+1. **Graph via struct pointers/linked lists like `tristrip.cpp`** — rejected:
+   Vine has no interior pointers/stable pointer-to-array-element; flat
+   `Array[N32]` with helper getters/setters mirrors the algorithm exactly and
+   matched oracle line-for-line.  Trade-off: more verbose field offsets.
+2. **Skip C++ oracle and only test strip invariants in Vine/Python** —
+   rejected: task required comparison on real/synthetic meshes; compiling a
+   small harness against the existing reference null library gives exact
+   index/winding/correction/expansion parity (including real Infernus/wheels).
+3. **Include `tunnel()` optimization** — deferred: reference `buildTristrips`
+   comments it out (`// TODO: make this work`), so implementing it would
+   diverge from oracle output; kept out and documented.
+4. **Reject empty-material meshes like librw `verifyMesh`** — rejected:
+   librw's zero-index loop underflows; Vine handles empty meshes without
+   corrupting output while matching non-empty oracle cases.
+5. **Replace `triangles_from_meshes` in place with exact `generate_triangles`
+   order** — rejected after regression check showed one-pixel scene smoke
+   change from odd-window vertex rotation; kept legacy alias order for
+   existing renderers and added exact `generate_triangles` for parity/tests.
+6. **Implement DXT2/4 un-premultiply by default** — rejected: librw never
+   un-premultiplies and does not expose DXT2/4 to `Image`; default stays raw
+   block values, explicit `unpremultiply_rgba` helper available.
+7. **Decode unknown/depth/float D3D9 formats to magenta/approximate RGBA** —
+   rejected: librw rejects image conversion (`ERR_INVRASTER`); `decode_level`
+   now returns `ok=false` and `d3d9_format_image_support` exposes the policy.
+8. **Pretend PS2/Xbox rasters are linear D3D formats** — rejected: implemented
+   reference header parsing, swizzle/unswizzle, byte/bit order, alpha scaling
+   and palette swaps.  PSMZ depth rasters and PS2 non-C8888 palette pixel
+   formats remain unsupported because reference conversion rejects/does not
+   implement them; Xbox PAL4 rejected due broken reference aliasing.
+9. **Preserve PNG 16-bit raw samples** — rejected/deferred: canonical `Image`
+   is 8-bit RGBA and reference `readPNG` via lodepng does not handle raw
+   16-bit output; high-byte downscale is documented and tested.
+10. **Owned/copying image helper storage vs canonical `Array[N32]`** — kept
+    canonical pixels + `palette`/`indices`; mutating helpers recompute resolved
+    pixels from palette/indices, including tRNS updated into palette.  This
+    makes unpalletize/compress/apply consistent; unused palettize slots are
+    deterministically zero instead of librw stack garbage.
+11. **Add typed light/camera/plugin fields to core structs** — rejected (same
+    ABI compatibility reason as wire); only `ref_count` fields were added
+    (`Material`, `Texture`) with proper defaults in core constructors.
+12. **Commit extracted/generated fixtures** — rejected: fixtures generated
+    under `/tmp/opencode/librw-core2`; oracle binary built outside repo; only
+    source/tests/README/notes tracked.
+
+### Remaining limitations (core2)
+
+- PS2 multi-level offsets follow reference alignment formulas but fixtures are
+  single-level; PSMZ/depth and PS2 palette pixel formats other than C8888 are
+  rejected; PS2/Xbox TXD writers remain unsupported in core/wire (parser only).
+- Xbox native palette references are parsed/decoded best-effort (P8 works in
+  Vine; `xbox::readNativeTexture` reference misclassifies non-zero palette
+  format bytes as DXT); C888 raw 4-byte slots are decoded by 4-byte swizzle
+  (reference `rasterToImage` mixes bpp 3 image with 4-byte raster stride).
+- GL3 compressed native data assumes standard S3TC blocks with bottom-up row
+  order; GL3 `rasterToImage` itself rejects compressed rasters.
+- D3D9 depth/float/cube/volume formats reject conversion; no volume/cube RW
+  object model in librw.
+- Image 16-bit PNG precision not preserved; APNG extra frames ignored; octree
+  palettize unused palette slots zero; no TGA/BMP RLE encoding (decoders still
+  superset of librw).

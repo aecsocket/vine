@@ -408,8 +408,57 @@ pub fn tex_coord_set(&geo: &Geometry, idx: N32) -> Array[V2d] {
   else { Array::empty }
 }
 
-/// Expand mesh-header index lists back into Triangle records (for primitives
-/// with BinMesh but no triangle list, or verification of triangle order).
+/// Expand a MeshHeader back into Triangle records (Geometry::generateTriangles
+/// in geometry.cpp): list meshes yield triples, TRISTRIP meshes use the
+/// alternating winding window and degenerate strips are skipped.
+pub fn generate_triangles(&geo: &Geometry) -> Array[Triangle] {
+  let out: Array[Triangle] = Array::empty;
+  if !geo.mesh_header.present {
+    return out;
+  }
+  let mh = geo.mesh_header;
+  let mi = 0;
+  while mi < mh.meshes.len() {
+    let m = mh.meshes.get(mi).assume();
+    let matid: N32 = if m.material_index >= +0 { m.material_index as N32 } else { 0 };
+    let n = if m.num_indices < m.indices.len() { m.num_indices } else { m.indices.len() };
+    if n >= 3 {
+      if mh.flags == 1 {
+        let j = 0;
+        while j + 2 < n {
+          let a = m.indices.get(j).assume();
+          let b = m.indices.get(j + 1).assume();
+          let c = m.indices.get(j + 2).assume();
+          if a != b and a != c and b != c {
+            if (j % 2) == 0 {
+              out.push_back(Triangle({ v0: a, v1: b, v2: c, mat_id: matid }));
+            } else {
+              out.push_back(Triangle({ v0: a, v1: c, v2: b, mat_id: matid }));
+            }
+          }
+          j += 1;
+        }
+      } else {
+        let j = 0;
+        while j + 2 < n {
+          out.push_back(Triangle({
+            v0: m.indices.get(j).assume(),
+            v1: m.indices.get(j + 1).assume(),
+            v2: m.indices.get(j + 2).assume(),
+            mat_id: matid,
+          }));
+          j += 3;
+        }
+      }
+    }
+    mi += 1;
+  }
+  out
+}
+
+/// Backwards-compatible mesh expansion used by scene/render experiments (keeps
+/// the original odd-window vertex order; use `generate_triangles` for exact
+/// librw Geometry::generateTriangles ordering).
 pub fn triangles_from_meshes(&geo: &Geometry) -> Array[Triangle] {
   let out: Array[Triangle] = Array::empty;
   if !geo.mesh_header.present {
@@ -449,6 +498,521 @@ pub fn triangles_from_meshes(&geo: &Geometry) -> Array[Triangle] {
     mi += 1;
   }
   out
+}
+
+/// Build list meshes (MeshHeader flags = 0) grouping triangles by material id
+/// (Geometry::buildMeshes non-strip branch in geometry.cpp).
+pub fn build_meshes(&geo: &Geometry) -> MeshHeader {
+  let nmats = geo.materials.len();
+  let meshes: Array[Mesh] = Array::empty;
+  let mut_meshes = meshes;
+  let total: N32 = 0;
+  let mut_total = total;
+  let m = 0;
+  while m < nmats {
+    let indices: Array[N32] = Array::empty;
+    let mut_indices = indices;
+    let t = 0;
+    while t < geo.triangles.len() {
+      let tri = geo.triangles.get(t).assume();
+      if tri.mat_id == m {
+        mut_indices.push_back(tri.v0);
+        mut_indices.push_back(tri.v1);
+        mut_indices.push_back(tri.v2);
+      }
+      t += 1;
+    }
+    mut_total += mut_indices.len();
+    mut_meshes.push_back(Mesh({
+      num_indices: mut_indices.len(),
+      material_index: m as I32,
+      indices: mut_indices,
+    }));
+    m += 1;
+  }
+  MeshHeader({
+    present: true,
+    flags: 0,
+    num_meshes: nmats,
+    serial_num: 0,
+    total_indices: mut_total,
+    meshes: mut_meshes,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Tristrip builder (tristrip.cpp Geometry::buildTristrips / makeMesh)
+// ---------------------------------------------------------------------------
+// Nodes are stored in one flat Array[N32] with NS_STRIDE words per triangle:
+//   [0..2]  vertex indices v0 v1 v2
+//   [3..5]  edge node indices
+//   [6..8]  edge isConnected flags
+//   [9..11] edge otherEdge indices
+//   [12..14] edge isStrip flags
+//   [15] parent edge, [16] visited, [17] stripVisited, [18] isEnd,
+//   [19] stripId (TB_NONE = unassigned)
+const TB_NONE: N32 = 0xFFFFFFFF;
+const NS_V: N32 = 0;
+const NS_ENODE: N32 = 3;
+const NS_ECONN: N32 = 6;
+const NS_EOTHER: N32 = 9;
+const NS_ESTRIP: N32 = 12;
+const NS_PARENT: N32 = 15;
+const NS_VISITED: N32 = 16;
+const NS_SVISITED: N32 = 17;
+const NS_ISEND: N32 = 18;
+const NS_STRIPID: N32 = 19;
+const NS_STRIDE: N32 = 20;
+
+fn tn_get(&nodes: &Array[N32], node: N32, off: N32) -> N32 {
+  nodes.get(node * NS_STRIDE + off).assume()
+}
+fn tn_set(&nodes: &Array[N32], node: N32, off: N32, value: N32) {
+  nodes.at(node * NS_STRIDE + off).assume().* = value;
+}
+fn tn_v(&nodes: &Array[N32], node: N32, edge: N32) -> N32 {
+  tn_get(&nodes, node, NS_V + edge)
+}
+fn tn_enode(&nodes: &Array[N32], node: N32, edge: N32) -> N32 {
+  tn_get(&nodes, node, NS_ENODE + edge)
+}
+fn tn_econn(&nodes: &Array[N32], node: N32, edge: N32) -> N32 {
+  tn_get(&nodes, node, NS_ECONN + edge)
+}
+fn tn_eother(&nodes: &Array[N32], node: N32, edge: N32) -> N32 {
+  tn_get(&nodes, node, NS_EOTHER + edge)
+}
+fn tn_estrip(&nodes: &Array[N32], node: N32, edge: N32) -> N32 {
+  tn_get(&nodes, node, NS_ESTRIP + edge)
+}
+fn tn_set_edge(&nodes: &Array[N32], node: N32, edge: N32, onode: N32, conn: N32, other: N32, strip: N32) {
+  tn_set(&nodes, node, NS_ENODE + edge, onode);
+  tn_set(&nodes, node, NS_ECONN + edge, conn);
+  tn_set(&nodes, node, NS_EOTHER + edge, other);
+  tn_set(&nodes, node, NS_ESTRIP + edge, strip);
+}
+fn tn_set_estrip(&nodes: &Array[N32], node: N32, edge: N32, strip: N32) {
+  tn_set(&nodes, node, NS_ESTRIP + edge, strip);
+}
+
+fn tn_num_conn(&nodes: &Array[N32], node: N32) -> N32 {
+  tn_econn(&nodes, node, 0) + tn_econn(&nodes, node, 1) + tn_econn(&nodes, node, 2)
+}
+fn tn_num_strip_edges(&nodes: &Array[N32], node: N32) -> N32 {
+  tn_estrip(&nodes, node, 0) + tn_estrip(&nodes, node, 1) + tn_estrip(&nodes, node, 2)
+}
+fn tn_is_end(&nodes: &Array[N32], node: N32) -> Bool {
+  tn_num_conn(&nodes, node) > 0 and tn_num_strip_edges(&nodes, node) < 2
+}
+
+/// Find an unconnected node edge (e0 -> e1) in the mesh graph.
+fn find_strip_edge(&nodes: &Array[N32], num_nodes: N32, e0: N32, e1: N32) -> (Bool, N32, N32) {
+  let i = 0;
+  let found = false;
+  let fn_node: N32 = 0;
+  let fn_edge: N32 = 0;
+  while i < num_nodes and !found {
+    let j = 0;
+    while j < 3 and !found {
+      if tn_econn(&nodes, i, j) == 0 {
+        let a = tn_v(&nodes, i, j);
+        let b = tn_v(&nodes, i, (j + 1) % 3);
+        if e0 == a and e1 == b {
+          fn_node = i;
+          fn_edge = j;
+          found = true;
+        }
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+  (found, fn_node, fn_edge)
+}
+
+/// connectNodesPreserve: connect triangles sharing a reversed directed edge.
+fn connect_nodes_preserve(&nodes: &Array[N32], num_nodes: N32) {
+  let i = 0;
+  while i < num_nodes {
+    let j = 0;
+    while j < 3 {
+      if tn_econn(&nodes, i, j) == 0 {
+        let e0 = tn_v(&nodes, i, (j + 1) % 3);
+        let e1 = tn_v(&nodes, i, j);
+        let (found, ni, nj) = find_strip_edge(&nodes, num_nodes, e0, e1);
+        if found {
+          tn_set_edge(&nodes, i, j, ni, 1, nj, 0);
+          tn_set_edge(&nodes, ni, nj, i, 1, j, 0);
+        }
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+}
+
+/// Complement the strip-ness of an edge on both adjacent nodes.
+fn complement_strip_edge(&nodes: &Array[N32], node: N32, edge: N32) {
+  let other_node = tn_enode(&nodes, node, edge);
+  let other_edge = tn_eother(&nodes, node, edge);
+  let s = tn_estrip(&nodes, node, edge);
+  tn_set_estrip(&nodes, node, edge, 1 - s);
+  let so = tn_estrip(&nodes, other_node, other_edge);
+  tn_set_estrip(&nodes, other_node, other_edge, 1 - so);
+}
+
+/// extendStrip: walk unassigned connected nodes from `start`.
+fn extend_strip(
+  &nodes: &Array[N32],
+  &end_nodes: &Array[N32],
+  &lone_nodes: &Array[N32],
+  start: N32,
+) {
+  if tn_num_conn(&nodes, start) == 0 {
+    lone_nodes.push_back(start);
+  } else {
+    end_nodes.push_back(start);
+    tn_set(&nodes, start, NS_ISEND, 1);
+    let n = start;
+    let done = false;
+    while !done {
+      let found = false;
+      let edge = 0;
+      while edge < 3 and !found {
+        if tn_econn(&nodes, n, edge) != 0 {
+          let nn = tn_enode(&nodes, n, edge);
+          if tn_get(&nodes, nn, NS_STRIPID) == TB_NONE {
+            let sid = tn_get(&nodes, n, NS_STRIPID);
+            tn_set(&nodes, nn, NS_STRIPID, sid);
+            complement_strip_edge(&nodes, n, edge);
+            n = nn;
+            found = true;
+          }
+        }
+        edge += 1;
+      }
+      if !found {
+        if n != start {
+          end_nodes.push_back(n);
+          tn_set(&nodes, n, NS_ISEND, 1);
+        }
+        done = true;
+      }
+    }
+  }
+}
+
+/// buildStrips: assign each connected component a starting strip id.
+fn build_strips(
+  &nodes: &Array[N32],
+  num_nodes: N32,
+  &end_nodes: &Array[N32],
+  &lone_nodes: &Array[N32],
+) {
+  let i = 0;
+  while i < num_nodes {
+    if tn_get(&nodes, i, NS_STRIPID) == TB_NONE {
+      tn_set(&nodes, i, NS_STRIPID, i);
+      extend_strip(&nodes, &end_nodes, &lone_nodes, i);
+    }
+    i += 1;
+  }
+}
+
+fn strip_next_edge(&nodes: &Array[N32], node: N32, last: I32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < 3 and found < +0 {
+    if tn_estrip(&nodes, node, i) != 0 and (i as I32) != last {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+fn strip_next(x: N32) -> N32 { (x + 1) % 3 }
+fn strip_prev(x: N32) -> N32 { (x + 2) % 3 }
+
+/// makeMesh: generate strip index stream with stitching/swap rules.
+fn make_strip_indices(
+  &nodes: &Array[N32],
+  &end_nodes: &Array[N32],
+  &lone_nodes: &Array[N32],
+) -> Array[N32] {
+  let indices: Array[N32] = Array::empty;
+  let even: N32 = 1;
+  let ei = 0;
+  while ei < end_nodes.len() {
+    let node_idx = end_nodes.get(ei).assume();
+    // Only start nodes (stripId == node index).
+    if tn_get(&nodes, node_idx, NS_STRIPID) == node_idx {
+      let j = strip_next_edge(&nodes, node_idx, -1);
+      if j >= +0 {
+        let seam = indices.len();
+        if seam != 0 {
+          indices.push_back(0);
+          indices.push_back(0);
+        }
+        let i: N32 = 0;
+        if even != 0 {
+          i = strip_prev(j as N32);
+          indices.push_back(tn_v(&nodes, node_idx, i));
+          indices.push_back(tn_v(&nodes, node_idx, strip_next(i)));
+        } else {
+          i = strip_next(j as N32);
+          indices.push_back(tn_v(&nodes, node_idx, strip_next(i)));
+          indices.push_back(tn_v(&nodes, node_idx, i));
+        }
+        let last_turn: I32 = -1;
+        let n = node_idx;
+        let in_j = j;
+        let mut_i = i;
+        while in_j >= +0 {
+          let jj = in_j as N32;
+          let right_turn: I32 = if strip_next(mut_i) == jj { +1 } else { +0 };
+          if right_turn == last_turn {
+            let dup = indices.get(indices.len() - 2).assume();
+            indices.push_back(dup);
+            even = 1 - even;
+          }
+          last_turn = right_turn;
+          if right_turn != +0 {
+            indices.push_back(tn_v(&nodes, n, strip_next(jj)));
+          } else {
+            indices.push_back(tn_v(&nodes, n, jj));
+          }
+          even = 1 - even;
+          mut_i = tn_eother(&nodes, n, jj);
+          n = tn_enode(&nodes, n, jj);
+          in_j = strip_next_edge(&nodes, n, mut_i as I32);
+        }
+        indices.push_back(tn_v(&nodes, n, strip_prev(mut_i)));
+        even = 1 - even;
+        if seam != 0 {
+          let last_val = indices.get(seam - 1).assume();
+          let first_new = indices.get(seam + 2).assume();
+          indices.at(seam).assume().* = last_val;
+          indices.at(seam + 1).assume().* = first_new;
+        }
+      }
+    }
+    ei += 1;
+  }
+  // Add all unconnected triangles from the end list.
+  let k = 0;
+  while k < end_nodes.len() {
+    let n = end_nodes.get(k).assume();
+    if tn_num_strip_edges(&nodes, n) == 0 {
+      let ne = 1 - even;
+      if indices.len() != 0 {
+        let prev = indices.get(indices.len() - 1).assume();
+        indices.push_back(prev);
+        indices.push_back(tn_v(&nodes, n, ne));
+      }
+      indices.push_back(tn_v(&nodes, n, ne));
+      indices.push_back(tn_v(&nodes, n, even));
+      indices.push_back(tn_v(&nodes, n, 2));
+      even = 1 - even;
+    }
+    k += 1;
+  }
+  // Add all lonely triangles.
+  k = 0;
+  while k < lone_nodes.len() {
+    let n = lone_nodes.get(k).assume();
+    let ne = 1 - even;
+    if indices.len() != 0 {
+      let prev = indices.get(indices.len() - 1).assume();
+      indices.push_back(prev);
+      indices.push_back(tn_v(&nodes, n, ne));
+    }
+    indices.push_back(tn_v(&nodes, n, ne));
+    indices.push_back(tn_v(&nodes, n, even));
+    indices.push_back(tn_v(&nodes, n, 2));
+    even = 1 - even;
+    k += 1;
+  }
+  indices
+}
+
+/// Build a TRISTRIP MeshHeader from `geo.triangles` and material ids
+/// (librw Geometry::buildTristrips, without the disabled tunnel step).
+pub fn build_tristrips(&geo: &Geometry) -> MeshHeader {
+  let nmats = geo.materials.len();
+  if nmats == 0 {
+    // Be robust to synthetic geometries without material list entries.
+    let t = 0;
+    while t < geo.triangles.len() {
+      let mid = geo.triangles.get(t).assume().mat_id;
+      if mid + 1 > nmats { nmats = mid + 1; } // cannot assign to let const? handled below
+      t += 1;
+    }
+  }
+  let meshes: Array[Mesh] = Array::empty;
+  let mut_meshes = meshes;
+  let total: N32 = 0;
+  let mut_total = total;
+  let m = 0;
+  while m < nmats {
+    // collectFaces for material m
+    let count = 0;
+    let t = 0;
+    while t < geo.triangles.len() {
+      if geo.triangles.get(t).assume().mat_id == m { count += 1; }
+      t += 1;
+    }
+    let indices: Array[N32] = Array::empty;
+    if count > 0 {
+      let nodes: Array[N32] = Array::new(count * NS_STRIDE, 0);
+      let ni = 0;
+      t = 0;
+      while t < geo.triangles.len() {
+        let tri = geo.triangles.get(t).assume();
+        if tri.mat_id == m {
+          tn_set(&nodes, ni, NS_V + 0, tri.v0);
+          tn_set(&nodes, ni, NS_V + 1, tri.v1);
+          tn_set(&nodes, ni, NS_V + 2, tri.v2);
+          tn_set(&nodes, ni, NS_STRIPID, TB_NONE);
+          ni += 1;
+        }
+        t += 1;
+      }
+      connect_nodes_preserve(&nodes, count);
+      let end_nodes: Array[N32] = Array::empty;
+      let lone_nodes: Array[N32] = Array::empty;
+      build_strips(&nodes, count, &end_nodes, &lone_nodes);
+      indices = make_strip_indices(&nodes, &end_nodes, &lone_nodes);
+    }
+    mut_total += indices.len();
+    mut_meshes.push_back(Mesh({
+      num_indices: indices.len(),
+      material_index: m as I32,
+      indices,
+    }));
+    m += 1;
+  }
+  MeshHeader({
+    present: true,
+    flags: 1,
+    num_meshes: nmats,
+    serial_num: 0,
+    total_indices: mut_total,
+    meshes: mut_meshes,
+  })
+}
+
+/// Verify a TRISTRIP MeshHeader matches `geo.triangles` (librw verifyMesh).
+pub fn verify_tristrip_mesh(&geo: &Geometry, &mh: &MeshHeader) -> Bool {
+  let seen: Array[N32] = Array::new(geo.triangles.len(), 0);
+  let mi = 0;
+  let ok = true;
+  while mi < mh.meshes.len() and ok {
+    let m = mh.meshes.get(mi).assume();
+    let mat = m.material_index;
+    let indices = m.indices;
+    let n = if m.num_indices < indices.len() { m.num_indices } else { indices.len() };
+    let x: N32 = 0;
+    let j = 0;
+    while j + 2 < n and ok {
+      let a = indices.get(j + x).assume();
+      x = 1 - x;
+      let b = indices.get(j + x).assume();
+      let c = indices.get(j + 2).assume();
+      if a >= geo.num_vertices or b >= geo.num_vertices or c >= geo.num_vertices {
+        ok = false;
+      } else {
+        if a != b and a != c and b != c {
+          let found = false;
+          let k = 0;
+          while k < geo.triangles.len() and !found {
+            if seen.get(k).assume() == 0 {
+              let t = geo.triangles.get(k).assume();
+              if (t.mat_id as I32) == mat {
+                if (t.v0 == a and t.v1 == b and t.v2 == c) or
+                   (t.v1 == a and t.v2 == b and t.v0 == c) or
+                   (t.v2 == a and t.v0 == b and t.v1 == c) {
+                  seen.at(k).assume().* = 1;
+                  found = true;
+                }
+              }
+            }
+            k += 1;
+          }
+          if !found { ok = false; }
+        }
+      }
+      j += 1;
+    }
+    mi += 1;
+  }
+  if ok {
+    let k = 0;
+    while k < geo.triangles.len() {
+      if seen.get(k).assume() == 0 { ok = false; }
+      k += 1;
+    }
+  }
+  ok
+}
+
+/// Correct strip winding/start parity by duplicating vertices where needed
+/// (Geometry::correctTristripWinding).
+pub fn correct_tristrip_winding(&mh: &MeshHeader) -> MeshHeader {
+  if mh.flags != 1 {
+    return mh;
+  }
+  let out_meshes: Array[Mesh] = Array::empty;
+  let mut_out_meshes = out_meshes;
+  let total: N32 = 0;
+  let mut_total = total;
+  let i = 0;
+  while i < mh.meshes.len() {
+    let m = mh.meshes.get(i).assume();
+    let src = m.indices;
+    let n = if m.num_indices < src.len() { m.num_indices } else { src.len() };
+    let dst: Array[N32] = Array::empty;
+    let in_strip = false;
+    let limit = if n >= 2 { n - 2 } else { 0 };
+    let j = 0;
+    while j < limit {
+      let a = src.get(j).assume();
+      let b = src.get(j + 1).assume();
+      let c = src.get(j + 2).assume();
+      if a == b or b == c {
+        in_strip = false;
+      } else {
+        if !in_strip {
+          in_strip = true;
+          if (dst.len() % 2) != 0 {
+            let prev = dst.get(dst.len() - 1).assume();
+            dst.push_back(prev);
+          }
+        }
+      }
+      dst.push_back(a);
+      j += 1;
+    }
+    while j < n {
+      dst.push_back(src.get(j).assume());
+      j += 1;
+    }
+    mut_total += dst.len();
+    mut_out_meshes.push_back(Mesh({
+      num_indices: dst.len(),
+      material_index: m.material_index,
+      indices: dst,
+    }));
+    i += 1;
+  }
+  MeshHeader({
+    present: mh.present,
+    flags: mh.flags,
+    num_meshes: mh.num_meshes,
+    serial_num: mh.serial_num,
+    total_indices: mut_total,
+    meshes: mut_out_meshes,
+  })
 }
 
 // ---------------------------------------------------------------------------
