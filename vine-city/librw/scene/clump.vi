@@ -1,9 +1,12 @@
 /// Scene loading: core TXD/Clump -> renderer World/Textures/Geometries.
 ///
-/// Applies reVC-style static vehicle preprocessing (hide `_dam`/`_vlo`/`_lo`
-/// atomics, load the wheel &clump, select `wheel_rim_l0`, scale it and attach
-/// its geometry to the wheel dummy frames), and builds structured metadata.
-/// Pure library code: receives caller-owned `&Buffer` asset bytes only.
+/// Resolves retained core plugins through `plugins::wire` into typed plugin
+/// records (NodeName, BinMesh, Skin, HAnim, MatFX, UVAnim, UserData, extra
+/// colours, 2dfx/Breakable/Collision, Rights), converts Skin/HAnim into
+/// renderer bone palettes/rigs, applies material/atomic MatFX env+dual,
+/// samples UVAnim at explicit times, and applies reVC-style static vehicle
+/// preprocessing.  Pure library code: receives caller-owned `&Buffer` asset
+/// bytes only.
 use #root::data::Array;
 use #hivm::buffer::Buffer;
 use #librw::base::{V3d, ID_MATFX};
@@ -12,16 +15,32 @@ use #librw::clump::{
   find_frame, find_frame_atomic_geometry, scale_geometry, compute_bounds,
   frame_ltm, frame_name,
 };
+use #librw::animation::skin::{Skin, skin_init};
+use #librw::animation::anim::Animation;
+use #librw::plugins::wire::{
+  ResolvedClump, ResolvedAtomic, ResolvedGeometry, ResolvedMaterial,
+  parse_clump_with_plugins_uv, resolve_clump_plugins,
+};
+use #librw::plugins::uvanim::{
+  read_uvanim_dictionary_chunk, uvanim_dict_create, uvanim_add_time,
+  uvanim_apply_update, uvanim_get_uv_matrices, uvanim_exists,
+  UVAnimDictionary, UVAnimMaterial,
+};
 use #librw::render;
 use #librw::scene::texture::{
   TextureSet, TextureMeta, load_txd_textures, merge_texture_sets,
 };
 use #librw::scene::geometry::{
-  GeometryMeta, convert_geometry,
+  GeometryMeta, convert_geometry, convert_geometry_resolved,
 };
 use #librw::scene::rwparse::{
   SceneCamera, SceneLight, CameraMeta, LightMeta, matrix_to_m4,
   parse_rw_cameras, parse_rw_lights, default_test_lights, default_light_metas,
+};
+use #librw::scene::rig::{
+  HAnimRig, SkinBinding, UVAnimBinding, build_hanim_rigs,
+  rig_update_matrices, skin_palette_for_binding,
+  pm4_to_render_m4, render_m4_to_pm4,
 };
 
 pub struct* SceneConfig(pub {
@@ -34,6 +53,8 @@ pub struct* SceneConfig(pub {
   wheel_dummy_names: Array[String],
   enable_matfx: Bool,
   use_default_lights: Bool,
+  use_parsed_lights: Bool,
+  use_parsed_cameras: Bool,
 });
 
 pub fn default_scene_config(width: N32, height: N32) -> SceneConfig {
@@ -52,6 +73,8 @@ pub fn default_scene_config(width: N32, height: N32) -> SceneConfig {
     wheel_dummy_names: dummies,
     enable_matfx: true,
     use_default_lights: true,
+    use_parsed_lights: true,
+    use_parsed_cameras: true,
   })
 }
 
@@ -66,6 +89,17 @@ pub struct* AtomicMeta(pub {
   is_wheel: Bool,
   matfx_plugin: Bool,
   matfx_enabled: Bool,
+  has_legacy_skin: Bool,
+  legacy_skin_bones: N32,
+  has_rights: Bool,
+  rights_plugin_id: N32,
+  rights_plugin_data: N32,
+  has_visibility: Bool,
+  has_userdata: Bool,
+  userdata_arrays: N32,
+  has_skin: Bool,
+  skin_bones: N32,
+  rig_index: I32,
 });
 
 pub struct* Scene(pub {
@@ -93,7 +127,28 @@ pub struct* Scene(pub {
   unresolved_texture_refs: N32,
   matfx_materials: N32,
   matfx_textures_resolved: N32,
+  rigs: Array[HAnimRig],
+  skin_bindings: Array[SkinBinding],
+  uvanim_bindings: Array[UVAnimBinding],
+  clump_has_userdata: Bool,
+  clump_userdata_arrays: N32,
+  clump_has_visibility: Bool,
+  clump_visibility_alpha: N32,
+  frame_hanim_count: N32,
+  skin_atomics: N32,
+  legacy_skin_atomics: N32,
+  uvanim_materials: N32,
+  uvanim_active: N32,
 });
+
+/// Parse a standalone UVAnim dictionary buffer (ID_UVANIMDICT chunk stream).
+pub fn load_uvanim_dictionary(&src: &Buffer, len: N32) -> UVAnimDictionary {
+  let d = uvanim_dict_create();
+  match read_uvanim_dictionary_chunk(&src, 0, len) {
+    Ok(v) { v }
+    Err(_) { d }
+  }
+}
 
 fn convert_atomics(
   &src: &Buffer,
@@ -103,11 +158,16 @@ fn convert_atomics(
   &config: &SceneConfig,
   base_count: N32,
   wheel_index: I32,
-) -> (Array[render::Atomic], Array[AtomicMeta]) {
+  &resolved_atomics: &Array[ResolvedAtomic],
+  &resolved_geoms: &Array[ResolvedGeometry],
+  &rigs: &Array[HAnimRig],
+) -> (Array[render::Atomic], Array[AtomicMeta], Array[SkinBinding]) {
   let ren_atomics: Array[render::Atomic] = Array::empty;
   let metas: Array[AtomicMeta] = Array::empty;
+  let bindings: Array[SkinBinding] = Array::empty;
   let mut_atomics = ren_atomics;
   let mut_metas = metas;
+  let mut_bindings = bindings;
   let i = 0;
   while i < core_clump.atomics.len() {
     let at = core_clump.atomics.get(i).assume();
@@ -116,40 +176,146 @@ fn convert_atomics(
       let idx = mut_atomics.len();
       let ltm = frame_ltm(&core_clump, at.frame as I32);
       let world = matrix_to_m4(&ltm);
+      let world_pm4 = render_m4_to_pm4(world);
       let geo = ren_geoms.get(at.geometry).assume();
       let gmeta = geom_metas.get(at.geometry).assume();
 
       let mut_has_plugin = false;
       let mut_enabled = false;
-      let pi = 0;
-      while pi < at.plugins.len() {
-        let pc = at.plugins.get(pi).assume();
-        if pc.id == ID_MATFX {
-          mut_has_plugin = true;
-          mut_enabled = #librw::plugins::matfx::read_matfx_atomic_chunk(
-            &src, pc.payload, pc.payload + pc.length,
-          );
+      let mut_has_legacy = false;
+      let mut_legacy_bones: N32 = 0;
+      let mut_has_rights = false;
+      let mut_rights_id: N32 = 0;
+      let mut_rights_data: N32 = 0;
+      let mut_has_vis = false;
+      let mut_has_ud = false;
+      let mut_ud_arrays: N32 = 0;
+      if i < resolved_atomics.len() {
+        let ra = resolved_atomics.get(i).assume();
+        mut_has_plugin = ra.has_matfx;
+        mut_enabled = ra.matfx_enabled;
+        mut_has_legacy = ra.has_legacy_skin;
+        if mut_has_legacy { mut_legacy_bones = ra.legacy_skin.skin.num_bones; }
+        mut_has_rights = ra.has_rights;
+        mut_rights_id = ra.rights.plugin_id;
+        mut_rights_data = ra.rights.plugin_data;
+        mut_has_vis = ra.has_visibility;
+        mut_has_ud = ra.has_userdata;
+        if mut_has_ud { mut_ud_arrays = ra.userdata.arrays.len(); }
+      } else {
+        // Wheel atomics added by scene preprocessing carry no plugin chunks.
+        let pi = 0;
+        while pi < at.plugins.len() {
+          let pc = at.plugins.get(pi).assume();
+          if pc.id == ID_MATFX {
+            mut_has_plugin = true;
+            mut_enabled = #librw::plugins::matfx::read_matfx_atomic_chunk(
+              &src, pc.payload, pc.payload + pc.length,
+            );
+          }
+          pi += 1;
         }
-        pi += 1;
       }
+
+      // Geometry Skin plugin (new/old format) from typed resolved record.
+      let mut_geo_has_skin = false;
+      let mut_geo_bones: N32 = 0;
+      let mut_geo_skin = skin_init(0, 0, 0);
+      let mut_ra_legacy = false;
+      let mut_ra_legacy_skin = skin_init(0, 0, 0);
+      if i < resolved_atomics.len() {
+        let ra0 = resolved_atomics.get(i).assume();
+        if ra0.has_legacy_skin and ra0.legacy_skin.skin.num_bones > 0 {
+          mut_ra_legacy = true;
+          mut_ra_legacy_skin = ra0.legacy_skin.skin;
+        }
+      }
+      if at.geometry < resolved_geoms.len() {
+        let rg = resolved_geoms.get(at.geometry).assume();
+        if rg.has_skin and rg.skin.num_bones > 0 {
+          mut_geo_has_skin = true;
+          mut_geo_bones = rg.skin.num_bones;
+          mut_geo_skin = rg.skin;
+        }
+      }
+      if !mut_geo_has_skin and mut_ra_legacy {
+        mut_geo_has_skin = true;
+        mut_geo_bones = mut_ra_legacy_skin.num_bones;
+        mut_geo_skin = mut_ra_legacy_skin;
+      }
+      let skinnable = mut_geo_has_skin and gmeta.has_skin
+        and gmeta.skin_vertices == gmeta.vertices;
+      let mut_atomic_skin = render::Skin::empty();
+      let mut_rig_index: I32 = -1;
+      if skinnable {
+        let mut_rig_index = if rigs.len() > 0 { +0 } else { -1 };
+        let binding = SkinBinding({
+          atomic_index: idx,
+          geometry_index: at.geometry,
+          rig_index: mut_rig_index,
+          skin: mut_geo_skin,
+        });
+        if rigs.len() > 0 {
+          let rig = rigs.get(0).assume();
+          mut_atomic_skin = skin_palette_for_binding(&binding, &rig, world_pm4);
+        } else {
+          let bones: Array[render::M4] = Array::empty;
+          let k = 0;
+          while k < mut_geo_bones {
+            bones.push_back(render::M4::identity());
+            k += 1;
+          }
+          mut_atomic_skin = render::Skin({ bones, max_weights: mut_geo_skin.num_weights });
+        }
+        mut_bindings.push_back(binding);
+      }
+
+      // Material-level MatFX: env coefficient/fbAlpha from first env effect,
+      // dual texture/blend from first resolved dual material.
+      let mut_mfx_has_dual = false;
+      let mut_mfx_dual_tex: Option[render::Texture] = None();
+      let mut_mfx_dual_src: N32 = render::BLEND_SRCALPHA;
+      let mut_mfx_dual_dst: N32 = render::BLEND_INVSRCALPHA;
+      let di = 0;
+      while di < gmeta.material_metas.len() and !mut_mfx_has_dual {
+        let mm = gmeta.material_metas.get(di).assume();
+        if mm.has_matfx and mm.matfx_has_dual {
+          mut_mfx_has_dual = true;
+          match mm.matfx_dual_texture {
+            Some(t) { mut_mfx_dual_tex = Some(t); }
+            None() {}
+          }
+          let sb = mm.matfx_dual_src_blend;
+          let db = mm.matfx_dual_dst_blend;
+          if sb >= +1 and sb <= +11 { mut_mfx_dual_src = sb as N32; }
+          if db >= +1 and db <= +11 { mut_mfx_dual_dst = db as N32; }
+        }
+        di += 1;
+      }
+      let has_dual_tex = mut_mfx_dual_tex is Some(_);
       let use_mfx = config.enable_matfx and mut_enabled
         and gmeta.matfx_textures_resolved > 0
         and gmeta.matfx_first_coefficient != 0.0;
-      let mut_pipeline = if use_mfx { render::PIPELINE_MATFX } else { render::PIPELINE_DEFAULT };
+      let use_dual = config.enable_matfx and mut_enabled
+        and mut_mfx_has_dual and has_dual_tex;
+      let use_skin = skinnable and mut_atomic_skin.bones.len() > 0;
+      let mut_pipeline = if use_skin { render::PIPELINE_SKIN } else {
+        if use_mfx or use_dual { render::PIPELINE_MATFX } else { render::PIPELINE_DEFAULT }
+      };
       let mut_mfx = render::MatFX::none();
-      if use_mfx {
+      if use_mfx or use_dual {
         let base_mfx = render::MatFX::none();
         mut_mfx = render::MatFX({
           env_texture: None(),
           env_color: render::RGBA_WHITE,
-          coefficient: gmeta.matfx_first_coefficient,
+          coefficient: if use_mfx { gmeta.matfx_first_coefficient } else { 0.0 },
           fb_alpha: gmeta.matfx_first_fb_alpha,
           apply_light: false,
           use_mat_color: false,
           env_matrix: base_mfx.env_matrix,
-          dual_texture: None(),
-          dual_src_blend: render::BLEND_SRCALPHA,
-          dual_dst_blend: render::BLEND_INVSRCALPHA,
+          dual_texture: mut_mfx_dual_tex,
+          dual_src_blend: mut_mfx_dual_src,
+          dual_dst_blend: mut_mfx_dual_dst,
           uv_transform: false,
           uv_base: render::M4::identity(),
           uv_dual: render::M4::identity(),
@@ -160,7 +326,7 @@ fn convert_atomics(
         world,
         pipeline: mut_pipeline,
         flags: at.flags,
-        skin: render::Skin::empty(),
+        skin: mut_atomic_skin,
         matfx: mut_mfx,
       });
       mut_atomics.push_back(ren_at);
@@ -176,12 +342,256 @@ fn convert_atomics(
         is_wheel,
         matfx_plugin: mut_has_plugin,
         matfx_enabled: mut_enabled,
+        has_legacy_skin: mut_has_legacy,
+        legacy_skin_bones: mut_legacy_bones,
+        has_rights: mut_has_rights,
+        rights_plugin_id: mut_rights_id,
+        rights_plugin_data: mut_rights_data,
+        has_visibility: mut_has_vis,
+        has_userdata: mut_has_ud,
+        userdata_arrays: mut_ud_arrays,
+        has_skin: skinnable,
+        skin_bones: mut_atomic_skin.bones.len(),
+        rig_index: mut_rig_index,
       }));
     }
     i += 1;
   }
-  (mut_atomics, mut_metas)
+  (mut_atomics, mut_metas, mut_bindings)
 }
+
+fn append_uvanim_bindings_all(
+  &atomic_metas: &Array[AtomicMeta],
+  &mats: &Array[ResolvedMaterial],
+  out: Array[UVAnimBinding],
+) -> Array[UVAnimBinding] {
+  let mut_out = out;
+  let mi = 0;
+  while mi < mats.len() {
+    let rm = mats.get(mi).assume();
+    if rm.has_uvanim and uvanim_exists(&rm.uvanim) {
+      let ai = 0;
+      while ai < atomic_metas.len() {
+        let am = atomic_metas.get(ai).assume();
+        if am.geometry == rm.geometry {
+          mut_out.push_back(UVAnimBinding({
+            atomic_index: ai,
+            geometry_index: rm.geometry,
+            material_index: rm.index,
+            material: rm.uvanim,
+            active: true,
+          }));
+        }
+        ai += 1;
+      }
+    }
+    mi += 1;
+  }
+  mut_out
+}
+
+fn append_uvanim_bindings_wheel(
+  &atomic_metas: &Array[AtomicMeta],
+  &mats: &Array[ResolvedMaterial],
+  mat_geom: N32,
+  final_geom: N32,
+  out: Array[UVAnimBinding],
+) -> Array[UVAnimBinding] {
+  let mut_out = out;
+  let mi = 0;
+  while mi < mats.len() {
+    let rm = mats.get(mi).assume();
+    if rm.geometry == mat_geom and rm.has_uvanim and uvanim_exists(&rm.uvanim) {
+      let ai = 0;
+      while ai < atomic_metas.len() {
+        let am = atomic_metas.get(ai).assume();
+        if am.geometry == final_geom {
+          mut_out.push_back(UVAnimBinding({
+            atomic_index: ai,
+            geometry_index: final_geom,
+            material_index: rm.index,
+            material: rm.uvanim,
+            active: true,
+          }));
+        }
+        ai += 1;
+      }
+    }
+    mi += 1;
+  }
+  mut_out
+}
+
+fn count_uvanim_materials(&mats: &Array[ResolvedMaterial]) -> N32 {
+  let c = 0;
+  let i = 0;
+  while i < mats.len() {
+    if mats.get(i).assume().has_uvanim { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn replace_atomic(&scene: &Scene, idx: N32, &new_atomic: &render::Atomic) {
+  let nu = render::Atomic({
+    geometry: new_atomic.geometry,
+    world: new_atomic.world,
+    pipeline: new_atomic.pipeline,
+    flags: new_atomic.flags,
+    skin: new_atomic.skin,
+    matfx: new_atomic.matfx,
+  });
+  if idx < scene.atomics.len() {
+    scene.atomics.at(idx).assume().* = nu;
+  }
+  if idx < scene.world.atomics.len() {
+    let nu2 = render::Atomic({
+      geometry: nu.geometry,
+      world: nu.world,
+      pipeline: nu.pipeline,
+      flags: nu.flags,
+      skin: nu.skin,
+      matfx: nu.matfx,
+    });
+    scene.world.atomics.at(idx).assume().* = nu2;
+  }
+}
+
+/// Update rig animation matrices at `time` and recompute skin palettes and
+/// atomic world matrices for frames attached to hierarchy nodes.
+pub fn scene_update_rig_time(&scene: &Scene, rig_idx: N32, time: F32) -> N32 {
+  if rig_idx >= scene.rigs.len() { return 0; }
+  let rig = scene.rigs.get(rig_idx).assume();
+  let upd = rig_update_matrices(&rig, time);
+  scene.rigs.at(rig_idx).assume().* = upd;
+  let n = upd.hierarchy.num_nodes;
+  // Update atomics attached to animated hierarchy frames.
+  let ai = 0;
+  while ai < scene.atomics.len() {
+    if ai < scene.atomic_metas.len() {
+      let am = scene.atomic_metas.get(ai).assume();
+      let node = 0;
+      let found: I32 = -1;
+      while node < n and found < +0 {
+        if upd.node_frames.get(node).assume() == (am.frame as I32) { found = node as I32; }
+        node += 1;
+      }
+      if found >= +0 {
+        let at = scene.atomics.get(ai).assume();
+        let nw = pm4_to_render_m4(upd.hierarchy.matrices.get(found as N32).assume());
+        let nat = render::Atomic({
+          geometry: at.geometry, world: nw, pipeline: at.pipeline,
+          flags: at.flags, skin: at.skin, matfx: at.matfx,
+        });
+        replace_atomic(&scene, ai, &nat);
+      }
+    }
+    ai += 1;
+  }
+  // Recompute skin palettes using current atomic world matrices.
+  let bi = 0;
+  let mut_updated: N32 = 0;
+  while bi < scene.skin_bindings.len() {
+    let b = scene.skin_bindings.get(bi).assume();
+    if b.rig_index == rig_idx as I32 and b.atomic_index < scene.atomics.len() {
+      let at = scene.atomics.get(b.atomic_index).assume();
+      let wpm = render_m4_to_pm4(at.world);
+      let sk = skin_palette_for_binding(&b, &upd, wpm);
+      let nat = render::Atomic({
+        geometry: at.geometry, world: at.world, pipeline: at.pipeline,
+        flags: at.flags, skin: sk, matfx: at.matfx,
+      });
+      replace_atomic(&scene, b.atomic_index, &nat);
+      mut_updated += 1;
+    }
+    bi += 1;
+  }
+  mut_updated
+}
+
+/// Attach an HAnim animation to a rig and evaluate it at time 0.
+pub fn scene_set_rig_animation(
+  &scene: &Scene,
+  rig_idx: N32,
+  anim: Animation,
+) -> Bool {
+  if rig_idx >= scene.rigs.len() { return false; }
+  let rig = scene.rigs.get(rig_idx).assume();
+  let nr = HAnimRig({
+    hierarchy: rig.hierarchy,
+    node_frames: rig.node_frames,
+    bind_matrices: rig.bind_matrices,
+    root_parent_ltm: rig.root_parent_ltm,
+    root_frame: rig.root_frame,
+    node_ids: rig.node_ids,
+    node_flags: rig.node_flags,
+    anim,
+    has_anim: true,
+  });
+  scene.rigs.at(rig_idx).assume().* = nr;
+  let n = scene_update_rig_time(&scene, rig_idx, 0.0);
+  let _n = n;
+  true
+}
+
+/// Advance all UVAnim material channels by `dt` and feed base/dual UV
+/// matrices into bound atomic MatFX state.  Passing `dt = 0.0` re-samples
+/// current time (used at load).
+pub fn scene_advance_uvanim(&scene: &Scene, dt: F32) -> N32 {
+  let bi = 0;
+  let mut_count: N32 = 0;
+  while bi < scene.uvanim_bindings.len() {
+    let b = scene.uvanim_bindings.get(bi).assume();
+    let m = b.material;
+    uvanim_add_time(&m, dt);
+    uvanim_apply_update(&m);
+    let (uv0p, uv1p) = uvanim_get_uv_matrices(&m);
+    let uv0 = pm4_to_render_m4(uv0p);
+    let uv1 = pm4_to_render_m4(uv1p);
+    let nb = UVAnimBinding({
+      atomic_index: b.atomic_index,
+      geometry_index: b.geometry_index,
+      material_index: b.material_index,
+      material: m,
+      active: b.active,
+    });
+    scene.uvanim_bindings.at(bi).assume().* = nb;
+    if b.atomic_index < scene.atomics.len() {
+      let at = scene.atomics.get(b.atomic_index).assume();
+      let base = at.matfx;
+      let newmfx = render::MatFX({
+        env_texture: base.env_texture,
+        env_color: base.env_color,
+        coefficient: base.coefficient,
+        fb_alpha: base.fb_alpha,
+        apply_light: base.apply_light,
+        use_mat_color: base.use_mat_color,
+        env_matrix: base.env_matrix,
+        dual_texture: base.dual_texture,
+        dual_src_blend: base.dual_src_blend,
+        dual_dst_blend: base.dual_dst_blend,
+        uv_transform: true,
+        uv_base: uv0,
+        uv_dual: uv1,
+      });
+      let mut_pipe = at.pipeline;
+      if mut_pipe == render::PIPELINE_DEFAULT { mut_pipe = render::PIPELINE_MATFX; }
+      let nat = render::Atomic({
+        geometry: at.geometry, world: at.world, pipeline: mut_pipe,
+        flags: at.flags, skin: at.skin, matfx: newmfx,
+      });
+      replace_atomic(&scene, b.atomic_index, &nat);
+      if b.atomic_index < scene.atomic_metas.len() {
+        scene.atomic_metas.at(b.atomic_index).assume().*.pipeline = mut_pipe;
+      }
+      mut_count += 1;
+    }
+    bi += 1;
+  }
+  mut_count
+}
+
+pub fn scene_rig_count(&scene: &Scene) -> N32 { scene.rigs.len() }
 
 fn extract_lights(
   &scene_lights: &Array[SceneLight],
@@ -192,7 +602,7 @@ fn extract_lights(
   let mut_lights = lights;
   let mut_metas = metas;
   let mut_default = false;
-  if scene_lights.len() > 0 {
+  if scene_lights.len() > 0 and config.use_parsed_lights {
     let i = 0;
     while i < scene_lights.len() {
       let sl = scene_lights.get(i).assume();
@@ -216,17 +626,22 @@ fn extract_lights(
   (mut_lights, mut_metas, mut_default)
 }
 
-fn extract_cameras(&scene_cams: &Array[SceneCamera]) -> (Array[render::Camera], Array[CameraMeta]) {
+fn extract_cameras(
+  &scene_cams: &Array[SceneCamera],
+  &config: &SceneConfig,
+) -> (Array[render::Camera], Array[CameraMeta]) {
   let cams: Array[render::Camera] = Array::empty;
   let metas: Array[CameraMeta] = Array::empty;
   let mut_cams = cams;
   let mut_metas = metas;
-  let i = 0;
-  while i < scene_cams.len() {
-    let sc = scene_cams.get(i).assume();
-    mut_cams.push_back(sc.camera);
-    mut_metas.push_back(sc.meta);
-    i += 1;
+  if config.use_parsed_cameras {
+    let i = 0;
+    while i < scene_cams.len() {
+      let sc = scene_cams.get(i).assume();
+      mut_cams.push_back(sc.camera);
+      mut_metas.push_back(sc.meta);
+      i += 1;
+    }
   }
   (mut_cams, mut_metas)
 }
@@ -246,6 +661,45 @@ fn sum_geometry_totals(
     i += 1;
   }
   (mut_unresolved, mut_mfx_mats, mut_mfx_res)
+}
+
+fn count_frame_hanim(&res: &ResolvedClump) -> N32 {
+  let c = 0;
+  let i = 0;
+  while i < res.frames.len() {
+    if res.frames.get(i).assume().has_hanim { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn legacy_skin_for_geometry(
+  &atomics: &Array[ResolvedAtomic],
+  geom_idx: N32,
+  num_vertices: N32,
+) -> Option[Skin] {
+  let i = 0;
+  let found: Option[Skin] = None();
+  while i < atomics.len() {
+    let ra = atomics.get(i).assume();
+    if found is None() and ra.has_legacy_skin and ra.geometry == geom_idx
+      and ra.legacy_skin.skin.num_bones > 0
+      and ra.legacy_skin.skin.num_vertices == num_vertices {
+      found = Some(ra.legacy_skin.skin);
+    }
+    i += 1;
+  }
+  found
+}
+
+fn count_legacy_skin_atomics(&atomics: &Array[ResolvedAtomic]) -> N32 {
+  let c = 0;
+  let i = 0;
+  while i < atomics.len() {
+    if atomics.get(i).assume().has_legacy_skin { c += 1; }
+    i += 1;
+  }
+  c
 }
 
 fn make_scene(
@@ -268,12 +722,23 @@ fn make_scene(
   requested_atomics: N32,
   wheel_geometry_index: I32,
   default_lights_applied: Bool,
+  &rigs: &Array[HAnimRig],
+  &skin_bindings: &Array[SkinBinding],
+  &uvanim_bindings: &Array[UVAnimBinding],
+  clump_has_userdata: Bool,
+  clump_userdata_arrays: N32,
+  clump_has_visibility: Bool,
+  clump_visibility_alpha: N32,
+  frame_hanim_count: N32,
+  legacy_skin_atomics: N32,
+  uvanim_materials: N32,
 ) -> Scene {
   let (unresolved, mfx_mats, mfx_res) = sum_geometry_totals(&geom_metas);
   let world = render::World({
     atomics: ren_atomics,
     lights,
   });
+  let skin_atomics = skin_bindings.len();
   Scene({
     world,
     textures: tex_set.textures,
@@ -299,6 +764,18 @@ fn make_scene(
     unresolved_texture_refs: unresolved,
     matfx_materials: mfx_mats,
     matfx_textures_resolved: mfx_res,
+    rigs,
+    skin_bindings,
+    uvanim_bindings,
+    clump_has_userdata,
+    clump_userdata_arrays,
+    clump_has_visibility,
+    clump_visibility_alpha,
+    frame_hanim_count,
+    skin_atomics,
+    legacy_skin_atomics,
+    uvanim_materials,
+    uvanim_active: uvanim_bindings.len(),
   })
 }
 
@@ -322,15 +799,39 @@ fn copy_atomics(&src: &Array[Atomic]) -> Array[Atomic] {
   out
 }
 
+fn copy_resolved_geometries(&src: &Array[ResolvedGeometry]) -> Array[ResolvedGeometry] {
+  let out: Array[ResolvedGeometry] = Array::empty;
+  let i = 0;
+  while i < src.len() {
+    out.push_back(src.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
+fn copy_resolved_materials(&src: &Array[ResolvedMaterial]) -> Array[ResolvedMaterial] {
+  let out: Array[ResolvedMaterial] = Array::empty;
+  let i = 0;
+  while i < src.len() {
+    out.push_back(src.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
 /// Load an arbitrary DFF/TXD pair (already decoded into `tex_set`) into a
-/// renderer scene.  Applies `hide_damaged` filtering if configured.
-pub fn load_clump_scene(
+/// renderer scene using an explicit UVAnim dictionary.
+pub fn load_clump_scene_uv(
   &src: &Buffer,
   len: N32,
   &tex_set: &TextureSet,
   &config: &SceneConfig,
+  &uvdict: &UVAnimDictionary,
 ) -> Scene {
-  let core = parse_clump(&src, len, &tex_set.names, &tex_set.masks);
+  let rc0 = parse_clump_with_plugins_uv(
+    &src, len, &tex_set.names, &tex_set.masks, &uvdict,
+  );
+  let core = rc0.clump;
   let visible: Array[Atomic] = Array::empty;
   let mut_visible = visible;
   let mut_hidden: N32 = 0;
@@ -357,7 +858,16 @@ pub fn load_clump_scene(
     plugins: core.plugins,
     skipped_plugin_chunks: core.skipped_plugin_chunks,
   });
+  let rc = if mut_hidden > 0 {
+    resolve_clump_plugins(
+      &src, &final_clump, &rc0.objects,
+      &tex_set.names, &tex_set.masks, &uvdict,
+    )
+  } else {
+    rc0
+  };
   let (bmin, bmax, bcenter, bradius) = compute_bounds(&final_clump);
+  let rigs = build_hanim_rigs(&rc);
 
   let ren_geoms: Array[render::Geometry] = Array::empty;
   let geom_metas: Array[GeometryMeta] = Array::empty;
@@ -366,34 +876,288 @@ pub fn load_clump_scene(
   let gi = 0;
   while gi < final_clump.geometries.len() {
     let cg = final_clump.geometries.get(gi).assume();
-    let (rg, meta) = convert_geometry(&src, &cg, &tex_set, "clump");
+    let rgp = rc.geometries.get(gi).assume();
+    let dl_skin = skin_init(0, 0, 0);
+    let lsk_opt = legacy_skin_for_geometry(&rc.atomics, gi, cg.num_vertices);
+    let mut_lsk = dl_skin;
+    let mut_has_lsk = false;
+    match lsk_opt {
+      Some(v) { mut_lsk = v; mut_has_lsk = true; }
+      None() {}
+    }
+    let (rg, meta) = convert_geometry_resolved(
+      &src, &cg, gi, &rgp, &rc.materials, &tex_set, "clump",
+      mut_has_lsk, &mut_lsk,
+    );
     mut_geoms.push_back(rg);
     mut_gmetas.push_back(meta);
     gi += 1;
   }
 
   let base_count = final_clump.atomics.len();
-  let (ren_atomics, atomic_metas) = convert_atomics(
-    &src, &final_clump, &mut_geoms, &mut_gmetas, &config, base_count, -1,
+  let (ren_atomics, atomic_metas, skin_bindings) = convert_atomics(
+    &src, &final_clump, &mut_geoms, &mut_gmetas, &config,
+    base_count, -1, &rc.atomics, &rc.geometries, &rigs,
   );
+  let uvanim_bindings0: Array[UVAnimBinding] = Array::empty;
+  let uvanim_bindings = append_uvanim_bindings_all(&atomic_metas, &rc.materials, uvanim_bindings0);
 
   let scene_lights = parse_rw_lights(&src, len, &final_clump);
   let (lights, light_metas, default_applied) = extract_lights(&scene_lights, &config);
   let scene_cams = parse_rw_cameras(&src, len, &final_clump, config.width, config.height);
-  let (cameras, camera_metas) = extract_cameras(&scene_cams);
+  let (cameras, camera_metas) = extract_cameras(&scene_cams, &config);
 
-  make_scene(
+  let mut_clump_vis = false;
+  let mut_clump_vis_alpha: N32 = 255;
+  let mut_clump_ud = false;
+  let mut_clump_ud_arrays: N32 = 0;
+  if rc.has_visibility {
+    mut_clump_vis = true;
+  }
+  if rc.has_userdata {
+    mut_clump_ud = true;
+    mut_clump_ud_arrays = rc.userdata.arrays.len();
+  }
+  let hanim_count = count_frame_hanim(&rc);
+  let legacy_skin = count_legacy_skin_atomics(&rc.atomics);
+  let uvanim_mats = count_uvanim_materials(&rc.materials);
+
+  let sc = make_scene(
     &tex_set, &mut_geoms, &mut_gmetas, &ren_atomics, &atomic_metas,
     &lights, &light_metas, &cameras, &camera_metas,
     bmin, bmax, bcenter, bradius,
     base_count, 0, mut_hidden, final_clump.requested_atomics, -1, default_applied,
-  )
+    &rigs, &skin_bindings, &uvanim_bindings,
+    mut_clump_ud, mut_clump_ud_arrays, mut_clump_vis, mut_clump_vis_alpha,
+    hanim_count, legacy_skin, uvanim_mats,
+  );
+  let _uvn = scene_advance_uvanim(&sc, 0.0);
+  sc
+}
+
+pub fn load_clump_scene(
+  &src: &Buffer,
+  len: N32,
+  &tex_set: &TextureSet,
+  &config: &SceneConfig,
+) -> Scene {
+  let uvdict = uvanim_dict_create();
+  load_clump_scene_uv(&src, len, &tex_set, &config, &uvdict)
 }
 
 /// Load a static vehicle DFF+TXD body plus optional separate wheels
-/// DFF+TXD: reVC-style preprocessing hides `_dam`/`_vlo`/`_lo` body atomics,
-/// scales the configured wheel frame geometry (default `wheel_rim_l0`, 0.74)
-/// and attaches it to the configured dummy frames.
+/// DFF+TXD using an explicit UVAnim dictionary.
+pub fn load_vehicle_scene_uv(
+  &body_dff: &Buffer,
+  body_dff_len: N32,
+  &body_txd: &Buffer,
+  body_txd_len: N32,
+  &wheels_dff: &Buffer,
+  wheels_dff_len: N32,
+  &wheels_txd: &Buffer,
+  wheels_txd_len: N32,
+  &config: &SceneConfig,
+  &uvdict: &UVAnimDictionary,
+) -> Scene {
+  let body_ts = load_txd_textures(&body_txd, body_txd_len, "body.txd");
+  let wheels_ts = load_txd_textures(&wheels_txd, wheels_txd_len, "wheels.txd");
+  let tex_set = merge_texture_sets(&body_ts, &wheels_ts);
+
+  let body_rc0 = parse_clump_with_plugins_uv(
+    &body_dff, body_dff_len, &tex_set.names, &tex_set.masks, &uvdict,
+  );
+  let wheels_rc = parse_clump_with_plugins_uv(
+    &wheels_dff, wheels_dff_len, &tex_set.names, &tex_set.masks, &uvdict,
+  );
+  let body_clump0 = body_rc0.clump;
+  let wheels_clump = wheels_rc.clump;
+
+  let visible: Array[Atomic] = Array::empty;
+  let mut_visible = visible;
+  let mut_hidden: N32 = 0;
+  if config.hide_damaged {
+    let (v, h) = filter_visible_atomics(&body_clump0);
+    mut_visible = v;
+    mut_hidden = h;
+  } else {
+    mut_visible = copy_atomics(&body_clump0.atomics);
+  }
+  let base_count = mut_visible.len();
+  let body_core = Clump({
+    version: body_clump0.version,
+    build: body_clump0.build,
+    requested_atomics: body_clump0.requested_atomics,
+    num_lights: body_clump0.num_lights,
+    num_cameras: body_clump0.num_cameras,
+    frames: body_clump0.frames,
+    frame_names: body_clump0.frame_names,
+    geometries: body_clump0.geometries,
+    atomics: mut_visible,
+    num_materials: body_clump0.num_materials,
+    light_frames: body_clump0.light_frames,
+    camera_frames: body_clump0.camera_frames,
+    plugins: body_clump0.plugins,
+    skipped_plugin_chunks: body_clump0.skipped_plugin_chunks,
+  });
+  let body_rc = if mut_hidden > 0 {
+    resolve_clump_plugins(
+      &body_dff, &body_core, &body_rc0.objects,
+      &tex_set.names, &tex_set.masks, &uvdict,
+    )
+  } else {
+    body_rc0
+  };
+
+  let mut_geoms = copy_geometries(&body_core.geometries);
+  let mut_resolved_geoms = copy_resolved_geometries(&body_rc.geometries);
+  let mut_atomics = copy_atomics(&body_core.atomics);
+  let mut_wheel_geo: I32 = -1;
+  let mut_wheel_geo_orig: N32 = 0;
+  let mut_wheel_geo_orig_i: I32 = -1;
+  let mut_wheel_resolved: ResolvedGeometry = body_rc.geometries.get(0).assume();
+  if body_rc.geometries.len() == 0 {
+    // No body geometries; only construct dummy if wheels attach below.
+  }
+  if config.attach_wheels {
+    let wfi = find_frame(&wheels_clump, config.wheel_frame);
+    let mut_wgeo: I32 = -1;
+    if wfi >= +0 {
+      mut_wgeo = find_frame_atomic_geometry(&wheels_clump, wfi as N32);
+    }
+    if wfi >= +0 and mut_wgeo >= +0 and (mut_wgeo as N32) < wheels_clump.geometries.len() {
+      let wgi = mut_wgeo as N32;
+      let wg = wheels_clump.geometries.get(wgi).assume();
+      let scaled = scale_geometry(&wg, config.wheel_scale);
+      mut_wheel_geo = mut_geoms.len() as I32;
+      mut_geoms.push_back(scaled);
+      mut_wheel_geo_orig = wgi;
+      mut_wheel_geo_orig_i = mut_wgeo;
+      if wgi < wheels_rc.geometries.len() {
+        mut_wheel_resolved = wheels_rc.geometries.get(wgi).assume();
+      }
+      let di = 0;
+      while di < config.wheel_dummy_names.len() {
+        let dn = config.wheel_dummy_names.get(di).assume();
+        mut_atomics = add_named_atomic(&mut_atomics, &body_core, dn, mut_wheel_geo as N32);
+        di += 1;
+      }
+    }
+  }
+  let wheel_count = mut_atomics.len() - base_count;
+
+  let final_clump = Clump({
+    version: body_core.version,
+    build: body_core.build,
+    requested_atomics: body_core.requested_atomics,
+    num_lights: body_core.num_lights,
+    num_cameras: body_core.num_cameras,
+    frames: body_core.frames,
+    frame_names: body_core.frame_names,
+    geometries: mut_geoms,
+    atomics: mut_atomics,
+    num_materials: body_core.num_materials,
+    light_frames: body_core.light_frames,
+    camera_frames: body_core.camera_frames,
+    plugins: body_core.plugins,
+    skipped_plugin_chunks: body_core.skipped_plugin_chunks,
+  });
+  let (bmin, bmax, bcenter, bradius) = compute_bounds(&final_clump);
+  let rigs = build_hanim_rigs(&body_rc);
+
+  let ren_geoms: Array[render::Geometry] = Array::empty;
+  let geom_metas: Array[GeometryMeta] = Array::empty;
+  let mut_rgeoms = ren_geoms;
+  let mut_gmetas = geom_metas;
+  let gi = 0;
+  while gi < final_clump.geometries.len() {
+    let cg = final_clump.geometries.get(gi).assume();
+    let is_wheel = mut_wheel_geo >= +0 and gi == (mut_wheel_geo as N32);
+    let dl_skin = skin_init(0, 0, 0);
+    let mut_lsk = dl_skin;
+    let mut_has_lsk = false;
+    if is_wheel {
+      let lsk_opt = legacy_skin_for_geometry(&wheels_rc.atomics, mut_wheel_geo_orig, cg.num_vertices);
+      match lsk_opt { Some(v) { mut_lsk = v; mut_has_lsk = true; } None() {} }
+    } else {
+      let lsk_opt = legacy_skin_for_geometry(&body_rc.atomics, gi, cg.num_vertices);
+      match lsk_opt { Some(v) { mut_lsk = v; mut_has_lsk = true; } None() {} }
+    }
+    let (rg, meta) = if is_wheel {
+      convert_geometry_resolved(
+        &wheels_dff, &cg, mut_wheel_geo_orig, &mut_wheel_resolved,
+        &wheels_rc.materials, &tex_set, "wheels",
+        mut_has_lsk, &mut_lsk,
+      )
+    } else {
+      let rgp = body_rc.geometries.get(gi).assume();
+      convert_geometry_resolved(
+        &body_dff, &cg, gi, &rgp, &body_rc.materials, &tex_set, "body",
+        mut_has_lsk, &mut_lsk,
+      )
+    };
+    mut_rgeoms.push_back(rg);
+    mut_gmetas.push_back(meta);
+    gi += 1;
+  }
+  if mut_wheel_geo >= +0 {
+    mut_resolved_geoms.push_back(mut_wheel_resolved);
+  }
+
+  let (ren_atomics, atomic_metas, skin_bindings) = convert_atomics(
+    &body_dff, &final_clump, &mut_rgeoms, &mut_gmetas, &config,
+    base_count, mut_wheel_geo, &body_rc.atomics, &mut_resolved_geoms, &rigs,
+  );
+  let uvanim_bindings0: Array[UVAnimBinding] = Array::empty;
+  let uvanim_bindings1 = append_uvanim_bindings_all(&atomic_metas, &body_rc.materials, uvanim_bindings0);
+  let uvanim_bindings = if mut_wheel_geo >= +0 {
+    append_uvanim_bindings_wheel(
+      &atomic_metas, &wheels_rc.materials, mut_wheel_geo_orig,
+      mut_wheel_geo as N32, uvanim_bindings1,
+    )
+  } else { uvanim_bindings1 };
+
+  let scene_lights = parse_rw_lights(&body_dff, body_dff_len, &final_clump);
+  let (lights, light_metas, default_applied) = extract_lights(&scene_lights, &config);
+  let scene_cams = parse_rw_cameras(
+    &body_dff, body_dff_len, &final_clump, config.width, config.height,
+  );
+  let (cameras, camera_metas) = extract_cameras(&scene_cams, &config);
+
+  let mut_uvanim_mats = count_uvanim_materials(&body_rc.materials);
+  if mut_wheel_geo >= +0 {
+    let mi = 0;
+    while mi < wheels_rc.materials.len() {
+      let rm = wheels_rc.materials.get(mi).assume();
+      if rm.geometry == mut_wheel_geo_orig and rm.has_uvanim { mut_uvanim_mats += 1; }
+      mi += 1;
+    }
+  }
+  let mut_clump_ud = false;
+  let mut_clump_ud_arrays: N32 = 0;
+  if body_rc.has_userdata {
+    mut_clump_ud = true;
+    mut_clump_ud_arrays = body_rc.userdata.arrays.len();
+  }
+  let mut_clump_vis = false;
+  let mut_clump_vis_alpha: N32 = 255;
+  if body_rc.has_visibility { mut_clump_vis = true; }
+  let hanim_count = count_frame_hanim(&body_rc);
+  let legacy_skin = count_legacy_skin_atomics(&body_rc.atomics);
+
+  let sc = make_scene(
+    &tex_set, &mut_rgeoms, &mut_gmetas, &ren_atomics, &atomic_metas,
+    &lights, &light_metas, &cameras, &camera_metas,
+    bmin, bmax, bcenter, bradius,
+    base_count, wheel_count, mut_hidden, final_clump.requested_atomics,
+    mut_wheel_geo, default_applied,
+    &rigs, &skin_bindings, &uvanim_bindings,
+    mut_clump_ud, mut_clump_ud_arrays, mut_clump_vis, mut_clump_vis_alpha,
+    hanim_count, legacy_skin, mut_uvanim_mats,
+  );
+  let _uvn = scene_advance_uvanim(&sc, 0.0);
+  sc
+}
+
 pub fn load_vehicle_scene(
   &body_dff: &Buffer,
   body_dff_len: N32,
@@ -405,101 +1169,10 @@ pub fn load_vehicle_scene(
   wheels_txd_len: N32,
   &config: &SceneConfig,
 ) -> Scene {
-  let body_ts = load_txd_textures(&body_txd, body_txd_len, "body.txd");
-  let wheels_ts = load_txd_textures(&wheels_txd, wheels_txd_len, "wheels.txd");
-  let tex_set = merge_texture_sets(&body_ts, &wheels_ts);
-
-  let body_clump = parse_clump(&body_dff, body_dff_len, &tex_set.names, &tex_set.masks);
-  let wheels_clump = parse_clump(&wheels_dff, wheels_dff_len, &tex_set.names, &tex_set.masks);
-
-  let visible: Array[Atomic] = Array::empty;
-  let mut_visible = visible;
-  let mut_hidden: N32 = 0;
-  if config.hide_damaged {
-    let (v, h) = filter_visible_atomics(&body_clump);
-    mut_visible = v;
-    mut_hidden = h;
-  } else {
-    mut_visible = copy_atomics(&body_clump.atomics);
-  }
-  let base_count = mut_visible.len();
-
-  let mut_geoms = copy_geometries(&body_clump.geometries);
-  let mut_atomics = mut_visible;
-  let mut_wheel_geo: I32 = -1;
-  if config.attach_wheels {
-    let wfi = find_frame(&wheels_clump, config.wheel_frame);
-    let mut_wgeo: I32 = -1;
-    if wfi >= +0 {
-      mut_wgeo = find_frame_atomic_geometry(&wheels_clump, wfi as N32);
-    }
-    if wfi >= +0 and mut_wgeo >= +0 and (mut_wgeo as N32) < wheels_clump.geometries.len() {
-      let wg = wheels_clump.geometries.get(mut_wgeo as N32).assume();
-      let scaled = scale_geometry(&wg, config.wheel_scale);
-      mut_wheel_geo = mut_geoms.len() as I32;
-      mut_geoms.push_back(scaled);
-      let di = 0;
-      while di < config.wheel_dummy_names.len() {
-        let dn = config.wheel_dummy_names.get(di).assume();
-        mut_atomics = add_named_atomic(&mut_atomics, &body_clump, dn, mut_wheel_geo as N32);
-        di += 1;
-      }
-    }
-  }
-  let wheel_count = mut_atomics.len() - base_count;
-
-  let final_clump = Clump({
-    version: body_clump.version,
-    build: body_clump.build,
-    requested_atomics: body_clump.requested_atomics,
-    num_lights: body_clump.num_lights,
-    num_cameras: body_clump.num_cameras,
-    frames: body_clump.frames,
-    frame_names: body_clump.frame_names,
-    geometries: mut_geoms,
-    atomics: mut_atomics,
-    num_materials: body_clump.num_materials,
-    light_frames: body_clump.light_frames,
-    camera_frames: body_clump.camera_frames,
-    plugins: body_clump.plugins,
-    skipped_plugin_chunks: body_clump.skipped_plugin_chunks,
-  });
-  let (bmin, bmax, bcenter, bradius) = compute_bounds(&final_clump);
-
-  let ren_geoms: Array[render::Geometry] = Array::empty;
-  let geom_metas: Array[GeometryMeta] = Array::empty;
-  let mut_rgeoms = ren_geoms;
-  let mut_gmetas = geom_metas;
-  let gi = 0;
-  while gi < final_clump.geometries.len() {
-    let cg = final_clump.geometries.get(gi).assume();
-    let is_wheel = mut_wheel_geo >= +0 and gi == (mut_wheel_geo as N32);
-    let (rg, meta) = if is_wheel {
-      convert_geometry(&wheels_dff, &cg, &tex_set, "wheels")
-    } else {
-      convert_geometry(&body_dff, &cg, &tex_set, "body")
-    };
-    mut_rgeoms.push_back(rg);
-    mut_gmetas.push_back(meta);
-    gi += 1;
-  }
-
-  let (ren_atomics, atomic_metas) = convert_atomics(
-    &body_dff, &final_clump, &mut_rgeoms, &mut_gmetas, &config,
-    base_count, mut_wheel_geo,
-  );
-  let scene_lights = parse_rw_lights(&body_dff, body_dff_len, &final_clump);
-  let (lights, light_metas, default_applied) = extract_lights(&scene_lights, &config);
-  let scene_cams = parse_rw_cameras(
-    &body_dff, body_dff_len, &final_clump, config.width, config.height,
-  );
-  let (cameras, camera_metas) = extract_cameras(&scene_cams);
-
-  make_scene(
-    &tex_set, &mut_rgeoms, &mut_gmetas, &ren_atomics, &atomic_metas,
-    &lights, &light_metas, &cameras, &camera_metas,
-    bmin, bmax, bcenter, bradius,
-    base_count, wheel_count, mut_hidden, final_clump.requested_atomics,
-    mut_wheel_geo, default_applied,
+  let uvdict = uvanim_dict_create();
+  load_vehicle_scene_uv(
+    &body_dff, body_dff_len, &body_txd, body_txd_len,
+    &wheels_dff, wheels_dff_len, &wheels_txd, wheels_txd_len,
+    &config, &uvdict,
   )
 }

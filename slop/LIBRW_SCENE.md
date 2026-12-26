@@ -1,7 +1,8 @@
 # LIBRW_SCENE — core DFF/TXD to RenderWare scene integration
 
 Status: **implemented and verified** on branch `exp/librw-scene` (base
-`d7c283bc`, all librw subsystems merged).  Owned new files:
+`d7c283bc`, all librw subsystems merged) and extended on branch
+`exp/librw-scene3` (base `fd48cb6e`, second-wave integrations merged).  Owned new files:
 `vine-city/librw/scene/{scene,texture,geometry,rwparse,clump,draw,report}.vi`,
 `vine-city/librw/librw.vi` (+1 line `pub mod scene;`),
 `vine-city/experiments/librw-scene/**`.  No other librw subsystem/reference/
@@ -161,6 +162,158 @@ Files are submodules, re-exported by `scene/scene.vi`.
   metadata, atomics, lights, cameras, bounds and counts.  Pure string
   builder, no host IO.
 
+## Third-wave plugin/rig/UVAnim integration (`exp/librw-scene3`)
+
+Owned additions/changes: `scene/rig.vi` (new), `scene/geometry.vi`,
+`scene/clump.vi`, `scene/draw.vi`, `scene/report.vi`, `scene/scene.vi`,
+`experiments/librw-scene/{plugins_synth.vi,skin.vi,run.py,verify.py,README.md}`.
+No core/plugins/render/world edits.
+
+### Wired functions / data
+
+- **Typed plugin resolution**: loaders now parse with
+  `plugins::wire::parse_clump_with_plugins_uv` and re-resolve filtered clumps
+  with `resolve_clump_plugins`. `convert_geometry_resolved` /
+  `convert_material_resolved` consume typed `ResolvedGeometry` /
+  `ResolvedMaterial` records instead of raw plugin chunks
+  (`convert_geometry`/`convert_material` remain for direct/synthetic callers
+  and parse the same plugin types).
+- **Skin + HAnim** (`scene/rig.vi`): `build_hanim_rigs` maps HAnim node IDs to
+  frames via per-frame `ID_HANIM.id`, records frame/world bind LTMs, and
+  builds `HAnimRig`s; `skin_palette_for_binding` uses
+  `skin_compute_bone_palette(skin, hierarchy, atomic_world, false)` to map
+  `inverseBind * boneWorld * atomic^-1` to `render::Skin` bone palettes.
+  Geometry Skin plugin (new or old payload formats) or legacy atomic Skin
+  vertices are quantized into 4×8-bit indices/weights on `render::Vertex`;
+  atomic legacy Skin falls back to geometry Skin when present in loader
+  conversion. `scene_set_rig_animation`/`scene_update_rig_time` sample HAnim
+  keyframes at explicit times, update hierarchy matrices with Push/Pop/Local
+  semantics, update atomic world matrices for atomics attached to hierarchy
+  frames, and recompute palettes. Static bind pose seeds hierarchy matrices
+  from frame LTMs so geometry renders in bind pose.
+- **MatFX**: per-material env textures still live on `render::Material`;
+  dual textures/blends are resolved from typed `MatFXMaterial` via the same
+  embedded `ID_TEXTURE`/native decoder (including `resolve_matfx_plugins`
+  records) and populated into first dual-material `render::Atomic.matfx`;
+  metadata records env/bump/dual flags, dual name/mask/index/resolved,
+  blend factors, UVAnim presence/channels and UV transform status. Env
+  coefficient/fbAlpha remains first resolved env effect per geometry (known
+  renderer single-atomic limitation, documented below).
+- **UVAnim**: `load_uvanim_dictionary(&Buffer,len)` parses standalone
+  `ID_UVANIMDICT`; `load_clump_scene_uv` / `load_vehicle_scene_uv` resolve
+  material UVAnim channels against supplied dictionary.
+  `scene_advance_uvanim(&scene, dt)` advances channel time, samples matrices
+  with existing `uvanim::*`, and writes `render::MatFX.uv_transform`,
+  `uv_base`/`uv_dual` plus promoting default pipeline to MATFX. Initial time
+  0 is sampled at load.
+- **Metadata**: `GeometryMeta` exposes skin counts/skinned vertices/legacy
+  format, extra colours count/applied, UserData arrays, raw 2dfx/Breakable/
+  Collision byte lengths, morph plugin, NativeData platform/length, vertex
+  format; `MaterialMeta` exposes MatFX env/bump/dual/dual texture/blend/UVAnim/
+  UV transform/UserData/Rights; `AtomicMeta` exposes legacy Skin, Rights,
+  Visibility, UserData, skin palette count/rig index; `Scene` exposes rigs,
+  skin/UVAnim bindings, clump UserData/Visibility, HAnim frame count,
+  skin/legacy-skin atomic counts, UVAnim material/active counts. `report.vi`
+  includes all new fields; schema `librw-scene/1` only extends with additive
+  keys (existing verification parses old keys).
+- **ExtraVertColour / prelit**: when core geometry has no prelit colors but
+  ExtraVertColour count covers vertices, colors are mapped to RW vertex colors
+  and `GEOM_PRELIT` is set (`extra_colours_applied=true`); missing UV/normal
+  handling unchanged. Raw 2dfx/Breakable/Collision chunks never parsed as
+  structured format (librw/VC do not parse DFF 2dfx; preserved as typed raw
+  metadata).
+- **BinMesh**: triangle list remains authoritative for winding/material IDs;
+  BinMesh expansion fallback handles missing triangle lists (tested by
+  synthetic skinned geometry with 0 triangles in STRUCT and 2 BinMesh
+  triangles; `used_binmesh=true`, per-material counts match). With both
+  available the triangle list/`Tri.mat` per-material batch rendering is used
+  (metadata already verified against librw oracle).
+- **Camera/light**: `SceneConfig.use_parsed_lights/use_parsed_cameras`
+  (default true) gate parsed clump light/camera usage; default test lights
+  only apply when no parsed lights or parsed lights disabled. Synthetic DFF
+  light/camera scene test verifies point light radius/color/frame, perspective
+  camera near/far/fog/window/offset and non-default-lights flag.
+- **Render options**: `RenderOptions.rgba_target` (default false) calls
+  `Device.set_rgba_target`, and `render_world_to_ppm` converts RGBA targets
+  with `export_rgba_target_to_rgb888` before PPM export. `render_world_to_target`
+  respects it; default RGB888 path unchanged (Infernus masks unchanged).
+
+### Evidence (latest run)
+
+Commands (`exp-librw-scene3`, release `hivm`):
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build -q --release --bin hivm
+python3 vine-city/experiments/librw-scene/run.py
+```
+
+`run.py` -> **ALL CHECKS PASS: 66/66** (`out/verification.json ok=true`),
+including all prior 43 checks unchanged plus:
+- `plugins_synth`: 160×120 synthetic scene renders 2888 pixels with dual quad
+  exactly `(0,0,255)` (1444 px), texture UV quad red/green; after
+  `scene_advance_uvanim(&sc,0.5)` 1444 pixels differ; RGBA target renders;
+  parsed 1 point light + 1 camera used (`default_lights_applied=false`);
+  metadata flags all true; synthetic new/old Skin, legacy atomic Skin,
+  BinMesh fallback and HAnim animation (`skin_static` 1444 px vs anim 1444 px,
+  1900 pixels differ); old/legacy skin PPMs 1444 px; `plugins_synth.json`
+  saved.
+- `skin.vi` real `player.dff`: 1 rig / 1 binding / 24 bones / 25 frame HAnim
+  entries; static render output 1364 px; reconstructed bind-local animation
+  with one bone translated changes 2374 pixels (`skin_player.json`, PPMs).
+- Smoke admiral/banshee/player: existing 3 assets render and metadata passes;
+  player now verified with `rigs=1`, `skin_atomics=1`, `skin_bones=24`,
+  `skinned_vertices=1153`, `hanim=25`; admiral/banshee MatFX counts 43/43 and
+  18/18.
+- Infernus+wheels vs corrected GL3 wheels oracle
+  (`librw_render_infernus_wheels_front34.ppm`): bbox `[91,82,268,201]` both,
+  non-bg 12359 both, IoU **1.0**, MAE **1.0173**/channel, 15.19% any diff
+  (max 255 on edge/MatFX samples); saved in `out/infernus_comparison.json`
+  and `out/render_parity.json`. Body-only vs front34 oracle unchanged IoU
+  0.9148 / MAE 4.8423; vs corrected `mesh-tiled` reference IoU 1.0 / MAE
+  4.428.
+
+### Alternatives considered / rejected / deferred (third wave)
+
+1. **Per-material splitting into multiple render geometries/atomics** to give
+   mixed MatFX coefficients/dual textures/UV matrices separate atomic
+   MatFX state (deferred): would require remapping geometry/atomic indices and
+   changing oracle metadata counts for assets with mixed coefficients;
+   Infernus/admiral/banshee materials share env coefficient/fbAlpha. Kept
+   per-material metadata/env textures + first atomic coefficient/dual/UV
+   binding and documented limitation. A future scene-level splitter can use
+   `MaterialMeta`/UVAnim bindings without renderer changes.
+2. **Adding per-material coefficient/dual fields to `render::Material`**
+   (rejected for this branch): would change renderer public structs occupied by
+   another subsystem; scene owns conversion and can split later if renderer
+   owner adds material MatFX overrides.
+3. **Binding Skin palette directly in scene loader by mutating frames**
+   (rejected): keeps core clump immutable; rigs own copied hierarchy matrices
+   and atomics own palettes. Static bind uses seeded frame LTMs rather than
+   fake identity animation. Runtime API updates explicit time values (no host
+   clock/thread state).
+4. **Reusing `AnimInterpolator` mutable scalar state in rig** (avoided): rig
+   stores its own `Animation` and samples at explicit `time` using
+   `anim_sample_hanim`; avoids pointer/scalar-copy mutation pitfalls in linear
+   structs and supports seeking to arbitrary times, not only increments.
+5. **Encoding legacy atomic Skin by creating extra scene geometries**
+   (rejected): instead loader detects legacy atomic Skin per geometry, passes
+   it into geometry vertex conversion (weights/indices packed) and uses it as
+   palette source when geometry has no plugin Skin; preserves geometry counts.
+6. **Parsing DFF 2dfx/Breakable/Collision structured payloads** (deferred):
+   librw/reVC do not define DFF 2dfx formats (VC uses IDE 2dfx); expose typed
+   raw blobs/lengths and never crash on unknown chunk data.
+7. **Adding MatFX V flip/derivative LOD inside renderer** (deferred to render
+   owner; prior +Y flip experiment worsened oracle MAE): scene keeps camera
+   env matrix and documents residual wheel-oracle MAE 1.0173/channel with
+   exact coverage.
+8. **Using reused `UVAnim` dummy animations when dictionary absent** (kept):
+   `read_uvanim_material_payload` uses dummy identity initial frames; scene
+   only binds when dictionary/animation channels exist.
+9. **RGB888 vs RGBA target default**: kept RGB888 default to preserve existing
+   golden outputs; `RenderOptions.rgba_target` opt-in tested on synthetic scene
+   (opaque render; alpha destination semantics covered by render2 suite).
+
 ## Experiment and evidence
 
 Files: `vine-city/experiments/librw-scene/{infernus,smoke,tests}.vi`,
@@ -300,12 +453,20 @@ Evidence:
 
 ## Limitations / open questions
 
-- MatFX: per-atomic single coefficient/fbAlpha; env map sampling in renderer
-  has no derivative LOD (always mip 0) and samples V without gl3 shader's
-  V flip; scene supplies camera-frame env matrix; `env_frame`/dual/bump/UV
-  transform effects are parsed in metadata but not rendered.
-- Skin/animation, HAnim, morph animation, UVAnim, 2dfx/UserData are not
-  consumed by scene atomics; geometry target-0 only.
+- MatFX: per-atomic single coefficient/fbAlpha/dual texture/UV matrix (scene
+  wires first env/dual material and UVAnim binding per atomic); env map
+  sampling in renderer has no derivative LOD (always mip 0) and samples V
+  without gl3 shader's V flip; scene supplies camera-frame env matrix;
+  bump/UV transform plug-in fields parsed in metadata; UVAnim runtime feeds
+  base/dual matrices but mixed per-material UVAnim channels collapse to last
+  binding per atomic. Geometry target-0 only (morph animation not played).
+- Skin/HAnim: rigs expose explicit-time update API and clean bind/legacy/new/
+  old Skin conversion; HAnim `Push/Pop/Local` matrices and attached-frame
+  atomic world updates implemented, but animation database `.ifp`/ANPK
+  loading and combined skin+MatFX material pipeline (renderer one pipeline
+  per atomic; skin takes priority) remain deferred. Runtime atomic world
+  updates for skinned bones recompute palettes; non-node parent animation
+  dependencies rely on caller-supplied hierarchy frames.
 - Camera/light parsing covers clump camera/light chunks and converts to
   render types; light frame LTM handling for old (<0x30300) light angle is
   in plugins; camera view/projection uses render `from_rw`; no world sector

@@ -17,6 +17,8 @@ RUNS = [
     ("tests", "vine-city/experiments/librw-scene/tests.vi"),
     ("infernus", "vine-city/experiments/librw-scene/infernus.vi"),
     ("smoke", "vine-city/experiments/librw-scene/smoke.vi"),
+    ("plugins_synth", "vine-city/experiments/librw-scene/plugins_synth.vi"),
+    ("skin", "vine-city/experiments/librw-scene/skin.vi"),
 ]
 
 

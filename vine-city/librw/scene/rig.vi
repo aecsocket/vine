@@ -1,0 +1,267 @@
+/// HAnim/Skin runtime rigs and UVAnim bindings for `#librw::scene`.
+///
+/// Pure Vine: converts core/wire typed HAnim hierarchies and Skin plugins into
+/// renderer bone palettes, samples HAnim animations at explicit times, and
+/// updates scene atomic matrices/palettes without host state or shared mutable
+/// aliasing.
+use #root::data::Array;
+use #librw::base::Matrix;
+use #librw::clump::frame_ltm;
+use #librw::render;
+use #librw::plugins::math::{
+  Mat4, Vec3, mat_identity, mat_compose, mat_from_quat,
+};
+use #librw::plugins::wire::{ResolvedClump, ResolvedFrame};
+use #librw::plugins::uvanim::UVAnimMaterial;
+use #librw::animation::hanim::{
+  HAnimHierarchy, HAnimNodeInfo, hanim_hierarchy_create,
+  HANIM_NODE_POP, HANIM_NODE_PUSH, HANIM_LOCALSPACEMATRICES,
+};
+use #librw::animation::anim::{Animation, animation_create, anim_sample_hanim};
+use #librw::animation::skin::{Skin, skin_compute_bone_palette};
+
+/// Convert a RenderWare core row-vector Matrix to plugin Mat4.
+pub fn core_matrix_to_pm4(&m: &Matrix) -> Mat4 {
+  Mat4({
+    right: Vec3({ x: m.right.x, y: m.right.y, z: m.right.z }),
+    up: Vec3({ x: m.up.x, y: m.up.y, z: m.up.z }),
+    at: Vec3({ x: m.at.x, y: m.at.y, z: m.at.z }),
+    pos: Vec3({ x: m.pos.x, y: m.pos.y, z: m.pos.z }),
+  })
+}
+
+/// Convert plugin Mat4 to renderer column-vector M4 (same transform order).
+pub fn pm4_to_render_m4(m: Mat4) -> render::M4 {
+  render::M4((
+    render::V4::new(m.right.x, m.right.y, m.right.z, 0.0),
+    render::V4::new(m.up.x, m.up.y, m.up.z, 0.0),
+    render::V4::new(m.at.x, m.at.y, m.at.z, 0.0),
+    render::V4::new(m.pos.x, m.pos.y, m.pos.z, 1.0),
+  ))
+}
+
+/// Convert renderer M4 to plugin Mat4.
+pub fn render_m4_to_pm4(m: render::M4) -> Mat4 {
+  let render::M4((c0, c1, c2, c3)) = m;
+  Mat4({
+    right: Vec3({ x: c0.x, y: c0.y, z: c0.z }),
+    up: Vec3({ x: c1.x, y: c1.y, z: c1.z }),
+    at: Vec3({ x: c2.x, y: c2.y, z: c2.z }),
+    pos: Vec3({ x: c3.x, y: c3.y, z: c3.z }),
+  })
+}
+
+pub fn core_matrix_to_render_m4(&m: &Matrix) -> render::M4 {
+  pm4_to_render_m4(core_matrix_to_pm4(&m))
+}
+
+pub struct* HAnimRig(pub {
+  hierarchy: HAnimHierarchy,
+  node_frames: Array[I32],
+  bind_matrices: Array[Mat4],
+  root_parent_ltm: Mat4,
+  root_frame: I32,
+  node_ids: Array[I32],
+  node_flags: Array[I32],
+  anim: Animation,
+  has_anim: Bool,
+});
+
+pub struct* SkinBinding(pub {
+  atomic_index: N32,
+  geometry_index: N32,
+  rig_index: I32,
+  skin: Skin,
+});
+
+pub struct* UVAnimBinding(pub {
+  atomic_index: N32,
+  geometry_index: N32,
+  material_index: N32,
+  material: UVAnimMaterial,
+  active: Bool,
+});
+
+fn find_frame_by_hanim_id(&res: &ResolvedClump, id: I32) -> I32 {
+  let i = 0;
+  let found = -1;
+  while i < res.frames.len() and found < +0 {
+    let f = res.frames.get(i).assume();
+    if f.has_hanim and f.hanim.id == id { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+/// Build runtime HAnim rigs from resolved frame HAnim plugins.  Hierarchy
+/// matrices are seeded with the bind-pose frame LTMs so a static skinned
+/// geometry evaluates `invBind * bindFrame * atomic^-1` without animation.
+pub fn build_hanim_rigs(&res: &ResolvedClump) -> Array[HAnimRig] {
+  let out: Array[HAnimRig] = Array::empty;
+  let mut_out = out;
+  let fi = 0;
+  while fi < res.frames.len() {
+    let rf = res.frames.get(fi).assume();
+    if rf.has_hanim and rf.hanim.has_hierarchy and rf.hanim.hierarchy.num_nodes > 0 {
+      let h = rf.hanim.hierarchy;
+      let n = h.num_nodes;
+      let node_ids: Array[I32] = Array::empty;
+      let node_flags: Array[I32] = Array::empty;
+      let mut_ids = node_ids;
+      let mut_flags = node_flags;
+      let k = 0;
+      while k < n {
+        let ni = h.node_info.get(k).assume();
+        mut_ids.push_back(ni.id);
+        mut_flags.push_back(ni.flags);
+        k += 1;
+      }
+      let rh = hanim_hierarchy_create(n, &mut_flags, &mut_ids, h.flags, h.max_key_size);
+      let node_frames: Array[I32] = Array::empty;
+      let bind_matrices: Array[Mat4] = Array::empty;
+      let mut_frames = node_frames;
+      let mut_bind = bind_matrices;
+      let mut_root_frame: I32 = fi as I32;
+      let mut_root_parent = mat_identity();
+      let mut_first_attached = false;
+      let k2 = 0;
+      while k2 < n {
+        let id = mut_ids.get(k2).assume();
+        let flags = mut_flags.get(k2).assume();
+        let frame = find_frame_by_hanim_id(&res, id);
+        mut_frames.push_back(frame);
+        rh.node_info.at(k2).assume().* = HAnimNodeInfo({
+          id, index: k2 as I32, flags, frame,
+        });
+        let bm = if frame >= +0 and (frame as N32) < res.clump.frames.len() {
+          core_matrix_to_pm4(&frame_ltm(&res.clump, frame))
+        } else {
+          mat_identity()
+        };
+        mut_bind.push_back(bm);
+        rh.matrices.at(k2).assume().* = bm;
+        if !mut_first_attached and frame >= +0 {
+          mut_first_attached = true;
+          mut_root_frame = frame;
+          let fr = res.clump.frames.get(frame as N32).assume();
+          if fr.parent >= +0 {
+            mut_root_parent = core_matrix_to_pm4(&frame_ltm(&res.clump, fr.parent));
+          }
+        }
+        k2 += 1;
+      }
+      let anim0 = animation_create(0, 0, 0, 1.0);
+      mut_out.push_back(HAnimRig({
+        hierarchy: rh,
+        node_frames: mut_frames,
+        bind_matrices: mut_bind,
+        root_parent_ltm: mut_root_parent,
+        root_frame: mut_root_frame,
+        node_ids: mut_ids,
+        node_flags: mut_flags,
+        anim: anim0,
+        has_anim: false,
+      }));
+    }
+    fi += 1;
+  }
+  mut_out
+}
+
+/// Sample rig animation at `time` and return a rig with updated hierarchy
+/// matrices.  Without animation the bind matrices are preserved.
+pub fn rig_update_matrices(&rig: &HAnimRig, time: F32) -> HAnimRig {
+  if !rig.has_anim {
+    return HAnimRig({
+      hierarchy: rig.hierarchy,
+      node_frames: rig.node_frames,
+      bind_matrices: rig.bind_matrices,
+      root_parent_ltm: rig.root_parent_ltm,
+      root_frame: rig.root_frame,
+      node_ids: rig.node_ids,
+      node_flags: rig.node_flags,
+      anim: rig.anim,
+      has_anim: rig.has_anim,
+    });
+  }
+  let n = rig.hierarchy.num_nodes;
+  let h2 = hanim_hierarchy_create(n, &rig.node_flags, &rig.node_ids, rig.hierarchy.flags, rig.hierarchy.max_key_size);
+  let k = 0;
+  while k < n {
+    h2.node_info.at(k).assume().* = rig.hierarchy.node_info.get(k).assume();
+    k += 1;
+  }
+  let local_space = (rig.hierarchy.flags & HANIM_LOCALSPACEMATRICES) != 0;
+  let mut_parent_mat = if local_space { mat_identity() } else { rig.root_parent_ltm };
+  let stack: Array[Mat4] = Array::empty;
+  let mut_stack = stack;
+  let i = 0;
+  while i < n {
+    let samp = anim_sample_hanim(&rig.anim, i as N32, n, time);
+    let rot = mat_from_quat(samp.quat);
+    let local = Mat4({ right: rot.right, up: rot.up, at: rot.at, pos: samp.trans });
+    let cur = mat_compose(mut_parent_mat, local);
+    h2.matrices.at(i).assume().* = cur;
+    let info = rig.hierarchy.node_info.get(i).assume();
+    if ((info.flags as N32) & HANIM_NODE_PUSH) != 0 {
+      mut_stack.push_back(mut_parent_mat);
+    }
+    mut_parent_mat = cur;
+    if ((info.flags as N32) & HANIM_NODE_POP) != 0 {
+      match mut_stack.pop_back() {
+        Some(v) { mut_parent_mat = v; }
+        None() {}
+      }
+    }
+    i += 1;
+  }
+  let h = HAnimHierarchy({
+    flags: h2.flags,
+    num_nodes: h2.num_nodes,
+    max_key_size: h2.max_key_size,
+    matrices: h2.matrices,
+    node_info: h2.node_info,
+    parent_frame: rig.hierarchy.parent_frame,
+    parent_hierarchy: rig.hierarchy.parent_hierarchy,
+    interpolator: rig.hierarchy.interpolator,
+  });
+  HAnimRig({
+    hierarchy: h,
+    node_frames: rig.node_frames,
+    bind_matrices: rig.bind_matrices,
+    root_parent_ltm: rig.root_parent_ltm,
+    root_frame: rig.root_frame,
+    node_ids: rig.node_ids,
+    node_flags: rig.node_flags,
+    anim: rig.anim,
+    has_anim: rig.has_anim,
+  })
+}
+
+/// Recompute a renderer skin palette from a source Skin + rig hierarchy +
+/// atomic world.  Without a rig, identity palette leaves static vertices in
+/// their bind pose.
+pub fn skin_palette_for_binding(
+  &binding: &SkinBinding,
+  &rig: &HAnimRig,
+  atomic_world_pm4: Mat4,
+) -> render::Skin {
+  let sk = binding.skin;
+  let bones: Array[render::M4] = Array::empty;
+  let mut_bones = bones;
+  if binding.rig_index >= +0 and sk.num_bones > 0 {
+    let pal = skin_compute_bone_palette(&sk, &rig.hierarchy, atomic_world_pm4, false);
+    let i = 0;
+    while i < pal.len() {
+      mut_bones.push_back(pm4_to_render_m4(pal.get(i).assume()));
+      i += 1;
+    }
+  } else {
+    let i = 0;
+    while i < sk.num_bones {
+      mut_bones.push_back(render::M4::identity());
+      i += 1;
+    }
+  }
+  render::Skin({ bones: mut_bones, max_weights: sk.num_weights })
+}

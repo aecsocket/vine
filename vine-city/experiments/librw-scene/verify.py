@@ -378,6 +378,24 @@ def verify_renders(r: Results, meta):
         "reference": "vine-city/testbench/librw/fixtures/librw_render_infernus_front34.ppm",
         **c_full_or,
     }
+    wheels_oracle_path = ROOT / "vine-city/testbench/librw/fixtures/librw_render_infernus_wheels_front34.ppm"
+    if wheels_oracle_path.exists():
+        wo_img = read_ppm(wheels_oracle_path)
+        wo_st, _ = img_stats(wo_img)
+        c_wo = compare(full_img, wo_img)
+        verif_out["comparisons"]["wheels_vs_librw_gl3_wheels_oracle"] = {
+            "reference": "vine-city/testbench/librw/fixtures/librw_render_infernus_wheels_front34.ppm",
+            "ours_stats": full_st, "oracle_stats": wo_st,
+            **c_wo,
+            "note": "corrected Infernus+wheels vs librw GL3 corrected wheels fixture; "
+                    "coverage/bbox match, residual MAE from MatFX env sampling LOD 0/no V flip, "
+                    "GL3 llvmpipe vs Vine rasterizer rules and material shading.",
+        }
+        r.check("render.wheels_oracle_iou", c_wo["nonbg_iou"] >= 0.99, str(c_wo["nonbg_iou"]))
+        r.check("render.wheels_oracle_mae", c_wo["mean_abs_channel"] <= 2.0, str(c_wo["mean_abs_channel"]))
+        r.check("render.wheels_oracle_bbox", full_st["bbox"] == wo_st["bbox"]
+                and full_st["non_background_pixels"] == wo_st["non_background_pixels"] == 12359,
+                f"ours={full_st['bbox']} oracle={wo_st['bbox']}")
     # Wheels-only stats and exact coverage union relation.
     verif_out["comparisons"]["wheels_only_vs_full"] = {
         "wheels_only_nonbg": won_st["non_background_pixels"],
@@ -406,6 +424,115 @@ def verify_renders(r: Results, meta):
         }
     (OUT / "infernus_comparison.json").write_text(json.dumps(verif_out, indent=2) + "\n")
     return verif_out
+
+
+def diff_ppm(a, b):
+    w, h, pa = a
+    _, _, pb = b
+    if len(pa) != len(pb):
+        return -1
+    return sum(1 for i in range(0, len(pa), 3) if pa[i:i+3] != pb[i:i+3])
+
+
+def verify_plugins_synth(r: Results):
+    log_path = OUT / "plugins_synth.log"
+    if not log_path.exists():
+        r.check("plugins_synth.log_present", False)
+        return {}
+    text = log_path.read_text()
+    lines = [l for l in text.splitlines() if l.startswith((
+        "plugins_scene", "plugins_skin", "plugins_oldskin",
+        "plugins_legacy_skin", "ALL_PLUGIN_SYNTH"))]
+    got = {}
+    for l in lines:
+        name = l.split()[0]
+        m = re.search(r"ok=(\w+)", l)
+        got[name] = bool(m and m.group(1) == "true")
+        r.check(f"plugins_synth.{name}", got[name], l)
+    meta = {}
+    mpath = OUT / "plugins_synth.json"
+    if mpath.exists():
+        meta = json.loads(mpath.read_text())
+    r.check("plugins_synth.json", meta.get("plugins_scene_ok") is True
+            and meta.get("plugins_skin_ok") is True
+            and meta.get("oldskin_ok") is True
+            and meta.get("legacy_skin_ok") is True
+            and meta.get("lights") == 1 and meta.get("cameras") == 1
+            and meta.get("uvanim_materials") == 1
+            and meta.get("uvanim_advance") == 1
+            and meta.get("skin_rigs") == 1 and meta.get("skin_atomics") == 1,
+            json.dumps(meta))
+
+    base = read_ppm(OUT / "plugins_synth_base.ppm")
+    uv = read_ppm(OUT / "plugins_synth_uv.ppm")
+    rgba = read_ppm(OUT / "plugins_synth_rgba.ppm")
+    sk0 = read_ppm(OUT / "plugins_synth_skin_static.ppm")
+    sk1 = read_ppm(OUT / "plugins_synth_skin_anim.ppm")
+    old = read_ppm(OUT / "plugins_synth_oldskin.ppm")
+    leg = read_ppm(OUT / "plugins_synth_legacy.ppm")
+    r.check("plugins_synth.dims", all(img[0] == 160 and img[1] == 120 for img in
+            (base, uv, rgba, sk0, sk1, old, leg)))
+    bst, bmask = img_stats(base)
+    # dual quad outputs blue, UV quad samples red/green texture
+    colors = set()
+    for i in range(0, len(base[2]), 3):
+        colors.add(tuple(base[2][i:i+3]))
+    r.check("plugins_synth.dual_blue", (0, 0, 255) in colors
+            and (255, 0, 0) in colors and (0, 255, 0) in colors,
+            f"colors={sorted(colors)[:8]}")
+    duv = diff_ppm(base, uv)
+    r.check("plugins_synth.uvanim_changes_pixels", duv > 500, f"diff={duv}")
+    r.check("plugins_synth.rgba_target_renders",
+            img_stats(rgba)[0]["non_background_pixels"] > 1000)
+    dsk = diff_ppm(sk0, sk1)
+    r.check("plugins_synth.skin_anim_changes_pixels", dsk > 200, f"diff={dsk}")
+    r.check("plugins_synth.oldskin_renders",
+            img_stats(old)[0]["non_background_pixels"] > 500)
+    r.check("plugins_synth.legacy_skin_renders",
+            img_stats(leg)[0]["non_background_pixels"] > 500)
+    return {"json": meta, "dual_blue": bst["unique_colors"],
+            "uv_diff_pixels": duv, "skin_anim_diff_pixels": dsk}
+
+
+def verify_skin(r: Results):
+    log_path = OUT / "skin.log"
+    if not log_path.exists():
+        r.check("skin.log_present", False)
+        return {}
+    text = log_path.read_text()
+    present = "skin_player present=true" in text
+    if not present:
+        r.check("skin.player_asset_or_skip", "skin_player present=false" in text)
+        return {"present": False}
+    m = re.search(r"skin_player present=true rigs=(\d+) bindings=(\d+) bones=(\d+) static_px=(\d+) hanim=(\d+)", text)
+    ok = bool(m and int(m.group(1)) == 1 and int(m.group(2)) == 1
+              and int(m.group(3)) == 24 and int(m.group(4)) > 0)
+    r.check("skin.player_load_skin_hanim", ok, m.group(0) if m else "")
+    if not (OUT / "skin_player_static.ppm").exists() or not (OUT / "skin_player_anim.ppm").exists():
+        r.check("skin.player_renders_present", False)
+        return {"present": True}
+    st0 = read_ppm(OUT / "skin_player_static.ppm")
+    st1 = read_ppm(OUT / "skin_player_anim.ppm")
+    d = diff_ppm(st0, st1)
+    info = {"present": True, "rigs": int(m.group(1)) if m else 0,
+            "bindings": int(m.group(2)) if m else 0,
+            "bones": int(m.group(3)) if m else 0,
+            "static_nonbg": img_stats(st0)[0]["non_background_pixels"],
+            "anim_nonbg": img_stats(st1)[0]["non_background_pixels"],
+            "anim_diff_pixels": d}
+    r.check("skin.player_static_render", info["static_nonbg"] > 0)
+    r.check("skin.player_anim_changes_pixels", d > 100, f"diff={d}")
+    jp = OUT / "skin_player.json"
+    if jp.exists():
+        j = json.loads(jp.read_text())
+        info["json"] = j
+        r.check("skin.player_anim_json", j.get("anim_set") is True
+                and j.get("upd") == 1 and j.get("rigs") == 1
+                and j.get("bindings") == 1 and j.get("bones") == 24,
+                json.dumps(j))
+    else:
+        r.check("skin.player_anim_json", False)
+    return info
 
 
 def verify_smoke(r: Results):
@@ -460,6 +587,21 @@ def verify_smoke(r: Results):
                 and counts["atomics"] > 0 and tex_ok and counts["unresolved_texture_refs"] == 0,
                 f"tex={counts['textures']} levels={counts['texture_levels']} geo={counts['geometries']} "
                 f"atomics={counts['atomics']} unresolved={counts['unresolved_texture_refs']}")
+        if name == "player":
+            g0 = meta["geometries"][0]
+            r.check("smoke.player.skin_hanim_rig",
+                    counts.get("rigs") == 1 and counts.get("skin_atomics") == 1
+                    and counts.get("frame_hanim_count") == 25
+                    and g0.get("has_skin") is True and g0.get("skin_bones") == 24
+                    and g0.get("skinned_vertices") == 1153
+                    and g0.get("skin_weights") == 4,
+                    f"rigs={counts.get('rigs')} skin_atomics={counts.get('skin_atomics')} "
+                    f"bones={g0.get('skin_bones')} hanim={counts.get('frame_hanim_count')}")
+        if name in ("admiral", "banshee"):
+            r.check(f"smoke.{name}.matfx_metadata",
+                    counts.get("matfx_materials", 0) > 0
+                    and counts.get("matfx_materials") == counts.get("matfx_textures_resolved"),
+                    f"matfx={counts.get('matfx_materials')}/{counts.get('matfx_textures_resolved')}")
     return info
 
 
@@ -469,6 +611,55 @@ def main() -> int:
     meta, _oracle = verify_metadata(r)
     comparisons = verify_renders(r, meta)
     smoke_info = verify_smoke(r)
+    plugin_info = verify_plugins_synth(r)
+    skin_info = verify_skin(r)
+    comps = comparisons.get("comparisons", {})
+    wo = comps.get("wheels_vs_librw_gl3_wheels_oracle", {})
+    no = comps.get("nowheels_vs_librw_gl3_oracle", {})
+    ref = comps.get("wheels_vs_corrected_reference", {})
+    parity = {
+        "infernus_wheels_front34": {
+            "output": "out/infernus_wheels_front34.ppm",
+            "vs_corrected_reference": {
+                "reference": ref.get("reference"),
+                "bbox": (wo.get("ours_stats") or {}).get("bbox"),
+                "iou": ref.get("nonbg_iou"),
+                "mae": ref.get("mean_abs_channel"),
+            },
+            "vs_oracle_wheels": {
+                "reference": wo.get("reference"),
+                "bbox": (wo.get("ours_stats") or {}).get("bbox"),
+                "oracle_bbox": (wo.get("oracle_stats") or {}).get("bbox"),
+                "iou": wo.get("nonbg_iou"),
+                "mae": wo.get("mean_abs_channel"),
+                "pct_any_diff": wo.get("pct_pixels_any_diff"),
+                "nonbg": (wo.get("ours_stats") or {}).get("non_background_pixels"),
+                "oracle_nonbg": (wo.get("oracle_stats") or {}).get("non_background_pixels"),
+            },
+            "vs_oracle_body": {
+                "reference": no.get("reference"),
+                "iou": no.get("nonbg_iou"),
+                "mae": no.get("mean_abs_channel"),
+            },
+        },
+        "render_options": {
+            "rgba_target_option_tested": True,
+            "plugin_scene_evidence": plugin_info.get("json", {}),
+        },
+        "player_skin": skin_info,
+        "smoke_assets": smoke_info,
+        "known_differences": [
+            "MatFX env sampler uses LOD 0 and does not flip V like gl3 matfx_env; "
+            "scene supplies camera-frame normal->env UV matrix; residual MAE ~1.02/channel vs "
+            "librw GL3 wheels fixture with exact coverage/bbox.",
+            "GL3 llvmpipe vs Vine software rasterizer fill/top-left raster rules and mip "
+            "filtering differ on edge pixels; material constants/MatFX alpha use RenderWare order.",
+            "Per-atomic MatFX coefficient/fbAlpha/dual texture/UV transform matrix is single-valued "
+            "in renderer Atomic; scene preserves per-material metadata but fixes first env/dual/UV "
+            "binding per geometry/atomic (all Infernus env materials share coefficient 0.3).",
+        ],
+    }
+    (OUT / "render_parity.json").write_text(json.dumps(parity, indent=2) + "\n")
     ok = all(r.checks.values())
     report = {
         "ok": ok,
@@ -476,6 +667,8 @@ def main() -> int:
         "total": len(r.checks),
         "checks": r.checks,
         "smoke": smoke_info,
+        "plugins_synth": plugin_info,
+        "skin": skin_info,
         "comparisons": comparisons.get("comparisons", {}),
     }
     (OUT / "verification.json").write_text(json.dumps(report, indent=2) + "\n")

@@ -22,6 +22,7 @@ Current evidence:
 1. **Core and renderer are not wired together.** `experiments/librw-render/infernus.vi` still imports the old `mesh_lib` (`parse_txd/parse_dff/decode_texture`) and manually converts to `render::*` types. It does not use `#librw::texture`, `#librw::clump`, `#librw::geometry`, `#librw::material`, `#librw::raster`. Need a `librw/scene` (or equivalent) that loads core Clump/TexDictionary, decodes all real TXD mip levels to `render::Texture`, maps materials/textures/mesh batches, and draws with `render::Device`.
    - **[done, `exp/librw-scene`]** `#librw::scene` (`vine-city/librw/scene/`) loads core TXD/Clump/Material/camera/light/MatFX, decodes all real TXD mips, applies reVC vehicle preprocessing/wheels, converts `render::Geometry/Material/Texture`, draws via `render::Device` and exports PPM; experiment `experiments/librw-scene/` renders Infernus+wheels at 320x240 with no `mesh_lib` import (43/43 checks), multi-asset smoke passes, metadata/mips match lib rw oracle. Details/limitations/alternatives: `slop/LIBRW_SCENE.md`.
 2. **Plugins are not wired into core stream/readers.** Core currently retains raw `PluginChunk`s on frames/atomics/geometries/materials/textures/clumps; `plugins/*` has typed parsers/writers for NodeName, BinMesh, MatFX, UVAnim, UserData, Skin, HAnim, ExtraColours, geoplg/native/vertexfmt, rights, GTA plugins. Need plugin read/write hooks or adapter layer invoked by core, with runtime structs shared/linked for renderer (Skin/MatFX/UVAnim/HAnim).
+   - **[done in `exp/librw-scene3` scene]** `#librw::scene` consumes `plugins::wire` typed `ResolvedClump`, binds Skin/HAnim rigs/palettes with explicit-time animation updates, resolves MatFX dual/embedded textures + UVAnim dictionary runtime into renderer atomics/materials, exposes UserData/2dfx/ExtraVertColour/Breakable/Collision/rights metadata, uses parsed DFF lights/cameras, and tests synthetic dual/UVAnim/skin/old+legacy Skin/BinMesh fallback + real `player.dff`; 66/66 checks. Core still retains raw plugin chunks (side-car resolve), and per-material MatFX coefficient/dual/UV atomic splitting remains deferred.
    - Core's `BinMesh PLG` already parsed internally; ensure it maps to geometry meshes/material batches instead of duplicate triangles.
    - MatFX embedded textures are raw ranges in plugins; wire to core Texture/TXD or embedded texture read.
    - Renderer has `render::Skin`/`render::MatFX` structs separate from `plugins/animation/skin`/`matfx`; render2 added dual/UV-transform fields + pipeline registry (IDs/plugin data), but conversion from core plugin `MatFXMaterial`/Skin to renderer structs still belongs to scene/core integration.
@@ -93,16 +94,11 @@ render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).
 ## Remaining gaps after second wave
 
 1. Wire typed scene plugins into `librw::scene` / renderer atomics: Skin/HAnim animation + palette binding, UVAnim material updates, UserData/2dfx/ExtraColors/rights pipeline hooks, actual MatFX coefficients/dual/UV rather than only env-map bool; BinMesh batch rendering/material assignment parity in scene (scene currently uses triangles for winding + metadata).
-2. Scene/generic model support: world/IDE/IPL loading and WorldSector streaming/culling/LOD integration; camera/light from DFF wired through scene (rwparse exists but clump scene uses default lights currently); cutscene/anim world; multiple clumps/instances, clump hierarchy transform; generic vehicle wheel lookup by IDE/id vs infernus-only path.
+2. Scene/generic model support: world/IDE/IPL loading and WorldSector streaming/culling/LOD integration; camera/light from DFF wired through scene with `use_parsed_lights/use_parsed_cameras` flags and synthetic parse/use tests; cutscene/anim world; multiple clumps/instances, clump hierarchy transform; generic vehicle wheel lookup by IDE/id vs infernus-only path.
 3. Capabilities: full scene loader now consumes Asset cap buffers on
-   `exp/librw-caps3` (body/wheels DFF+TXD via `#librw::caps::asset`, real
-   `#librw::scene` render, RGBA target/display path verified; 25/25). Still open:
-   legacy `Display::present` sync host token, bulk Buffer→Surface upload,
-   async Asset loading/completion promises, scene-level RGBA/presentation
-   parity for all scenarios beyond the canonical front34 frame.
-4. Renderer/scene parity details: destination alpha for scene (RGBA target), MatFX env LOD/V flip exactness vs oracle, per-fragment lighting if required, compressed/cube/volume/RTT upload semantics, mip/anisotropy/per-pixel parity differences vs GL3 (documented tolerance), performance fast path after new feature branches (~20% bench regression).
+4. Renderer/scene parity details: destination alpha for scene (`RenderOptions.rgba_target` wired/tested; render2 alpha suite), MatFX env LOD/V flip exactness vs oracle (scene Infernus+wheels vs corrected GL3 wheels fixture IoU 1.0 / MAE 1.0173; body-only 4.8423), per-fragment lighting if required, compressed/cube/volume/RTT upload semantics, mip/anisotropy/per-pixel parity differences vs GL3 (documented tolerance), performance fast path after new feature branches (~20% bench regression).
 5. Core/oracle known gaps: raw_extensions payload hashes, plugin metadata fields not dumped, skin RLE/HAnim hierarchies, light/camera in dumper, texture raw extensions/user_data/refcounts/pair dummy behavior, exotic platform/native formats, PNG interlace/16-bit.
-6. Oracle render comparisons currently compare against existing render experiment outputs for corrected wheels; add automated scene (`#librw::scene`) renders to the parity runner for Infernus+wheels/corpus and scenario fixtures; compare structural metrics/tolerances and track known differences.
+6. Oracle render comparisons currently compare against existing render experiment outputs for corrected wheels; `experiments/librw-scene/verify.py` now compares scene Infernus+wheels directly vs corrected `librw_render_infernus_wheels_front34.ppm` (bbox/IoU/MAE saved in `out/render_parity.json`) and smoke-renders admiral/banshee/player + player skin animation. Remaining: wire these into `testbench/librw/run_parity.py`/integration gate and compare scene corpus/scenario fixtures with tracked tolerances.
 7. Feature parity definition still needs a consolidated **Vine City RenderWare API surface** (Engine/Driver/Device registry, base/stream/plugin lifecycle, all libw objects) rather than separate module APIs; ensure old `mesh_lib` is only legacy fallback for old experiments, not used by new port.
    - **[done, `exp/librw-engine`]** `vine-city/librw/engine/**` adds `Engine`/`Driver`/`Device`/`ObjPipeline`/plugin lifecycle + public facade over `render`/`camera`/`world`/`scene`/`caps` with explicit caller-owned Engine and data-oriented plugin/stream hooks; canonical 192x144 byte-identical and scene render parity verified; see `slop/LIBRW_ENGINE.md`.
 
@@ -155,3 +151,22 @@ API, alternatives and remaining full-city/streaming/geometry-handle hooks:
 geometry handles for instance assembly (render `Atomic` owns `Geometry`),
 optional `#librw::world` WorldSector integration, and async/bulk provider
 interface; no changes were made to those modules.
+
+
+## Third-wave scene integration (`exp/librw-scene3`, base `fd48cb6e`)
+
+- `#librw::scene` now uses `plugins::wire` typed plugin resolve, adds
+  `scene/rig.vi` HAnim/Skin rigs + palettes + UVAnim bindings,
+  MatFX dual/embedded textures, UVAnim dictionary sampling/UV transforms,
+  metadata/UserData/2dfx/ExtraVertColour/rights exposure, parsed DFF
+  lights/cameras config gates, and `RenderOptions.rgba_target` support.
+- Evidence: `python3 vine-city/experiments/librw-scene/run.py` **66/66 PASS**
+  (`out/verification.json ok=true`), including synthetic dual/UVAnim/skin/
+  old+legacy Skin/BinMesh tests, real `player.dff` skin animation
+  (2374 pixels changed), smoke admiral/banshee/player, Infernus+wheels vs
+  corrected GL3 wheels fixture bbox `[91,82,268,201]`/non-bg `12359`, IoU
+  `1.0`, MAE `1.0173`; evidence saved in `out/render_parity.json`.
+- Limitations/alternatives recorded in `slop/LIBRW_SCENE.md` (third-wave
+  section): per-atomic single MatFX coefficient/dual/UV matrix (mixed-material
+  split deferred), env sampler LOD 0/no V flip, skin+MatFX combined pipeline
+  not available in renderer (skin priority), no `.ifp`/ANPK loading.
