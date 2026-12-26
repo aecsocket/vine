@@ -10,6 +10,10 @@ use #librw::base::{
 use #librw::stream::{
   ChunkHdr, u8_at, u16_at, u32_at, i32_at, f32_at,
   read_chunk_header, find_chunk, cstr_at, plugin_chunks,
+  begin_chunk, end_chunk, begin_struct, set_u8_at, set_u32_at, set_f32_at,
+  set_u16_at, write_chunk_header_at, stream_copy_bytes_at,
+  write_string_chunk_padded_at, write_extension_from_chunks_at,
+  plugins_payload_size, extension_chunk_size_from_chunks,
 };
 
 /// Parsed texture reference embedded in a material (`Texture::streamRead`
@@ -235,4 +239,136 @@ pub fn parse_material_chunk(
   } else {
     empty_material()
   }
+}
+
+// ---------------------------------------------------------------------------
+// Stream writers
+// ---------------------------------------------------------------------------
+
+fn padded_str_len(s: String) -> N32 { (s.len() + 4) & !3 }
+
+/// Full ID_TEXTURE chunk size for a material texture reference.
+pub fn texture_ref_chunk_size(&tref: &TextureRef) -> N32 {
+  let str_size = 12 + padded_str_len(tref.name) + 12 + padded_str_len(tref.mask);
+  12 + (12 + 4) + str_size + extension_chunk_size_from_chunks(&tref.plugins)
+}
+
+/// Write an ID_TEXTURE material/matfx texture reference chunk.
+pub fn write_texture_ref_at(
+  &out: &Buffer,
+  off: N32,
+  &tref: &TextureRef,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_TEXTURE, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  set_u32_at(&out, sp, tref.filter_addressing);
+  let mut_p = end_chunk(&out, struct_start, sp + 4);
+  mut_p = write_string_chunk_padded_at(&out, mut_p, tref.name, version, build);
+  mut_p = write_string_chunk_padded_at(&out, mut_p, tref.mask, version, build);
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &tref.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Full ID_MATERIAL chunk size.
+pub fn material_chunk_size(&mat: &Material, &src: &Buffer, version: N32) -> N32 {
+  let struct_payload = if version >= 0x30400 { 16 + 12 } else { 16 };
+  let mut_total = 12 + (12 + struct_payload);
+  if mat.textured {
+    mut_total += texture_ref_chunk_size(&mat.texture);
+  }
+  mut_total += extension_chunk_size_from_chunks(&mat.plugins);
+  mut_total
+}
+
+/// Write an ID_MATERIAL chunk.
+pub fn write_material_at(
+  &out: &Buffer,
+  off: N32,
+  &mat: &Material,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_MATERIAL, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let struct_payload = if version >= 0x30400 { 16 + 12 } else { 16 };
+  // MatStreamData: flags, color (RGBA bytes r,g,b,a), unused, textured.
+  set_u32_at(&out, sp, 0);
+  set_u32_at(&out, sp + 4, RGBA::to_stream_word(mat.color));
+  set_u32_at(&out, sp + 8, 0);
+  set_u32_at(&out, sp + 12, if mat.textured { 1 } else { 0 });
+  if version >= 0x30400 {
+    set_f32_at(&out, sp + 16, mat.surface_props.ambient);
+    set_f32_at(&out, sp + 20, mat.surface_props.specular);
+    set_f32_at(&out, sp + 24, mat.surface_props.diffuse);
+  }
+  let mut_p = end_chunk(&out, struct_start, sp + struct_payload);
+  if mat.textured {
+    mut_p = write_texture_ref_at(&out, mut_p, &mat.texture, &src, version, build);
+  }
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &mat.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Full ID_MATLIST chunk size.  Every material entry is emitted as a full
+/// MATERIAL child (duplicate list references are expanded) so no pointer
+/// identity information is required to roundtrip all material fields/plugins.
+pub fn material_list_chunk_size(&mats: &Array[Material], &src: &Buffer, version: N32) -> N32 {
+  let n = mats.len();
+  let mut_total = 12 + (12 + 4 + n * 4);
+  let i = 0;
+  while i < n {
+    mut_total += material_chunk_size(&mats.get(i).assume(), &src, version);
+    i += 1;
+  }
+  mut_total
+}
+
+/// Write an ID_MATLIST chunk at `off`; returns the next offset.
+pub fn write_material_list_at(
+  &out: &Buffer,
+  off: N32,
+  &mats: &Array[Material],
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_MATLIST, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let n = mats.len();
+  set_u32_at(&out, sp, n);
+  let i = 0;
+  while i < n {
+    set_u32_at(&out, sp + 4 + i * 4, 0xFFFFFFFF);
+    i += 1;
+  }
+  let mut_p = end_chunk(&out, struct_start, sp + 4 + n * 4);
+  i = 0;
+  while i < n {
+    mut_p = write_material_at(&out, mut_p, &mats.get(i).assume(), &src, version, build);
+    i += 1;
+  }
+  end_chunk(&out, start, mut_p)
+}
+
+/// Serialize a MaterialList into a new linear Buffer.
+pub fn write_material_list(
+  &mats: &Array[Material],
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> Buffer {
+  let total = material_list_chunk_size(&mats, &src, version);
+  let out = Buffer::alloc((total + 3) / 4).assume();
+  let _unused_end = write_material_list_at(&out, 0, &mats, &src, version, build);
+  out
 }

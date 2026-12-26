@@ -1,0 +1,1022 @@
+/// Core ↔ plugin stream wiring and TXD writer.
+///
+/// Resolves retained core `PluginChunk`s into typed plugin objects keyed by
+/// frame / geometry / material / atomic / clump, without changing the core
+/// object structs.  The resolution uses the existing typed plugin parsers and
+/// keeps the source `Buffer` ranges alive for lossless plugin writes.
+///
+/// Light/Camera DFF objects use the canonical `light::Light` and
+/// `camera::Camera` values stored in `clump::ClumpObjects` (no duplicate
+/// field definitions); this module folds them into `ResolvedClump`.
+///
+/// TXD/texture/raster header writers live here because the texture/raster
+/// subsystem files are owned by another agent; they operate purely on core
+/// `texture::Texture`/`TexDictionary` values and the generic Buffer/stream
+/// helpers.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{PluginChunk, RGBA, ID_EXTENSION, ID_STRUCT, ID_TEXTURE, ID_STRING};
+use #librw::stream::{
+  ChunkHdr, read_chunk_header, begin_chunk, end_chunk, begin_struct,
+  set_u8_at, set_u16_at, set_u32_at, write_chunk_header_at, write_string_chunk_padded_at,
+  write_extension_from_chunks_at, extension_chunk_size_from_chunks, plugins_payload_size,
+};
+use #librw::clump::{
+  Clump, ClumpObjects, LightRecord, CameraRecord, Frame, Atomic,
+  parse_clump_with_objects,
+};
+use #librw::geometry::Geometry;
+use #librw::material::{
+  Material, TextureRef, empty_texture_ref, parse_texture_ref,
+  find_texture_index_by_name,
+};
+use #librw::texture::{Texture, TexDictionary};
+use #librw::animation::hanim::{
+  HAnimData, hanim_data_new, read_hanim_plugin_payload, register_hanim_frame_plugin,
+};
+use #librw::animation::skin::{
+  Skin, skin_init, read_skin_payload, read_legacy_skin_payload, LegacySkinResult,
+  register_skin_geometry_plugin, register_skin_atomic_plugin,
+};
+use #librw::plugins::stream::{
+  ID_SKIN, ID_HANIM, ID_USERDATA, ID_MATFX, ID_UVANIMATION, ID_MESH,
+  ID_NATIVEDATA, ID_VERTEXFMT, ID_RIGHTTORENDER, ID_UVANIMDICT,
+  ID_RS_NODENAME, ID_RS_EXTRACOLOURS, ID_RS_2DFX, ID_RS_COLLISIONMODEL,
+  ID_RS_BREAKABLE, ID_RS_VISIBILITYATOMIC, ID_RS_VISIBILITYFRAME,
+  ID_RS_VISIBILITYCLUMP, ID_ANISOT, ID_SKYMIPMAP, ID_TEXDICTIONARY,
+  ID_TEXTURENATIVE,
+};
+use #librw::plugins::registry::{
+  PluginList, plugin_list_new, register_plugin, register_stream,
+};
+use #librw::plugins::userdata::{
+  UserDataExtension, userdata_new, read_userdata_chunk, register_userdata_plugin,
+};
+use #librw::plugins::matfx::{
+  MatFXMaterial, MatFXTextureRef, MatFXEffect,
+  matfx_material_new, read_matfx_material_chunk, read_matfx_atomic_chunk,
+  register_matfx_material_plugin, register_matfx_atomic_plugin,
+  MATFX_BUMPMAP, MATFX_ENVMAP, MATFX_DUAL,
+};
+use #librw::plugins::uvanim::{
+  UVAnimDictionary, UVAnimMaterial, uvanim_dict_create, uvanim_material_new,
+  read_uvanim_material_payload, register_uvanim_plugin,
+};
+use #librw::plugins::geoplg::{
+  MeshHeader, NativeData, read_mesh_payload, read_nativedata_payload,
+  read_vertexfmt_payload, register_mesh_plugin, register_nativedata_plugin,
+  register_vertexfmt_plugin,
+};
+use #librw::plugins::gta::{
+  ExtraVertColour, RawPluginBlob, RightsData, VisibilityAtomic, VisibilityFrame,
+  VisibilityClump, VisibilityOffsets,
+  read_rights_payload, read_extra_vert_colour_payload, read_raw_plugin_blob,
+  visibility_atomic_new, visibility_frame_new, visibility_clump_new,
+  register_nodename_plugin, register_rights_plugin,
+};
+
+pub const ID_MORPH_PLUGIN: N32 = 0x105;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+pub fn plugin_ids_from_chunks(&chunks: &Array[PluginChunk]) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < chunks.len() {
+    out.push_back(chunks.get(i).assume().id);
+    i += 1;
+  }
+  out
+}
+
+pub fn find_chunk_by_id(&chunks: &Array[PluginChunk], id: N32) -> Option[PluginChunk] {
+  let i = 0;
+  let found: Option[PluginChunk] = None();
+  while i < chunks.len() {
+    let pc = chunks.get(i).assume();
+    if pc.id == id { found = Some(pc); }
+    i += 1;
+  }
+  found
+}
+
+/// Extract an ID_USERDATA extension from a retained plugin chunk array
+/// (works for any object type, including Camera/Light/Texture records).
+pub fn resolve_userdata_from_chunks(
+  &b: &Buffer,
+  &chunks: &Array[PluginChunk],
+) -> UserDataExtension {
+  let i = 0;
+  let out = userdata_new();
+  let done = false;
+  while i < chunks.len() and !done {
+    let pc = chunks.get(i).assume();
+    if pc.id == ID_USERDATA {
+      match read_userdata_chunk(&b, pc.payload, pc.end) {
+        Ok(ud) { out = ud; done = true; }
+        Err(_) {}
+      }
+    }
+    i += 1;
+  }
+  out
+}
+
+pub fn plugin_list_ids(&list: &PluginList) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < list.entries.len() {
+    out.push_back(list.entries.get(i).assume().id);
+    i += 1;
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Registry metadata (uses the existing registration helpers/offsets)
+// ---------------------------------------------------------------------------
+
+pub struct* PluginRegistryInfo(pub {
+  frame: PluginList,
+  geometry: PluginList,
+  atomic: PluginList,
+  clump: PluginList,
+  material: PluginList,
+  texture: PluginList,
+  frame_ids: Array[N32],
+  geometry_ids: Array[N32],
+  atomic_ids: Array[N32],
+  clump_ids: Array[N32],
+  material_ids: Array[N32],
+  texture_ids: Array[N32],
+});
+
+fn reg_with_stream(&list: &PluginList, size: N32, id: N32) {
+  let off = register_plugin(&list, size, id);
+  let soff = register_stream(&list, id);
+  let _u = off;
+  let _u2 = soff;
+}
+
+/// Build the canonical plugin registration metadata (offsets + stream flags)
+/// for all object domains wired here.  Pure data; no global mutable registry.
+pub fn default_plugin_registry() -> PluginRegistryInfo {
+  let frame = plugin_list_new(0);
+  let _o1 = register_hanim_frame_plugin(&frame);
+  let _o2 = register_nodename_plugin(&frame);
+  let _o3 = register_userdata_plugin(&frame);
+  reg_with_stream(&frame, 4, ID_RS_VISIBILITYFRAME);
+
+  let geometry = plugin_list_new(0);
+  let _g1 = register_mesh_plugin(&geometry);
+  let _g2 = register_nativedata_plugin(&geometry);
+  let _g3 = register_vertexfmt_plugin(&geometry);
+  let _g4 = register_skin_geometry_plugin(&geometry);
+  let _g5 = register_userdata_plugin(&geometry);
+  reg_with_stream(&geometry, 8, ID_RS_EXTRACOLOURS);
+  reg_with_stream(&geometry, 8, ID_RS_2DFX);
+  reg_with_stream(&geometry, 8, ID_RS_BREAKABLE);
+  reg_with_stream(&geometry, 8, ID_RS_COLLISIONMODEL);
+  reg_with_stream(&geometry, 4, ID_MORPH_PLUGIN);
+
+  let atomic = plugin_list_new(0);
+  let _a1 = register_matfx_atomic_plugin(&atomic);
+  let _a2 = register_skin_atomic_plugin(&atomic);
+  let _a3 = register_userdata_plugin(&atomic);
+  let _a4 = register_rights_plugin(&atomic);
+  reg_with_stream(&atomic, 8, ID_RS_VISIBILITYATOMIC);
+
+  let clump = plugin_list_new(0);
+  let _c1 = register_userdata_plugin(&clump);
+  reg_with_stream(&clump, 12, ID_RS_VISIBILITYCLUMP);
+
+  let material = plugin_list_new(0);
+  let _m1 = register_matfx_material_plugin(&material);
+  let _m2 = register_uvanim_plugin(&material);
+  let _m3 = register_userdata_plugin(&material);
+  let _m4 = register_rights_plugin(&material);
+
+  let texture = plugin_list_new(0);
+  let _t1 = register_userdata_plugin(&texture);
+  reg_with_stream(&texture, 4, ID_ANISOT);
+  reg_with_stream(&texture, 4, ID_SKYMIPMAP);
+
+  PluginRegistryInfo({
+    frame, geometry, atomic, clump, material, texture,
+    frame_ids: plugin_list_ids(&frame),
+    geometry_ids: plugin_list_ids(&geometry),
+    atomic_ids: plugin_list_ids(&atomic),
+    clump_ids: plugin_list_ids(&clump),
+    material_ids: plugin_list_ids(&material),
+    texture_ids: plugin_list_ids(&texture),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// MatFX embedded texture resolution
+// ---------------------------------------------------------------------------
+
+pub struct* MatFXResolvedTexture(pub {
+  present: Bool,
+  texture: TextureRef,
+  texture_index: I32,
+  chunk_start: N32,
+  chunk_end: N32,
+});
+
+pub fn matfx_resolved_texture_none() -> MatFXResolvedTexture {
+  MatFXResolvedTexture({
+    present: false,
+    texture: empty_texture_ref(),
+    texture_index: -1,
+    chunk_start: 0,
+    chunk_end: 0,
+  })
+}
+
+/// Route a MatFX embedded ID_TEXTURE range to the core texture reference
+/// reader (`material::parse_texture_ref`) and resolve its dictionary index.
+pub fn resolve_matfx_texture_ref(
+  &b: &Buffer,
+  tref: MatFXTextureRef,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> MatFXResolvedTexture {
+  if !tref.present or tref.chunk_end <= tref.chunk_start {
+    matfx_resolved_texture_none()
+  } else {
+    let h = read_chunk_header(&b, tref.chunk_start, tref.chunk_end);
+    if h.ok and h.typ == ID_TEXTURE {
+      let parsed = parse_texture_ref(&b, h);
+      let idx = find_texture_index_by_name(&tex_names, &tex_masks, parsed.name, parsed.mask);
+      MatFXResolvedTexture({
+        present: true,
+        texture: parsed,
+        texture_index: idx,
+        chunk_start: tref.chunk_start,
+        chunk_end: tref.chunk_end,
+      })
+    } else {
+      matfx_resolved_texture_none()
+    }
+  }
+}
+
+pub struct* ResolvedMatFX(pub {
+  has_matfx: Bool,
+  material: MatFXMaterial,
+  bump_bumped: MatFXResolvedTexture,
+  bump: MatFXResolvedTexture,
+  env: MatFXResolvedTexture,
+  dual: MatFXResolvedTexture,
+});
+
+fn resolve_matfx_effect_textures(
+  &b: &Buffer,
+  &mfx: &MatFXMaterial,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+  &out: &ResolvedMatFX,
+) {
+  let slots: Array[MatFXEffect] = Array::empty;
+  slots.push_back(mfx.fx0);
+  slots.push_back(mfx.fx1);
+  let i = 0;
+  while i < slots.len() {
+    let e = slots.get(i).assume();
+    when {
+      e.typ == MATFX_BUMPMAP {
+        out.bump_bumped = resolve_matfx_texture_ref(&b, e.bump_bumped_tex, &tex_names, &tex_masks);
+        out.bump = resolve_matfx_texture_ref(&b, e.bump_tex, &tex_names, &tex_masks);
+      }
+      e.typ == MATFX_ENVMAP {
+        out.env = resolve_matfx_texture_ref(&b, e.env_tex, &tex_names, &tex_masks);
+      }
+      e.typ == MATFX_DUAL {
+        out.dual = resolve_matfx_texture_ref(&b, e.dual_tex, &tex_names, &tex_masks);
+      }
+    }
+    i += 1;
+  }
+}
+
+pub fn matfx_resolved_new() -> ResolvedMatFX {
+  ResolvedMatFX({
+    has_matfx: false,
+    material: matfx_material_new(),
+    bump_bumped: matfx_resolved_texture_none(),
+    bump: matfx_resolved_texture_none(),
+    env: matfx_resolved_texture_none(),
+    dual: matfx_resolved_texture_none(),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Typed resolved plugin records
+// ---------------------------------------------------------------------------
+
+pub struct* ResolvedFrame(pub {
+  index: N32,
+  name: String,
+  has_node_name: Bool,
+  plugins: Array[PluginChunk],
+  plugin_ids: Array[N32],
+  has_hanim: Bool,
+  hanim: HAnimData,
+  has_userdata: Bool,
+  userdata: UserDataExtension,
+  has_visibility: Bool,
+  visibility: VisibilityFrame,
+});
+
+pub struct* ResolvedGeometry(pub {
+  index: N32,
+  plugins: Array[PluginChunk],
+  plugin_ids: Array[N32],
+  has_binmesh: Bool,
+  binmesh: MeshHeader,
+  has_skin: Bool,
+  skin: Skin,
+  has_nativedata: Bool,
+  nativedata: NativeData,
+  has_vertexfmt: Bool,
+  vertex_format: N32,
+  has_extra_colours: Bool,
+  extra_colours: ExtraVertColour,
+  has_userdata: Bool,
+  userdata: UserDataExtension,
+  has_2dfx: Bool,
+  blob_2dfx: RawPluginBlob,
+  has_breakable: Bool,
+  blob_breakable: RawPluginBlob,
+  has_collision: Bool,
+  blob_collision: RawPluginBlob,
+  has_morph_plugin: Bool,
+  blob_morph: RawPluginBlob,
+});
+
+pub struct* ResolvedMaterial(pub {
+  geometry: N32,
+  index: N32,
+  plugins: Array[PluginChunk],
+  plugin_ids: Array[N32],
+  has_matfx: Bool,
+  matfx: ResolvedMatFX,
+  has_uvanim: Bool,
+  uvanim: UVAnimMaterial,
+  has_userdata: Bool,
+  userdata: UserDataExtension,
+  has_rights: Bool,
+  rights: RightsData,
+});
+
+pub struct* ResolvedAtomic(pub {
+  index: N32,
+  frame: N32,
+  geometry: N32,
+  plugins: Array[PluginChunk],
+  plugin_ids: Array[N32],
+  has_matfx: Bool,
+  matfx_enabled: Bool,
+  has_legacy_skin: Bool,
+  legacy_skin: LegacySkinResult,
+  has_rights: Bool,
+  rights: RightsData,
+  has_visibility: Bool,
+  visibility: VisibilityAtomic,
+  has_userdata: Bool,
+  userdata: UserDataExtension,
+});
+
+fn default_mesh_header() -> MeshHeader {
+  MeshHeader({
+    flags: 0, num_meshes: 0, serial_num: 0, total_indices: 0,
+    meshes: Array::empty,
+  })
+}
+
+fn default_legacy_skin() -> LegacySkinResult {
+  LegacySkinResult({
+    skin: skin_init(0, 0, 0),
+    node_ids: Array::empty,
+    node_indices: Array::empty,
+    node_flags: Array::empty,
+  })
+}
+
+fn default_native_data() -> NativeData {
+  NativeData({ platform: 0, payload_start: 0, payload_end: 0, length: 0 })
+}
+
+fn default_extra_colours() -> ExtraVertColour {
+  ExtraVertColour({
+    parsed: false, count: 0, colors: Array::empty, raw_start: 0, raw_end: 0,
+  })
+}
+
+fn resolve_frame(&b: &Buffer, idx: N32, &f: &Frame) -> ResolvedFrame {
+  let rf = ResolvedFrame({
+    index: idx,
+    name: f.name,
+    has_node_name: false,
+    plugins: f.plugins,
+    plugin_ids: plugin_ids_from_chunks(&f.plugins),
+    has_hanim: false,
+    hanim: hanim_data_new(),
+    has_userdata: false,
+    userdata: userdata_new(),
+    has_visibility: false,
+    visibility: visibility_frame_new(),
+  });
+  let i = 0;
+  while i < f.plugins.len() {
+    let pc = f.plugins.get(i).assume();
+    when {
+      pc.id == ID_RS_NODENAME { rf.has_node_name = true; }
+      pc.id == ID_HANIM {
+        rf.has_hanim = true;
+        match read_hanim_plugin_payload(&b, pc.payload, pc.end) {
+          Ok(h) { rf.hanim = h; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_USERDATA {
+        rf.has_userdata = true;
+        match read_userdata_chunk(&b, pc.payload, pc.end) {
+          Ok(ud) { rf.userdata = ud; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_RS_VISIBILITYFRAME { rf.has_visibility = true; }
+    }
+    i += 1;
+  }
+  rf
+}
+
+fn resolve_geometry(&b: &Buffer, idx: N32, &g: &Geometry) -> ResolvedGeometry {
+  let rg = ResolvedGeometry({
+    index: idx,
+    plugins: g.plugins,
+    plugin_ids: plugin_ids_from_chunks(&g.plugins),
+    has_binmesh: false,
+    binmesh: default_mesh_header(),
+    has_skin: false,
+    skin: skin_init(0, 0, 0),
+    has_nativedata: false,
+    nativedata: default_native_data(),
+    has_vertexfmt: false,
+    vertex_format: 0,
+    has_extra_colours: false,
+    extra_colours: default_extra_colours(),
+    has_userdata: false,
+    userdata: userdata_new(),
+    has_2dfx: false,
+    blob_2dfx: read_raw_plugin_blob(&b, 0, 0, ID_RS_2DFX),
+    has_breakable: false,
+    blob_breakable: read_raw_plugin_blob(&b, 0, 0, ID_RS_BREAKABLE),
+    has_collision: false,
+    blob_collision: read_raw_plugin_blob(&b, 0, 0, ID_RS_COLLISIONMODEL),
+    has_morph_plugin: false,
+    blob_morph: read_raw_plugin_blob(&b, 0, 0, ID_MORPH_PLUGIN),
+  });
+  let i = 0;
+  while i < g.plugins.len() {
+    let pc = g.plugins.get(i).assume();
+    when {
+      pc.id == ID_MESH {
+        rg.has_binmesh = true;
+        match read_mesh_payload(&b, pc.payload, pc.end, g.native) {
+          Ok(mh) { rg.binmesh = mh; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_SKIN {
+        rg.has_skin = true;
+        match read_skin_payload(&b, pc.payload, pc.end, g.num_vertices) {
+          Ok(sk) { rg.skin = sk; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_NATIVEDATA {
+        rg.has_nativedata = true;
+        rg.nativedata = read_nativedata_payload(&b, pc.payload, pc.end);
+      }
+      pc.id == ID_VERTEXFMT {
+        rg.has_vertexfmt = true;
+        match read_vertexfmt_payload(&b, pc.payload, pc.end) {
+          Ok(vf) { rg.vertex_format = vf; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_RS_EXTRACOLOURS {
+        rg.has_extra_colours = true;
+        rg.extra_colours = read_extra_vert_colour_payload(&b, pc.payload, pc.end, g.num_vertices);
+      }
+      pc.id == ID_USERDATA {
+        rg.has_userdata = true;
+        match read_userdata_chunk(&b, pc.payload, pc.end) {
+          Ok(ud) { rg.userdata = ud; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_RS_2DFX {
+        rg.has_2dfx = true;
+        rg.blob_2dfx = read_raw_plugin_blob(&b, pc.payload, pc.end, ID_RS_2DFX);
+      }
+      pc.id == ID_RS_BREAKABLE {
+        rg.has_breakable = true;
+        rg.blob_breakable = read_raw_plugin_blob(&b, pc.payload, pc.end, ID_RS_BREAKABLE);
+      }
+      pc.id == ID_RS_COLLISIONMODEL {
+        rg.has_collision = true;
+        rg.blob_collision = read_raw_plugin_blob(&b, pc.payload, pc.end, ID_RS_COLLISIONMODEL);
+      }
+      pc.id == ID_MORPH_PLUGIN {
+        rg.has_morph_plugin = true;
+        rg.blob_morph = read_raw_plugin_blob(&b, pc.payload, pc.end, ID_MORPH_PLUGIN);
+      }
+    }
+    i += 1;
+  }
+  rg
+}
+
+fn resolve_material(
+  &b: &Buffer,
+  geom_idx: N32,
+  mat_idx: N32,
+  &m: &Material,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+  &uvdict: &UVAnimDictionary,
+) -> ResolvedMaterial {
+  let rm = ResolvedMaterial({
+    geometry: geom_idx,
+    index: mat_idx,
+    plugins: m.plugins,
+    plugin_ids: plugin_ids_from_chunks(&m.plugins),
+    has_matfx: false,
+    matfx: matfx_resolved_new(),
+    has_uvanim: false,
+    uvanim: uvanim_material_new(),
+    has_userdata: false,
+    userdata: userdata_new(),
+    has_rights: false,
+    rights: RightsData({ plugin_id: 0, plugin_data: 0 }),
+  });
+  let i = 0;
+  while i < m.plugins.len() {
+    let pc = m.plugins.get(i).assume();
+    when {
+      pc.id == ID_MATFX {
+        rm.has_matfx = true;
+        rm.matfx.has_matfx = true;
+        match read_matfx_material_chunk(&b, pc.payload, pc.end) {
+          Ok(mfx) {
+            rm.matfx.material = mfx;
+            resolve_matfx_effect_textures(&b, &mfx, &tex_names, &tex_masks, &rm.matfx);
+          }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_UVANIMATION {
+        rm.has_uvanim = true;
+        match read_uvanim_material_payload(&b, pc.payload, pc.end, &uvdict) {
+          Ok(uv) { rm.uvanim = uv; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_USERDATA {
+        rm.has_userdata = true;
+        match read_userdata_chunk(&b, pc.payload, pc.end) {
+          Ok(ud) { rm.userdata = ud; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_RIGHTTORENDER {
+        rm.has_rights = true;
+        rm.rights = read_rights_payload(&b, pc.payload, pc.end);
+      }
+    }
+    i += 1;
+  }
+  rm
+}
+
+fn resolve_atomic(
+  &b: &Buffer,
+  idx: N32,
+  &at: &Atomic,
+  &clump: &Clump,
+) -> ResolvedAtomic {
+  let verts = if at.geometry < clump.geometries.len() {
+    clump.geometries.get(at.geometry).assume().num_vertices
+  } else { 0 };
+  let ra = ResolvedAtomic({
+    index: idx,
+    frame: at.frame,
+    geometry: at.geometry,
+    plugins: at.plugins,
+    plugin_ids: plugin_ids_from_chunks(&at.plugins),
+    has_matfx: false,
+    matfx_enabled: false,
+    has_legacy_skin: false,
+    legacy_skin: default_legacy_skin(),
+    has_rights: false,
+    rights: RightsData({ plugin_id: 0, plugin_data: 0 }),
+    has_visibility: false,
+    visibility: visibility_atomic_new(),
+    has_userdata: false,
+    userdata: userdata_new(),
+  });
+  let i = 0;
+  while i < at.plugins.len() {
+    let pc = at.plugins.get(i).assume();
+    when {
+      pc.id == ID_MATFX {
+        ra.has_matfx = true;
+        ra.matfx_enabled = read_matfx_atomic_chunk(&b, pc.payload, pc.end);
+      }
+      pc.id == ID_SKIN {
+        ra.has_legacy_skin = true;
+        match read_legacy_skin_payload(&b, pc.payload, pc.end, verts) {
+          Ok(ls) { ra.legacy_skin = ls; }
+          Err(_) {}
+        }
+      }
+      pc.id == ID_RIGHTTORENDER {
+        ra.has_rights = true;
+        ra.rights = read_rights_payload(&b, pc.payload, pc.end);
+      }
+      pc.id == ID_RS_VISIBILITYATOMIC { ra.has_visibility = true; }
+      pc.id == ID_USERDATA {
+        ra.has_userdata = true;
+        match read_userdata_chunk(&b, pc.payload, pc.end) {
+          Ok(ud) { ra.userdata = ud; }
+          Err(_) {}
+        }
+      }
+    }
+    i += 1;
+  }
+  ra
+}
+
+pub struct* ResolvedClump(pub {
+  clump: Clump,
+  objects: ClumpObjects,
+  frames: Array[ResolvedFrame],
+  geometries: Array[ResolvedGeometry],
+  materials: Array[ResolvedMaterial],
+  atomics: Array[ResolvedAtomic],
+  plugins: Array[PluginChunk],
+  plugin_ids: Array[N32],
+  has_visibility: Bool,
+  visibility: VisibilityClump,
+  has_userdata: Bool,
+  userdata: UserDataExtension,
+  registry: PluginRegistryInfo,
+});
+
+/// Resolve all plugin chunks of a parsed clump using an optional UVAnim
+/// dictionary (pass an empty dictionary when no UVAnim dictionary was loaded).
+pub fn resolve_clump_plugins(
+  &b: &Buffer,
+  &clump: &Clump,
+  &objects: &ClumpObjects,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+  &uvdict: &UVAnimDictionary,
+) -> ResolvedClump {
+  let frames: Array[ResolvedFrame] = Array::empty;
+  let mut_frames = frames;
+  let fi = 0;
+  while fi < clump.frames.len() {
+    mut_frames.push_back(resolve_frame(&b, fi, &clump.frames.get(fi).assume()));
+    fi += 1;
+  }
+
+  let geometries: Array[ResolvedGeometry] = Array::empty;
+  let mut_geoms = geometries;
+  let gi = 0;
+  while gi < clump.geometries.len() {
+    mut_geoms.push_back(resolve_geometry(&b, gi, &clump.geometries.get(gi).assume()));
+    gi += 1;
+  }
+
+  let materials: Array[ResolvedMaterial] = Array::empty;
+  let mut_mats = materials;
+  gi = 0;
+  while gi < clump.geometries.len() {
+    let g = clump.geometries.get(gi).assume();
+    let mi = 0;
+    while mi < g.materials.len() {
+      mut_mats.push_back(resolve_material(
+        &b, gi, mi, &g.materials.get(mi).assume(),
+        &tex_names, &tex_masks, &uvdict,
+      ));
+      mi += 1;
+    }
+    gi += 1;
+  }
+
+  let atomics: Array[ResolvedAtomic] = Array::empty;
+  let mut_atomics = atomics;
+  let ai = 0;
+  while ai < clump.atomics.len() {
+    mut_atomics.push_back(resolve_atomic(&b, ai, &clump.atomics.get(ai).assume(), &clump));
+    ai += 1;
+  }
+
+  let rc = ResolvedClump({
+    clump,
+    objects,
+    frames: mut_frames,
+    geometries: mut_geoms,
+    materials: mut_mats,
+    atomics: mut_atomics,
+    plugins: clump.plugins,
+    plugin_ids: plugin_ids_from_chunks(&clump.plugins),
+    has_visibility: false,
+    visibility: visibility_clump_new(),
+    has_userdata: false,
+    userdata: userdata_new(),
+    registry: default_plugin_registry(),
+  });
+  let pi = 0;
+  while pi < clump.plugins.len() {
+    let pc = clump.plugins.get(pi).assume();
+    when {
+      pc.id == ID_RS_VISIBILITYCLUMP { rc.has_visibility = true; }
+      pc.id == ID_USERDATA {
+        rc.has_userdata = true;
+        match read_userdata_chunk(&b, pc.payload, pc.end) {
+          Ok(ud) { rc.userdata = ud; }
+          Err(_) {}
+        }
+      }
+    }
+    pi += 1;
+  }
+  rc
+}
+
+/// Convenience: parse a DFF clump and resolve all typed plugins with an empty
+/// UVAnim dictionary.
+pub fn parse_clump_with_plugins(
+  &b: &Buffer,
+  len: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+) -> ResolvedClump {
+  let (clump, objects) = parse_clump_with_objects(&b, len, &tex_names, &tex_masks);
+  let uvdict = uvanim_dict_create();
+  resolve_clump_plugins(&b, &clump, &objects, &tex_names, &tex_masks, &uvdict)
+}
+
+/// Convenience: parse + resolve using a loaded UVAnim dictionary.
+pub fn parse_clump_with_plugins_uv(
+  &b: &Buffer,
+  len: N32,
+  &tex_names: &Array[String],
+  &tex_masks: &Array[String],
+  &uvdict: &UVAnimDictionary,
+) -> ResolvedClump {
+  let (clump, objects) = parse_clump_with_objects(&b, len, &tex_names, &tex_masks);
+  resolve_clump_plugins(&b, &clump, &objects, &tex_names, &tex_masks, &uvdict)
+}
+
+// ---------------------------------------------------------------------------
+// TXD / texture native / raster header writers
+// ---------------------------------------------------------------------------
+
+pub fn raster_header_size(&tex: &Texture) -> N32 {
+  when {
+    tex.platform == 8 { 88 }
+    tex.platform == 9 { 88 }
+    tex.platform == 12 { 104 }
+    _ { 4 }
+  }
+}
+
+fn write_fixed32_zeroed(&out: &Buffer, off: N32, s: String) {
+  let i = 0;
+  for c in s {
+    if i < 32 {
+      set_u8_at(&out, off + i, c as N32);
+      i += 1;
+    }
+  }
+  while i < 32 {
+    set_u8_at(&out, off + i, 0);
+    i += 1;
+  }
+}
+
+fn palette_entry_count(&tex: &Texture) -> N32 {
+  if (tex.format & 0x4000) != 0 { 32 } else {
+    if (tex.format & 0x2000) != 0 { 256 } else { 0 }
+  }
+}
+
+/// Write the platform-specific raster header fields (starting with the
+/// platform word) into `out` at `off`; returns the offset after the header
+/// (before palette and level tables).
+pub fn write_raster_header_at(&out: &Buffer, off: N32, &tex: &Texture) -> N32 {
+  let mut_p = off;
+  set_u32_at(&out, mut_p, tex.platform);
+  mut_p += 4;
+  when {
+    tex.platform == 8 {
+    set_u32_at(&out, mut_p, tex.filter_addressing);
+    mut_p += 4;
+    write_fixed32_zeroed(&out, mut_p, tex.name);
+    mut_p += 32;
+    write_fixed32_zeroed(&out, mut_p, tex.mask);
+    mut_p += 32;
+    set_u32_at(&out, mut_p, tex.format);
+    set_u32_at(&out, mut_p + 4, if tex.has_alpha { 1 } else { 0 });
+    set_u16_at(&out, mut_p + 8, tex.width & 0xFFFF);
+    set_u16_at(&out, mut_p + 10, tex.height & 0xFFFF);
+    set_u8_at(&out, mut_p + 12, tex.depth);
+    set_u8_at(&out, mut_p + 13, tex.num_levels);
+    set_u8_at(&out, mut_p + 14, tex.tex_type);
+    set_u8_at(&out, mut_p + 15, tex.compression);
+    mut_p += 16;
+    }
+    tex.platform == 9 {
+    set_u32_at(&out, mut_p, tex.filter_addressing);
+    mut_p += 4;
+    write_fixed32_zeroed(&out, mut_p, tex.name);
+    mut_p += 32;
+    write_fixed32_zeroed(&out, mut_p, tex.mask);
+    mut_p += 32;
+    set_u32_at(&out, mut_p, tex.format);
+    set_u32_at(&out, mut_p + 4, tex.d3d_format);
+    set_u16_at(&out, mut_p + 8, tex.width & 0xFFFF);
+    set_u16_at(&out, mut_p + 10, tex.height & 0xFFFF);
+    set_u8_at(&out, mut_p + 12, tex.depth);
+    set_u8_at(&out, mut_p + 13, tex.num_levels);
+    set_u8_at(&out, mut_p + 14, tex.tex_type);
+    set_u8_at(&out, mut_p + 15, tex.flags);
+    mut_p += 16;
+    }
+    tex.platform == 12 {
+    set_u32_at(&out, mut_p, tex.filter_addressing);
+    mut_p += 4;
+    write_fixed32_zeroed(&out, mut_p, tex.name);
+    mut_p += 32;
+    write_fixed32_zeroed(&out, mut_p, tex.mask);
+    mut_p += 32;
+    set_u32_at(&out, mut_p, tex.format);
+    set_u32_at(&out, mut_p + 4, tex.width);
+    set_u32_at(&out, mut_p + 8, tex.height);
+    set_u32_at(&out, mut_p + 12, tex.depth);
+    set_u32_at(&out, mut_p + 16, tex.num_levels);
+    set_u32_at(&out, mut_p + 20, tex.d3d_format);
+    set_u32_at(&out, mut_p + 24, tex.flags);
+    set_u32_at(&out, mut_p + 28, tex.compression);
+    mut_p += 32;
+    }
+  }
+  mut_p
+}
+
+fn texture_level_table_size(&tex: &Texture) -> N32 {
+  let mut_total = palette_entry_count(&tex) * 4;
+  let i = 0;
+  while i < tex.levels.len() {
+    mut_total += 4 + tex.levels.get(i).assume().size;
+    i += 1;
+  }
+  mut_total
+}
+
+pub fn texture_native_chunk_size(&tex: &Texture) -> N32 {
+  let struct_payload = raster_header_size(&tex) + texture_level_table_size(&tex);
+  (12 + (12 + struct_payload)) + extension_chunk_size_from_chunks(&tex.plugins)
+}
+
+/// Write one ID_TEXTURENATIVE chunk from parsed texture metadata and raw level
+/// bytes retained in `src`.
+pub fn write_texture_native_at(
+  &out: &Buffer,
+  off: N32,
+  &tex: &Texture,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_TEXTURENATIVE, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let mut_p = write_raster_header_at(&out, sp, &tex);
+  let n_pal = palette_entry_count(&tex);
+  if n_pal > 0 {
+    let i = 0;
+    while i < n_pal {
+      let w = if i < tex.palette.len() { tex.palette.get(i).assume() } else { 0 };
+      let c = RGBA::from_u32(w);
+      set_u32_at(&out, mut_p, RGBA::to_stream_word(c));
+      mut_p += 4;
+      i += 1;
+    }
+  }
+  let i = 0;
+  while i < tex.levels.len() {
+    let lvl = tex.levels.get(i).assume();
+    set_u32_at(&out, mut_p, lvl.size);
+    mut_p += 4;
+    let src_len = src.byte_len();
+    if lvl.size > 0 and lvl.offset >= 0 and lvl.offset + lvl.size <= src_len {
+      // copy raw compressed/uncompressed level bytes
+      let j = 0;
+      let words = lvl.size / 4;
+      while j < words {
+        let w = match src.load_u32_le(lvl.offset + j * 4) {
+          Ok(v) { v }
+          Err(_) { 0 }
+        };
+        set_u32_at(&out, mut_p + j * 4, w);
+        j += 1;
+      }
+      let rem_base = words * 4;
+      let k = rem_base;
+      while k < lvl.size {
+        set_u8_at(&out, mut_p + k, match src.load_u8(lvl.offset + k) {
+          Ok(v) { v } Err(_) { 0 }
+        });
+        k += 1;
+      }
+    }
+    mut_p += lvl.size;
+    i += 1;
+  }
+  mut_p = end_chunk(&out, struct_start, mut_p);
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &tex.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Serialize one texture as a standalone ID_TEXTURENATIVE chunk buffer.
+pub fn write_texture_native(
+  &tex: &Texture,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> Buffer {
+  let total = texture_native_chunk_size(&tex);
+  let out = Buffer::alloc((total + 3) / 4).assume();
+  let _unused_end = write_texture_native_at(&out, 0, &tex, &src, version, build);
+  out
+}
+
+pub fn texture_dictionary_chunk_size(&dict: &TexDictionary) -> N32 {
+  let mut_total = 12 + (12 + 4);
+  let i = 0;
+  while i < dict.textures.len() {
+    mut_total += texture_native_chunk_size(&dict.textures.get(i).assume());
+    i += 1;
+  }
+  mut_total += extension_chunk_size_from_chunks(&dict.plugins);
+  mut_total
+}
+
+/// Write an ID_TEXDICTIONARY chunk at `off`.
+pub fn write_texture_dictionary_at(
+  &out: &Buffer,
+  off: N32,
+  &dict: &TexDictionary,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_TEXDICTIONARY, version, build);
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  set_u16_at(&out, sp, dict.textures.len() & 0xFFFF);
+  set_u16_at(&out, sp + 2, dict.device & 0xFFFF);
+  let mut_p = end_chunk(&out, struct_start, sp + 4);
+  let i = 0;
+  while i < dict.textures.len() {
+    mut_p = write_texture_native_at(
+      &out, mut_p, &dict.textures.get(i).assume(), &src, version, build,
+    );
+    i += 1;
+  }
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &dict.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Serialize a TexDictionary into a new linear Buffer (TXD stream).
+pub fn write_texture_dictionary(&dict: &TexDictionary, &src: &Buffer) -> Buffer {
+  let total = texture_dictionary_chunk_size(&dict);
+  let out = Buffer::alloc((total + 3) / 4).assume();
+  let _unused_end = write_texture_dictionary_at(&out, 0, &dict, &src, dict.version, dict.build);
+  out
+}

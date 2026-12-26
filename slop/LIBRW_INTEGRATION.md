@@ -1,6 +1,7 @@
 # LIBRW_INTEGRATION — merged subsystems, gaps and parity plan
 
-Status: all five first-wave subsystem branches merged into `exp/librw-port`:
+Status: all five first-wave subsystem branches merged into `exp/librw-port`;
+core↔plugins wiring + DFF/TXD writers are tracked in `slop/LIBRW_WIRE.md`.
 - core/data `78ab90dd` (`exp/librw-core` `c85a1c19`)
 - renderer/immediate `6f6e5a04` (`exp/librw-render` `d6e4bdb6`)
 - plugins/world/animation `22106c78` (`exp/librw-plugins` `dc91e078`)

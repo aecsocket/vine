@@ -1,0 +1,1387 @@
+/// Vine librw core ↔ plugins integration and object writer tests.
+///
+/// Covers:
+///  - typed plugin resolution for Infernus+wheels and extracted VC corpus
+///    (NodeName, BinMesh, MatFX material+atomic with embedded texture routing,
+///    UVAnim, Skin, HAnim, UserData, ExtraColours, 2dfx/Breakable/Collision raw,
+///    Atomic/MaterialRights, NativeData/VertexFormat, Visibility, registry meta);
+///  - core DFF/TXD writers roundtripping real assets and synthetic streams;
+///  - core light/camera DFF chunk parsing/writing using light::Light/camera::Camera;
+///  - output DFF/TXD files under /tmp/opencode/librw-wire for oracle verification.
+
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V3d, PluginChunk, ID_STRUCT, ID_EXTENSION, ID_STRING, ID_TEXTURE,
+  ID_MATERIAL, ID_MATLIST, ID_GEOMETRY, ID_GEOMETRYLIST, ID_CLUMP, ID_FRAMELIST,
+  ID_ATOMIC, ID_LIGHT, ID_CAMERA, ID_TEXDICTIONARY, ID_TEXTURENATIVE,
+  ID_NODENAME, ID_MESH, ID_NATIVEDATA, ID_VERTEXFMT,
+  GEO_TEXTURED, GEO_PRELIT, PLATFORM_GL3, RASTER_C8888,
+};
+use #librw::stream::{
+  begin_chunk, end_chunk, begin_plugin_chunk, end_plugin_chunk, set_u32_at,
+  set_u8_at, write_chunk_header_at, write_plugin_extension_at, plugin_chunks,
+  write_string_chunk_padded_at, stream_copy_bytes_at, find_chunk, read_chunk_header,
+  u32_at, f32_at,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, writer_to_buffer, w_u8, w_u16, w_u32, w_i32, w_f32,
+  w_bytes, w_cstr, w_chunk_hdr, w_pad, ID_SKIN, ID_HANIM, ID_USERDATA, ID_MATFX,
+  ID_UVANIMATION, ID_UVANIMDICT, ID_ANIMANIMATION, ID_RIGHTTORENDER,
+  ID_RS_EXTRACOLOURS, ID_RS_2DFX, ID_RS_BREAKABLE, ID_RS_COLLISIONMODEL,
+  ID_RS_VISIBILITYATOMIC, ID_RS_VISIBILITYFRAME, ID_RS_VISIBILITYCLUMP,
+  ID_RS_NODENAME,
+};
+use #librw::geometry::{
+  Geometry, empty_geometry, MeshHeader, write_geometry, geometry_chunk_size,
+  parse_geometry_at,
+};
+use #librw::material::{
+  Material, empty_material, write_material_list, material_list_chunk_size,
+  TextureRef, empty_texture_ref, parse_matlist,
+};
+use #librw::texture::{
+  Texture, TexDictionary, parse_txd, decode_level,
+};
+use #librw::raster::{fnv1a_pixels, DecodedLevel};
+use #librw::clump::{
+  Clump, ClumpObjects, Atomic, Frame, empty_clump, empty_clump_objects,
+  parse_clump, parse_clump_with_objects, parse_clump_objects,
+  write_clump, write_clump_with_objects, clump_stream_size, clump_stream_size_with_objects,
+  LightRecord, CameraRecord, frame_name, find_frame, frame_ltm,
+};
+use #librw::light::{
+  Light, light_create, light_set_color, light_set_radius, light_set_frame,
+  write_light_chunk, LIGHT_POINT, LIGHT_AMBIENT, LIGHT_DIRECTIONAL,
+};
+use #librw::camera::{
+  Camera, camera_create, camera_set_view_window, camera_set_view_offset,
+  camera_set_near_plane, camera_set_far_plane, camera_set_fog_plane,
+  camera_set_projection, camera_set_frame, write_camera_chunk,
+  CAMERA_PERSPECTIVE, CAMERA_PARALLEL,
+};
+use #librw::plugins::wire::{
+  ResolvedClump, ResolvedFrame, ResolvedGeometry, ResolvedMaterial, ResolvedAtomic,
+  PluginRegistryInfo, parse_clump_with_plugins, parse_clump_with_plugins_uv,
+  resolve_clump_plugins, resolve_matfx_texture_ref, default_plugin_registry,
+  write_texture_dictionary, write_texture_native, write_raster_header_at,
+  texture_dictionary_chunk_size, texture_native_chunk_size,
+  plugin_ids_from_chunks, find_chunk_by_id,
+};
+use #librw::plugins::userdata::{
+  userdata_new, userdata_add, write_userdata_chunk, USERDATA_INT, USERDATA_FLOAT,
+  USERDATA_STRING,
+};
+use #librw::plugins::matfx::{
+  matfx_set_effects, matfx_get_effects, matfx_get_env_coefficient,
+  matfx_get_env_texture, read_matfx_material_chunk, write_matfx_material_chunk,
+  write_matfx_atomic_chunk, MATFX_ENVMAP, MATFX_BUMPMAP, MATFX_DUAL,
+  MATFX_DUALUVTRANSFORM,
+};
+use #librw::plugins::uvanim::{
+  uvanim_dict_create, uvanim_material_new, UVAnimMaterial, UVAnimChannel,
+  make_dummy_animation, write_uvanim_material_payload,
+};
+use #librw::plugins::geoplg::{
+  MeshHeader as PlgMeshHeader, Mesh as PlgMesh, write_mesh_payload,
+  write_vertexfmt_payload, vertex_fmt_make,
+};
+use #librw::plugins::gta::{
+  RightsData, write_rights_payload, write_extra_vert_colour_payload,
+  write_nodename_payload, read_extra_vert_colour_payload,
+};
+use #librw::animation::skin::{
+  skin_init, write_skin_payload, read_skin_payload, LegacySkinResult,
+  write_legacy_skin_payload,
+};
+use #librw::animation::hanim::{
+  hanim_hierarchy_create, hanim_data_new, write_hanim_plugin_payload, HAnimData,
+};
+use #librw::plugins::math::{vec2, rgba};
+
+fn check(&io: &IO, name: String, cond: Bool) -> N32 {
+  if cond {
+    io.println("PASS {name}");
+    0
+  } else {
+    io.println("FAIL {name}");
+    1
+  }
+}
+
+fn approx(a: F32, b: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d < 0.0005 } else { d < 0.0005 }
+}
+
+fn hash_u32(h: N32, v: N32) -> N32 {
+  let h2 = (h ^ v) * 0x01000193;
+  h2
+}
+
+fn hash_f32(h: N32, v: F32) -> N32 { hash_u32(h, v.to_bits()) }
+
+fn hash_bytes(&b: &Buffer, start: N32, len: N32) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  let nw = len / 4;
+  while i < nw {
+    let w = match b.load_u32_le(start + i * 4) {
+      Ok(v) { v } Err(_) { 0 }
+    };
+    h = hash_u32(h, w);
+    i += 1;
+  }
+  let k = nw * 4;
+  while k < len {
+    let v = match b.load_u8(start + k) {
+      Ok(x) { x } Err(_) { 0 }
+    };
+    h = hash_u32(h, v);
+    k += 1;
+  }
+  h
+}
+
+fn hash_plugin_chunks(&b: &Buffer, &chunks: &Array[PluginChunk]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < chunks.len() {
+    let pc = chunks.get(i).assume();
+    h = hash_u32(h, pc.id);
+    h = hash_u32(h, pc.length);
+    h = hash_u32(h, pc.version);
+    h = hash_u32(h, pc.build);
+    h = hash_u32(h, hash_bytes(&b, pc.payload, pc.length));
+    i += 1;
+  }
+  h
+}
+
+fn arr_n32_eq(&a: &Array[N32], &c: &Array[N32]) -> Bool {
+  if a.len() != c.len() { return false; }
+  let i = 0;
+  let same = true;
+  while i < a.len() and same {
+    if a.get(i).assume() != c.get(i).assume() { same = false; }
+    i += 1;
+  }
+  same
+}
+
+fn hash_geometry(&b: &Buffer, &g: &Geometry) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  h = hash_u32(h, g.version);
+  h = hash_u32(h, g.build);
+  h = hash_u32(h, g.flags_raw);
+  h = hash_u32(h, g.flags);
+  h = hash_u32(h, g.num_triangles);
+  h = hash_u32(h, g.num_vertices);
+  h = hash_u32(h, g.num_morph_targets);
+  h = hash_u32(h, g.num_tex_coord_sets);
+  h = hash_u32(h, if g.has_prelit { 1 } else { 0 });
+  h = hash_u32(h, if g.native { 1 } else { 0 });
+  h = hash_f32(h, g.bound_center.x);
+  h = hash_f32(h, g.bound_center.y);
+  h = hash_f32(h, g.bound_center.z);
+  h = hash_f32(h, g.bound_radius);
+  let i = 0;
+  while i < g.positions.len() {
+    let p = g.positions.get(i).assume();
+    h = hash_f32(h, p.x); h = hash_f32(h, p.y); h = hash_f32(h, p.z);
+    i += 1;
+  }
+  i = 0;
+  while i < g.normals.len() {
+    let p = g.normals.get(i).assume();
+    h = hash_f32(h, p.x); h = hash_f32(h, p.y); h = hash_f32(h, p.z);
+    i += 1;
+  }
+  let s = 0;
+  while s < g.tex_coords.len() {
+    let set = g.tex_coords.get(s).assume();
+    let j = 0;
+    while j < set.len() {
+      let uv = set.get(j).assume();
+      h = hash_f32(h, uv.x); h = hash_f32(h, uv.y);
+      j += 1;
+    }
+    s += 1;
+  }
+  i = 0;
+  while i < g.colors.len() {
+    h = hash_u32(h, g.colors.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < g.triangles.len() {
+    let t = g.triangles.get(i).assume();
+    h = hash_u32(h, t.v0); h = hash_u32(h, t.v1);
+    h = hash_u32(h, t.v2); h = hash_u32(h, t.mat_id);
+    i += 1;
+  }
+  i = 0;
+  while i < g.morph_targets.len() {
+    let m = g.morph_targets.get(i).assume();
+    h = hash_f32(h, m.bounding_center.x);
+    h = hash_f32(h, m.bounding_center.y);
+    h = hash_f32(h, m.bounding_center.z);
+    h = hash_f32(h, m.bounding_radius);
+    h = hash_u32(h, if m.has_vertices { 1 } else { 0 });
+    h = hash_u32(h, if m.has_normals { 1 } else { 0 });
+    i += 1;
+  }
+  h = hash_u32(h, hash_plugin_chunks(&b, &g.plugins));
+  h = hash_u32(h, g.materials.len());
+  let mi = 0;
+  while mi < g.materials.len() {
+    let m = g.materials.get(mi).assume();
+    h = hash_u32(h, m.color_raw);
+    h = hash_f32(h, m.surface_props.ambient);
+    h = hash_f32(h, m.surface_props.specular);
+    h = hash_f32(h, m.surface_props.diffuse);
+    h = hash_u32(h, if m.textured { 1 } else { 0 });
+    h = hash_u32(h, m.texture.filter_addressing);
+    h = hash_bytes(&b, 0, 0);
+    let nm = m.texture_name;
+    for c in nm { h = hash_u32(h, c as N32); }
+    let mk = m.texture_mask;
+    for c in mk { h = hash_u32(h, c as N32); }
+    h = hash_u32(h, hash_plugin_chunks(&b, &m.plugins));
+    mi += 1;
+  }
+  h
+}
+
+fn hash_frame(&f: &Frame) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  h = hash_f32(h, f.right.x); h = hash_f32(h, f.right.y); h = hash_f32(h, f.right.z);
+  h = hash_f32(h, f.up.x); h = hash_f32(h, f.up.y); h = hash_f32(h, f.up.z);
+  h = hash_f32(h, f.at.x); h = hash_f32(h, f.at.y); h = hash_f32(h, f.at.z);
+  h = hash_f32(h, f.pos.x); h = hash_f32(h, f.pos.y); h = hash_f32(h, f.pos.z);
+  h = hash_u32(h, f.parent as N32);
+  h = hash_u32(h, f.matrix_flags);
+  for c in f.name { h = hash_u32(h, c as N32); }
+  h
+}
+
+fn decode_txd_hashes(&b: &Buffer, &dict: &TexDictionary) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  let ti = 0;
+  while ti < dict.textures.len() {
+    let t = dict.textures.get(ti).assume();
+    let scratch = Buffer::alloc(t.width * t.height + 1).assume();
+    let li = 0;
+    while li < t.levels.len() {
+      let dl = decode_level(&b, &t, li, &scratch);
+      let h = if dl.ok { fnv1a_pixels(&scratch, 0, dl.width * dl.height) } else { 0 };
+      out.push_back(h);
+      li += 1;
+    }
+    scratch.free().or_use(());
+    ti += 1;
+  }
+  out
+}
+
+fn write_buffer_file(&io: &IO, path: String, &buf: &Buffer, len: N32) {
+  let bytes: List[N32] = [];
+  let i = 0;
+  while i < len {
+    let v = match buf.load_u8(i) { Ok(x) { x } Err(_) { 0 } };
+    bytes.push_back(v);
+    i += 1;
+  }
+  match File::create(&io, path) {
+    Ok(f) {
+      f.write_bytes(&io, bytes).or_use(());
+      f.close(&io);
+    }
+    Err(_) { io.println("FAIL file.write {path}"); }
+  }
+}
+
+fn load_tex_names(&b: &Buffer, len: N32) -> (Array[String], Array[String], TexDictionary) {
+  let dict = parse_txd(&b, len);
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let i = 0;
+  while i < dict.textures.len() {
+    let t = dict.textures.get(i).assume();
+    names.push_back(t.name);
+    masks.push_back(t.mask);
+    i += 1;
+  }
+  (names, masks, dict)
+}
+
+fn combine_tex_names(&a: &Array[String], &b: &Array[String]) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let i = 0;
+  while i < a.len() { out.push_back(a.get(i).assume()); i += 1; }
+  i = 0;
+  while i < b.len() { out.push_back(b.get(i).assume()); i += 1; }
+  out
+}
+
+fn count_frame_hanim(&r: &ResolvedClump) -> N32 {
+  let c = 0; let i = 0;
+  while i < r.frames.len() {
+    if r.frames.get(i).assume().has_hanim { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn count_frame_names(&r: &ResolvedClump) -> N32 {
+  let c = 0; let i = 0;
+  while i < r.frames.len() {
+    if r.frames.get(i).assume().has_node_name { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn count_geo_plugin(&r: &ResolvedClump, which: N32) -> N32 {
+  let c = 0; let i = 0;
+  while i < r.geometries.len() {
+    let g = r.geometries.get(i).assume();
+    if which == 1 and g.has_binmesh { c += 1; }
+    if which == 2 and g.has_skin { c += 1; }
+    if which == 3 and g.has_extra_colours { c += 1; }
+    if which == 4 and g.has_2dfx { c += 1; }
+    if which == 5 and g.has_nativedata { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn count_mat_plugin(&r: &ResolvedClump, which: N32) -> N32 {
+  let c = 0; let i = 0;
+  while i < r.materials.len() {
+    let m = r.materials.get(i).assume();
+    if which == 1 and m.has_matfx { c += 1; }
+    if which == 2 and m.has_uvanim { c += 1; }
+    if which == 3 and m.has_rights { c += 1; }
+    if which == 4 and m.has_userdata { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+fn count_atomic_plugin(&r: &ResolvedClump, which: N32) -> N32 {
+  let c = 0; let i = 0;
+  while i < r.atomics.len() {
+    let a = r.atomics.get(i).assume();
+    if which == 1 and a.has_matfx { c += 1; }
+    if which == 2 and a.has_rights { c += 1; }
+    if which == 3 and a.has_legacy_skin { c += 1; }
+    if which == 4 and a.has_visibility { c += 1; }
+    if which == 5 and a.has_userdata { c += 1; }
+    i += 1;
+  }
+  c
+}
+
+// ---------------------------------------------------------------------------
+// Real asset parsing / roundtrip
+// ---------------------------------------------------------------------------
+
+fn load_txd_names(&io: &IO, path: String) -> (Array[String], Array[String]) {
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  match Buffer::from_file(path) {
+    Ok(tb) {
+      let tlen = tb.byte_len();
+      let d = parse_txd(&tb, tlen);
+      let i = 0;
+      while i < d.textures.len() {
+        let t = d.textures.get(i).assume();
+        names.push_back(t.name);
+        masks.push_back(t.mask);
+        i += 1;
+      }
+      tb.free().or_use(());
+    }
+    Err(_) {}
+  }
+  (names, masks)
+}
+
+fn test_txd_roundtrip(&io: &IO, name: String, path: String) -> N32 {
+  let f = 0;
+  match Buffer::from_file(path) {
+    Err(_) {
+      io.println("SKIP txd.{name} (missing {path})");
+      0
+    }
+    Ok(tb) {
+      let tlen = tb.byte_len();
+      let dict = parse_txd(&tb, tlen);
+      let wtd = write_texture_dictionary(&dict, &tb);
+      let wtlen = texture_dictionary_chunk_size(&dict);
+      write_buffer_file(&io, "/tmp/opencode/librw-wire/{name}.txd", &wtd, wtlen);
+      let dict2 = parse_txd(&wtd, wtlen);
+      let tex_meta_ok = dict2.textures.len() == dict.textures.len();
+      let i = 0;
+      while i < dict.textures.len() and i < dict2.textures.len() {
+        let a = dict.textures.get(i).assume();
+        let b = dict2.textures.get(i).assume();
+        if a.platform != b.platform or a.filter_addressing != b.filter_addressing
+          or a.name != b.name or a.mask != b.mask or a.format != b.format
+          or a.d3d_format != b.d3d_format or a.flags != b.flags
+          or a.has_alpha != b.has_alpha or a.width != b.width or a.height != b.height
+          or a.depth != b.depth or a.num_levels != b.num_levels
+          or a.tex_type != b.tex_type or a.compression != b.compression
+          or a.levels.len() != b.levels.len() or a.palette.len() != b.palette.len() {
+          tex_meta_ok = false;
+        }
+        let li = 0;
+        while li < a.levels.len() and li < b.levels.len() {
+          let la = a.levels.get(li).assume();
+          let lb = b.levels.get(li).assume();
+          if la.width != lb.width or la.height != lb.height or la.size != lb.size {
+            tex_meta_ok = false;
+          }
+          li += 1;
+        }
+        i += 1;
+      }
+      let hashes_a = decode_txd_hashes(&tb, &dict);
+      let hashes_b = decode_txd_hashes(&wtd, &dict2);
+      let pixels_ok = arr_n32_eq(&hashes_a, &hashes_b);
+      io.println("wiretxd {name} textures={dict2.textures.len()} size={wtlen} meta_ok={tex_meta_ok} pixels_ok={pixels_ok}");
+      f += check(&io, "txd.{name}.meta", tex_meta_ok and dict2.textures.len() == dict.textures.len());
+      f += check(&io, "txd.{name}.pixels", pixels_ok);
+      wtd.free().or_use(());
+      tb.free().or_use(());
+      f
+    }
+  }
+}
+
+fn test_real_clump(
+  &io: &IO,
+  name: String,
+  dff_path: String,
+  txd_path: String,
+  expected_checks: N32,
+) -> N32 {
+  let f = 0;
+  let r_dff = Buffer::from_file(dff_path);
+  match r_dff {
+    Err(_) {
+      io.println("SKIP {name} (missing {dff_path})");
+      0
+    }
+    Ok(dff) {
+      let dlen = dff.byte_len();
+      let (names, masks) = load_txd_names(&io, txd_path);
+
+      let res = parse_clump_with_plugins(&dff, dlen, &names, &masks);
+      let clump = res.clump;
+      let n_hanim = count_frame_hanim(&res);
+      let n_node = count_frame_names(&res);
+      let n_mesh = count_geo_plugin(&res, 1);
+      let n_skin = count_geo_plugin(&res, 2);
+      let n_matfx = count_mat_plugin(&res, 1);
+      let n_uv = count_mat_plugin(&res, 2);
+      let n_mright = count_mat_plugin(&res, 3);
+      let n_mud = count_mat_plugin(&res, 4);
+      let n_amatfx = count_atomic_plugin(&res, 1);
+      let n_aright = count_atomic_plugin(&res, 2);
+      let n_alegacy = count_atomic_plugin(&res, 3);
+      let n_avis = count_atomic_plugin(&res, 4);
+      let n_aud = count_atomic_plugin(&res, 5);
+      let mut_env_names = "";
+      let mut_env_ok = false;
+      let mut_matfx_env_resolved = 0;
+      let mi = 0;
+      while mi < res.materials.len() {
+        let rm = res.materials.get(mi).assume();
+        if rm.has_matfx {
+          let env = rm.matfx.env;
+          if env.present {
+            mut_matfx_env_resolved += 1;
+            if env.texture.name.len() > 0 {
+              mut_env_ok = true;
+              if mut_env_names.len() == 0 {
+                mut_env_names = env.texture.name;
+              }
+            }
+          }
+        }
+        mi += 1;
+      }
+      let max_hanim_nodes = 0;
+      let fi = 0;
+      while fi < res.frames.len() {
+        let rf = res.frames.get(fi).assume();
+        if rf.has_hanim and rf.hanim.has_hierarchy and rf.hanim.hierarchy.num_nodes > max_hanim_nodes {
+          max_hanim_nodes = rf.hanim.hierarchy.num_nodes;
+        }
+        fi += 1;
+      }
+      io.println("wirereal {name} frames={res.frames.len()} frame_names={n_node} geoms={res.geometries.len()} mats={res.materials.len()} atomics={res.atomics.len()} hanim={n_hanim} hanim_nodes={max_hanim_nodes} binmesh={n_mesh} matfx={n_matfx} matfx_env={mut_matfx_env_resolved} env_name={mut_env_names} uvanim={n_uv} skin={n_skin} legacy_skin={n_alegacy} mrights={n_mright} mathfx={n_amatfx} arights={n_aright} avis={n_avis} mud={n_mud} aud={n_aud} clump_plugins={res.plugins.len()}");
+
+      // Expected coarse assertions per asset (optional selected by name).
+      if expected_checks >= 1 {
+        f += check(&io, "real.{name}.frames", res.frames.len() > 0);
+        f += check(&io, "real.{name}.node_names", n_node == clump.frames.len());
+        f += check(&io, "real.{name}.binmesh", n_mesh == res.geometries.len() and n_mesh > 0);
+        f += check(&io, "real.{name}.matfx", (n_matfx > 0 and mut_matfx_env_resolved > 0 and mut_env_ok) or n_amatfx > 0);
+        if name == "player" {
+          f += check(&io, "real.player.skin_hanim_rights", n_skin == 1 and n_aright == 1 and max_hanim_nodes == 24 and n_amatfx == 1);
+        }
+        if name == "infernus" {
+          f += check(&io, "real.infernus.hanim", n_hanim == res.frames.len());
+        }
+      }
+
+      // ---- DFF writer roundtrip ----
+      let slen = clump_stream_size(&clump, &dff);
+      let wbuf = write_clump(&clump, &dff);
+      let wlen = slen;
+      write_buffer_file(&io, "/tmp/opencode/librw-wire/{name}.dff", &wbuf, wlen);
+      let res2 = parse_clump_with_plugins(&wbuf, wlen, &names, &masks);
+      let clump2 = res2.clump;
+      let counts_ok = clump2.frames.len() == clump.frames.len()
+        and clump2.geometries.len() == clump.geometries.len()
+        and clump2.atomics.len() == clump.atomics.len()
+        and clump2.num_materials == clump.num_materials;
+      let frames_ok = true;
+      let fhash1: N32 = 0x811C9DC5;
+      let fhash2: N32 = 0x811C9DC5;
+      let fi1 = 0;
+      while fi1 < clump.frames.len() and fi1 < clump2.frames.len() {
+        let a = clump.frames.get(fi1).assume();
+        let b = clump2.frames.get(fi1).assume();
+        if hash_frame(&a) != hash_frame(&b) or frame_name(&clump, fi1) != frame_name(&clump2, fi1) {
+          frames_ok = false;
+        }
+        fi1 += 1;
+      }
+      let geoms_ok = true;
+      let gi = 0;
+      while gi < clump.geometries.len() and gi < clump2.geometries.len() {
+        let a = clump.geometries.get(gi).assume();
+        let b = clump2.geometries.get(gi).assume();
+        if hash_geometry(&dff, &a) != hash_geometry(&wbuf, &b) {
+          geoms_ok = false;
+        }
+        gi += 1;
+      }
+      let atomics_ok = clump.atomics.len() == clump2.atomics.len();
+      let ai = 0;
+      while ai < clump.atomics.len() and ai < clump2.atomics.len() {
+        let a = clump.atomics.get(ai).assume();
+        let b = clump2.atomics.get(ai).assume();
+        if a.frame != b.frame or a.geometry != b.geometry or a.flags != b.flags
+          or !arr_n32_eq(&plugin_ids_from_chunks(&a.plugins), &plugin_ids_from_chunks(&b.plugins))
+          or hash_plugin_chunks(&dff, &a.plugins) != hash_plugin_chunks(&wbuf, &b.plugins) {
+          atomics_ok = false;
+        }
+        ai += 1;
+      }
+      let resolved_ok = res2.frames.len() == res.frames.len()
+        and res2.geometries.len() == res.geometries.len()
+        and res2.materials.len() == res.materials.len()
+        and res2.atomics.len() == res.atomics.len()
+        and count_frame_hanim(&res2) == n_hanim
+        and count_frame_names(&res2) == n_node
+        and count_geo_plugin(&res2, 1) == n_mesh
+        and count_geo_plugin(&res2, 2) == n_skin
+        and count_mat_plugin(&res2, 1) == n_matfx
+        and count_mat_plugin(&res2, 2) == n_uv
+        and count_atomic_plugin(&res2, 1) == n_amatfx
+        and count_atomic_plugin(&res2, 2) == n_aright
+        and hash_plugin_chunks(&dff, &clump.plugins) == hash_plugin_chunks(&wbuf, &clump2.plugins);
+      io.println("wirewrite {name} size={slen} wlen={wlen} frames_ok={frames_ok} geoms_ok={geoms_ok} atomics_ok={atomics_ok} resolved_ok={resolved_ok} mats={res2.materials.len()}");
+      f += check(&io, "write.{name}.counts", counts_ok);
+      f += check(&io, "write.{name}.frames", frames_ok);
+      f += check(&io, "write.{name}.geoms", geoms_ok);
+      f += check(&io, "write.{name}.atomics", atomics_ok);
+      f += check(&io, "write.{name}.resolved", resolved_ok);
+
+      dff.free().or_use(());
+      wbuf.free().or_use(());
+      f
+    }
+  }
+}
+
+pub fn main(&io: &IO) {
+  let fails = 0;
+  // Infernus + wheels (reference install)
+  fails += test_real_clump(
+    &io, "infernus",
+    "vine-city/references/gtavc/extracted/infernus.dff",
+    "vine-city/references/gtavc/extracted/infernus.txd",
+    1,
+  );
+  fails += test_real_clump(
+    &io, "wheels",
+    "vine-city/references/gtavc/models/generic/wheels.DFF",
+    "vine-city/references/gtavc/models/generic/wheels.TXD",
+    1,
+  );
+  // Extracted VC corpus
+  fails += test_real_clump(
+    &io, "admiral",
+    "/tmp/opencode/librw_corpus/admiral.dff",
+    "/tmp/opencode/librw_corpus/admiral.txd",
+    1,
+  );
+  fails += test_real_clump(
+    &io, "banshee",
+    "/tmp/opencode/librw_corpus/banshee.dff",
+    "/tmp/opencode/librw_corpus/banshee.txd",
+    1,
+  );
+  fails += test_real_clump(
+    &io, "player",
+    "/tmp/opencode/librw_corpus/player.dff",
+    "/tmp/opencode/librw_corpus/player.txd",
+    1,
+  );
+  fails += test_txd_roundtrip(&io, "infernus", "vine-city/references/gtavc/extracted/infernus.txd");
+  fails += test_txd_roundtrip(&io, "wheels", "vine-city/references/gtavc/models/generic/wheels.TXD");
+  fails += test_txd_roundtrip(&io, "admiral", "/tmp/opencode/librw_corpus/admiral.txd");
+  fails += test_txd_roundtrip(&io, "banshee", "/tmp/opencode/librw_corpus/banshee.txd");
+  fails += test_txd_roundtrip(&io, "player", "/tmp/opencode/librw_corpus/player.txd");
+  fails += test_registry_metadata(&io);
+  fails += test_synthetic_plugins(&io);
+  fails += test_lights_cameras(&io);
+  fails += test_gl3_txd(&io);
+  fails += test_d3d9_txd(&io);
+  io.println("fails={fails}");
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic stream builders
+// ---------------------------------------------------------------------------
+
+fn w_append(&w: &ByteWriter, &bytes: &List[N32]) {
+  let i = 0;
+  while i < bytes.len() {
+    w.bytes.push_back(bytes.get(i).assume());
+    i += 1;
+  }
+}
+
+fn w_chunk(&w: &ByteWriter, typ: N32, &payload: &ByteWriter, version: N32, build: N32) {
+  let n = payload.bytes.len();
+  w_chunk_hdr(&w, typ, n, version, build);
+  w_append(&w, &payload.bytes);
+}
+
+fn w_plugin(&w: &ByteWriter, id: N32, &payload: &ByteWriter) {
+  let n = payload.bytes.len();
+  w_u32(&w, id);
+  w_u32(&w, n);
+  w_u32(&w, 0);
+  w_append(&w, &payload.bytes);
+}
+
+fn w_string_chunk_w(&w: &ByteWriter, s: String, version: N32, build: N32) {
+  let padded = (s.len() + 4) & !3;
+  w_chunk_hdr(&w, ID_STRING, padded, version, build);
+  let i = 0;
+  for c in s {
+    if i < padded {
+      w.bytes.push_back((c as N32) & 0xFF);
+      i += 1;
+    }
+  }
+  while i < padded {
+    w.bytes.push_back(0);
+    i += 1;
+  }
+}
+
+fn make_texture_chunk(name: String, version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  let st = writer_new();
+  w_u32(&st, 0x1106);
+  w_chunk(&body, ID_STRUCT, &st, version, build);
+  w_string_chunk_w(&body, name, version, build);
+  w_string_chunk_w(&body, "", version, build);
+  let ext = writer_new();
+  let sky = writer_new();
+  w_u32(&sky, 3);
+  w_plugin(&ext, 0x110, &sky);
+  w_chunk(&body, ID_EXTENSION, &ext, version, build);
+  let out = writer_new();
+  w_chunk(&out, ID_TEXTURE, &body, version, build);
+  out
+}
+
+fn make_material_chunk(version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  let st = writer_new();
+  w_u32(&st, 0);
+  w_u32(&st, 200 | (100 << 8) | (50 << 16) | (255 << 24));
+  w_u32(&st, 0);
+  w_u32(&st, 1);
+  w_f32(&st, 0.6);
+  w_f32(&st, 0.7);
+  w_f32(&st, 0.8);
+  w_chunk(&body, ID_STRUCT, &st, version, build);
+  let tx = make_texture_chunk("synmat", version, build);
+  w_append(&body, &tx.bytes);
+
+  let ext = writer_new();
+  // MatFX ENVMAP with embedded ID_TEXTURE chunk (core texture ref format).
+  let matfx = writer_new();
+  w_u32(&matfx, 2); // MATFX_ENVMAP
+  w_u32(&matfx, 2); // fx0 ENVMAP
+  w_f32(&matfx, 0.5);
+  w_i32(&matfx, +1);
+  w_u32(&matfx, 1); // texture present
+  let embed = make_texture_chunk("envtex", version, build);
+  w_append(&matfx, &embed.bytes);
+  w_u32(&matfx, 0); // fx1 NOTHING
+  w_plugin(&ext, ID_MATFX, &matfx);
+
+  let uv = uvanim_material_new();
+  uv.channels.at(0).assume().* = UVAnimChannel({
+    present: true, name: "synUV", anim: make_dummy_animation("synUV"), current_time: 0.0,
+  });
+  let uvp = write_uvanim_material_payload(&uv, version, build);
+  w_plugin(&ext, ID_UVANIMATION, &uvp);
+
+  let ud = userdata_new();
+  let idx = userdata_add(&ud, "mat_val", USERDATA_FLOAT, 1);
+  ud.arrays.at(idx as N32).assume().*.floats.at(0).assume().* = 3.5;
+  let udw = write_userdata_chunk(&ud);
+  w_plugin(&ext, ID_USERDATA, &udw);
+
+  let rw = write_rights_payload(RightsData({ plugin_id: 0x120, plugin_data: 123 }));
+  w_plugin(&ext, ID_RIGHTTORENDER, &rw);
+  w_chunk(&body, ID_EXTENSION, &ext, version, build);
+
+  let out = writer_new();
+  w_chunk(&out, ID_MATERIAL, &body, version, build);
+  out
+}
+
+fn make_geometry_chunk(version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  let st = writer_new();
+  w_u32(&st, GEO_TEXTURED | GEO_PRELIT);
+  w_u32(&st, 1);
+  w_u32(&st, 3);
+  w_u32(&st, 1);
+  // prelit colors (stream RGBA bytes r,g,b,a)
+  w_u32(&st, 10 | (20 << 8) | (30 << 16) | (255 << 24));
+  w_u32(&st, 40 | (50 << 8) | (60 << 16) | (128 << 24));
+  w_u32(&st, 70 | (80 << 8) | (90 << 16) | (0 << 24));
+  // 1 texcoord set, 3 verts
+  w_f32(&st, 0.0); w_f32(&st, 0.0);
+  w_f32(&st, 1.0); w_f32(&st, 0.0);
+  w_f32(&st, 0.0); w_f32(&st, 1.0);
+  // triangle 0->1->2 material 0
+  w_u32(&st, (0 << 16) | 1);
+  w_u32(&st, (2 << 16) | 0);
+  // morph target 0: bounding sphere, hasV=1, hasN=1
+  w_f32(&st, 0.0); w_f32(&st, 0.0); w_f32(&st, 0.0); w_f32(&st, 2.0);
+  w_i32(&st, +1); w_i32(&st, +1);
+  w_f32(&st, 0.0); w_f32(&st, 0.0); w_f32(&st, 0.0);
+  w_f32(&st, 1.0); w_f32(&st, 0.0); w_f32(&st, 0.0);
+  w_f32(&st, 0.0); w_f32(&st, 1.0); w_f32(&st, 0.0);
+  w_f32(&st, 0.0); w_f32(&st, 0.0); w_f32(&st, 1.0);
+  w_f32(&st, 0.0); w_f32(&st, 0.0); w_f32(&st, 1.0);
+  w_f32(&st, 0.0); w_f32(&st, 1.0); w_f32(&st, 0.0);
+  w_chunk(&body, ID_STRUCT, &st, version, build);
+
+  // MATLIST with one material
+  let ml_payload = writer_new();
+  let ml_st = writer_new();
+  w_u32(&ml_st, 1);
+  w_i32(&ml_st, -1);
+  w_chunk(&ml_payload, ID_STRUCT, &ml_st, version, build);
+  let mat = make_material_chunk(version, build);
+  w_append(&ml_payload, &mat.bytes);
+  let ml_chunk = writer_new();
+  w_chunk(&ml_chunk, ID_MATLIST, &ml_payload, version, build);
+  w_append(&body, &ml_chunk.bytes);
+
+  // geometry extension plugins
+  let ext = writer_new();
+
+  // BinMesh
+  let idx_arr: Array[N32] = Array::empty;
+  idx_arr.push_back(0); idx_arr.push_back(1); idx_arr.push_back(2);
+  let meshes: Array[PlgMesh] = Array::empty;
+  meshes.push_back(PlgMesh({ num_indices: 3, mat_index: +0, indices: idx_arr }));
+  let mh = PlgMeshHeader({
+    flags: 0, num_meshes: 1, serial_num: 0, total_indices: 3, meshes,
+  });
+  let mhw = write_mesh_payload(&mh, false, false);
+  w_plugin(&ext, ID_MESH, &mhw);
+
+  // Skin geometry (new format)
+  let sk = skin_init(1, 1, 3);
+  sk.num_weights = 1;
+  let vi = 0;
+  while vi < 3 {
+    sk.indices.at(vi * 4).assume().* = 0;
+    sk.weights.at(vi * 4).assume().* = 1.0;
+    vi += 1;
+  }
+  let skw = write_skin_payload(&sk, version);
+  w_plugin(&ext, ID_SKIN, &skw);
+
+  // Extra vertex colours
+  let cols: Array[#librw::plugins::math::RGBA] = Array::empty;
+  cols.push_back(rgba(1, 2, 3, 255));
+  cols.push_back(rgba(4, 5, 6, 200));
+  cols.push_back(rgba(7, 8, 9, 128));
+  let ecw = write_extra_vert_colour_payload(&cols, true);
+  w_plugin(&ext, ID_RS_EXTRACOLOURS, &ecw);
+
+  // Geometry UserData
+  let gud = userdata_new();
+  let gidx = userdata_add(&gud, "geo_int", USERDATA_INT, 2);
+  gud.arrays.at(gidx as N32).assume().*.ints.at(0).assume().* = +11;
+  gud.arrays.at(gidx as N32).assume().*.ints.at(1).assume().* = +22;
+  let gudw = write_userdata_chunk(&gud);
+  w_plugin(&ext, ID_USERDATA, &gudw);
+
+  // Raw extension blobs
+  let raw2dfx = writer_new(); w_u32(&raw2dfx, 0x12345678); w_plugin(&ext, ID_RS_2DFX, &raw2dfx);
+  let rawbrk = writer_new(); w_u32(&rawbrk, 0xCAFEBABE); w_plugin(&ext, ID_RS_BREAKABLE, &rawbrk);
+  let rawcol = writer_new(); w_u32(&rawcol, 0x0BADF00D); w_plugin(&ext, ID_RS_COLLISIONMODEL, &rawcol);
+  let rawmorph = writer_new(); w_u32(&rawmorph, 0); w_plugin(&ext, 0x105, &rawmorph);
+
+  // NativeData + VertexFormat
+  let nd = writer_new();
+  let ndst = writer_new();
+  w_u32(&ndst, 8); // PLATFORM_D3D8
+  w_chunk(&nd, ID_STRUCT, &ndst, version, build);
+  w_plugin(&ext, ID_NATIVEDATA, &nd);
+  let vfw = write_vertexfmt_payload(vertex_fmt_make(0x10, 1));
+  w_plugin(&ext, ID_VERTEXFMT, &vfw);
+
+  w_chunk(&body, ID_EXTENSION, &ext, version, build);
+  let out = writer_new();
+  w_chunk(&out, ID_GEOMETRY, &body, version, build);
+  out
+}
+
+fn set_skin_vertex_weights(&sk: &#librw::animation::skin::Skin) {
+  sk.num_weights = 1;
+  let i = 0;
+  while i < sk.num_vertices {
+    sk.indices.at(i * 4).assume().* = 0;
+    sk.weights.at(i * 4).assume().* = 1.0;
+    i += 1;
+  }
+}
+
+fn make_atomic_chunk(version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  let st = writer_new();
+  w_u32(&st, 1); // frame 1 (child)
+  w_u32(&st, 0); // geometry 0
+  w_u32(&st, 5); // flags
+  w_u32(&st, 0);
+  w_chunk(&body, ID_STRUCT, &st, version, build);
+
+  let ext = writer_new();
+  let mfx = write_matfx_atomic_chunk(true);
+  w_plugin(&ext, ID_MATFX, &mfx);
+  let rw = write_rights_payload(RightsData({ plugin_id: 0x116, plugin_data: 456 }));
+  w_plugin(&ext, ID_RIGHTTORENDER, &rw);
+  let vis = writer_new(); w_u32(&vis, 7); w_u32(&vis, 0x14);
+  w_plugin(&ext, ID_RS_VISIBILITYATOMIC, &vis);
+  let aud = userdata_new();
+  let aidx = userdata_add(&aud, "atom_int", USERDATA_INT, 1);
+  aud.arrays.at(aidx as N32).assume().*.ints.at(0).assume().* = +77;
+  let audw = write_userdata_chunk(&aud);
+  w_plugin(&ext, ID_USERDATA, &audw);
+
+  let lsk = skin_init(1, 1, 3);
+  set_skin_vertex_weights(&lsk);
+  let ls_ids: Array[I32] = Array::empty; ls_ids.push_back(+7);
+  let ls_idx: Array[I32] = Array::empty; ls_idx.push_back(+0);
+  let ls_flags: Array[I32] = Array::empty; ls_flags.push_back(+0);
+  let lsr = LegacySkinResult({
+    skin: lsk, node_ids: ls_ids, node_indices: ls_idx, node_flags: ls_flags,
+  });
+  let lsw = write_legacy_skin_payload(&lsr);
+  w_plugin(&ext, ID_SKIN, &lsw);
+
+  w_chunk(&body, ID_EXTENSION, &ext, version, build);
+  let out = writer_new();
+  w_chunk(&out, ID_ATOMIC, &body, version, build);
+  out
+}
+
+fn make_frame_ext(name: String, with_hanim: Bool, with_ud: Bool, with_vis: Bool, version: N32, build: N32) -> ByteWriter {
+  let ext = writer_new();
+  let nn = write_nodename_payload(name);
+  w_plugin(&ext, ID_RS_NODENAME, &nn);
+  if with_hanim {
+    let nf: Array[I32] = Array::empty;
+    nf.push_back(+0); nf.push_back(+0);
+    let nids: Array[I32] = Array::empty;
+    nids.push_back(+7); nids.push_back(+8);
+    let h = hanim_hierarchy_create(2, &nf, &nids, 0, 32);
+    let hd = HAnimData({ id: +7, has_hierarchy: true, hierarchy: h });
+    let hp = write_hanim_plugin_payload(&hd);
+    w_plugin(&ext, ID_HANIM, &hp);
+  }
+  if with_ud {
+    let ud = userdata_new();
+    let idx = userdata_add(&ud, "frame_int", USERDATA_INT, 1);
+    ud.arrays.at(idx as N32).assume().*.ints.at(0).assume().* = +42;
+    let udw = write_userdata_chunk(&ud);
+    w_plugin(&ext, ID_USERDATA, &udw);
+  }
+  if with_vis {
+    let vis = writer_new(); w_u32(&vis, 9);
+    w_plugin(&ext, ID_RS_VISIBILITYFRAME, &vis);
+  }
+  let out = writer_new();
+  w_chunk(&out, ID_EXTENSION, &ext, version, build);
+  out
+}
+
+fn w_frame_record(&w: &ByteWriter, px: F32, py: F32, pz: F32, parent: I32, matflag: N32) {
+  w_f32(&w, 1.0); w_f32(&w, 0.0); w_f32(&w, 0.0);
+  w_f32(&w, 0.0); w_f32(&w, 1.0); w_f32(&w, 0.0);
+  w_f32(&w, 0.0); w_f32(&w, 0.0); w_f32(&w, 1.0);
+  w_f32(&w, px); w_f32(&w, py); w_f32(&w, pz);
+  w_i32(&w, parent);
+  w_u32(&w, matflag);
+}
+
+fn make_framelist_chunk(version: N32, build: N32) -> ByteWriter {
+  let body = writer_new();
+  let st = writer_new();
+  w_u32(&st, 2);
+  w_frame_record(&st, 0.0, 0.0, 0.0, -1, 0);
+  w_frame_record(&st, 1.0, 2.0, 3.0, +0, 0);
+  w_chunk(&body, ID_STRUCT, &st, version, build);
+  let e0 = make_frame_ext("syn_root", true, true, false, version, build);
+  w_append(&body, &e0.bytes);
+  let e1 = make_frame_ext("syn_child", false, false, true, version, build);
+  w_append(&body, &e1.bytes);
+  let out = writer_new();
+  w_chunk(&out, ID_FRAMELIST, &body, version, build);
+  out
+}
+
+fn make_synthetic_plugin_dff() -> (Buffer, N32) {
+  let version = 0x34003;
+  let build = 0xffff;
+  let body = writer_new();
+  let cs = writer_new();
+  w_u32(&cs, 1); w_u32(&cs, 0); w_u32(&cs, 0);
+  w_chunk(&body, ID_STRUCT, &cs, version, build);
+
+  let fl = make_framelist_chunk(version, build);
+  w_append(&body, &fl.bytes);
+
+  let gl_payload = writer_new();
+  let gl_st = writer_new(); w_u32(&gl_st, 1);
+  w_chunk(&gl_payload, ID_STRUCT, &gl_st, version, build);
+  let gc = make_geometry_chunk(version, build);
+  w_append(&gl_payload, &gc.bytes);
+  let gl = writer_new();
+  w_chunk(&gl, ID_GEOMETRYLIST, &gl_payload, version, build);
+  w_append(&body, &gl.bytes);
+
+  let ac = make_atomic_chunk(version, build);
+  w_append(&body, &ac.bytes);
+
+  let cext = writer_new();
+  let cvis = writer_new(); w_u32(&cvis, 1); w_u32(&cvis, 2); w_u32(&cvis, 128);
+  w_plugin(&cext, ID_RS_VISIBILITYCLUMP, &cvis);
+  let cud = userdata_new();
+  let cud_idx = userdata_add(&cud, "clump_int", USERDATA_INT, 1);
+  cud.arrays.at(cud_idx as N32).assume().*.ints.at(0).assume().* = +99;
+  let cudw = write_userdata_chunk(&cud);
+  w_plugin(&cext, ID_USERDATA, &cudw);
+  let cextc = writer_new();
+  w_chunk(&cextc, ID_EXTENSION, &cext, version, build);
+  w_append(&body, &cextc.bytes);
+
+  let top = writer_new();
+  w_chunk(&top, ID_CLUMP, &body, version, build);
+  let n = top.bytes.len();
+  let buf = writer_to_buffer(top);
+  (buf, n)
+}
+
+fn check_synthetic_resolved(&io: &IO, &res: &ResolvedClump, label: String) -> N32 {
+  let f = 0;
+  f += check(&io, "{label}.frames",
+    res.frames.len() == 2 and res.frames.get(0).assume().name == "syn_root"
+    and res.frames.get(1).assume().name == "syn_child");
+  f += check(&io, "{label}.frame_plugins",
+    res.frames.get(0).assume().has_node_name
+    and res.frames.get(0).assume().has_hanim
+    and res.frames.get(0).assume().hanim.id == +7
+    and res.frames.get(0).assume().hanim.has_hierarchy
+    and res.frames.get(0).assume().hanim.hierarchy.num_nodes == 2
+    and res.frames.get(0).assume().has_userdata
+    and res.frames.get(0).assume().userdata.arrays.get(0).assume().ints.get(0).assume() == +42
+    and res.frames.get(1).assume().has_visibility);
+  let g = res.geometries.get(0).assume();
+  f += check(&io, "{label}.geometry_plugins",
+    res.geometries.len() == 1
+    and g.has_binmesh and g.binmesh.num_meshes == 1 and g.binmesh.total_indices == 3
+    and g.has_skin and g.skin.num_bones == 1 and g.skin.num_weights == 1
+    and g.has_extra_colours and g.extra_colours.count == 3
+    and g.has_userdata and g.userdata.arrays.get(0).assume().ints.get(1).assume() == +22
+    and g.has_2dfx and g.has_breakable and g.has_collision and g.has_morph_plugin
+    and g.has_nativedata and g.nativedata.platform == 8
+    and g.has_vertexfmt and g.vertex_format == vertex_fmt_make(0x10, 1));
+  let m = res.materials.get(0).assume();
+  f += check(&io, "{label}.material_plugins",
+    res.materials.len() == 1
+    and m.has_matfx and m.matfx.has_matfx
+    and matfx_get_effects(&m.matfx.material) == 2
+    and m.matfx.env.present and m.matfx.env.texture.name == "envtex"
+    and m.has_uvanim and m.uvanim.channels.get(0).assume().present
+    and m.uvanim.channels.get(0).assume().name == "synUV"
+    and m.has_userdata and approx(m.userdata.arrays.get(0).assume().floats.get(0).assume(), 3.5)
+    and m.has_rights and m.rights.plugin_data == 123);
+  let a = res.atomics.get(0).assume();
+  f += check(&io, "{label}.atomic_plugins",
+    res.atomics.len() == 1 and a.frame == 1 and a.geometry == 0
+    and a.has_matfx and a.matfx_enabled
+    and a.has_legacy_skin and a.legacy_skin.skin.num_bones == 1
+    and a.has_rights and a.rights.plugin_data == 456
+    and a.has_visibility and a.has_userdata
+    and a.userdata.arrays.get(0).assume().ints.get(0).assume() == +77);
+  f += check(&io, "{label}.clump_plugins",
+    res.has_visibility and res.has_userdata
+    and res.userdata.arrays.get(0).assume().ints.get(0).assume() == +99);
+  f
+}
+
+fn test_synthetic_plugins(&io: &IO) -> N32 {
+  let f = 0;
+  let (buf, len) = make_synthetic_plugin_dff();
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let res = parse_clump_with_plugins(&buf, len, &names, &masks);
+  f += check_synthetic_resolved(&io, &res, "syn");
+  let wlen = clump_stream_size(&res.clump, &buf);
+  let wbuf = write_clump(&res.clump, &buf);
+  write_buffer_file(&io, "/tmp/opencode/librw-wire/synthetic.dff", &wbuf, wlen);
+  let res2 = parse_clump_with_plugins(&wbuf, wlen, &names, &masks);
+  f += check_synthetic_resolved(&io, &res2, "syn_rt");
+  // check extra colours survived structurally after write/read
+  let ec = res2.geometries.get(0).assume().extra_colours;
+  f += check(&io, "syn.extra_colour_values",
+    ec.colors.get(0).assume().r == 1 and ec.colors.get(1).assume().g == 5);
+  // Direct core writer checks: geometry and material list standalone.
+  let g = res.clump.geometries.get(0).assume();
+  let glen = geometry_chunk_size(&g, &buf);
+  let gbuf = write_geometry(&g, &buf);
+  let g2 = parse_geometry_at(&gbuf, 0, glen, &names, &masks);
+  f += check(&io, "syn.write_geometry",
+    glen > 12 and hash_geometry(&buf, &g) == hash_geometry(&gbuf, &g2));
+  let mlist = g.materials;
+  let mlen = material_list_chunk_size(&mlist, &buf, g.version);
+  let mbuf = write_material_list(&mlist, &buf, g.version, g.build);
+  let mhdr = read_chunk_header(&mbuf, 0, mlen);
+  let mlist2 = parse_matlist(&mbuf, mhdr, &names, &masks);
+  f += check(&io, "syn.write_material_list",
+    mhdr.ok and mlist2.len() == 1 and mlist2.get(0).assume().color_raw == mlist.get(0).assume().color_raw
+    and mlist2.get(0).assume().texture_name == "synmat"
+    and mlist2.get(0).assume().plugins.len() == 4);
+  io.println("wiresynthetic size={len} rt_size={wlen} geom_size={glen} matlist_size={mlen}");
+  mbuf.free().or_use(());
+  gbuf.free().or_use(());
+  wbuf.free().or_use(());
+  buf.free().or_use(());
+  f
+}
+
+fn make_light_camera_dff() -> (Buffer, N32) {
+  let version = 0x34003;
+  let build = 0xffff;
+  let body = writer_new();
+  let cs = writer_new();
+  w_u32(&cs, 0); w_u32(&cs, 1); w_u32(&cs, 1);
+  w_chunk(&body, ID_STRUCT, &cs, version, build);
+
+  // one frame
+  let fl_payload = writer_new();
+  let fl_st = writer_new();
+  w_u32(&fl_st, 1);
+  w_frame_record(&fl_st, 0.0, 0.0, 0.0, -1, 0);
+  w_chunk(&fl_payload, ID_STRUCT, &fl_st, version, build);
+  let fext = make_frame_ext("lc_root", false, false, false, version, build);
+  w_append(&fl_payload, &fext.bytes);
+  let fl = writer_new();
+  w_chunk(&fl, ID_FRAMELIST, &fl_payload, version, build);
+  w_append(&body, &fl.bytes);
+
+  // empty geometry list
+  let glp = writer_new();
+  let gls = writer_new(); w_u32(&gls, 0);
+  w_chunk(&glp, ID_STRUCT, &gls, version, build);
+  let gl = writer_new();
+  w_chunk(&gl, ID_GEOMETRYLIST, &glp, version, build);
+  w_append(&body, &gl.bytes);
+
+  // light wrapper + ID_LIGHT
+  let lw = writer_new(); w_u32(&lw, 0);
+  let lwrapper = writer_new();
+  w_chunk(&lwrapper, ID_STRUCT, &lw, version, build);
+  w_append(&body, &lwrapper.bytes);
+  let light = light_create(LIGHT_POINT);
+  light_set_radius(&light, 25.0);
+  light_set_color(&light, 0.25, 0.5, 0.75);
+  light_set_frame(&light, +0);
+  light.minus_cos_angle = -0.5;
+  light.flags = 3;
+  let lchunk = write_light_chunk(&light, version, build);
+  w_append(&body, &lchunk.bytes);
+
+  // camera wrapper + ID_CAMERA
+  let cw = writer_new(); w_u32(&cw, 0);
+  let cwrapper = writer_new();
+  w_chunk(&cwrapper, ID_STRUCT, &cw, version, build);
+  w_append(&body, &cwrapper.bytes);
+  let cam = camera_create();
+  camera_set_view_window(&cam, vec2(0.8, 0.6));
+  camera_set_view_offset(&cam, vec2(0.1, -0.2));
+  camera_set_near_plane(&cam, 0.5);
+  camera_set_far_plane(&cam, 100.0);
+  camera_set_fog_plane(&cam, 50.0);
+  camera_set_projection(&cam, CAMERA_PARALLEL);
+  camera_set_frame(&cam, +0);
+  let cchunk = write_camera_chunk(&cam, version, build);
+  w_append(&body, &cchunk.bytes);
+
+  // empty clump extension
+  let cext = writer_new();
+  let cextc = writer_new();
+  w_chunk(&cextc, ID_EXTENSION, &cext, version, build);
+  w_append(&body, &cextc.bytes);
+
+  let top = writer_new();
+  w_chunk(&top, ID_CLUMP, &body, version, build);
+  let n = top.bytes.len();
+  let buf = writer_to_buffer(top);
+  (buf, n)
+}
+
+fn check_lc_objects(&io: &IO, &clump: &Clump, &objects: &ClumpObjects, label: String) -> N32 {
+  let f = 0;
+  let ok_count = clump.frames.len() == 1 and clump.light_frames.len() == 1
+    and clump.camera_frames.len() == 1 and objects.lights.len() == 1
+    and objects.cameras.len() == 1;
+  let lr = objects.lights.get(0).assume();
+  let cr = objects.cameras.get(0).assume();
+  let l = lr.light;
+  let c = cr.camera;
+  let ok_light = lr.frame == 0 and approx(l.radius, 25.0)
+    and approx(l.color.red, 0.25) and approx(l.color.green, 0.5)
+    and approx(l.color.blue, 0.75) and approx(l.minus_cos_angle, -0.5)
+    and l.sub_type == LIGHT_POINT and l.flags == 3;
+  let ok_cam = cr.frame == 0 and approx(c.view_window.x, 0.8)
+    and approx(c.view_window.y, 0.6) and approx(c.view_offset.x, 0.1)
+    and approx(c.view_offset.y, -0.2) and approx(c.near_plane, 0.5)
+    and approx(c.far_plane, 100.0) and approx(c.fog_plane, 50.0)
+    and c.projection == CAMERA_PARALLEL;
+  f += check(&io, "{label}.counts", ok_count);
+  f += check(&io, "{label}.light", ok_light);
+  f += check(&io, "{label}.camera", ok_cam);
+  io.println("wirelc {label} lights={objects.lights.len()} cameras={objects.cameras.len()} light_frame={lr.frame} cam_frame={cr.frame}");
+  f
+}
+
+fn test_lights_cameras(&io: &IO) -> N32 {
+  let f = 0;
+  let (buf, len) = make_light_camera_dff();
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  let (clump, objects) = parse_clump_with_objects(&buf, len, &names, &masks);
+  f += check_lc_objects(&io, &clump, &objects, "lc_parse");
+  let wlen = clump_stream_size_with_objects(&clump, &objects, &buf);
+  let wbuf = write_clump_with_objects(&clump, &objects, &buf);
+  write_buffer_file(&io, "/tmp/opencode/librw-wire/lights_cameras.dff", &wbuf, wlen);
+  let (clump2, objects2) = parse_clump_with_objects(&wbuf, wlen, &names, &masks);
+  f += check_lc_objects(&io, &clump2, &objects2, "lc_rt");
+  // write_clump auto-recovers light/camera records from source stream
+  let wbuf2 = write_clump(&clump, &buf);
+  let (clump3, objects3) = parse_clump_with_objects(&wbuf2, wlen, &names, &masks);
+  f += check_lc_objects(&io, &clump3, &objects3, "lc_auto");
+  io.println("wirelc_sizes parse_size={len} write_size={wlen}");
+  wbuf2.free().or_use(());
+  wbuf.free().or_use(());
+  buf.free().or_use(());
+  f
+}
+
+fn make_gl3_txd() -> (Buffer, N32) {
+  let version = 0x34003;
+  let build = 0xffff;
+  let st = writer_new();
+  w_u32(&st, PLATFORM_GL3);
+  w_u32(&st, 0x1106);
+  w_cstr(&st, "gl3tex", 32);
+  w_cstr(&st, "", 32);
+  w_u32(&st, RASTER_C8888);
+  w_u32(&st, 2);
+  w_u32(&st, 2);
+  w_u32(&st, 32);
+  w_u32(&st, 1);
+  w_u32(&st, 0); // subplatform
+  w_u32(&st, 0); // flags
+  w_u32(&st, 0); // compression
+  w_u32(&st, 16);
+  w_u32(&st, 255 | (0 << 8) | (0 << 16) | (255 << 24));
+  w_u32(&st, 0 | (255 << 8) | (0 << 16) | (255 << 24));
+  w_u32(&st, 0 | (0 << 8) | (255 << 16) | (128 << 24));
+  w_u32(&st, 10 | (20 << 8) | (30 << 16) | (64 << 24));
+
+  let tn_payload = writer_new();
+  w_chunk(&tn_payload, ID_STRUCT, &st, version, build);
+  let ext = writer_new();
+  let extc = writer_new();
+  w_chunk(&extc, ID_EXTENSION, &ext, version, build);
+  w_append(&tn_payload, &extc.bytes);
+  let tn = writer_new();
+  w_chunk(&tn, ID_TEXTURENATIVE, &tn_payload, version, build);
+
+  let td_payload = writer_new();
+  let td_st = writer_new();
+  w_u16(&td_st, 1); w_u16(&td_st, 0);
+  w_chunk(&td_payload, ID_STRUCT, &td_st, version, build);
+  w_append(&td_payload, &tn.bytes);
+  let top = writer_new();
+  w_chunk(&top, ID_TEXDICTIONARY, &td_payload, version, build);
+  let n = top.bytes.len();
+  let buf = writer_to_buffer(top);
+  (buf, n)
+}
+
+fn test_gl3_txd(&io: &IO) -> N32 {
+  let f = 0;
+  let (buf, len) = make_gl3_txd();
+  let dict = parse_txd(&buf, len);
+  let t = if dict.textures.len() == 1 { dict.textures.get(0).assume() } else { empty_texture() };
+  let scratch = Buffer::alloc(4).assume();
+  let dl = decode_level(&buf, &t, 0, &scratch);
+  let h0 = if dl.ok { fnv1a_pixels(&scratch, 0, dl.width * dl.height) } else { 0 };
+  f += check(&io, "gl3.parse",
+    dict.textures.len() == 1 and t.platform == PLATFORM_GL3 and t.name == "gl3tex"
+    and t.width == 2 and t.height == 2 and t.depth == 32 and t.num_levels == 1
+    and t.levels.len() == 1 and t.levels.get(0).assume().size == 16 and dl.ok);
+  let wtd = write_texture_dictionary(&dict, &buf);
+  let wtlen = texture_dictionary_chunk_size(&dict);
+  write_buffer_file(&io, "/tmp/opencode/librw-wire/gl3.txd", &wtd, wtlen);
+  let dict2 = parse_txd(&wtd, wtlen);
+  let t2 = if dict2.textures.len() == 1 { dict2.textures.get(0).assume() } else { empty_texture() };
+  let scratch2 = Buffer::alloc(4).assume();
+  let dl2 = decode_level(&wtd, &t2, 0, &scratch2);
+  let h1 = if dl2.ok { fnv1a_pixels(&scratch2, 0, dl2.width * dl2.height) } else { 0 };
+  f += check(&io, "gl3.roundtrip",
+    dict2.textures.len() == 1 and t2.platform == PLATFORM_GL3 and t2.name == "gl3tex"
+    and t2.width == 2 and t2.height == 2 and t2.format == RASTER_C8888
+    and t2.levels.get(0).assume().size == 16 and dl2.ok and h0 == h1 and h0 != 0);
+  io.println("wiregl3 size={len} rt_size={wtlen} hash={h0} rt_hash={h1}");
+  scratch2.free().or_use(());
+  scratch.free().or_use(());
+  wtd.free().or_use(());
+  buf.free().or_use(());
+  f
+}
+
+fn make_d3d9_txd() -> (Buffer, N32) {
+  let version = 0x34003;
+  let build = 0xffff;
+  let st = writer_new();
+  w_u32(&st, 9); // PLATFORM_D3D9
+  w_u32(&st, 0x1106);
+  w_cstr(&st, "d9tex", 32);
+  w_cstr(&st, "", 32);
+  w_u32(&st, 0x8500);
+  w_u32(&st, 21); // D3DFMT_A8R8G8B8
+  w_u16(&st, 2);
+  w_u16(&st, 1);
+  w_u8(&st, 32);
+  w_u8(&st, 1);
+  w_u8(&st, 4);
+  w_u8(&st, 1); // has alpha flag
+  w_u32(&st, 8);
+  w_u32(&st, 10 | (20 << 8) | (30 << 16) | (40 << 24));
+  w_u32(&st, 50 | (60 << 8) | (70 << 16) | (255 << 24));
+
+  let tn_payload = writer_new();
+  w_chunk(&tn_payload, ID_STRUCT, &st, version, build);
+  let tn = writer_new();
+  w_chunk(&tn, ID_TEXTURENATIVE, &tn_payload, version, build);
+
+  let td_payload = writer_new();
+  let td_st = writer_new();
+  w_u16(&td_st, 1); w_u16(&td_st, 0);
+  w_chunk(&td_payload, ID_STRUCT, &td_st, version, build);
+  w_append(&td_payload, &tn.bytes);
+  let top = writer_new();
+  w_chunk(&top, ID_TEXDICTIONARY, &td_payload, version, build);
+  let n = top.bytes.len();
+  let buf = writer_to_buffer(top);
+  (buf, n)
+}
+
+fn test_d3d9_txd(&io: &IO) -> N32 {
+  let f = 0;
+  let (buf, len) = make_d3d9_txd();
+  let dict = parse_txd(&buf, len);
+  let t = if dict.textures.len() == 1 { dict.textures.get(0).assume() } else { empty_texture() };
+  let scratch = Buffer::alloc(2).assume();
+  let dl = decode_level(&buf, &t, 0, &scratch);
+  let h0 = if dl.ok { fnv1a_pixels(&scratch, 0, dl.width * dl.height) } else { 0 };
+  f += check(&io, "d3d9.parse",
+    dict.textures.len() == 1 and t.platform == 9 and t.name == "d9tex"
+    and t.d3d_format == 21 and t.width == 2 and t.height == 1
+    and t.has_alpha and t.flags == 1 and t.levels.get(0).assume().size == 8 and dl.ok);
+  let wtd = write_texture_dictionary(&dict, &buf);
+  let wtlen = texture_dictionary_chunk_size(&dict);
+  write_buffer_file(&io, "/tmp/opencode/librw-wire/d3d9.txd", &wtd, wtlen);
+  let dict2 = parse_txd(&wtd, wtlen);
+  let t2 = if dict2.textures.len() == 1 { dict2.textures.get(0).assume() } else { empty_texture() };
+  let scratch2 = Buffer::alloc(2).assume();
+  let dl2 = decode_level(&wtd, &t2, 0, &scratch2);
+  let h1 = if dl2.ok { fnv1a_pixels(&scratch2, 0, dl2.width * dl2.height) } else { 0 };
+  f += check(&io, "d3d9.roundtrip",
+    dict2.textures.len() == 1 and t2.platform == 9 and t2.d3d_format == 21
+    and t2.flags == 1 and t2.name == "d9tex" and dl2.ok and h0 == h1 and h0 != 0);
+  io.println("wired9 size={len} rt_size={wtlen} hash={h0} rt_hash={h1}");
+  scratch2.free().or_use(());
+  scratch.free().or_use(());
+  wtd.free().or_use(());
+  buf.free().or_use(());
+  f
+}
+
+fn empty_texture() -> Texture {
+  #librw::texture::empty_texture()
+}
+
+fn test_registry_metadata(&io: &IO) -> N32 {
+  let f = 0;
+  let reg = default_plugin_registry();
+  f += check(&io, "registry.frame_ids",
+    reg.frame_ids.len() >= 4);
+  f += check(&io, "registry.geom_mesh_skin",
+    reg.geometry_ids.len() >= 8);
+  f += check(&io, "registry.material_matfx_uv",
+    reg.material_ids.len() >= 4);
+  f += check(&io, "registry.atomic_rights",
+    reg.atomic_ids.len() >= 5);
+  io.println("wireregistry frame={reg.frame_ids.len()} geom={reg.geometry_ids.len()} mat={reg.material_ids.len()} atomic={reg.atomic_ids.len()} clump={reg.clump_ids.len()} tex={reg.texture_ids.len()}");
+  f
+}
+

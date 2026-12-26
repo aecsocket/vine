@@ -18,10 +18,13 @@ use #librw::base::{
 use #librw::stream::{
   ChunkHdr, u8_at, u16_at, u32_at, i32_at, f32_at, find_chunk, plugin_chunks,
   plugin_chunk_from_hdr,
+  begin_chunk, end_chunk, begin_struct, set_u16_at, set_u32_at, set_f32_at,
+  write_chunk_header_at, stream_copy_bytes_at,
+  write_extension_from_chunks_at, plugins_payload_size, extension_chunk_size_from_chunks,
 };
 use #librw::material::{
   Material, TextureRef, parse_matlist, default_surface_props, empty_material,
-  find_texture_index_by_name,
+  find_texture_index_by_name, write_material_list_at, material_list_chunk_size,
 };
 
 pub struct* MorphTarget(pub {
@@ -445,5 +448,189 @@ pub fn triangles_from_meshes(&geo: &Geometry) -> Array[Triangle] {
     }
     mi += 1;
   }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Stream writer (Geometry::streamWrite)
+// ---------------------------------------------------------------------------
+
+fn morph_target_at(&geo: &Geometry, idx: N32) -> MorphTarget {
+  if idx < geo.morph_targets.len() {
+    geo.morph_targets.get(idx).assume()
+  } else {
+    MorphTarget({
+      bounding_center: V3d({ x: 0.0, y: 0.0, z: 0.0 }),
+      bounding_radius: 0.0,
+      has_vertices: false,
+      has_normals: false,
+      vertices: Array::empty,
+      normals: Array::empty,
+    })
+  }
+}
+
+/// ID_STRUCT payload size for a Geometry chunk.
+pub fn geometry_struct_size(&geo: &Geometry) -> N32 {
+  let mut_s: N32 = 16;
+  if geo.version < 0x34000 { mut_s += 12; }
+  if !geo.native {
+    if geo.has_prelit { mut_s += 4 * geo.num_vertices; }
+    mut_s += geo.num_tex_coord_sets * geo.num_vertices * 8;
+    mut_s += geo.num_triangles * 8;
+  }
+  let mi = 0;
+  while mi < geo.num_morph_targets {
+    let m = morph_target_at(&geo, mi);
+    mut_s += 24;
+    if !geo.native {
+      if m.has_vertices { mut_s += geo.num_vertices * 12; }
+      if m.has_normals { mut_s += geo.num_vertices * 12; }
+    }
+    mi += 1;
+  }
+  mut_s
+}
+
+/// Full ID_GEOMETRY chunk size in bytes.
+pub fn geometry_chunk_size(&geo: &Geometry, &src: &Buffer) -> N32 {
+  12 + (12 + geometry_struct_size(&geo))
+    + material_list_chunk_size(&geo.materials, &src, geo.version)
+    + extension_chunk_size_from_chunks(&geo.plugins)
+}
+
+/// Write an ID_GEOMETRY chunk at `off`; returns the offset after the chunk.
+pub fn write_geometry_at(
+  &out: &Buffer,
+  off: N32,
+  &geo: &Geometry,
+  &src: &Buffer,
+) -> N32 {
+  let version = geo.version;
+  let build = geo.build;
+  let start = off;
+  let payload = begin_chunk(&out, off, ID_GEOMETRY, version, build);
+
+  let struct_start = payload;
+  let sp = begin_struct(&out, struct_start, version, build);
+  let flags_out = geo.flags | ((geo.num_tex_coord_sets & 0xFF) << 16);
+  set_u32_at(&out, sp, flags_out);
+  set_u32_at(&out, sp + 4, geo.num_triangles);
+  set_u32_at(&out, sp + 8, geo.num_vertices);
+  set_u32_at(&out, sp + 12, geo.num_morph_targets);
+  let mut_p = sp + 16;
+  if version < 0x34000 {
+    set_f32_at(&out, mut_p, geo.legacy_surface_props.ambient);
+    set_f32_at(&out, mut_p + 4, geo.legacy_surface_props.specular);
+    set_f32_at(&out, mut_p + 8, geo.legacy_surface_props.diffuse);
+    mut_p += 12;
+  }
+  if !geo.native {
+    if geo.has_prelit {
+      let i = 0;
+      while i < geo.num_vertices {
+        let c = if i < geo.colors.len() { geo.colors.get(i).assume() } else { 0 };
+        let rgba = RGBA::from_u32(c);
+        set_u32_at(&out, mut_p, RGBA::to_stream_word(rgba));
+        mut_p += 4;
+        i += 1;
+      }
+    }
+    let s = 0;
+    while s < geo.num_tex_coord_sets {
+      let set = if s < geo.tex_coords.len() {
+        geo.tex_coords.get(s).assume()
+      } else {
+        Array::empty
+      };
+      let i = 0;
+      while i < geo.num_vertices {
+        let uv = if i < set.len() {
+          set.get(i).assume()
+        } else {
+          V2d({ x: 0.0, y: 0.0 })
+        };
+        set_f32_at(&out, mut_p, uv.x);
+        set_f32_at(&out, mut_p + 4, uv.y);
+        mut_p += 8;
+        i += 1;
+      }
+      s += 1;
+    }
+    let i = 0;
+    while i < geo.num_triangles {
+      let t = if i < geo.triangles.len() {
+        geo.triangles.get(i).assume()
+      } else {
+        Triangle({ v0: 0, v1: 0, v2: 0, mat_id: 0 })
+      };
+      let t0 = ((t.v0 & 0xFFFF) << 16) | (t.v1 & 0xFFFF);
+      let t1 = ((t.v2 & 0xFFFF) << 16) | (t.mat_id & 0xFFFF);
+      set_u32_at(&out, mut_p, t0);
+      set_u32_at(&out, mut_p + 4, t1);
+      mut_p += 8;
+      i += 1;
+    }
+  }
+  let mi = 0;
+  while mi < geo.num_morph_targets {
+    let m = morph_target_at(&geo, mi);
+    set_f32_at(&out, mut_p, m.bounding_center.x);
+    set_f32_at(&out, mut_p + 4, m.bounding_center.y);
+    set_f32_at(&out, mut_p + 8, m.bounding_center.z);
+    set_f32_at(&out, mut_p + 12, m.bounding_radius);
+    mut_p += 16;
+    if !geo.native {
+      set_u32_at(&out, mut_p, if m.has_vertices { 1 } else { 0 });
+      set_u32_at(&out, mut_p + 4, if m.has_normals { 1 } else { 0 });
+      mut_p += 8;
+      if m.has_vertices {
+        let i = 0;
+        while i < geo.num_vertices {
+          let v = if i < m.vertices.len() {
+            m.vertices.get(i).assume()
+          } else {
+            V3d({ x: 0.0, y: 0.0, z: 0.0 })
+          };
+          set_f32_at(&out, mut_p, v.x);
+          set_f32_at(&out, mut_p + 4, v.y);
+          set_f32_at(&out, mut_p + 8, v.z);
+          mut_p += 12;
+          i += 1;
+        }
+      }
+      if m.has_normals {
+        let i = 0;
+        while i < geo.num_vertices {
+          let v = if i < m.normals.len() {
+            m.normals.get(i).assume()
+          } else {
+            V3d({ x: 0.0, y: 0.0, z: 0.0 })
+          };
+          set_f32_at(&out, mut_p, v.x);
+          set_f32_at(&out, mut_p + 4, v.y);
+          set_f32_at(&out, mut_p + 8, v.z);
+          mut_p += 12;
+          i += 1;
+        }
+      }
+    } else {
+      set_u32_at(&out, mut_p, 0);
+      set_u32_at(&out, mut_p + 4, 0);
+      mut_p += 8;
+    }
+    mi += 1;
+  }
+  mut_p = end_chunk(&out, struct_start, mut_p);
+  mut_p = write_material_list_at(&out, mut_p, &geo.materials, &src, version, build);
+  mut_p = write_extension_from_chunks_at(&out, mut_p, &src, &geo.plugins, version, build);
+  end_chunk(&out, start, mut_p)
+}
+
+/// Serialize a geometry into a new linear Buffer (with its own ID_GEOMETRY).
+pub fn write_geometry(&geo: &Geometry, &src: &Buffer) -> Buffer {
+  let total = geometry_chunk_size(&geo, &src);
+  let out = Buffer::alloc((total + 3) / 4).assume();
+  let _unused_end = write_geometry_at(&out, 0, &geo, &src);
   out
 }
