@@ -1,0 +1,273 @@
+/// Collision DB/World flat-Blob benchmark harness.
+///
+/// Measures full-city COL parse/pack, Littleha world instancing, repeated
+/// collision query microbench, and a deterministic Infernus physics tick loop
+/// through host `hivm:bench:begin_dep`/`end` markers (heap, Buffer/Blob,
+/// interactions, RSS, wall ms) plus `--bench-raw`.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-blob-world/bench_collision.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib vine-city/kernel --lib provider=vine-city/experiments/librw-world/asset_source.vi \
+///     --headless --bench-raw results.json
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::{dat, ide, ipl, world};
+use #librw::gta::text::ascii_lower;
+use #revc::math::{
+  Vec3, Mat4, vec3, mat4_set_translate,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_db_add_col_file,
+  collision_db_find, collision_db_count, collision_world_new,
+  collision_world_add, collision_world_add_box, collision_world_ground_z,
+  collision_world_line, collision_world_sphere, collision_world_instance_count,
+};
+use #revc::vehicles::vehicle::{
+  handling_db_parse, handling_db_find_name, handling_db_get, vehicle_new,
+  vehicle_enter, vehicle_update_physics_inputs, vehicle_forward_speed,
+};
+
+fn bench_begin_dep(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:begin_dep](${dep} ^) }
+}
+
+fn bench_end(frame: N32, dep: N32) -> N32 {
+  safe $ivy { ${frame} = vi:ext#2[hivm:bench:end](${dep} ^) }
+}
+
+fn dep_zero(v: N32) -> N32 {
+  if v == 0xFFFFFFFF { 0 } else { v / (v + 1) }
+}
+
+fn hash_u32(h: N32, v: N32) -> N32 {
+  (h ^ (v & 0xFFFFFFFF)) * 16777619
+}
+
+fn hash_f32(h: N32, v: F32) -> N32 {
+  hash_u32(h, v.to_bits())
+}
+
+fn col_path_from_ide(raw: String) -> String {
+  let low = ascii_lower(raw);
+  let (prefix, _suffix) = low.split_at(low.len() - 3);
+  prefix ++ "col"
+}
+
+fn asset_path_candidates(raw: String) -> Array[String] {
+  let low = ascii_lower(raw);
+  let out: Array[String] = Array::empty;
+  out.push_back(low);
+  if low.ends_with(&"oceandn/oceandn.col") { out.push_back("data/maps/oceandn/oceandN.col"); }
+  if low.ends_with(&"airportn/airportn.col") { out.push_back("data/maps/airportN/airportN.col"); }
+  if low.ends_with(&"haitin/haitin.col") { out.push_back("data/maps/haitiN/haitin.col"); }
+  if low.ends_with(&"club/club.col") { out.push_back("data/maps/club/CLUB.col"); }
+  out
+}
+
+fn load_col_path(&db: &CollisionDB, root: String, raw: String) -> Bool {
+  let cands = asset_path_candidates(raw);
+  let ok = false;
+  let i = 0;
+  while i < cands.len() and !ok {
+    let path = root ++ cands.get(i).assume();
+    match Buffer::from_file(path) {
+      Ok(b) {
+        let l = b.byte_len();
+        let added = collision_db_add_col_file(&db, &b, l);
+        b.free().or_use(());
+        if added > 0 { ok = true; }
+      }
+      Err(_) { }
+    }
+    i += 1;
+  }
+  ok
+}
+
+fn load_ide_file(&db: &ide::IdeDB, path: String) -> Bool {
+  match Buffer::from_file(path) {
+    Ok(b) {
+      let l = b.byte_len();
+      let r = ide::parse_ide(&b, l, &db);
+      b.free().or_use(());
+      match r { Ok(_) { true } Err(_) { false } }
+    }
+    Err(_) { false }
+  }
+}
+
+fn load_ipl_file(&db: &ipl::IplDB, path: String) -> Bool {
+  match Buffer::from_file(path) {
+    Ok(b) {
+      let l = b.byte_len();
+      let r = ipl::parse_ipl(&b, l, &db);
+      b.free().or_use(());
+      match r { Ok(_) { true } Err(_) { false } }
+    }
+    Err(_) { false }
+  }
+}
+
+fn placement_mat4(&p: &world::Placement) -> Mat4 {
+  let #librw::render::M4((c0, c1, c2, c3)) = p.transform;
+  Mat4({
+    right: vec3(c0.x, c0.y, c0.z),
+    forward: vec3(c1.x, c1.y, c1.z),
+    up: vec3(c2.x, c2.y, c2.z),
+    pos: vec3(c3.x, c3.y, c3.z),
+  })
+}
+
+pub fn main(&io: &IO) {
+  let frame: N32 = 0;
+  let dep: N32 = 1;
+
+  // ------------------------------------------------------------------
+  // Phase 1: full-city COL parse/pack from data/gta_vc.dat
+  // ------------------------------------------------------------------
+  let gate0 = bench_begin_dep(frame, dep);
+  let z0 = dep_zero(gate0);
+  let base0 = if z0 == 0 { "vine-city/references/gtavc/" } else { "vine-city/references/missing/" };
+  let cdb = collision_db_new();
+  let files_loaded: N32 = 0;
+  let col_calls: N32 = 0;
+  match Buffer::from_file(base0 ++ "data/gta_vc.dat") {
+    Ok(mb) {
+      let ml = mb.byte_len();
+      let manifest = dat::parse_dat(&mb, ml);
+      mb.free().or_use(());
+      let i = 0;
+      while i < manifest.directives.len() {
+        let d = manifest.directives.get(i).assume();
+        if d.kind == dat::DAT_IDE {
+          col_calls += 1;
+          if load_col_path(&cdb, base0, col_path_from_ide(d.arg)) {
+            files_loaded += 1;
+          }
+        } else {
+          if d.kind == dat::DAT_COLFILE {
+            col_calls += 1;
+            if load_col_path(&cdb, base0, d.arg) {
+              files_loaded += 1;
+            }
+          }
+        }
+        i += 1;
+      }
+    }
+    Err(_) { io.println("BENCH manifest load failed"); }
+  }
+  col_calls += 2;
+  if load_col_path(&cdb, base0, "MODELS/COLL/VEHICLES.COL") { files_loaded += 1; }
+  if load_col_path(&cdb, base0, "MODELS/COLL/WEAPONS.COL") { files_loaded += 1; }
+  let model_count = collision_db_count(&cdb);
+  let parse_hash = hash_u32(1234567 ^ z0, model_count) ^ files_loaded;
+  dep = bench_end(frame, parse_hash);
+  frame += 1;
+  io.println("BENCH parse files_loaded={files_loaded} col_calls={col_calls} models={model_count} hash={parse_hash}");
+
+  // ------------------------------------------------------------------
+  // Phase 2: Littleha placements + collision world instances
+  // ------------------------------------------------------------------
+  let gate1 = bench_begin_dep(frame, dep);
+  let z1 = dep_zero(gate1);
+  let base1 = if z1 == 0 { "vine-city/references/gtavc/" } else { "vine-city/references/missing/" };
+  let idb = ide::ide_db_new();
+  let ipl_db = ipl::ipl_db_new();
+  let ide_ok = load_ide_file(&idb, base1 ++ "data/default.ide")
+    and load_ide_file(&idb, base1 ++ "data/maps/generic.ide")
+    and load_ide_file(&idb, base1 ++ "data/maps/littleha/littleha.ide");
+  let ipl_ok = load_ipl_file(&ipl_db, base1 ++ "data/maps/littleha/littleha.ipl");
+  let pdb = world::placement_db_build(&idb, &ipl_db);
+  // Add the Littleha map COL too (generic.col is already in the city DB).
+  let _ = load_col_path(&cdb, base1, "data/maps/littleha/littleha.col");
+  let cw = collision_world_new();
+  let inst_added: N32 = 0;
+  let pi = 0;
+  while pi < pdb.placements.len() {
+    let p = pdb.placements.get(pi).assume();
+    let idx = collision_db_find(&cdb, p.model_name);
+    if idx >= +0 {
+      if collision_world_add(&cw, idx, placement_mat4(&p)) { inst_added += 1; }
+    }
+    pi += 1;
+  }
+  let world_hash = hash_u32(hash_u32(7654321 ^ z1, inst_added), collision_db_count(&cdb)) ^ collision_world_instance_count(&cw);
+  dep = bench_end(frame, world_hash);
+  frame += 1;
+  io.println("BENCH world ide_ok={ide_ok.show()} ipl_ok={ipl_ok.show()} placements={pdb.placements.len()} inst_added={inst_added} col_active={collision_world_instance_count(&cw)} models={collision_db_count(&cdb)} hash={world_hash}");
+
+  // ------------------------------------------------------------------
+  // Phase 3: collision query microbench (ground_z/line/sphere)
+  // ------------------------------------------------------------------
+  let gate2 = bench_begin_dep(frame, dep);
+  let z2 = dep_zero(gate2);
+  let mut_qh = 8765432 ^ z2;
+  let hits = 0;
+  let q = 0;
+  let qcount = 8 + z2;
+  while q < qcount {
+    let g0 = collision_world_ground_z(&cdb, &cw, -1080.0, -540.0, 30.0, 30.0);
+    match g0 {
+      Some(z) { mut_qh = hash_f32(mut_qh, z); hits += 1; }
+      None() { mut_qh = hash_u32(mut_qh, 0x1111); }
+    }
+    let g1 = collision_world_ground_z(&cdb, &cw, -1080.0, -550.0, 30.0, 30.0);
+    match g1 {
+      Some(z) { mut_qh = hash_f32(mut_qh, z); hits += 1; }
+      None() { mut_qh = hash_u32(mut_qh, 0x2222); }
+    }
+    let l0 = collision_world_line(&cdb, &cw, vec3(-1080.0, -540.0, 20.0), vec3(-1080.0, -540.0, 5.0));
+    mut_qh = hash_f32(hash_f32(hash_f32(hash_f32(mut_qh, l0.distance), l0.point.x), l0.point.y), l0.point.z);
+    mut_qh = hash_u32(mut_qh, l0.surface);
+    let l1 = collision_world_line(&cdb, &cw, vec3(-1085.0, -550.0, 18.0), vec3(-1070.0, -550.0, 18.0));
+    mut_qh = hash_f32(hash_f32(hash_f32(hash_f32(mut_qh, l1.distance), l1.point.x), l1.normal.x), l1.normal.y);
+    let s0 = collision_world_sphere(&cdb, &cw, vec3(-1080.0, -540.0, 10.5), 0.5, 0.0);
+    mut_qh = hash_f32(hash_f32(mut_qh, s0.distance), s0.normal.z);
+    let s1 = collision_world_sphere(&cdb, &cw, vec3(-1077.56, -550.0, 18.0), 0.5, 0.0);
+    mut_qh = hash_f32(hash_f32(mut_qh, s1.distance), s1.normal.x);
+    q += 1;
+  }
+  let qhash = hash_u32(mut_qh, hits);
+  dep = bench_end(frame, qhash);
+  frame += 1;
+  io.println("BENCH query iters=8 hash={qhash} hits={hits}");
+
+  // ------------------------------------------------------------------
+  // Phase 4: deterministic vehicle physics tick loop on Littleha world
+  // ------------------------------------------------------------------
+  let gate3 = bench_begin_dep(frame, dep);
+  let z3 = dep_zero(gate3);
+  let base3 = if z3 == 0 { "vine-city/references/gtavc/" } else { "vine-city/references/missing/" };
+  let hbuf = Buffer::from_file(base3 ++ "data/handling.cfg").assume();
+  let hlen = hbuf.byte_len();
+  let hdb = handling_db_parse(&hbuf, hlen);
+  let hi = handling_db_find_name(&hdb, "INFERNUS");
+  let hd = handling_db_get(&hdb, hi as N32).assume();
+  let start_z = match collision_world_ground_z(&cdb, &cw, -1080.0, -540.0, 30.0, 30.0) {
+    Some(z) { z + 0.6 }
+    None() { 10.9 }
+  };
+  let car = vehicle_new(+11, vec3(-1080.0, -540.0, start_z), 0.0);
+  vehicle_enter(&car);
+  let mut_ph = 543210 ^ z3;
+  let tick = 0;
+  let tcount = 60 + z3;
+  while tick < tcount {
+    let gas = if tick < 20 { 1.0 } else { if tick < 45 { 0.6 } else { 0.0 } };
+    let steer = if tick >= 10 and tick < 30 { 0.35 } else { 0.0 };
+    let brake = if tick >= 45 { 1.0 } else { 0.0 };
+    vehicle_update_physics_inputs(&car, &hd, gas, brake, 0.0, steer, &cdb, &cw, 50.0 / 30.0);
+    mut_ph = hash_f32(hash_f32(hash_f32(hash_f32(mut_ph, car.pos.x), car.pos.y), car.pos.z), car.heading);
+    tick += 1;
+  }
+  let phash = hash_u32(mut_ph, tcount) ^ vehicle_forward_speed(&car).to_bits();
+  dep = bench_end(frame, phash);
+  frame += 1;
+  io.println("BENCH physics ticks=60 pos=({car.pos.x},{car.pos.y},{car.pos.z}) heading={car.heading} speed={vehicle_forward_speed(&car)} contacts={car.wheel_contact_count} hash={phash}");
+  io.println("BENCH final dep={dep}");
+  let _ = frame;
+  hbuf.free().or_use(());
+}
+

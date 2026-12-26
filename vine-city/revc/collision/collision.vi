@@ -21,15 +21,15 @@
 /// Pure library code: no &IO, no file loading, no kernel/threads/globals.
 use #root::data::Array;
 use #root::data::Map;
-use #hivm::buffer::Buffer;
+use #hivm::buffer::{Buffer, Blob};
 use #revc::math::{
   Vec3, Mat4, vec3, vec3_sub, vec3_add, vec3_dot, vec3_cross, vec3_scale,
   vec3_length, vec3_length_sq, vec3_normalize, mat4_identity,
   mat4_transform_point, mat4_transform_vector,
 };
 use #librw::gta::text::ascii_lower;
-use #librw::plugins::geoplg::{CColModel, parse_col_file, parse_col_model};
-use #librw::plugins::stream::{ld_u32, ld_u8};
+use #librw::plugins::geoplg::CColModel;
+use #librw::plugins::stream::{ld_u32, ld_u8, ld_i16};
 
 const COL_IDENT: N32 = 0x4C4C4F43; // 'COLL' little-endian
 const EPS: F32 = 0.000001;
@@ -161,9 +161,52 @@ fn local_normal_to_world(&inv: &Mat4, n: Vec3) -> Vec3 {
 }
 
 // ---------------------------------------------------------------------------
-// CollisionDB: parsed COL models
+// CollisionDB: compact flat packed COL models in frozen Blob chunks
 // ---------------------------------------------------------------------------
+//
+// Each `collision_db_add_col_file` packs all valid models of one `.col` file
+// into a single frozen Blob chunk:
+//
+//   chunk word layout:
+//     [0] magic 0x314C4F43 ('COL1' LE)
+//     [1] model count
+//     [2] directory word offset
+//     [3] model record stride (22 words)
+//     [4 .. directory_off) interleaved model records + packed primitive data
+//     [directory_off ..)   one word per model: absolute record word offset
+//
+// Model record (22 words, raw shape words preserve exact F32 bits):
+//     0..3   bounding sphere radius,x,y,z
+//     4..9   bounding box inf xyz, sup xyz
+//    10,11   spheres word offset,count    (5 words/sphere: r,cx,cy,cz,surface|piece)
+//    12,13   lines word offset,count      (6 words/line: p0 xyz,p1 xyz)
+//    14,15   boxes word offset,count      (7 words/box: min xyz,max xyz,surface|piece)
+//    16,17   vertices word offset,count   (3 words/vertex: x,y,z)
+//    18,19   triangles word offset,count  (4 words/tri: a,b,c,surface)
+//    20      level (0)
+//    21      reserved
+//
+// All reads are immutable lock-free `Blob::load_u32` calls; parsing and game
+// logic stay in Vine.  Existing public function signatures are preserved.
 
+const CHUNK_MAGIC: N32 = 0x314C4F43;
+const CHUNK_HDR_WORDS: N32 = 4;
+const REC_WORDS: N32 = 22;
+const REC_BB_MIN: N32 = 4;
+const REC_BB_MAX: N32 = 7;
+const REC_SPH_OFF: N32 = 10;
+const REC_SPH_N: N32 = 11;
+const REC_LINE_OFF: N32 = 12;
+const REC_LINE_N: N32 = 13;
+const REC_BOX_OFF: N32 = 14;
+const REC_BOX_N: N32 = 15;
+const REC_VERT_OFF: N32 = 16;
+const REC_VERT_N: N32 = 17;
+const REC_TRI_OFF: N32 = 18;
+const REC_TRI_N: N32 = 19;
+
+/// Compatibility metadata type (the live database no longer materializes
+/// per-model arrays; `CollisionDB` stores packed Blob chunks).
 pub struct* CollisionModel(pub {
   name: String,
   name_lower: String,
@@ -171,22 +214,19 @@ pub struct* CollisionModel(pub {
 });
 
 pub struct* CollisionDB(pub {
-  models: Array[CollisionModel],
+  chunks: Array[Blob],
+  chunk_bases: Array[N32],
+  model_count: N32,
   by_name: Map[String, I32],
 });
 
 pub fn collision_db_new() -> CollisionDB {
   CollisionDB({
-    models: Array::empty,
+    chunks: Array::empty,
+    chunk_bases: Array::empty,
+    model_count: 0,
     by_name: Map::empty,
   })
-}
-
-fn db_push_model(&db: &CollisionDB, name: String, model: CColModel) {
-  let lower = ascii_lower(name);
-  let idx = db.models.len() as I32;
-  db.models.push_back(CollisionModel({ name, name_lower: lower, model }));
-  let _ = db.by_name.insert(lower, idx);
 }
 
 fn col_name_at(&b: &Buffer, off: N32) -> String {
@@ -200,38 +240,183 @@ fn col_name_at(&b: &Buffer, off: N32) -> String {
   chars as String
 }
 
-pub fn collision_db_add_col_file(&db: &CollisionDB, &buf: &Buffer, len: N32) -> N32 {
-  if len < 8 { return 0; }
-  let added: N32 = 0;
-  // Fast path: complete well-formed stream through geoplg.
-  match parse_col_file(&buf, 0, len) {
-    Ok(entries) {
-      let i = 0;
-      while i < entries.len() {
-        let e = entries.get(i).assume();
-        db_push_model(&db, e.name, e.model);
-        added += 1;
-        i += 1;
-      }
-      return added;
+/// Exact validation rules of `geoplg::parse_col_model` (word/byte bounds).
+fn col_model_ok(&b: &Buffer, start: N32, end: N32) -> Bool {
+  if end < start or end - start < 44 { return false; }
+  let ns_i = ld_i16(&b, start + 40);
+  if ns_i < +0 { return false; }
+  let ns = ns_i as N32;
+  let p = start + 44;
+  if p + ns * 20 + 8 > end { return false; }
+  let ql = p + ns * 20;
+  let nl_i = ld_i16(&b, ql);
+  if nl_i < +0 { return false; }
+  let nl = nl_i as N32;
+  let pl = ql + 4;
+  if pl + nl * 24 + 4 > end { return false; }
+  let qb = pl + nl * 24;
+  let nb_i = ld_i16(&b, qb);
+  if nb_i < +0 { return false; }
+  let nb = nb_i as N32;
+  let pb = qb + 4;
+  if pb + nb * 28 + 4 > end { return false; }
+  let qv = pb + nb * 28;
+  let nv_i = ld_i16(&b, qv);
+  if nv_i < +0 { return false; }
+  let nv = nv_i as N32;
+  let pv = qv + 4;
+  if pv + nv * 12 + 4 > end { return false; }
+  let qt = pv + nv * 12;
+  let nt_i = ld_i16(&b, qt);
+  if nt_i < +0 { return false; }
+  let nt = nt_i as N32;
+  let pt = qt + 4;
+  if pt + nt * 16 > end { return false; }
+  true
+}
+
+/// Bulk-append `words` 32-bit words from source byte offset `src_byte`.
+/// Word-aligned VC COL arrays use one host bulk copy; only tolerant-fallback
+/// unaligned entries fall back to per-word little-endian loads.
+fn append_col_block(&out: &Buffer, &src: &Buffer, src_byte: N32, words: N32) {
+  if words == 0 { return; }
+  if (src_byte % 4) == 0 {
+    let _ = out.extend_from_buffer(&src, src_byte / 4, words);
+  } else {
+    let j = 0;
+    while j < words {
+      let w = ld_u32(&src, src_byte + j * 4);
+      let _ = out.append_u32(w);
+      j += 1;
     }
-    Err(_) { }
   }
-  // Tolerant fallback for a stream with a damaged entry/header (e.g. the
-  // version-stamped peds.col).  Only enter it if the buffer starts with COLL.
-  if ld_u32(&buf, 0) != COL_IDENT {
-    return 0;
+}
+
+/// Validate one model body and append its 22-word record plus compact packed
+/// primitive arrays.  Returns the record's word offset in `out`, or None if
+/// malformed (without modifying `out`).
+fn pack_col_model(&out: &Buffer, &src: &Buffer, start: N32, end: N32) -> Option[N32] {
+  if !col_model_ok(&src, start, end) { return None(); }
+  let ns = ld_i16(&src, start + 40) as N32;
+  let p_sp = start + 44;
+  let ql = p_sp + ns * 20;
+  let nl = ld_i16(&src, ql) as N32;
+  let p_ln = ql + 4;
+  let qb = p_ln + nl * 24;
+  let nb = ld_i16(&src, qb) as N32;
+  let p_bx = qb + 4;
+  let qv = p_bx + nb * 28;
+  let nv = ld_i16(&src, qv) as N32;
+  let p_vert = qv + 4;
+  let qt = p_vert + nv * 12;
+  let nt = ld_i16(&src, qt) as N32;
+  let p_tri = qt + 4;
+
+  let rec_off = out.len();
+  let off_sp = rec_off + REC_WORDS;
+  let off_ln = off_sp + ns * 5;
+  let off_bx = off_ln + nl * 6;
+  let off_vert = off_bx + nb * 7;
+  let off_tri = off_vert + nv * 3;
+
+  let rec: List[N32] = [];
+  let bi = 0;
+  while bi < 4 {
+    rec.push_back(ld_u32(&src, start + bi * 4));
+    bi += 1;
   }
+  bi = 0;
+  while bi < 6 {
+    rec.push_back(ld_u32(&src, start + 16 + bi * 4));
+    bi += 1;
+  }
+  rec.push_back(off_sp); rec.push_back(ns);
+  rec.push_back(off_ln); rec.push_back(nl);
+  rec.push_back(off_bx); rec.push_back(nb);
+  rec.push_back(off_vert); rec.push_back(nv);
+  rec.push_back(off_tri); rec.push_back(nt);
+  rec.push_back(0); rec.push_back(0);
+  let _ = out.append_words(rec);
+
+  append_col_block(&out, &src, p_sp, ns * 5);
+  append_col_block(&out, &src, p_ln, nl * 6);
+  append_col_block(&out, &src, p_bx, nb *7);
+  append_col_block(&out, &src, p_vert, nv * 3);
+  append_col_block(&out, &src, p_tri, nt * 4);
+  Some(rec_off)
+}
+
+struct* PackedChunk(pub {
+  blob: Blob,
+  keys: Array[String],
+});
+
+fn finish_chunk(
+  out: Buffer,
+  count: N32,
+  dir: List[N32],
+  keys: Array[String],
+) -> PackedChunk {
+  let dir_off = out.len();
+  let _ = out.store_u32(0, CHUNK_MAGIC);
+  let _ = out.store_u32(1, count);
+  let _ = out.store_u32(2, dir_off);
+  let _ = out.store_u32(3, REC_WORDS);
+  let _ = out.append_words(dir);
+  PackedChunk({ blob: Blob::freeze(out).assume(), keys })
+}
+
+fn pack_col_fast(&buf: &Buffer, len: N32) -> Option[PackedChunk] {
+  let out = Buffer::with_capacity(len / 4 + 64).assume();
+  let _ = out.resize(CHUNK_HDR_WORDS, 0);
+  let mut_keys: Array[String] = Array::empty;
+  let mut_dir: List[N32] = [];
   let mut_p = 0;
+  let count: N32 = 0;
+  let bad = false;
+  while mut_p + 8 <= len and !bad {
+    if ld_u32(&buf, mut_p) != COL_IDENT {
+      bad = true;
+    } else {
+      let size = ld_u32(&buf, mut_p + 4);
+      if size < 24 or mut_p + 8 + size > len {
+        bad = true;
+      } else {
+        let mstart = mut_p + 32;
+        let mend = mut_p + 8 + size;
+        match pack_col_model(&out, &buf, mstart, mend) {
+          Some(rec_off) {
+            mut_dir.push_back(rec_off);
+            mut_keys.push_back(ascii_lower(col_name_at(&buf, mut_p + 8)));
+            count += 1;
+            mut_p = mend;
+          }
+          None() { bad = true; }
+        }
+      }
+    }
+  }
+  if bad or count == 0 {
+    out.free().or_use(());
+    return None();
+  }
+  Some(finish_chunk(out, count, mut_dir, mut_keys))
+}
+
+fn pack_col_fallback(&buf: &Buffer, len: N32) -> Option[PackedChunk] {
+  if ld_u32(&buf, 0) != COL_IDENT { return None(); }
+  let out = Buffer::with_capacity(len / 4 + 64).assume();
+  let _ = out.resize(CHUNK_HDR_WORDS, 0);
+  let mut_keys: Array[String] = Array::empty;
+  let mut_dir: List[N32] = [];
+  let mut_p = 0;
+  let count: N32 = 0;
   while mut_p + 8 <= len {
     if ld_u32(&buf, mut_p) != COL_IDENT {
-      // Resync to the next COLL header (byte scan; col files are small).
       let mut_found = false;
       while mut_p + 8 <= len and !mut_found {
         mut_p += 1;
-        if ld_u32(&buf, mut_p) == COL_IDENT {
-          mut_found = true;
-        }
+        if ld_u32(&buf, mut_p) == COL_IDENT { mut_found = true; }
       }
       if !mut_found { mut_p = len; }
     } else {
@@ -239,23 +424,52 @@ pub fn collision_db_add_col_file(&db: &CollisionDB, &buf: &Buffer, len: N32) -> 
       if size < 24 or mut_p + 8 + size > len {
         mut_p += 1;
       } else {
-        let name = col_name_at(&buf, mut_p + 8);
         let mstart = mut_p + 32;
         let mend = mut_p + 8 + size;
-        match parse_col_model(&buf, mstart, mend) {
-          Ok(model) {
-            db_push_model(&db, name, model);
-            added += 1;
+        match pack_col_model(&out, &buf, mstart, mend) {
+          Some(rec_off) {
+            mut_dir.push_back(rec_off);
+            mut_keys.push_back(ascii_lower(col_name_at(&buf, mut_p + 8)));
+            count += 1;
             mut_p = mend;
           }
-          Err(_) {
-            mut_p += 1;
-          }
+          None() { mut_p += 1; }
         }
       }
     }
   }
-  added
+  if count == 0 {
+    out.free().or_use(());
+    return None();
+  }
+  Some(finish_chunk(out, count, mut_dir, mut_keys))
+}
+
+pub fn collision_db_add_col_file(&db: &CollisionDB, &buf: &Buffer, len: N32) -> N32 {
+  if len < 8 { return 0; }
+  // Fast path: whole file must be valid, matching parse_col_file.  Any bad
+  // entry discards the tentative pack and enters the tolerant resync fallback.
+  let packed = match pack_col_fast(&buf, len) {
+    Some(c) { c }
+    None() {
+      match pack_col_fallback(&buf, len) {
+        Some(c) { c }
+        None() { return 0; }
+      }
+    }
+  };
+  let count = packed.keys.len();
+  let base = db.model_count;
+  let i = 0;
+  while i < count {
+    let key = packed.keys.get(i).assume();
+    let _ = db.by_name.insert(key, (base + i) as I32);
+    i += 1;
+  }
+  db.chunks.push_back(packed.blob);
+  db.chunk_bases.push_back(base);
+  db.model_count = base + count;
+  count
 }
 
 pub fn collision_db_find(&db: &CollisionDB, name: String) -> I32 {
@@ -267,7 +481,71 @@ pub fn collision_db_find(&db: &CollisionDB, name: String) -> I32 {
 }
 
 pub fn collision_db_count(&db: &CollisionDB) -> N32 {
-  db.models.len()
+  db.model_count
+}
+
+/// Total packed CollisionDB Blob size in bytes (diagnostics/tests).
+pub fn collision_db_blob_bytes(&db: &CollisionDB) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < db.chunks.len() {
+    total += db.chunks.get(i).assume().byte_len();
+    i += 1;
+  }
+  total
+}
+
+/// Per-model primitive counts `(spheres, lines, boxes, vertices, triangles)`.
+pub fn collision_db_model_counts(&db: &CollisionDB, idx: N32) -> Option[(N32, N32, N32, N32, N32)] {
+  let (ci, rec) = db_model_loc(&db, idx);
+  if ci < +0 { return None(); }
+  let blob = db.chunks.get(ci as N32).assume();
+  Some((
+    blob.load_u32(rec + REC_SPH_N),
+    blob.load_u32(rec + REC_LINE_N),
+    blob.load_u32(rec + REC_BOX_N),
+    blob.load_u32(rec + REC_VERT_N),
+    blob.load_u32(rec + REC_TRI_N),
+  ))
+}
+
+/// Per-model local bounding box `(inf, sup)`.
+pub fn collision_db_model_bbox(&db: &CollisionDB, idx: N32) -> Option[(Vec3, Vec3)] {
+  let (ci, rec) = db_model_loc(&db, idx);
+  if ci < +0 { return None(); }
+  let blob = db.chunks.get(ci as N32).assume();
+  Some((blob_v3(&blob, rec + REC_BB_MIN), blob_v3(&blob, rec + REC_BB_MAX)))
+}
+
+/// Resolve global model index -> (chunk array index, record word offset).
+fn db_model_loc(&db: &CollisionDB, idx: N32) -> (I32, N32) {
+  if idx >= db.model_count { return (-1, 0); }
+  let ci = 0;
+  let found: I32 = -1;
+  let base: N32 = 0;
+  while ci < db.chunk_bases.len() and found < +0 {
+    let b = db.chunk_bases.get(ci).assume();
+    let next = if ci + 1 < db.chunk_bases.len() {
+      db.chunk_bases.get(ci + 1).assume()
+    } else {
+      db.model_count
+    };
+    if idx >= b and idx < next {
+      found = ci as I32;
+      base = b;
+    }
+    ci += 1;
+  }
+  if found < +0 { return (-1, 0); }
+  let blob = db.chunks.get(found as N32).assume();
+  let dir_off = blob.load_u32(2);
+  let rec_off = blob.load_u32(dir_off + (idx - base));
+  (found, rec_off)
+}
+
+fn blob_f32(&b: &Blob, i: N32) -> F32 { b.load_f32(i) }
+fn blob_v3(&b: &Blob, i: N32) -> Vec3 {
+  vec3(blob_f32(&b, i), blob_f32(&b, i + 1), blob_f32(&b, i + 2))
 }
 
 // ---------------------------------------------------------------------------
@@ -290,6 +568,8 @@ pub struct* WorldInstance(pub {
   aabb_ready: Bool,
   aabb_min: Vec3,
   aabb_max: Vec3,
+  model_chunk: I32,
+  model_rec: N32,
 });
 
 pub struct* CollisionWorld(pub {
@@ -345,6 +625,8 @@ pub fn collision_world_add_instance(
     aabb_ready: false,
     aabb_min: vec3(0.0, 0.0, 0.0),
     aabb_max: vec3(0.0, 0.0, 0.0),
+    model_chunk: -1,
+    model_rec: 0,
   }));
   let _ = w.instance_slots.insert(id, slot);
   w.next_instance_id = id + +1;
@@ -395,7 +677,7 @@ pub fn collision_world_clear_instances(&w: &CollisionWorld) {
 fn instance_model_index(&db: &CollisionDB, &inst: &WorldInstance) -> Option[N32] {
   if !inst.inv_ok or inst.model < +0 { return None(); }
   let idx = inst.model as N32;
-  if idx >= db.models.len() { return None(); }
+  if idx >= db.model_count { return None(); }
   Some(idx)
 }
 
@@ -405,16 +687,21 @@ fn instance_ensure_aabb(&db: &CollisionDB, &inst: &WorldInstance) {
     Some(v) { v }
     None() { return; }
   };
-  let model = db.models.get(idx).assume().model;
-  let bb = model.bounding_box;
+  let (ci, rec) = db_model_loc(&db, idx);
+  if ci < +0 { return; }
+  let blob = db.chunks.get(ci as N32).assume();
+  let inf = blob_v3(&blob, rec + REC_BB_MIN);
+  let sup = blob_v3(&blob, rec + REC_BB_MAX);
+  inst.model_chunk = ci;
+  inst.model_rec = rec;
   let mut_have = false;
   let mut_min = vec3(0.0, 0.0, 0.0);
   let mut_max = vec3(0.0, 0.0, 0.0);
-  let ci = 0;
-  while ci < 8 {
-    let px = if (ci & 1) == 0 { bb.inf.x } else { bb.sup.x };
-    let py = if (ci & 2) == 0 { bb.inf.y } else { bb.sup.y };
-    let pz = if (ci & 4) == 0 { bb.inf.z } else { bb.sup.z };
+  let ci8 = 0;
+  while ci8 < 8 {
+    let px = if (ci8 & 1) == 0 { inf.x } else { sup.x };
+    let py = if (ci8 & 2) == 0 { inf.y } else { sup.y };
+    let pz = if (ci8 & 4) == 0 { inf.z } else { sup.z };
     let wp = mat4_transform_point(&inst.transform, vec3(px, py, pz));
     if !mut_have {
       mut_min = wp;
@@ -424,7 +711,7 @@ fn instance_ensure_aabb(&db: &CollisionDB, &inst: &WorldInstance) {
       mut_min = vec3_min(mut_min, wp);
       mut_max = vec3_max(mut_max, wp);
     }
-    ci += 1;
+    ci8 += 1;
   }
   inst.aabb_min = mut_min;
   inst.aabb_max = mut_max;
@@ -1024,69 +1311,72 @@ pub fn collision_world_ground_z(
   while mut_i < w.instances.len() {
     let &inst = w.instances.at(mut_i).assume();
     match instance_model_index(&db, &inst) {
-      Some(idx) {
+      Some(_) {
         instance_ensure_aabb(&db, &inst);
-        let amin = inst.aabb_min;
-        let amax = inst.aabb_max;
-        if x >= amin.x - EPS and x <= amax.x + EPS
-          and y >= amin.y - EPS and y <= amax.y + EPS
-          and amax.z >= limit_lo - EPS and amin.z <= limit_hi + EPS {
-          let model = db.models.get(idx).assume().model;
-          let bb = model.bounding_box;
-          let s_loc = mat4_transform_point(&inst.inv, p_top);
-          let e_loc = mat4_transform_point(&inst.inv, p_bot);
-          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
-          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
-          if segment_aabb_hit(s_loc, e_loc, blo, bhi) {
-            let acc = line_acc_new();
-            // Model boxes (skip solid that already encloses start: its top
-            // is above limit_hi, matching the synthetic box top contract).
-            let bi = 0;
-            while bi < model.boxes.len() {
-              let b = model.boxes.get(bi).assume();
-              local_line_box(
-                s_loc, e_loc,
-                lv(b.min.x, b.min.y, b.min.z),
-                lv(b.max.x, b.max.y, b.max.z),
-                b.surface, true, &acc,
-              );
-              bi += 1;
-            }
-            // Model spheres.
-            let si = 0;
-            while si < model.spheres.len() {
-              let s = model.spheres.get(si).assume();
-              local_line_sphere(
-                s_loc, e_loc,
-                lv(s.center.x, s.center.y, s.center.z),
-                s.radius, s.surface, &acc,
-              );
-              si += 1;
-            }
-            // Model triangles.
-            let ti = 0;
-            while ti < model.triangles.len() {
-              let t = model.triangles.get(ti).assume();
-              if t.a < model.vertices.len() and t.b < model.vertices.len()
-                and t.c < model.vertices.len() {
-                let va = model.vertices.get(t.a).assume();
-                let vb = model.vertices.get(t.b).assume();
-                let vc = model.vertices.get(t.c).assume();
-                local_line_triangle(
-                  s_loc, e_loc,
-                  lv(va.x, va.y, va.z),
-                  lv(vb.x, vb.y, vb.z),
-                  lv(vc.x, vc.y, vc.z),
-                  t.surface, &acc,
+        if inst.aabb_ready {
+          let amin = inst.aabb_min;
+          let amax = inst.aabb_max;
+          if x >= amin.x - EPS and x <= amax.x + EPS
+            and y >= amin.y - EPS and y <= amax.y + EPS
+            and amax.z >= limit_lo - EPS and amin.z <= limit_hi + EPS {
+            let blob = db.chunks.get(inst.model_chunk as N32).assume();
+            let rec = inst.model_rec;
+            let s_loc = mat4_transform_point(&inst.inv, p_top);
+            let e_loc = mat4_transform_point(&inst.inv, p_bot);
+            let blo = blob_v3(&blob, rec + REC_BB_MIN);
+            let bhi = blob_v3(&blob, rec + REC_BB_MAX);
+            if segment_aabb_hit(s_loc, e_loc, blo, bhi) {
+              let acc = line_acc_new();
+              // Model boxes (order preserved: boxes, spheres, triangles).
+              let bo = blob.load_u32(rec + REC_BOX_OFF);
+              let nb = blob.load_u32(rec + REC_BOX_N);
+              let bi = 0;
+              while bi < nb {
+                let o = bo + bi * 7;
+                local_line_box(
+                  s_loc, e_loc, blob_v3(&blob, o), blob_v3(&blob, o + 3),
+                  blob.load_u32(o + 6) & 0xFF, true, &acc,
                 );
+                bi += 1;
               }
-              ti += 1;
-            }
-            if acc.hit {
-              let z = limit_hi + (limit_lo - limit_hi) * acc.t;
-              if z <= limit_hi + 0.00001 and z >= limit_lo - 0.00001 and z > best {
-                best = z;
-                found = true;
+              let so = blob.load_u32(rec + REC_SPH_OFF);
+              let ns = blob.load_u32(rec + REC_SPH_N);
+              let si = 0;
+              while si < ns {
+                let o = so + si * 5;
+                local_line_sphere(
+                  s_loc, e_loc, blob_v3(&blob, o + 1), blob_f32(&blob, o),
+                  blob.load_u32(o + 4) & 0xFF, &acc,
+                );
+                si += 1;
+              }
+              let vo = blob.load_u32(rec + REC_VERT_OFF);
+              let nv = blob.load_u32(rec + REC_VERT_N);
+              let to = blob.load_u32(rec + REC_TRI_OFF);
+              let nt = blob.load_u32(rec + REC_TRI_N);
+              let ti = 0;
+              while ti < nt {
+                let o = to + ti * 4;
+                let ta = blob.load_u32(o);
+                let tb = blob.load_u32(o + 1);
+                let tc = blob.load_u32(o + 2);
+                if ta < nv and tb < nv and tc < nv {
+                  local_line_triangle(
+                    s_loc, e_loc,
+                    blob_v3(&blob, vo + ta * 3),
+                    blob_v3(&blob, vo + tb * 3),
+                    blob_v3(&blob, vo + tc * 3),
+                    blob.load_u32(o + 3) & 0xFF, &acc,
+                  );
+                }
+                ti += 1;
+              }
+              if acc.hit {
+                let z = limit_hi + (limit_lo - limit_hi) * acc.t;
+                if z <= limit_hi + 0.00001 and z >= limit_lo - 0.00001 and z > best {
+                  best = z;
+                  found = true;
+                }
               }
             }
           }
@@ -1141,52 +1431,56 @@ pub fn collision_world_line(
   while ii < w.instances.len() {
     let &inst = w.instances.at(ii).assume();
     match instance_model_index(&db, &inst) {
-      Some(idx) {
+      Some(_) {
         instance_ensure_aabb(&db, &inst);
-        if segment_aabb_hit(start, end, inst.aabb_min, inst.aabb_max) {
-          let model = db.models.get(idx).assume().model;
-          let bb = model.bounding_box;
+        if inst.aabb_ready and segment_aabb_hit(start, end, inst.aabb_min, inst.aabb_max) {
+          let blob = db.chunks.get(inst.model_chunk as N32).assume();
+          let rec = inst.model_rec;
           let s_loc = mat4_transform_point(&inst.inv, start);
           let e_loc = mat4_transform_point(&inst.inv, end);
-          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
-          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
+          let blo = blob_v3(&blob, rec + REC_BB_MIN);
+          let bhi = blob_v3(&blob, rec + REC_BB_MAX);
           if segment_aabb_hit(s_loc, e_loc, blo, bhi) {
             let acc = line_acc_new();
+            let so = blob.load_u32(rec + REC_SPH_OFF);
+            let ns = blob.load_u32(rec + REC_SPH_N);
             let si = 0;
-            while si < model.spheres.len() {
-              let s = model.spheres.get(si).assume();
+            while si < ns {
+              let o = so + si * 5;
               local_line_sphere(
-                s_loc, e_loc,
-                lv(s.center.x, s.center.y, s.center.z),
-                s.radius, s.surface, &acc,
+                s_loc, e_loc, blob_v3(&blob, o + 1), blob_f32(&blob, o),
+                blob.load_u32(o + 4) & 0xFF, &acc,
               );
               si += 1;
             }
+            let bo = blob.load_u32(rec + REC_BOX_OFF);
+            let nb = blob.load_u32(rec + REC_BOX_N);
             let bxi = 0;
-            while bxi < model.boxes.len() {
-              let bx = model.boxes.get(bxi).assume();
+            while bxi < nb {
+              let o = bo + bxi * 7;
               local_line_box(
-                s_loc, e_loc,
-                lv(bx.min.x, bx.min.y, bx.min.z),
-                lv(bx.max.x, bx.max.y, bx.max.z),
-                bx.surface, false, &acc,
+                s_loc, e_loc, blob_v3(&blob, o), blob_v3(&blob, o + 3),
+                blob.load_u32(o + 6) & 0xFF, false, &acc,
               );
               bxi += 1;
             }
+            let vo = blob.load_u32(rec + REC_VERT_OFF);
+            let nv = blob.load_u32(rec + REC_VERT_N);
+            let to = blob.load_u32(rec + REC_TRI_OFF);
+            let nt = blob.load_u32(rec + REC_TRI_N);
             let ti = 0;
-            while ti < model.triangles.len() {
-              let t = model.triangles.get(ti).assume();
-              if t.a < model.vertices.len() and t.b < model.vertices.len()
-                and t.c < model.vertices.len() {
-                let va = model.vertices.get(t.a).assume();
-                let vb = model.vertices.get(t.b).assume();
-                let vc = model.vertices.get(t.c).assume();
+            while ti < nt {
+              let o = to + ti * 4;
+              let ta = blob.load_u32(o);
+              let tb = blob.load_u32(o + 1);
+              let tc = blob.load_u32(o + 2);
+              if ta < nv and tb < nv and tc < nv {
                 local_line_triangle(
                   s_loc, e_loc,
-                  lv(va.x, va.y, va.z),
-                  lv(vb.x, vb.y, vb.z),
-                  lv(vc.x, vc.y, vc.z),
-                  t.surface, &acc,
+                  blob_v3(&blob, vo + ta * 3),
+                  blob_v3(&blob, vo + tb * 3),
+                  blob_v3(&blob, vo + tc * 3),
+                  blob.load_u32(o + 3) & 0xFF, &acc,
                 );
               }
               ti += 1;
@@ -1260,55 +1554,59 @@ pub fn collision_world_sphere(
   while ii < w.instances.len() {
     let &inst = w.instances.at(ii).assume();
     match instance_model_index(&db, &inst) {
-      Some(idx) {
+      Some(_) {
         instance_ensure_aabb(&db, &inst);
-        if aabb_overlap(seg_lo, seg_hi, inst.aabb_min, inst.aabb_max) {
-          let model = db.models.get(idx).assume().model;
+        if inst.aabb_ready and aabb_overlap(seg_lo, seg_hi, inst.aabb_min, inst.aabb_max) {
+          let blob = db.chunks.get(inst.model_chunk as N32).assume();
+          let rec = inst.model_rec;
           let scale = if inst.min_scale > EPS { inst.min_scale } else { 1.0 };
           let r_loc = radius / scale;
           let a_loc = mat4_transform_point(&inst.inv, center);
           let b_loc = mat4_transform_point(&inst.inv, top);
           let (alo, ahi) = aabb_of_segment_radius(a_loc, b_loc, r_loc);
-          let bb = model.bounding_box;
-          let blo = lv(bb.inf.x, bb.inf.y, bb.inf.z);
-          let bhi = lv(bb.sup.x, bb.sup.y, bb.sup.z);
+          let blo = blob_v3(&blob, rec + REC_BB_MIN);
+          let bhi = blob_v3(&blob, rec + REC_BB_MAX);
           if aabb_overlap(alo, ahi, blo, bhi) {
             let best = resolve_new();
+            let so = blob.load_u32(rec + REC_SPH_OFF);
+            let ns = blob.load_u32(rec + REC_SPH_N);
             let si = 0;
-            while si < model.spheres.len() {
-              let s = model.spheres.get(si).assume();
+            while si < ns {
+              let o = so + si * 5;
               resolve_sphere_local(
-                a_loc, b_loc, r_loc,
-                lv(s.center.x, s.center.y, s.center.z),
-                s.radius, s.surface, &best,
+                a_loc, b_loc, r_loc, blob_v3(&blob, o + 1),
+                blob_f32(&blob, o), blob.load_u32(o + 4) & 0xFF, &best,
               );
               si += 1;
             }
+            let bo = blob.load_u32(rec + REC_BOX_OFF);
+            let nb = blob.load_u32(rec + REC_BOX_N);
             let bxi = 0;
-            while bxi < model.boxes.len() {
-              let bx = model.boxes.get(bxi).assume();
+            while bxi < nb {
+              let o = bo + bxi * 7;
               resolve_box_local(
-                a_loc, b_loc, r_loc,
-                lv(bx.min.x, bx.min.y, bx.min.z),
-                lv(bx.max.x, bx.max.y, bx.max.z),
-                bx.surface, &best,
+                a_loc, b_loc, r_loc, blob_v3(&blob, o), blob_v3(&blob, o + 3),
+                blob.load_u32(o + 6) & 0xFF, &best,
               );
               bxi += 1;
             }
+            let vo = blob.load_u32(rec + REC_VERT_OFF);
+            let nv = blob.load_u32(rec + REC_VERT_N);
+            let to = blob.load_u32(rec + REC_TRI_OFF);
+            let nt = blob.load_u32(rec + REC_TRI_N);
             let ti = 0;
-            while ti < model.triangles.len() {
-              let t = model.triangles.get(ti).assume();
-              if t.a < model.vertices.len() and t.b < model.vertices.len()
-                and t.c < model.vertices.len() {
-                let va = model.vertices.get(t.a).assume();
-                let vb = model.vertices.get(t.b).assume();
-                let vc = model.vertices.get(t.c).assume();
+            while ti < nt {
+              let o = to + ti * 4;
+              let ta = blob.load_u32(o);
+              let tb = blob.load_u32(o + 1);
+              let tc = blob.load_u32(o + 2);
+              if ta < nv and tb < nv and tc < nv {
                 resolve_triangle_local(
                   a_loc, b_loc, r_loc,
-                  lv(va.x, va.y, va.z),
-                  lv(vb.x, vb.y, vb.z),
-                  lv(vc.x, vc.y, vc.z),
-                  t.surface, &best,
+                  blob_v3(&blob, vo + ta * 3),
+                  blob_v3(&blob, vo + tb * 3),
+                  blob_v3(&blob, vo + tc * 3),
+                  blob.load_u32(o + 3) & 0xFF, &best,
                 );
               }
               ti += 1;

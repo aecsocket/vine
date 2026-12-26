@@ -725,6 +725,13 @@ impl BufferRuntime {
     Ok(())
   }
 
+  /// Generic typed read: interpret one immutable word as an IEEE-754 f32.
+  /// Avoids a second Vine `F32::from_bits` extrinsic per packed float.
+  fn blob_load_f32_impl(&self, handle: BlobHandle, index: u32) -> Result<f32, u32> {
+    let data = self.blob_data(handle).ok_or(ERR_INVALID)?;
+    data.words.get(index as usize).copied().map(f32::from_bits).ok_or(ERR_BOUNDS)
+  }
+
   fn capacity_impl(&self, handle: BufferHandle) -> Result<u32, u32> {
     let d = unsafe { self.slot_shared(handle)? };
     Ok(d.data.capacity().min(u32::MAX as usize) as u32)
@@ -1723,6 +1730,12 @@ impl BufferRuntime {
           self.cursor_seek_impl(cursor, word_off)
         },
       ),
+      ExtFn(
+        "hivm:buffer:blob_load_f32",
+        move |(handle, index): (BlobHandle, u32)| -> (Result<f32, u32>, BlobHandle) {
+          (self.blob_load_f32_impl(handle, index), handle)
+        },
+      ),
     )
   }
 }
@@ -1795,6 +1808,18 @@ mod tests {
     assert_eq!(rt.blob_load_u32_impl(b, 4).unwrap_err(), ERR_BOUNDS);
     assert_eq!(rt.load_u32_impl(h, 0).unwrap_err(), ERR_STALE);
     assert_eq!(rt.stats().live_buffers, 0);
+  }
+
+  #[test]
+  fn blob_load_f32_preserves_bits() {
+    let rt = BufferRuntime::new();
+    let h = rt.alloc_impl(2).unwrap();
+    rt.store_u32_impl(h, 0, 1.5f32.to_bits()).unwrap();
+    rt.store_u32_impl(h, 1, (-0.25f32).to_bits()).unwrap();
+    let b = rt.freeze_impl(h).unwrap();
+    assert_eq!(rt.blob_load_f32_impl(b, 0).unwrap(), 1.5);
+    assert_eq!(rt.blob_load_f32_impl(b, 1).unwrap(), -0.25);
+    assert_eq!(rt.blob_load_f32_impl(b, 2).unwrap_err(), ERR_BOUNDS);
   }
   #[test]
   fn cursor_stream_roundtrip_bounds_and_ownership() {

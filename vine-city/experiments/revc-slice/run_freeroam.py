@@ -39,6 +39,7 @@ RUNS = [
     ("tests_script", "tests_script.vi", CORE_LIBS),
     ("tests_vehicle", "tests_vehicle.vi", CORE_LIBS),
     ("tests_collision", "tests_collision.vi", CORE_LIBS),
+    ("tests_collision_blob", "tests_collision_blob.vi", CORE_LIBS),
     ("tests_weapon", "tests_weapon.vi", CORE_LIBS),
     ("tests_ped", "tests_ped.vi", CORE_LIBS),
     ("tests_hud", "tests_hud.vi", CORE_LIBS),

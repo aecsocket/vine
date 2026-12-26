@@ -1,0 +1,135 @@
+/// Flat packed Blob CollisionDB tests:
+///  - exact per-model parity against the legacy `geoplg::parse_col_file`
+///    materialized representation (bounds/counts/name lookup) for real COLs
+///  - packed Blob footprint is live after source Buffer free (immutable copy)
+///  - tolerant peds.col fallback still adds 26 valid entries
+///  - malformed/non-COLL buffers are rejected without corrupting the DB
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_collision_blob.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::plugins::geoplg::parse_col_file;
+use #revc::collision::{
+  collision_db_new, collision_db_add_col_file, collision_db_find,
+  collision_db_count, collision_db_blob_bytes, collision_db_model_counts,
+  collision_db_model_bbox, collision_world_new, collision_world_add,
+  collision_world_ground_z, collision_world_line,
+};
+use #revc::math::{Vec3, vec3, mat4_set_translate};
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("COLLISION_BLOB {name} ok=true"); true }
+  else { io.println("COLLISION_BLOB {name} ok=false"); false }
+}
+
+fn compare_file(&io: &IO, label: String, path: String, expect_models: N32) -> Bool {
+  let ok = true;
+  let raw = Buffer::from_file(path).assume();
+  let len = raw.byte_len();
+  let legacy = match parse_col_file(&raw, 0, len) {
+    Ok(v) { v }
+    Err(_) { Array::empty }
+  };
+  let db = collision_db_new();
+  let added = collision_db_add_col_file(&db, &raw, len);
+  // The packed Blob owns its data: the source file buffer can be released.
+  raw.free().or_use(());
+  let n = collision_db_count(&db);
+  let bytes = collision_db_blob_bytes(&db);
+  io.println("COLLISION_BLOB {label} added={added} models={n} legacy={legacy.len()} blob_bytes={bytes}");
+  ok = check(&io, "{label}.count", added == expect_models and n == expect_models) and ok;
+  ok = check(&io, "{label}.blob_bytes_positive_small", bytes > 0 and bytes < 8000000) and ok;
+  let have_legacy = legacy.len() == n and n > 0;
+  let matches = true;
+  let total_s: N32 = 0;
+  let total_l: N32 = 0;
+  let total_b: N32 = 0;
+  let total_v: N32 = 0;
+  let total_t: N32 = 0;
+  let i = 0;
+  while i < n {
+    match collision_db_model_counts(&db, i) {
+      Some(c) {
+        let (ns, nl, nb, nv, nt) = c;
+        total_s += ns; total_l += nl; total_b += nb; total_v += nv; total_t += nt;
+        if have_legacy {
+          let e = legacy.get(i).assume();
+          if ns != e.model.spheres.len() or nl != e.model.lines.len()
+            or nb != e.model.boxes.len() or nv != e.model.vertices.len()
+            or nt != e.model.triangles.len() {
+            matches = false;
+          }
+          match collision_db_model_bbox(&db, i) {
+            Some(bb) {
+              let (lo, hi) = bb;
+              let bmin = e.model.bounding_box.inf;
+              let bmax = e.model.bounding_box.sup;
+              if !vec_near(lo, bmin.x, bmin.y, bmin.z, 0.000001)
+                or !vec_near(hi, bmax.x, bmax.y, bmax.z, 0.000001) {
+                matches = false;
+              }
+            }
+            None() { matches = false; }
+          }
+        }
+      }
+      None() { matches = false; }
+    }
+    i += 1;
+  }
+  io.println("COLLISION_BLOB {label}.totals spheres={total_s} lines={total_l} boxes={total_b} verts={total_v} tris={total_t} legacy_checked={have_legacy.show()}");
+  ok = check(&io, "{label}.legacy_parity_and_totals", matches and (have_legacy or expect_models == 26)) and ok;
+  if i > 0 and have_legacy {
+    let e0 = legacy.get(0).assume();
+    let found = collision_db_find(&db, e0.name);
+    ok = check(&io, "{label}.name_lookup_index0", found == +0) and ok;
+  }
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  if !compare_file(&io, "generic", "vine-city/references/gtavc/models/coll/generic.col", 306) { all_ok = false; }
+  if !compare_file(&io, "vehicles", "vine-city/references/gtavc/models/coll/vehicles.col", 110) { all_ok = false; }
+  if !compare_file(&io, "weapons", "vine-city/references/gtavc/models/coll/weapons.col", 4) { all_ok = false; }
+  if !compare_file(&io, "peds", "vine-city/references/gtavc/models/coll/peds.col", 26) { all_ok = false; }
+
+  // Source Buffer lifetime: free immediately, then query placed instance.
+  let raw = Buffer::from_file("vine-city/references/gtavc/models/coll/generic.col").assume();
+  let len = raw.byte_len();
+  let db = collision_db_new();
+  let _ = collision_db_add_col_file(&db, &raw, len);
+  raw.free().or_use(());
+  let gate = collision_db_find(&db, "BAR_GATEBAR01");
+  let w = collision_world_new();
+  let _ = collision_world_add(&w, gate, mat4_set_translate(vec3(10.0, 10.0, 0.0)));
+  let hit = collision_world_line(&db, &w, vec3(10.0, 10.0, 5.0), vec3(10.0, 10.0, -1.0));
+  let g = collision_world_ground_z(&db, &w, 10.0, 10.0, 5.0, 10.0);
+  let mut_g = false;
+  match g { Some(z) { mut_g = approx(z, 1.0, 0.0001); } None() { } }
+  all_ok = check(&io, "source_buffer_free_query_still_works",
+    gate == +0 and hit.hit and approx(hit.point.z, 1.0, 0.0001) and hit.model == gate and mut_g) and all_ok;
+
+  // Invalid stream leaves counts unchanged.
+  let before = collision_db_count(&db);
+  let junk = Buffer::alloc(4).assume();
+  let _ = junk.fill(0, 4, 0x58585858);
+  let added = collision_db_add_col_file(&db, &junk, 16);
+  junk.free().or_use(());
+  all_ok = check(&io, "invalid_buffer_add_zero", added == 0 and collision_db_count(&db) == before) and all_ok;
+  let empty = collision_db_new();
+  all_ok = check(&io, "empty_db_blob_bytes_zero", collision_db_blob_bytes(&empty) == 0) and all_ok;
+
+  io.println("ALL_REVC_COLLISION_BLOB_TESTS ok={all_ok}");
+}
