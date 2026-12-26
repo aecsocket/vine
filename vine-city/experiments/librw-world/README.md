@@ -64,3 +64,27 @@ path is quarter-resolution block LOD (full reference path retained via
 box segment test, not reVC screen-space occlusion; IMG v1 only (`gta3.img`,
 not audio `cuts.img` IMG v2/ANPK); assembly/render remain single-threaded.
 Details/open work in `slop/LIBRW_WORLD.md`.
+
+## 720p renders (1280×720)
+
+Artifacts in `screenshots_720p/` (PNG previews + PPM captures + exterior stats):
+- `littleha_exterior_720p.png` — 54 drawn placements, 61 instances, 33
+  shared geometries, 13,092 triangles from real warm-up littleha IDE/IPL/IMG.
+- `lh_haiblockc1_720p.png`, `gf_clubhouse1_720p.png` — real VC buildings
+  rendered through `#librw::scene` (full mip decode).
+
+Reproduce exterior:
+```sh
+./target/release/hivm vine-city/experiments/librw-world/render_720p_world.vi \
+  --lib vine-city/librw --lib hivm/hivm --lib vine-city/kernel \
+  --lib provider=vine-city/experiments/librw-world/asset_source.vi --headless
+```
+Building close-ups (extract archive entries to temp first):
+```sh
+python3 vine-city/testbench/img_archive.py --out-dir /tmp/opencode/librw_corpus/720p \
+  --extract lh_haiblockc1.dff --extract lh_haiblockc1.txd \
+  --extract gf_clubhouse1.dff --extract golf_clubhouse1.txd
+./target/release/hivm vine-city/experiments/librw-world/render_720p_buildings.vi \
+  --lib vine-city/librw --lib hivm/hivm --headless
+```
+Convert PPM to PNG with ImageMagick if desired (`magick x.ppm x.png`).
