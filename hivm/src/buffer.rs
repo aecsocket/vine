@@ -1145,6 +1145,11 @@ impl BufferRuntime {
       ExtFn("hivm:buffer:blob_len", move |handle: BlobHandle| -> u32 {
         self.blob_len_impl(handle)
       }),
+      // Stable identity of an immutable blob slot (for generic dedupe/caching;
+      // carries no rendering semantics).
+      ExtFn("hivm:buffer:blob_id", move |handle: BlobHandle| -> (u32, BlobHandle) {
+        (handle.0, handle)
+      }),
       ExtFn(
         "hivm:buffer:blob_load_u32",
         move |(handle, index): (BlobHandle, u32)| -> u32 {
