@@ -476,3 +476,172 @@ changes.
   byte-exact pixels.
 - Scene render cost ~32s for two views; full corpus run ~2.5min.
 - No GPU/device acceleration; all rendering semantics remain Vine software.
+
+---
+
+## Corpus render coverage + integrated scene parity (`exp-librw-oracle4`, Dec 2026)
+
+Status: **implemented and verified** on branch `exp-librw-oracle4` (base
+`c58abe3b`).  Owned paths: `vine-city/testbench/librw/**`,
+`vine-city/experiments/librw-oracle/**`, `slop/ORACLE*.md`; no
+`vine-city/librw/**` edits, no assets/references committed.  Detailed corpus
+note: `slop/ORACLE_CORPUS.md`; regression baseline:
+`slop/ORACLE_PARITY_STATUS.md`.
+
+### What changed
+
+- **GL3 harness (`src/render_capture.cpp`)**:
+  - model metadata now reports `model`/`label` (`--label`), `atomics_dff`/
+    `atomics_rendered`, `hidden_atomics_filtered`, `wheels_attached`, unique
+    rendered geometry/material/vertex/triangle totals, world bounds
+    (`bounds_min/max/center/radius`), `txd_textures`/`txd_dummy_textures`,
+    `material_texture_refs`/`material_dummy_texture_refs`,
+    `skinned_atomics`/`skin_pipeline`;
+  - missing/dummy handling counted explicitly: `LODbuildws07` reports
+    `txd_textures=32`, `txd_dummy_textures=3`,
+    `material_dummy_texture_refs=3`; unpaired `zonecylb.DFF` reports
+    `txd_textures=0`, `material_dummy_texture_refs=1` (verified smoke);
+  - 7 new 320x240 corpus fixtures captured from manifest/IMG extraction:
+    `admiral_front34`/`admiral_raw_front34`, `banshee_front34`/
+    `banshee_raw_front34` (filtered hides 12/8 `_dam/_vlo/_lo` atomics;
+    raw keeps all), `lh_haiblockc1_front34` (11 textures/51 mats),
+    `gf_clubhouse1_front34` paired with `golf_clubhouse1.txd` (19 textures/
+    11 mats), `LODbuildws07_front34` (3 missing TXD refs -> dummy textures);
+  - existing 10 fixture PPMs remained byte-identical (only JSON metadata
+    regenerated with the new accounting fields).
+- **Generic scene asset renderer (`scene_render.vi`)**:
+  - `oracle_render_options(width,height)` / `asset_scene_config(w,h,hide)`;
+  - `render_scene_asset` loads arbitrary DFF+TXD via `load_clump_scene` with
+    explicit raw/filtered config, derives camera from scene bounds, renders
+    through `#librw::scene`/`#librw::render`, writes PPM + metadata JSON;
+  - `render_infernus_mode` renders wheels-only or no-wheels-only targets so
+    the two Infernus views can run in parallel; `render_scene_pair` preserved.
+- **Scene parity runner (`run_scene_parity.py`)**:
+  - extracts manifest corpus entries at run time into temp corpus dir, renders
+    11 targets: Infernus wheels/no-wheels, admiral/banshee filtered+raw,
+    player/wmyri bind-pose skinned peds, lh_haiblockc1/gf_clubhouse1
+    buildings, LODbuildws07 missing/dummy texture case;
+  - parallel independent hivm tasks (`--workers`, default 4; single run ~40s
+    same wall time as prior 2-render sequential run); `--runs 2` checks
+    determinism across all outputs; `--skip-assets` renders only Infernus;
+  - per-asset metadata checks against GL3 fixture metadata (8/8 each, 9/9
+    peds: atomics, hidden filtering, real TXD textures, unresolved/dummy refs,
+    unique used geoms/materials/verts/tris, bounds center/radius, skin
+    atomics/rigs, wheels);
+  - report schema `librw-scene-parity-report/2`; `run_parity.py` embeds
+    render/asset metrics and asset metadata summary.
+- **`run_parity.py`**: extracts all corpus render assets, captures **17** GL3
+  scenarios twice (old 10 + new 7), adds corpus render known diffs, passes
+  `--corpus-dir`/`--scene-workers`; `--skip-corpus` default fast subset remains
+  feasible (~scene 40s + data dump + 17 captures).
+- **Makefile**: added `update-fixtures` and `scene-parity-determinism`;
+  build dir remains `/tmp/opencode/librw-oracle-build`.
+
+### Findings / metrics
+
+Scene parity vs GL3 fixtures (all `ok=true`; coverage IoU / MAE / pct>8):
+
+- Infernus+wheels: 12359/12359, IoU 1.0, MAE 1.007, 5.182% (GL3 shading diff).
+- Infernus no-wheels: 11983/12875, IoU 0.9148, MAE 4.8415, 13.534% (raw
+  unfiltered oracle + raw bounds vs filtered scene).
+- Admiral filtered/raw: IoU 1.0 both; MAE 0.7926 / 0.2976; pct>8 3.016% /
+  1.064%.
+- Banshee filtered/raw: IoU 1.0 both; MAE 0.2171 / 0.1496; pct>8 0.961% /
+  0.444%.
+- Player/wmyri peds bind pose: IoU 0.9973 / 0.9979, MAE 0.0945 / 0.0725,
+  pct>8 0.094% / 0.055% (per-vertex skinning/weight quantization known diff);
+  scene metadata skin_atomics=1, rigs=1 matching GL3 `skinned_atomics=1`.
+- lh_haiblockc1: IoU 1.0, MAE 2.4939, pct>8 6.314%.
+- gf_clubhouse1: IoU 1.0, MAE 7.8485, pct>8 12.227% (higher shading delta,
+  still tolerance-bounded).
+- LODbuildws07: coverage IoU 1.0, non-bg 26100/26100; MAE 67.8238, pct>8
+  33.984% — **known diff** missing/dummy textures: GL3 renders 3 dummy-textured
+  materials black (2 colors), scene has 3 unresolved refs and draws fallback
+  material colors (150 colors); coverage-only check with loose sanity bounds.
+  Metadata: scene textures 29 vs GL3 32-3 dummy, unresolved_refs 3 vs GL3
+  material_dummy_refs 3.
+
+New fixture hashes (`fixtures/librw_render_*.ppm`, all deterministic twice):
+
+- `admiral_front34`: `b3ef9ea47fcfbe1b`, non-bg 11997, bbox `[92,85,263,203]`
+- `admiral_raw_front34`: `eff6c5fa092161e8`, non-bg 12982, bbox `[91,79,270,201]`
+- `banshee_front34`: `db1e48dff85cd5d4`, non-bg 11036, bbox `[93,88,263,200]`
+- `banshee_raw_front34`: `2228102487e65513`, non-bg 11440, bbox `[93,84,266,197]`
+- `lh_haiblockc1_front34`: `0818416aeba0f202`, non-bg 5482, bbox `[29,109,245,164]`
+- `gf_clubhouse1_front34`: `6c77c60fb1399826`, non-bg 9460, bbox `[73,86,236,192]`
+- `LODbuildws07_front34`: `356207fd114cbeb7`, non-bg 26100, bbox `[57,65,286,231]`
+
+### Alternatives considered (new work)
+
+1. **Only filtered or only raw vehicle fixtures** — rejected: captured both
+   for admiral/banshee so scene `hide_damaged=true/false` both verify with
+   exact coverage and hidden-atomic counts (12/8 vs 0); costs extra 226KB PPMs
+   but renders run in parallel with no wall-time penalty.
+2. **Hard-code one scene program per asset** — rejected: added
+   `render_scene_asset` + generated temp entrypoints from manifest paths, same
+   pattern as generic data dumper; scales to more corpus assets without
+   tracked per-asset Vine code.
+3. **One hivm process rendering all assets sequentially** — rejected: 11
+   renders would take ~110s+; split Infernus pair plus independent asset tasks
+   across temp entrypoints run by ThreadPoolExecutor (`--workers 4` default,
+   ~40s total; deterministic outputs verified with `--runs 2`).  Alternative
+   parallelizing inside Vine/library rejected (no host threading assumptions in
+   `#librw`; harness-level process parallelism is independent and tunable;
+   host has 32 cores, ~0.7GB/proc; `--workers 1` restores sequential).
+4. **160x120 for new corpus fixtures** — rejected: benchmarks showed per-render
+   cost nearly resolution-independent (scene load/texture decode/frame setup
+   dominate; 160 vs 320 similar wall time); kept 320x240 consistency with
+   existing model fixtures (new fixtures 226KB each).  Synthetic fixtures remain
+   160x120.
+5. **Attach wheels to admiral/banshee** — deferred: wheels already covered on
+   Infernus corrected path; generic wheel attachment for other vehicles would
+   need asset-specific wheel source/frame mapping not required by task ("wheels
+   optional if practical"). Raw/filtered vehicle coverage gives stronger
+   atomic-filter parity evidence.
+6. **Exclude LODbuildws07 or make scene emulate dummy-black** — rejected:
+   excluded would leave missing/dummy texture path untested in render parity;
+   forcing scene to emit black dummy textures would change library/renderer
+   semantics outside ownership.  Chose fixture + explicit metadata counts +
+   coverage-only tolerance with documented known diff.
+7. **Full oracle NULL dump metadata check per corpus asset in scene runner** —
+   rejected for speed/repo size: `run_corpus.py` already checks full data parity
+   over manifest; scene runner compares against lightweight GL3 fixture
+   metadata (atomics/bounds/textures/dummy/skin/used geometry totals) and stays
+   independent of the ~2.5min corpus run.  Infernus+wheels retains full oracle
+   NULL metadata check (10/10).
+8. **Keep old fixture JSON schema and only add new fields on new fixtures** —
+   rejected: regenerated all model fixture JSONs with `--update-fixtures` for
+   schema consistency; verified all existing PPM sha256/fnv1a64 hashes
+   unchanged.  Synthetic JSONs unchanged.
+9. **Store scene metadata JSON in repo** — rejected: per-asset metadata can be
+   ~115KB; runner keeps it in temp work dir and stores summarized counts/checks
+   only in `scene_parity_report.json`; only small PPM/JSON fixtures + reports
+   committed.
+
+### Known gaps / limitations (new)
+
+- Cross-backend pixel parity remains tolerance-based, not byte-exact; gf
+  building shading delta (MAE 7.85) is largest resolved non-dummy case.
+- LODbuildws07 pixel colors differ intentionally due to missing dummy
+  textures; only coverage/metadata parity asserted.
+- Skinned ped bind pose only; no animation clip applied in render oracle/scene
+  path; small per-vertex differences from software vs GL3 skinning/weight
+  quantization.
+- Missing/unpaired DFF textures: GL3 creates raster-less dummy textures
+  (black), scene records unresolved refs and uses fallback/untextured material
+  colors; metadata accounts for both; no attempt to unify dummy rendering.
+- Parallel harness uses up to 4 hivm processes (~0.7GB each observed at
+  320x240); `--workers` controls memory/CPU tradeoff.  Render time is dominated
+  by per-asset scene load/frame overhead rather than resolution.
+- No `vine-city/librw/**` modules changed; corpus game bytes and extracted
+  entries remain under `/tmp/opencode` only.
+
+### Reproduce (`exp/librw-oracle4`)
+
+```sh
+cd /var/home/boris/Projects/worktrees/vine-city/exp-librw-oracle4
+export PATH="$HOME/.cargo/bin:$PATH"
+./vine-city/testbench/librw/build.sh all
+python3 vine-city/testbench/librw/run_parity.py --skip-build --skip-corpus
+python3 vine-city/testbench/librw/run_scene_parity.py --runs 2
+```

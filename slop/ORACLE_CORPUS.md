@@ -236,3 +236,64 @@ Status: **implemented and verified** on branch `exp/librw-oracle3` (base
   scene metadata 10/10 checks (16 textures/49 mip levels hashes, 13 geoms /
   2542 verts / 2025 tris / 44 mats, atomics/preprocessing, MatFX resolution,
   lights/cameras).
+
+---
+
+## Corpus render + scene parity integration (`exp/librw-oracle4`, Dec 2026)
+
+Status: **implemented and verified** on base `c58abe3b`.  Extends the manifest
+corpus from data-dump-only to GL3 render fixtures + `#librw::scene` parity.
+Owned paths: `vine-city/testbench/librw/**`,
+`vine-city/experiments/librw-oracle/**`, `slop/ORACLE*.md`; `vine-city/librw/**`
+untouched; archive entries extracted to `/tmp/opencode` only.  Cross-links:
+`slop/ORACLE.md` (new wave details/alternatives), `slop/ORACLE_PARITY_STATUS.md`.
+
+- **Manifest render subset** (same `corpus_manifest.json`, no game bytes):
+  - vehicles `admiral` + `banshee`, each paired DFF/TXD from `gta3.dir`:
+    filtered (`--filter-hidden`: 12/8 `_dam/_vlo/_lo` atomics removed) and raw
+    all-atomics fixtures;
+  - skinned peds `player`/`wmyri` (existing bind-pose fixtures reused; scene
+    path now runs Skin/HAnim rig+palette, checking `skinned_atomics=1`,
+    `skin_atomics=1`, `rigs=1`);
+  - world buildings `lh_haiblockc1` (own TXD, 11 textures/51 materials) and
+    `gf_clubhouse1` paired with differently-named `golf_clubhouse1.txd`
+    (19 textures/11 materials);
+  - world LOD `LODbuildws07`: TXD parses 29 real textures but DFF references 3
+    missing names; librw GL3 appends 3 raster-less dummy textures and renders
+    them black (`txd_textures=32`, `txd_dummy_textures=3`,
+    `material_dummy_texture_refs=3`, 2 unique colors); `#librw::scene` parses
+    the 29 TXD textures unchanged, records `unresolved_texture_refs=3`, and
+    renders fallback material colors (150 colors).  Fixture tracked with
+    coverage-only tolerance + documented known diff; metadata checks confirm
+    texture/dummy counts match.
+  - Standalone unpaired smoke: `zonecylb.DFF` without TXD rendered by
+    `render_capture` reports `txd_textures=0`, `material_dummy_texture_refs=1`
+    (no crash); `arrow.DFF` untextured works.  Not committed as fixtures
+    (already data-checked in corpus).
+- **New GL3 fixtures** (320x240 P6 PPM + metadata JSON, deterministic twice):
+  `librw_render_admiral_front34` (`b3ef9ea47fcfbe1b`, 11997 nonbg),
+  `admiral_raw_front34` (`eff6c5fa092161e8`, 12982),
+  `banshee_front34` (`db1e48dff85cd5d4`, 11036),
+  `banshee_raw_front34` (`2228102487e65513`, 11440),
+  `lh_haiblockc1_front34` (`0818416aeba0f202`, 5482),
+  `gf_clubhouse1_front34` (`6c77c60fb1399826`, 9460),
+  `LODbuildws07_front34` (`356207fd114cbeb7`, 26100).  Existing 10 fixture PPMs
+  unchanged; only model JSON metadata expanded (new fields: model/label,
+  atomics/geometry/material/vertex/triangle totals, TXD/dummy counts, bounds).
+- **Scene parity** (`run_scene_parity.py`):
+  - 11 renders: Infernus wheels/no-wheels + 9 corpus asset scenarios
+    (admiral/banshee filtered+raw, player/wmyri, lh_haiblockc1,
+    gf_clubhouse1, LODbuildws07); independent hivm tasks in parallel
+    (`--workers` default 4) produce all outputs in ~40s single run;
+  - exact coverage IoU 1.0 for corrected Infernus, all four vehicle modes,
+    both buildings and LOD; peds IoU 0.9973/0.9979 with tiny per-vertex
+    differences; LOD color diff intentional/documented;
+  - metadata checks vs GL3 fixture metadata: 8/8 non-ped, 9/9 ped; Infernus
+    NULL oracle metadata 10/10;
+  - `run_parity.py` passes `--corpus-dir`/`--scene-workers`, reports 17/17
+    GL3 render scenarios + 11 scene renders + all capture/known-diff data.
+- **Known missing/dummy-texture caveat**: this is a renderer-behavior diff, not
+  a data parity failure (corpus data dump still 27917/27917 match; LOD dummy
+  dictionary artifact already documented above).  Scene path deliberately does
+  not mutate TXD or synthesize dummy black textures; coverage/metadata are
+  matched, colors are known-diff.

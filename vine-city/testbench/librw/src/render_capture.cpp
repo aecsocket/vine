@@ -14,7 +14,7 @@
  *                  [--fog-start F] [--fog-color RRGGBB]
  *                  [--cull none|back|front] [--ztest 0|1] [--zwrite 0|1]
  *                  [--filter NAME] [--wheels-dff FILE --wheels-txd FILE]
- *                  [--filter-hidden]
+ *                  [--filter-hidden] [--label NAME]
  *                  [--meta OUT.json] [--clear RRGGBB] [--clumpview-frame]
  *
  * Synthetic scenario mode:
@@ -432,6 +432,85 @@ attachWheelRims(Clump *infClump, const FrameMap &infMap,
 	return attached;
 }
 
+static bool
+isDummyTexture(Texture *t)
+{
+	if(!t) return true;
+	Raster *r = t->raster;
+	if(!r) return true;
+	if(r->width <= 0 || r->height <= 0) return true;
+	if((r->flags & Raster::DONTALLOCATE) != 0) return true;
+	return false;
+}
+
+struct ModelTextureStats
+{
+	int txd_textures = 0;
+	int txd_dummy_textures = 0;
+	int material_texture_refs = 0;
+	int material_dummy_texture_refs = 0;
+};
+
+static void
+countDictTextures(TexDictionary *txd, ModelTextureStats &st)
+{
+	if(!txd) return;
+	FORLIST(lnk, txd->textures){
+		Texture *t = Texture::fromDict(lnk);
+		st.txd_textures++;
+		if(isDummyTexture(t)) st.txd_dummy_textures++;
+	}
+}
+
+static void
+countClumpTextures(Clump *clump, ModelTextureStats &st)
+{
+	if(!clump) return;
+	std::set<Geometry*> seen;
+	FORLIST(lnk, clump->atomics){
+		Atomic *a = Atomic::fromClump(lnk);
+		Geometry *g = a->geometry;
+		if(!g || !seen.insert(g).second) continue;
+		for(int32_t i = 0; i < g->matList.numMaterials; i++){
+			Material *m = g->matList.materials[i];
+			if(!m || !m->texture) continue;
+			st.material_texture_refs++;
+			if(isDummyTexture(m->texture)) st.material_dummy_texture_refs++;
+		}
+	}
+}
+
+struct ModelGeometryStats
+{
+	int geometries = 0;
+	int materials = 0;
+	int vertices = 0;
+	int triangles = 0;
+};
+
+static void
+countClumpGeometries(Clump *clump, ModelGeometryStats &st)
+{
+	if(!clump) return;
+	std::set<Geometry*> seen;
+	FORLIST(lnk, clump->atomics){
+		Atomic *a = Atomic::fromClump(lnk);
+		Geometry *g = a->geometry;
+		if(!g || !seen.insert(g).second) continue;
+		st.geometries++;
+		st.materials += g->matList.numMaterials;
+		st.vertices += g->numVertices;
+		st.triangles += g->numTriangles;
+	}
+}
+
+static std::string
+baseName(const std::string &path)
+{
+	size_t p = path.find_last_of("/\\");
+	return p == std::string::npos ? path : path.substr(p + 1);
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -440,6 +519,7 @@ struct Args
 {
 	std::string scenario;
 	std::string dff, txd, wheelsDff, wheelsTxd, out, meta, view = "front34";
+	std::string label;
 	int width = 320, height = 240;
 	float focal = 2.1f;
 	float fov = 0.0f;
@@ -480,6 +560,7 @@ parseArgs(int argc, char **argv, Args &a)
 		else if(s == "--wheels-txd") a.wheelsTxd = need();
 		else if(s == "--out") a.out = need();
 		else if(s == "--meta") a.meta = need();
+		else if(s == "--label") a.label = need();
 		else if(s == "--view") a.view = need();
 		else if(s == "--scenario") a.scenario = need();
 		else if(s == "--width") a.width = atoi(need().c_str());
@@ -530,6 +611,7 @@ parseArgs(int argc, char **argv, Args &a)
 				"       [--width W --height H] [--view front34|rear34|top]\n"
 				"       [--focal F | --fov DEG] [--near N] [--far F] [--meta FILE]\n"
 				"       [--clear RRGGBB] [--clumpview-frame] [--filter-hidden]\n"
+				"       [--label NAME]\n"
 				"       [--wheels-dff FILE --wheels-txd FILE]\n"
 				"       [--scenario synthetic_alpha|synthetic_lighting|\n"
 				"        synthetic_fog|synthetic_mip|synthetic_im2d_charset]\n");
@@ -707,7 +789,7 @@ destroyCamera(Camera *cam)
 // ---------------------------------------------------------------------------
 
 static void
-clumpWorldBounds(Clump *clump, V3d &center, float &radius)
+clumpWorldBounds(Clump *clump, V3d &center, float &radius, V3d &outMin, V3d &outMax)
 {
 	bool any = false;
 	V3d mn = {0,0,0}, mx = {0,0,0};
@@ -731,14 +813,18 @@ clumpWorldBounds(Clump *clump, V3d &center, float &radius)
 		}
 	}
 	if(!any){
+		mn.set(0,0,0);
+		mx.set(0,0,0);
 		center.set(0,0,0);
 		radius = 1.0f;
+		outMin = mn; outMax = mx;
 		return;
 	}
 	center = scale(add(mn, mx), 0.5f);
 	V3d d = scale(sub(mx, mn), 0.5f);
 	radius = length(d);
 	if(radius < 0.001f) radius = 1.0f;
+	outMin = mn; outMax = mx;
 }
 
 static int
@@ -756,6 +842,8 @@ runModel(const Args &args)
 		if(txd) txd->destroy();
 		return 1;
 	}
+	int atomicsDff = 0;
+	FORLIST(lnk, clump->atomics) atomicsDff++;
 
 	FrameMap infMap;
 	bool needInfMap = args.filterHidden || !args.wheelsDff.empty();
@@ -827,9 +915,9 @@ runModel(const Args &args)
 
 	world->addClump(clump);
 
-	V3d center;
+	V3d center, boundsMin, boundsMax;
 	float radius;
-	clumpWorldBounds(clump, center, radius);
+	clumpWorldBounds(clump, center, radius, boundsMin, boundsMax);
 
 	V3d eye, target = center, up = {0.0f, 0.0f, 1.0f};
 	float dist = radius * 2.15f;
@@ -874,19 +962,59 @@ runModel(const Args &args)
 	world->render();
 	cam->endUpdate();
 
-	char extra[512];
-	snprintf(extra, sizeof(extra),
-	         "\"wheels_attached\":%d,\"hidden_atomics_filtered\":%d,"
-	         "\"preprocessing\":\"%s\",\"wheel_detail\":\"%s\""
-	         ",\"cull\":%d,\"ztest\":%d,\"zwrite\":%d",
-	         wheelAttached, filtered,
-	         (args.filterHidden || wheelAttached) ? "corrected" : "none",
-	         wheelDetail.c_str(), args.cull, args.ztest, args.zwrite);
+	// Texture/dummy and geometry accounting (after filtering/wheel attach, so
+	// dummy textures appended to the body/wheel dicts by DFF resolution are
+	// included).  These metadata fields do not affect rendered pixels.
+	ModelTextureStats texStats;
+	countDictTextures(txd, texStats);
+	countDictTextures(wheelTxd, texStats);
+	countClumpTextures(clump, texStats);
+	ModelGeometryStats geoStats;
+	countClumpGeometries(clump, geoStats);
+	int atomicsRendered = 0;
+	FORLIST(lnk, clump->atomics) atomicsRendered++;
+
+	std::string modelName = baseName(args.dff);
+	std::string modelLabel = args.label.empty() ? modelName : args.label;
+	std::string extra;
+	{
+		char buf[1024];
+		snprintf(buf, sizeof(buf),
+		         "\"model\":\"%s\",\"label\":\"%s\""
+		         ",\"atomics_dff\":%d,\"atomics_rendered\":%d"
+		         ",\"geometries\":%d,\"materials\":%d"
+		         ",\"vertices\":%d,\"triangles\":%d"
+		         ",\"txd_textures\":%d,\"txd_dummy_textures\":%d"
+		         ",\"material_texture_refs\":%d"
+		         ",\"material_dummy_texture_refs\":%d"
+		         ",\"bounds_min\":[%.9g,%.9g,%.9g]"
+		         ",\"bounds_max\":[%.9g,%.9g,%.9g]"
+		         ",\"bounds_center\":[%.9g,%.9g,%.9g]"
+		         ",\"bounds_radius\":%.9g"
+		         ",\"wheels_attached\":%d,\"hidden_atomics_filtered\":%d,"
+		         "\"preprocessing\":\"%s\",\"wheel_detail\":\"%s\""
+		         ",\"cull\":%d,\"ztest\":%d,\"zwrite\":%d",
+		         modelName.c_str(), modelLabel.c_str(),
+		         atomicsDff, atomicsRendered,
+		         geoStats.geometries, geoStats.materials,
+		         geoStats.vertices, geoStats.triangles,
+		         texStats.txd_textures, texStats.txd_dummy_textures,
+		         texStats.material_texture_refs,
+		         texStats.material_dummy_texture_refs,
+		         boundsMin.x, boundsMin.y, boundsMin.z,
+		         boundsMax.x, boundsMax.y, boundsMax.z,
+		         center.x, center.y, center.z, radius,
+		         wheelAttached, filtered,
+		         (args.filterHidden || wheelAttached) ? "corrected" : "none",
+		         wheelDetail.c_str(), args.cull, args.ztest, args.zwrite);
+		extra = buf;
+	}
 	if(skinnedAtomics > 0){
-		size_t n = strlen(extra);
-		snprintf(extra + n, sizeof(extra) - n,
+		char sbuf[128];
+		snprintf(sbuf, sizeof(sbuf),
 		         ",\"skinned_atomics\":%d,\"skin_pipeline\":\"gl3_skin\"",
 		         skinnedAtomics);
+		extra += sbuf;
 	}
 	int rc = captureImage(cam, args, extra, target, up);
 

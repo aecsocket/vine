@@ -209,6 +209,38 @@ def scenario_defs(asset_root: Path, extra_assets: dict | None = None) -> list[di
                 "args": ["--dff", str(paths["dff"]), "--txd", str(paths["txd"]),
                          "--view", "front34", "--width", "320", "--height", "240"],
             })
+    # Representative VC corpus vehicles, world buildings and LOD from the
+    # manifest.  Filtered variants mirror scene default preprocessing
+    # (drop _dam/_vlo/_lo atomics); raw variants keep all atomics.
+    corpus_specs = [
+        ("admiral", "admiral_front34", "Admiral vehicle (filtered hidden _dam/_vlo/_lo atomics)",
+         ["--filter-hidden"]),
+        ("admiral", "admiral_raw_front34", "Admiral vehicle (raw all atomics, no hidden filtering)",
+         []),
+        ("banshee", "banshee_front34", "Banshee vehicle (filtered hidden _dam/_vlo/_lo atomics)",
+         ["--filter-hidden"]),
+        ("banshee", "banshee_raw_front34", "Banshee vehicle (raw all atomics, no hidden filtering)",
+         []),
+        ("lh_haiblockc1", "lh_haiblockc1_front34",
+         "Little Haiti world building lh_haiblockc1 (skymipmap/DXT building)", ["--filter-hidden"]),
+        ("gf_clubhouse1", "gf_clubhouse1_front34",
+         "Golf clubhouse building gf_clubhouse1 paired with golf_clubhouse1.txd", ["--filter-hidden"]),
+        ("LODbuildws07", "LODbuildws07_front34",
+         "World LOD LODbuildws07 (3 DFF texture refs missing from TXD -> librw dummy textures)",
+         ["--filter-hidden"]),
+    ]
+    for aid, name, desc, flags in corpus_specs:
+        paths = extra_assets.get(aid)
+        if not paths or "dff" not in paths or "txd" not in paths:
+            continue
+        defs.append({
+            "name": name,
+            "scenario": "model",
+            "description": desc,
+            "width": 320, "height": 240, "clear": "1b222c",
+            "args": ["--dff", str(paths["dff"]), "--txd", str(paths["txd"]),
+                     *flags, "--view", "front34", "--width", "320", "--height", "240"],
+        })
     return defs
 
 
@@ -224,6 +256,7 @@ def main() -> int:
     ap.add_argument("--skip-scene", action="store_true")
     ap.add_argument("--scene-report", default=str(SCENE_REPORT_DEFAULT))
     ap.add_argument("--scene-runs", type=int, default=1)
+    ap.add_argument("--scene-workers", type=int, default=4)
     ap.add_argument("--update-fixtures", action="store_true",
                     help="write freshly captured render PPM/JSON into fixtures/")
     ap.add_argument("--work-dir", default=str(WORK))
@@ -332,7 +365,8 @@ def main() -> int:
                      "all_fixture_matches": True}
     if not args.skip_render:
         extra_assets = extract_manifest_assets(
-            {"player", "wmyri"}, ASSETS, WORK / "corpus")
+            {"player", "wmyri", "admiral", "banshee", "lh_haiblockc1",
+             "gf_clubhouse1", "LODbuildws07"}, ASSETS, WORK / "corpus")
         for idx, sc in enumerate(scenario_defs(ASSETS, extra_assets)):
             name = sc["name"]
             fixture_ppm = fixtures / f"librw_render_{name}.ppm"
@@ -435,6 +469,29 @@ def main() -> int:
                        "(lighting/filtering/blend/mip implementation); corrected wheels "
                        "coverage matches with IoU 1.0, shading differences are informational.",
         })
+        known_diffs.extend([
+            {
+                "id": "render_corpus_atomic_modes",
+                "summary": "Corpus vehicles admiral/banshee captured both filtered "
+                           "(hidden _dam/_vlo/_lo atomics removed, matches #librw::scene "
+                           "default hide_damaged) and raw all-atomics GL3 fixtures; scene "
+                           "parity checks both modes with IoU 1.0 coverage.",
+            },
+            {
+                "id": "render_missing_dummy_textures",
+                "summary": "LODbuildws07.dff references 3 textures absent from its TXD; "
+                           "librw GL3 creates raster-less dummy textures and renders those "
+                           "materials black, while #librw::scene records 3 unresolved refs "
+                           "and draws material fallback colors. Coverage matches IoU 1.0; "
+                           "pixel colors are an expected known diff.",
+            },
+            {
+                "id": "render_skinning_per_vertex",
+                "summary": "Skinned ped fixtures (player/wmyri bind pose) use GL3 GPU skin "
+                           "pipeline vs Vine software per-vertex skinning/weight quantization; "
+                           "coverage IoU ~0.997 with tiny per-pixel differences.",
+            },
+        ])
     report["render"] = render_report
 
     # ------------------------------------------------------------------
@@ -448,7 +505,9 @@ def main() -> int:
             "--out-dir", str(WORK / "scene"),
             "--report", str(scene_report_path),
             "--asset-root", str(ASSETS),
+            "--corpus-dir", str(WORK / "corpus"),
             "--runs", str(args.scene_runs),
+            "--workers", str(args.scene_workers),
         ])
         if r.returncode != 0:
             failures.append("scene_parity_failed")
@@ -464,10 +523,16 @@ def main() -> int:
                         "checks": entry.get("checks"),
                         "ok": entry.get("ok"),
                         "known_diffs": entry.get("known_diffs"),
+                        "metadata_checks": (
+                            {k: v for k, v in (entry.get("metadata_checks") or {}).items()
+                             if k in ("ok", "checks", "passed", "failed")}
+                            if entry.get("metadata_checks") else None
+                        ),
                     }
                     for name, entry in sr.get("renders", {}).items()
                 },
                 "metadata": sr.get("metadata"),
+                "asset_metadata_checks": sr.get("asset_metadata_checks"),
             }
             if not scene_summary.get("ok", False):
                 if "scene_parity_failed" not in failures:
@@ -529,6 +594,9 @@ def main() -> int:
         "scene_wheels_metrics": scene_summary.get("wheels_metrics"),
         "scene_nowheels_metrics": scene_summary.get("nowheels_metrics"),
         "scene_metadata_checks": scene_summary.get("metadata_checks"),
+        "scene_asset_renders": scene_summary.get("asset_renders"),
+        "scene_asset_renders_ok": scene_summary.get("asset_renders_ok"),
+        "scene_assets_ok": scene_summary.get("assets_ok"),
     }
     out = Path(args.report)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -557,7 +625,9 @@ def main() -> int:
             print(f"  scene {name}: IoU={m.get('nonbg_iou')} "
                   f"MAE={m.get('mean_abs_channel')} "
                   f"pct>8={m.get('pct_pixels_diff_gt8')} ok={entry.get('ok')}")
-        print(f"  scene metadata: {scene_summary.get('metadata_checks')} ok={scene_ok}")
+        print(f"  scene metadata: {scene_summary.get('metadata_checks')} "
+              f"asset_renders={scene_summary.get('asset_renders_ok')}/"
+              f"{scene_summary.get('asset_renders')} ok={scene_ok}")
     return 0 if report["summary"]["ok"] else 1
 
 

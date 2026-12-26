@@ -5,6 +5,10 @@
 #   ./build.sh dump     # build only the NULL-platform librw_dump oracle
 #   ./build.sh render   # build only the GL3 offscreen render_capture oracle
 #
+# render_capture model metadata includes asset model/label, filtered/rendered
+# atomics, geometry/triangle counts, TXD/missing dummy texture counts, bounds
+# and preprocessing flags (no extra build dependency; still /tmp/opencode).
+#
 # Reference clone, headers and build outputs live outside this repository
 # (default build dir /tmp/opencode/librw-oracle-build; override with
 # LIBRW_ORACLE_BUILD or LIBRW_REF / SDL2_INCLUDE / SDL2_LIB).

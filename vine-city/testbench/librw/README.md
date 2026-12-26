@@ -11,13 +11,16 @@ Artifacts:
   Emits deterministic JSON with exact values/hashes for clumps, frames,
   atomics, geometries, materials, plugins, and TXD dictionaries/textures.
 - `src/render_capture.cpp` — GL3 offscreen rendering oracle.  Uses SDL2's
-  `offscreen` EGL driver (Mesa llvmpipe) to render a DFF(+TXD) model scene
-  (with optional corrected wheels attachment / hidden-atomic filtering and
-  configurable camera/lights/fog/render states; skinned-ped models explicitly
-  attach the GL3 Skin pipeline) or a synthetic scenario (alpha/blend,
-  lighting, fog, texture filter/mip, MatFX ENVMAP + DUAL/UVTRANSFORM fallback,
-  im2d+charset), writing a P6 PPM + JSON metadata.  No X11/Wayland server
-  needed.
+  `offscreen` EGL driver (Mesa llvmpipe) to render any DFF(+TXD) model scene
+  (Infernus+wheels, corpus vehicles `admiral`/`banshee`, skinned peds
+  `player`/`wmyri`, world buildings/LODs; with optional corrected wheels
+  attachment / hidden-atomic filtering and configurable camera/lights/fog/
+  render states; skinned-ped models explicitly attach the GL3 Skin pipeline) or
+  a synthetic scenario (alpha/blend, lighting, fog, texture filter/mip, MatFX
+  ENVMAP + DUAL/UVTRANSFORM fallback, im2d+charset), writing a P6 PPM + JSON
+  metadata (model/label, atomics/filtered/wheels, geometries/materials/
+  vertices/triangles, TXD/real vs raster-less dummy texture counts, bounds,
+  lights/camera).  No X11/Wayland server needed.
 - `build.sh`, `Makefile` — direct `g++`/`gcc` build (no cmake/premake needed).
 - `compare.py` — legacy Vine `mesh_lib` parser comparison (temporary appended
   exporter over tracked `mesh-base/mesh_lib.vi`, plus existing
@@ -33,12 +36,15 @@ Artifacts:
   extractor/oracle/Vine/compare runner.  Extracts archive entries to a temp
   work dir (default `/tmp/opencode/librw-oracle-corpus`).
 - `scene_render.vi` + `run_scene_parity.py` — `#librw::scene` render parity
-  harness (generated entrypoint calls `render_scene_pair`): renders
-  Infernus+wheels and filtered Infernus no-wheels through the new
-  `#librw::scene`/`#librw::render` modules with oracle camera/lights/render
-  options, compares against the committed GL3 fixtures with tolerance
-  metrics, checks scene metadata against the oracle NULL dump, and writes
-  `scene_parity_report.json`.
+  harness: generated temp entrypoints render Infernus+wheels/no-wheels plus
+  corpus vehicles (`admiral`/`banshee` filtered and raw), skinned peds
+  (`player`/`wmyri` bind pose), buildings (`lh_haiblockc1`, `gf_clubhouse1`)
+  and `LODbuildws07` (3 missing/dummy textures) through `#librw::scene`/
+  `#librw::render` with oracle camera/lights/render options, compare PPMs
+  against committed GL3 fixtures with tolerance/known-diff metrics, check
+  scene metadata counts/bounds/textures against the GL3 fixture metadata, and
+  write `scene_parity_report.json`.  Independent scene tasks run in parallel
+  (default 4 hivm processes; deterministic).
 - `run_parity.py` — end-to-end parity runner: builds oracle binaries, runs
   Infernus+wheels and corpus data comparisons, runs `#librw::scene` render
   parity, captures all GL3 render scenarios twice for determinism/fixture
@@ -98,9 +104,10 @@ committed.
   lib64/lib paths).
 
 `make` convenience targets: `make dump`, `make render`, `make compare`,
-`make oracle`, `make render-fixture`, `make parity`, `make parity-fast`
-(`--skip-build --skip-corpus`), `make scene-parity`, `make corpus`, `make
-clean` (removes only the external build dir).
+`make oracle`, `make render-fixture`, `make update-fixtures`, `make parity`,
+`make parity-fast` (`--skip-build --skip-corpus`), `make scene-parity`,
+`make scene-parity-determinism` (`--runs 2`), `make corpus`, `make clean`
+(removes only the external build dir).
 
 ## `librw_dump` CLI and output schema
 
@@ -299,13 +306,23 @@ documented gap/untested area.
 - model options: `--fov DEG`, custom camera `--eye/--target/--up x,y,z`,
   `--ambient r,g,b`, `--directional r,g,b`, `--dir-angle DEG`, `--fog-start F`,
   `--fog-color RRGGBB`, `--cull none|back|front`, `--ztest 0|1`,
-  `--zwrite 0|1`, `--filter NAME`, `--filter-hidden`;
+  `--zwrite 0|1`, `--filter NAME`, `--filter-hidden`, `--label NAME`;
 - corrected wheels assembly: `--wheels-dff FILE --wheels-txd FILE` loads a
   second DFF/TXD pair, finds `wheel_rim_l0` via raw NodeName frame mapping,
   scales its geometry vertices/bounds by `0.74`, and attaches four atomics to
   the Infernus `wheel_rf/rb/lf/lb_dummy` frames; `--filter-hidden` removes
   `_dam`/`_vlo`/`_lo` atomics before framing/rendering (mirrors reVC/Vine
   static vehicle preprocessing);
+- model metadata records `model`/`label`, `atomics_dff`/`atomics_rendered`,
+  `hidden_atomics_filtered`, `wheels_attached`, unique rendered geometry/
+  material/vertex/triangle totals, `txd_textures` vs `txd_dummy_textures`,
+  `material_texture_refs` vs `material_dummy_texture_refs`, world bounds
+  (`bounds_min/max/center/radius`) and `skinned_atomics`/`skin_pipeline` for
+  skinned peds.  TXD dummies appended by librw for missing DFF texture refs
+  (and unpaired DFF dummy textures) are thus counted explicitly:
+  `LODbuildws07` reports `txd_textures=32`, `txd_dummy_textures=3`,
+  `material_dummy_texture_refs=3`; unpaired `zonecylb.DFF` reports
+  `txd_textures=0`, `material_dummy_texture_refs=1`;
 - synthetic scenarios via `--scenario`:
   - `synthetic_alpha` (160x120): opaque red, semi-transparent blue, alpha-0
     green quads + checker texture alpha cutout; depth test/write off.
@@ -334,8 +351,21 @@ SDL2 offscreen + Mesa llvmpipe):
 | `librw_render_synthetic_matfx_env` | 160x120 | `fb6270b9b4cd7797` | 8004 / 4 |
 | `librw_render_player_skinned_front34` | 320x240 | `0043c702e3704834` | 4865 / 4097 |
 | `librw_render_wmyri_skinned_front34` | 320x240 | `f5e2625bf7755f39` | 5119 / 3374 |
+| `librw_render_admiral_front34` (new) | 320x240 | `b3ef9ea47fcfbe1b` | 11997 / 3013 |
+| `librw_render_admiral_raw_front34` (new) | 320x240 | `eff6c5fa092161e8` | 12982 / 2753 |
+| `librw_render_banshee_front34` (new) | 320x240 | `db1e48dff85cd5d4` | 11036 / 2117 |
+| `librw_render_banshee_raw_front34` (new) | 320x240 | `2228102487e65513` | 11440 / 2150 |
+| `librw_render_lh_haiblockc1_front34` (new) | 320x240 | `0818416aeba0f202` | 5482 / 3382 |
+| `librw_render_gf_clubhouse1_front34` (new) | 320x240 | `6c77c60fb1399826` | 9460 / 3479 |
+| `librw_render_LODbuildws07_front34` (new) | 320x240 | `356207fd114cbeb7` | 26100 / 2 |
 
-The corrected wheels oracle coverage matches the existing Vine corrected
+The corpus fixtures are extracted from `models/gta3.dir`/`gta3.img` at run
+time (manifest paths, never committed).  `admiral_front34` / `banshee_front34`
+filter hidden `_dam/_vlo/_lo` atomics (admiral 24→12 atomics, banshee 16→8);
+the `_raw_` fixtures keep all atomics.  `gf_clubhouse1` is paired with
+`golf_clubhouse1.txd`; `LODbuildws07` has 3 missing texture refs rendered as
+librw dummy textures (GL3 black object, 2 unique colors) documented as a known
+diff.  The corrected wheels oracle coverage matches the existing Vine corrected
 render (`librw-render/out/infernus_front34.ppm`) exactly: non-bg 12359, IoU
 1.0, MAE 0.5227/channel, 1.689% pixels diff >8 (GL3 vs Vine shading/alpha
 differences are expected; fixed pixel exactness is not expected across
@@ -344,35 +374,62 @@ no-wheels output as expected (IoU 0.9148).
 
 ## `#librw::scene` render parity (`scene_render.vi` + `run_scene_parity.py`)
 
-`scene_render.vi` renders Infernus+wheels (corrected preprocessing, four
-scaled `wheel_rim_l0` atomics) and Infernus no-wheels (filtered base subset)
-through the new `#librw::scene`/`#librw::render` modules at 320x240 front34
-with the librw GL3 oracle camera/lights/options:
-`clear=0x1b222c`, `CULL_NONE`, depth `LEQUAL`, smooth shading, fog off, alpha
-test GE/10, single pass (matching `render_capture`'s default single-pass GL3
-world loop).  `run_scene_parity.py` generates a temp entrypoint, runs the
-program, and compares the outputs to the committed GL3 fixtures:
+`scene_render.vi` exposes:
+- `render_scene_pair` / `render_infernus_mode` — load Infernus+wheels through
+  `load_vehicle_scene` (corrected preprocessing: hidden atomics filtered, four
+  scaled `wheel_rim_l0` atomics) and render wheels and/or base-only subsets;
+- `render_scene_asset` — load any DFF+TXD pair through `load_clump_scene` with
+  explicit `hide_damaged` (raw vs filtered), derive the same front34 camera
+  from scene bounds, and emit PPM + `metadata_json` (textures/mips, geometries/
+  atomics, lights/cameras, rigs/skin bindings, MatFX/UVAnim metadata).
 
-| scene render | oracle fixture | non-bg (scene/oracle) | IoU | MAE/ch | pct > 8 | result / known diff |
+All renders use 320x240 front34 with the librw GL3 oracle camera/lights/
+options: `clear=0x1b222c`, `CULL_NONE`, depth `LEQUAL`, smooth shading, fog
+off, alpha test GE/10, single pass (matching `render_capture`'s default GL3
+world loop).  `run_scene_parity.py` extracts manifest assets into a temp corpus
+dir (default `<out-dir>/../corpus`), generates a temp entrypoint per task,
+runs independent hivm processes in parallel (`--workers`, default 4; single run
+~40s on this host), and compares outputs to the committed GL3 fixtures:
+
+| scene render | oracle fixture | non-bg (scene/oracle) | IoU | MAE/ch | pct > 8 | check / known diff |
 | --- | --- | --- | --- | --- | --- | --- |
-| `scene_infernus_wheels_front34.ppm` | `librw_render_infernus_wheels_front34.ppm` | 12359 / 12359 | 1.0 | 1.007 | 5.182% | pass (IoU>=0.99, MAE<=2, pct>8<=8); GL3 vs software shading/filter differences only |
-| `scene_infernus_nowheels_front34.ppm` | `librw_render_infernus_front34.ppm` (raw) | 11983 / 12875 | 0.9148 | 4.8415 | 13.534% | pass (IoU>=0.90, MAE<=6, pct>8<=16); expected raw/unfiltered oracle (6 hidden `_dam/_vlo/_lo` atomics + raw bounds/camera) vs corrected filtered scene + GL3 vs software shading |
+| `scene_infernus_wheels_front34.ppm` | `librw_render_infernus_wheels_front34.ppm` | 12359 / 12359 | 1.0 | 1.007 | 5.182% | pass (IoU>=0.99, MAE<=2, pct>8<=8); GL3 vs software shading |
+| `scene_infernus_nowheels_front34.ppm` | `librw_render_infernus_front34.ppm` (raw) | 11983 / 12875 | 0.9148 | 4.8415 | 13.534% | pass (IoU>=0.90, MAE<=6, pct>8<=16); expected raw/unfiltered oracle (6 hidden `_dam/_vlo/_lo` atomics + raw bounds/camera) vs filtered scene |
+| `scene_admiral_front34.ppm` | `librw_render_admiral_front34.ppm` | 11997 / 11997 | 1.0 | 0.7926 | 3.016% | pass; 12 hidden atomics filtered both sides; meta 8/8 |
+| `scene_admiral_raw_front34.ppm` | `librw_render_admiral_raw_front34.ppm` | 12982 / 12982 | 1.0 | 0.2976 | 1.064% | pass; raw all 24 atomics; meta 8/8 |
+| `scene_banshee_front34.ppm` | `librw_render_banshee_front34.ppm` | 11036 / 11036 | 1.0 | 0.2171 | 0.961% | pass; 8 hidden atomics filtered both sides; meta 8/8 |
+| `scene_banshee_raw_front34.ppm` | `librw_render_banshee_raw_front34.ppm` | 11440 / 11440 | 1.0 | 0.1496 | 0.444% | pass; raw all 16 atomics; meta 8/8 |
+| `scene_player_skinned_front34.ppm` | `librw_render_player_skinned_front34.ppm` | 4872 / 4865 | 0.9973 | 0.0945 | 0.094% | pass; bind-pose Skin/HAnim rig+palette; known diff per-vertex skinning; meta 9/9 |
+| `scene_wmyri_skinned_front34.ppm` | `librw_render_wmyri_skinned_front34.ppm` | 5124 / 5119 | 0.9979 | 0.0725 | 0.055% | pass; bind-pose skinning; meta 9/9 |
+| `scene_lh_haiblockc1_front34.ppm` | `librw_render_lh_haiblockc1_front34.ppm` | 5482 / 5482 | 1.0 | 2.4939 | 6.314% | pass (MAE<=4, pct>8<=10); 11 textures/51 materials; meta 8/8 |
+| `scene_gf_clubhouse1_front34.ppm` | `librw_render_gf_clubhouse1_front34.ppm` | 9460 / 9460 | 1.0 | 7.8485 | 12.227% | pass (MAE<=10, pct>8<=18); paired golf_clubhouse1.txd; meta 8/8 |
+| `scene_LODbuildws07_front34.ppm` | `librw_render_LODbuildws07_front34.ppm` | 26100 / 26100 | 1.0 | 67.8238 | 33.984% | pass (IoU/coverage only); **known diff** 3 missing TXD refs -> GL3 dummy black vs scene fallback colors; meta 8/8 |
 
-Scene output hashes: wheels `fnv1a64=e426810dac0dd8a4`,
-`sha256=8c8d5bc40b64d8b20e0ddf50a35757cd5c6cab2b547bd2c86903296ea0d52b63`;
-no-wheels `fnv1a64=2fe0caf80c52955e`,
-`sha256=5e87915f5affd8c0d6b092907f2d6a3ff0df773db1c144a3d04200c13440c041`.
-`run_scene_parity.py --runs 2` verifies determinism (observed identical
-outputs/hashes across two runs; default `--runs 1` keeps the run ~32s).
-It also checks the emitted scene metadata against the oracle NULL dump:
-16 textures / 49 mip levels with matching dims, raw sizes, alpha kinds, and
-decoded RGBA hashes; 13 geometries (12 body + wheel rim) with 2542 vertices /
-2025 triangles / 44 materials; filtered base atomics and 4 attached wheel
-atomics; 21 MatFX env materials resolved; 2 default lights and no cameras
-(10/10 metadata checks).  Report:
-`vine-city/experiments/librw-oracle/results/scene_parity_report.json`.
-`run_parity.py` invokes this fast path by default (independent of the 2.5min
-corpus; `--skip-scene` available).
+Scene output hashes (single run; `--runs 2` verifies determinism across
+parallel task outputs):
+- Infernus wheels `fnv1a64=e426810dac0dd8a4`,
+  `sha256=8c8d5bc40b64d8b20e0ddf50a35757cd5c6cab2b547bd2c86903296ea0d52b63`;
+  no-wheels `fnv1a64=2fe0caf80c52955e`,
+  `sha256=5e87915f5affd8c0d6b092907f2d6a3ff0df773db1c144a3d04200c13440c041`.
+- New asset outputs:
+  `admiral` `188fcfcb30b8ccc4` (filtered) / `5384759172b22866` (raw),
+  `banshee` `763bb66dba7b4056` (filtered) / `48d0467c4ce0dd84` (raw),
+  `player` `d8c8a8e2668994f1`, `wmyri` `a620f7bb8fdbe75d`,
+  `lh_haiblockc1` `78e1126ecb2e4784`, `gf_clubhouse1` `ed4ce521e25fce08`,
+  `LODbuildws07` `253827ae8b1e4f09`.
+- Each asset's scene metadata is checked against the corresponding GL3 fixture
+  metadata: atomics rendered, hidden atomics filtered, real TXD textures,
+  unresolved/dummy texture refs, unique used geometry/material/vertex/triangle
+  totals, bounds center/radius, skin atomics (and rig presence for peds), and
+  wheels attached.  Infernus+wheels metadata against oracle NULL dump remains
+  10/10 checks (16 textures / 49 mip levels with decoded RGBA hashes, 13
+  geometries / 2542 vertices / 2025 triangles / 44 materials, filtered base +
+  4 wheel atomics, 21 MatFX env resolutions, 2 default lights, no cameras).
+  Report:
+  `vine-city/experiments/librw-oracle/results/scene_parity_report.json`.
+  `run_parity.py` invokes this fast path by default (independent of the 2.5min
+  corpus; `--skip-scene`, `--scene-runs`, `--scene-workers`, or
+  `run_scene_parity.py --skip-assets` available).
 
 ## `run_parity.py` report
 
@@ -381,14 +438,18 @@ parity_report.json` with pass/fail, per-asset checks, known gaps, scene parity
 summary/metrics, render scenario hashes/determinism/fixture checks, and
 informational Vine-vs-oracle render diffs.  Current full run: `ok=true`,
 Infernus+wheels data 5250/5250, corpus 14 TXD + 12 clump records all match
-(0 mismatches; exact check count in `parity_report.json`), 10/10 render
-scenarios deterministic and fixture-matching, scene parity `ok=true` with
-metadata 10/10.  `--skip-corpus` (`make parity-fast`) gives a fast subset
-(no 2.5min corpus); `--skip-scene`/`--scene-runs N` tune the scene parity
-step.  Known differences are documented in the reports (backend shading
-differences; raw-vs-filtered no-wheels scene render; data dumper known-gap
-fields; DXT RGB565 now matches).  Temp dirs:
-`/tmp/opencode/librw-oracle-build` and `/tmp/opencode/librw-oracle-parity`.
+(0 mismatches; exact check count in `parity_report.json`), **17/17** GL3 render
+scenarios deterministic and fixture-matching (10 prior + 7 new corpus
+fixtures), scene parity `ok=true` with 10/10 Infernus metadata checks and
+**9/9** new asset renders + metadata checks passing (all 11 scene renders
+including Infernus).  `--skip-corpus` (`make parity-fast`) gives a fast subset
+(no 2.5min corpus); `--skip-scene`/`--scene-runs N`/`--scene-workers N` tune
+the scene parity step.  Known differences are documented in the reports
+(backend shading differences; raw-vs-filtered no-wheels scene render;
+filtered/raw vehicle fixtures; skinned-ped per-vertex differences; missing/
+dummy textures in `LODbuildws07`; data dumper known-gap fields; DXT RGB565 now
+matches).  Temp dirs: `/tmp/opencode/librw-oracle-build` and
+`/tmp/opencode/librw-oracle-parity`.
 
 ## Comparison results (current fixtures)
 
