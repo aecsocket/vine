@@ -519,6 +519,16 @@ impl BufferRuntime {
     Ok(d.data.clone())
   }
 
+  /// Borrow a live linear Buffer's words for a host-side bulk operation.
+  pub(crate) fn buffer_words_with<R>(
+    &self,
+    handle: BufferHandle,
+    f: impl FnOnce(&[u32]) -> R,
+  ) -> Result<R, u32> {
+    let d = unsafe { self.slot_shared(handle)? };
+    Ok(f(&d.data))
+  }
+
   /// Overwrite a live linear Buffer's words from native output.
   pub(crate) fn buffer_words_write(&self, handle: BufferHandle, src: &[u32]) -> Result<(), u32> {
     let d = unsafe { self.slot_mut(handle)? };

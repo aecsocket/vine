@@ -49,7 +49,7 @@ use ivm::{
 use ivy::name::Table;
 use vine_util::register::Register;
 
-use crate::Window;
+use crate::{Window, buffer::{BufferHandle, BufferRuntime}};
 
 /// Pixel format 0: 0x00RRGGBB (32-bit, top byte ignored).
 pub const FORMAT_RGB888: u32 = 0;
@@ -254,15 +254,21 @@ pub struct DisplayConfig {
   pub headless: bool,
   pub screenshot: Option<PathBuf>,
   pub window_tx: Option<SyncSender<WindowCommand>>,
+  pub max_presents: usize,
 }
 
 impl DisplayConfig {
   pub fn new(width: usize, height: usize, headless: bool, screenshot: Option<PathBuf>) -> Self {
-    Self { width, height, headless, screenshot, window_tx: None }
+    Self { width, height, headless, screenshot, window_tx: None, max_presents: 0 }
   }
 
   pub fn with_window(mut self, tx: SyncSender<WindowCommand>) -> Self {
     self.window_tx = Some(tx);
+    self
+  }
+
+  pub fn with_max_presents(mut self, max_presents: usize) -> Self {
+    self.max_presents = max_presents;
     self
   }
 }
@@ -362,6 +368,11 @@ fn submit_present(
       return Err(ERR_MISMATCH);
     }
     state.present_count += 1;
+    if shared.config.max_presents > 0
+      && state.present_count > shared.config.max_presents as u64
+    {
+      return Err(ERR_IO);
+    }
   }
 
   let pending = Arc::new(Pending::default());
@@ -370,7 +381,7 @@ fn submit_present(
   Ok(pending)
 }
 
-pub fn extrinsics<'ivm>(config: DisplayConfig) -> impl Register<Host<'ivm>> {
+pub fn extrinsics<'ivm>(config: DisplayConfig, buffers: &'ivm BufferRuntime) -> impl Register<Host<'ivm>> {
   let shared = Arc::new(Shared {
     surfaces: Mutex::new(SurfaceTable::default()),
     displays: Mutex::new(DisplayTable::default()),
@@ -397,6 +408,7 @@ pub fn extrinsics<'ivm>(config: DisplayConfig) -> impl Register<Host<'ivm>> {
   let s_clear = shared.clone();
   let s_fill_rect = shared.clone();
   let s_write_span = shared.clone();
+  let s_write_buffer = shared.clone();
   let s_read_pixel = shared.clone();
   let s_read_span = shared.clone();
   let s_checksum = shared.clone();
@@ -466,6 +478,50 @@ pub fn extrinsics<'ivm>(config: DisplayConfig) -> impl Register<Host<'ivm>> {
           }
         };
         (status, handle)
+      },
+    ),
+    ExtFn(
+      "hivm:surface:write_buffer",
+      move |(surface, buffer, width, height, format): (SurfaceHandle, BufferHandle, u32, u32, u32)| -> (u32, SurfaceHandle, BufferHandle) {
+        let status = if format != FORMAT_RGB888 && format != 1 {
+          ERR_BAD_PARAMS
+        } else if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+          ERR_BAD_PARAMS
+        } else {
+          let words = (width as usize).checked_mul(height as usize);
+          match words {
+            None => ERR_BAD_PARAMS,
+            Some(n) => buffers
+              .buffer_words_with(buffer, |src| {
+                if src.len() < n {
+                  return ERR_BAD_PARAMS;
+                }
+                let mut table = s_write_buffer.surfaces.lock().unwrap();
+                match table.entry_mut(surface) {
+                  Err(code) => code,
+                  Ok(entry) => {
+                    if entry.width != width || entry.height != height {
+                      return ERR_BAD_PARAMS;
+                    }
+                    if format == FORMAT_RGB888 {
+                      for i in 0..n {
+                        entry.pixels[i] = src[i] & 0x00FF_FFFF;
+                      }
+                    } else {
+                      for i in 0..n {
+                        let c = src[i];
+                        entry.pixels[i] =
+                          ((c & 0xFF) << 16) | (((c >> 8) & 0xFF) << 8) | ((c >> 16) & 0xFF);
+                      }
+                    }
+                    ERR_OK
+                  }
+                }
+              })
+              .unwrap_or(ERR_BAD_PARAMS),
+          }
+        };
+        (status, surface, buffer)
       },
     ),
     ExtFn("hivm:surface:read_pixel", move |(handle, x, y): (SurfaceHandle, u32, u32)| -> (u32, SurfaceHandle) {
@@ -631,9 +687,14 @@ pub fn extrinsics<'ivm>(config: DisplayConfig) -> impl Register<Host<'ivm>> {
 }
 
 pub fn update(window: &mut Window, rx_command: &mpsc::Receiver<WindowCommand>) -> Result<()> {
-  while let Ok(WindowCommand::Present { fb }) = rx_command.try_recv() {
+  // Handle at most one present per call so the caller can poll input between
+  // every window update (a backing queue can hold several frames).
+  if let Ok(WindowCommand::Present { fb }) = rx_command.try_recv() {
     let (width, height) = (window.width, window.height);
     window.update_with_buffer(&fb, width, height).context("updating window buffer")?;
+  } else {
+    // Keep polling OS events while the game loads / computes a frame.
+    window.update();
   }
   Ok(())
 }

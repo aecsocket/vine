@@ -6,6 +6,7 @@ pub mod bench;
 pub mod buffer;
 pub mod caps;
 pub mod display;
+pub mod input;
 #[cfg(feature = "native-render")]
 pub mod native_render;
 

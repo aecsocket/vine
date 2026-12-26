@@ -21,6 +21,7 @@
 //! capability bumps the slot generation so stale handles fail safely.
 
 use std::{
+  collections::VecDeque,
   fs::{File, OpenOptions},
   io::{Read, Seek, SeekFrom},
   path::{Component, Path, PathBuf},
@@ -251,6 +252,12 @@ impl<T> Ring<T> {
     (self.head + self.len) % self.buf.len()
   }
 
+  /// Account for events dropped before they could reach a device ring.
+  pub fn note_dropped(&mut self, count: u64) {
+    self.overruns = self.overruns.saturating_add(count);
+    self.dropped = self.dropped.saturating_add(count);
+  }
+
   /// Push at the back. Returns `Err(ERR_FULL)` if full and not overwriting;
   /// if overwriting, evicts the oldest element and returns `Ok(Some(evicted))`.
   pub fn push(&mut self, value: T) -> Result<Option<T>, u32> {
@@ -304,6 +311,70 @@ struct DeviceState {
   ring: Ring<InputEvent>,
 }
 
+/// Bounded host/OS input queue feeding the linear `Keyboard`/`Mouse`
+/// capabilities.
+///
+/// The platform window loop pushes real key/mouse events here; the caps
+/// extrinsic handlers drain the queue into the active device rings on the
+/// next pop/stat call.  This preserves the existing linear-capability model:
+/// host code never stores raw capability handles, and all events still flow
+/// through the same bounded `Ring<InputEvent>` with overrun/dropped counters.
+#[derive(Debug, Clone, Default)]
+pub struct InputFeed {
+  inner: Arc<Mutex<InputFeedState>>,
+}
+
+#[derive(Debug, Default)]
+struct InputFeedState {
+  keyboard: VecDeque<InputEvent>,
+  mouse: VecDeque<InputEvent>,
+  keyboard_dropped: u64,
+  mouse_dropped: u64,
+}
+
+const MAX_FEED_EVENTS: usize = 65536;
+
+impl InputFeed {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Enqueue a keyboard event: `kind` 1 = key, `value` 1 = down / 0 = up.
+  pub fn push_keyboard(&self, timestamp: u32, kind: u32, code: u32, value: u32) {
+    let mut state = self.inner.lock().unwrap();
+    if state.keyboard.len() >= MAX_FEED_EVENTS {
+      state.keyboard.pop_front();
+      state.keyboard_dropped = state.keyboard_dropped.saturating_add(1);
+    }
+    state.keyboard.push_back(InputEvent { timestamp, kind, code, value });
+  }
+
+  /// Enqueue a mouse event: kind 1 = move (`code` x, `value` y),
+  /// kind 2 = button (`code` button, `value` down), kind 3 = wheel delta.
+  pub fn push_mouse(&self, timestamp: u32, kind: u32, code: u32, value: u32) {
+    let mut state = self.inner.lock().unwrap();
+    if state.mouse.len() >= MAX_FEED_EVENTS {
+      state.mouse.pop_front();
+      state.mouse_dropped = state.mouse_dropped.saturating_add(1);
+    }
+    state.mouse.push_back(InputEvent { timestamp, kind, code, value });
+  }
+
+  fn take_keyboard(&self) -> (Vec<InputEvent>, u64) {
+    let mut state = self.inner.lock().unwrap();
+    let events = state.keyboard.drain(..).collect();
+    let dropped = std::mem::take(&mut state.keyboard_dropped);
+    (events, dropped)
+  }
+
+  fn take_mouse(&self) -> (Vec<InputEvent>, u64) {
+    let mut state = self.inner.lock().unwrap();
+    let events = state.mouse.drain(..).collect();
+    let dropped = std::mem::take(&mut state.mouse_dropped);
+    (events, dropped)
+  }
+}
+
 struct CellState {
   resolved: Option<u32>,
   waiter: Option<Addr>,
@@ -327,6 +398,7 @@ struct CapsTable {
   inputs: SlotTable<()>,
   keyboards: SlotTable<DeviceState>,
   mouses: SlotTable<DeviceState>,
+  feed: InputFeed,
   promise_slots: SlotTable<PromiseRole>,
   cells: Vec<CellState>,
   clocks: SlotTable<ClockState>,
@@ -340,6 +412,7 @@ impl Default for CapsTable {
       inputs: SlotTable::default(),
       keyboards: SlotTable::default(),
       mouses: SlotTable::default(),
+      feed: InputFeed::new(),
       promise_slots: SlotTable::default(),
       cells: Vec::new(),
       clocks: SlotTable::default(),
@@ -480,7 +553,45 @@ impl CapsTable {
     let mouse = self
       .mouses
       .insert(DeviceState { ring: Ring::with_capacity(capacity, true)? })?;
+    self.drain_keyboard_feed();
+    self.drain_mouse_feed();
     Ok((keyboard, mouse))
+  }
+
+  fn drain_keyboard_feed(&mut self) {
+    if !self.keyboards.slots.iter().any(|slot| slot.value.is_some()) {
+      return;
+    }
+    let (events, dropped) = self.feed.take_keyboard();
+    if events.is_empty() && dropped == 0 {
+      return;
+    }
+    for slot in self.keyboards.slots.iter_mut() {
+      if let Some(device) = &mut slot.value {
+        for &event in &events {
+          let _ = device.ring.push(event);
+        }
+        device.ring.note_dropped(dropped);
+      }
+    }
+  }
+
+  fn drain_mouse_feed(&mut self) {
+    if !self.mouses.slots.iter().any(|slot| slot.value.is_some()) {
+      return;
+    }
+    let (events, dropped) = self.feed.take_mouse();
+    if events.is_empty() && dropped == 0 {
+      return;
+    }
+    for slot in self.mouses.slots.iter_mut() {
+      if let Some(device) = &mut slot.value {
+        for &event in &events {
+          let _ = device.ring.push(event);
+        }
+        device.ring.note_dropped(dropped);
+      }
+    }
   }
 
   fn device_inject(
@@ -668,7 +779,13 @@ fn link_waiter<'ivm>(
 }
 
 pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
-  let caps: Shared = Arc::new(Mutex::new(CapsTable::default()));
+  extrinsics_with_feed(InputFeed::new())
+}
+
+/// Build the capabilities extrinsics with an explicit host/OS input feed
+/// (used by the real window loop; tests use a private default feed).
+pub fn extrinsics_with_feed<'ivm>(feed: InputFeed) -> impl Register<Host<'ivm>> {
+  let caps: Shared = Arc::new(Mutex::new(CapsTable { feed, ..Default::default() }));
 
   macro_rules! shared {
     ($name:ident) => {
@@ -750,7 +867,8 @@ pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
         Result<KeyboardHandle, u32>,
         Result<MouseHandle, u32>,
       ) {
-        match s_input_split.lock().unwrap().input_split(handle.0, capacity) {
+        let input_result = s_input_split.lock().unwrap().input_split(handle.0, capacity);
+        match input_result {
           Ok((keyboard, mouse)) => (
             Ok(KeyboardHandle(keyboard)),
             Ok(MouseHandle(mouse)),
@@ -782,13 +900,15 @@ pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
     ExtFn("hivm:caps:keyboard:pop", move |handle: KeyboardHandle| -> (Result<Vec<u32>, u32>, KeyboardHandle) {
       let result = {
         let mut caps = s_keyboard_pop.lock().unwrap();
+        caps.drain_keyboard_feed();
         CapsTable::device_pop(&mut caps.keyboards, handle.0)
       };
       (result, handle)
     }),
     ExtFn("hivm:caps:keyboard:len", move |handle: KeyboardHandle| -> (Result<u32, u32>, KeyboardHandle) {
       let result = {
-        let caps = s_keyboard_len.lock().unwrap();
+        let mut caps = s_keyboard_len.lock().unwrap();
+        caps.drain_keyboard_feed();
         CapsTable::device_stat(&caps.keyboards, handle.0, 0)
       };
       (result, handle)
@@ -802,14 +922,16 @@ pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
     }),
     ExtFn("hivm:caps:keyboard:overruns", move |handle: KeyboardHandle| -> (Result<u32, u32>, KeyboardHandle) {
       let result = {
-        let caps = s_keyboard_overruns.lock().unwrap();
+        let mut caps = s_keyboard_overruns.lock().unwrap();
+        caps.drain_keyboard_feed();
         CapsTable::device_stat(&caps.keyboards, handle.0, 2)
       };
       (result, handle)
     }),
     ExtFn("hivm:caps:keyboard:dropped", move |handle: KeyboardHandle| -> (Result<u32, u32>, KeyboardHandle) {
       let result = {
-        let caps = s_keyboard_dropped.lock().unwrap();
+        let mut caps = s_keyboard_dropped.lock().unwrap();
+        caps.drain_keyboard_feed();
         CapsTable::device_stat(&caps.keyboards, handle.0, 3)
       };
       (result, handle)
@@ -837,13 +959,15 @@ pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
     ExtFn("hivm:caps:mouse:pop", move |handle: MouseHandle| -> (Result<Vec<u32>, u32>, MouseHandle) {
       let result = {
         let mut caps = s_mouse_pop.lock().unwrap();
+        caps.drain_mouse_feed();
         CapsTable::device_pop(&mut caps.mouses, handle.0)
       };
       (result, handle)
     }),
     ExtFn("hivm:caps:mouse:len", move |handle: MouseHandle| -> (Result<u32, u32>, MouseHandle) {
       let result = {
-        let caps = s_mouse_len.lock().unwrap();
+        let mut caps = s_mouse_len.lock().unwrap();
+        caps.drain_mouse_feed();
         CapsTable::device_stat(&caps.mouses, handle.0, 0)
       };
       (result, handle)
@@ -857,14 +981,16 @@ pub fn extrinsics<'ivm>() -> impl Register<Host<'ivm>> {
     }),
     ExtFn("hivm:caps:mouse:overruns", move |handle: MouseHandle| -> (Result<u32, u32>, MouseHandle) {
       let result = {
-        let caps = s_mouse_overruns.lock().unwrap();
+        let mut caps = s_mouse_overruns.lock().unwrap();
+        caps.drain_mouse_feed();
         CapsTable::device_stat(&caps.mouses, handle.0, 2)
       };
       (result, handle)
     }),
     ExtFn("hivm:caps:mouse:dropped", move |handle: MouseHandle| -> (Result<u32, u32>, MouseHandle) {
       let result = {
-        let caps = s_mouse_dropped.lock().unwrap();
+        let mut caps = s_mouse_dropped.lock().unwrap();
+        caps.drain_mouse_feed();
         CapsTable::device_stat(&caps.mouses, handle.0, 3)
       };
       (result, handle)
@@ -1227,6 +1353,36 @@ mod tests {
     assert_eq!(event, vec![2, 1, 67, 1]);
     assert_eq!(CapsTable::device_pop(&mut caps.keyboards, keyboard).err(), Some(ERR_EMPTY));
     assert!(caps.mouses.get(mouse).is_ok());
+  }
+
+  #[test]
+  fn input_feed_drains_os_events_into_device_rings() {
+    let feed = InputFeed::new();
+    feed.push_keyboard(10, 1, 65, 1);
+    feed.push_mouse(11, 2, 0, 1);
+    let mut caps = CapsTable { feed, ..Default::default() };
+    let input = caps.input_take().unwrap();
+    let (keyboard, mouse) = caps.input_split(input, 4).unwrap();
+    assert_eq!(caps.keyboards.get(keyboard).unwrap().ring.len(), 1);
+    assert_eq!(caps.mouses.get(mouse).unwrap().ring.len(), 1);
+    let kbd = CapsTable::device_pop(&mut caps.keyboards, keyboard).unwrap();
+    assert_eq!(kbd, vec![10, 1, 65, 1]);
+    let mse = CapsTable::device_pop(&mut caps.mouses, mouse).unwrap();
+    assert_eq!(mse, vec![11, 2, 0, 1]);
+    // Events arriving after split are drained lazily on pop/len/stat.
+    caps.feed.push_keyboard(12, 1, 65, 0);
+    caps.feed.push_mouse(13, 1, 100, 80);
+    caps.drain_keyboard_feed();
+    caps.drain_mouse_feed();
+    assert_eq!(
+      CapsTable::device_pop(&mut caps.keyboards, keyboard).unwrap(),
+      vec![12, 1, 65, 0]
+    );
+    assert_eq!(
+      CapsTable::device_pop(&mut caps.mouses, mouse).unwrap(),
+      vec![13, 1, 100, 80]
+    );
+    assert!(CapsTable::device_pop(&mut caps.keyboards, keyboard).is_err());
   }
 
   #[test]

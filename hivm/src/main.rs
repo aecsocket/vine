@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, bench, buffer::BufferRuntime, caps, display};
+use hivm::{Window, bench, buffer::BufferRuntime, caps, display, input::WindowInput};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -11,7 +11,7 @@ use ivy::{
   net::FlatNet,
   text::parser::Parser,
 };
-use minifb::{Key, WindowOptions};
+use minifb::{Key, Scale, WindowOptions};
 use vine::{
   backend::{BackendConfig, Target, backend},
   compiler::Compiler,
@@ -29,6 +29,15 @@ struct Cli {
   /// Run without opening a minifb window.
   #[arg(long)]
   headless: bool,
+  /// Window title shown by the host window.
+  #[arg(long, default_value = "HIVM")]
+  title: String,
+  /// Use a decorated/resizable desktop window instead of the borderless default.
+  #[arg(long)]
+  windowed: bool,
+  /// Integer window scale (1, 2, 4, 8, 16, 32).
+  #[arg(long, default_value_t = 1)]
+  scale: u32,
   /// Write each presented frame to this path (.tga or .ppm).
   #[arg(long)]
   screenshot: Option<PathBuf>,
@@ -44,6 +53,9 @@ struct Cli {
   /// Number of IVM worker threads (1 = one worker thread, >1 = parallel normalization).
   #[arg(long, default_value_t = 1)]
   workers: usize,
+  /// Stop accepting presents after this many frames (0 = unlimited).
+  #[arg(long, default_value_t = 0)]
+  max_presents: usize,
 }
 
 fn root_source() -> PathBuf {
@@ -130,7 +142,7 @@ fn run_headless(
   let extrinsics = (
     common::all(),
     platform::all(args, std::io::stdin, std::io::stdout),
-    display::extrinsics(config),
+    display::extrinsics(config, &buffers),
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
     caps::extrinsics(),
@@ -140,7 +152,7 @@ fn run_headless(
   let extrinsics = (
     common::all(),
     platform::all(args, std::io::stdin, std::io::stdout),
-    display::extrinsics(config),
+    display::extrinsics(config, &buffers),
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
     caps::extrinsics(),
@@ -175,25 +187,41 @@ fn main() -> Result<()> {
 
   let (width, height) = (cli.width, cli.height);
   let workers = cli.workers;
-  let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone());
+  let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone())
+    .with_max_presents(cli.max_presents);
 
   if cli.headless {
     run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers)?;
     return Ok(());
   }
 
+  let input_feed = caps::InputFeed::new();
+  let worker_feed = input_feed.clone();
+  let scale = match cli.scale {
+    2 => Scale::X2,
+    4 => Scale::X4,
+    8 => Scale::X8,
+    16 => Scale::X16,
+    32 => Scale::X32,
+    _ => Scale::X1,
+  };
   let mut window = Window::new(
-    "HIVM",
+    &cli.title,
     width,
     height,
     60,
-    WindowOptions { borderless: true, ..Default::default() },
+    WindowOptions {
+      borderless: !cli.windowed,
+      scale,
+      scale_mode: minifb::ScaleMode::AspectRatioStretch,
+      ..Default::default()
+    },
   )
   .context("creating window")?;
   let (tx_window_command, rx_window_command) = mpsc::sync_channel(16);
   config = config.with_window(tx_window_command);
 
-  thread::spawn(move || {
+  let worker = thread::spawn(move || {
     let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
     let buffers = BufferRuntime::new();
     let mut heap = Heap::new();
@@ -203,18 +231,18 @@ fn main() -> Result<()> {
     let extrinsics = (
       common::all(),
       platform::all(args, std::io::stdin, std::io::stdout),
-      display::extrinsics(config),
+      display::extrinsics(config, &buffers),
       buffers.extrinsics(),
-      caps::extrinsics(),
+      caps::extrinsics_with_feed(worker_feed),
       hivm::native_render::extrinsics(&buffers),
     );
     #[cfg(not(feature = "native-render"))]
     let extrinsics = (
       common::all(),
       platform::all(args, std::io::stdin, std::io::stdout),
-      display::extrinsics(config),
+      display::extrinsics(config, &buffers),
       buffers.extrinsics(),
-      caps::extrinsics(),
+      caps::extrinsics_with_feed(worker_feed),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);
@@ -223,8 +251,15 @@ fn main() -> Result<()> {
     }
   });
 
-  while window.is_open() && !window.is_key_down(Key::Escape) {
+  let mut input_pump = WindowInput::new(input_feed);
+  while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {
     display::update(&mut window, &rx_window_command).context("updating display")?;
+    input_pump.poll(&window.window);
+  }
+  // If the worker finished (e.g. max-presents reached or game loop returned),
+  // exit instead of leaving a window-only process running forever.
+  if worker.is_finished() {
+    let _ = worker.join();
   }
 
   Ok(())
