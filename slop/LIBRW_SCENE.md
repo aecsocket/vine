@@ -2,7 +2,9 @@
 
 Status: **implemented and verified** on branch `exp/librw-scene` (base
 `d7c283bc`, all librw subsystems merged) and extended on branch
-`exp/librw-scene3` (base `fd48cb6e`, second-wave integrations merged).  Owned new files:
+`exp/librw-scene3` (base `fd48cb6e`, second-wave integrations merged) and
+extended on `exp/librw-scene4` (base `c58abe3b`, third-wave merged; per-material
+MatFX/UVAnim parity).  Owned new files:
 `vine-city/librw/scene/{scene,texture,geometry,rwparse,clump,draw,report}.vi`,
 `vine-city/librw/librw.vi` (+1 line `pub mod scene;`),
 `vine-city/experiments/librw-scene/**`.  No other librw subsystem/reference/
@@ -314,9 +316,143 @@ including all prior 43 checks unchanged plus:
    golden outputs; `RenderOptions.rgba_target` opt-in tested on synthetic scene
    (opaque render; alpha destination semantics covered by render2 suite).
 
+## Fourth-wave per-material MatFX/UVAnim parity (`exp/librw-scene4`)
+
+Base `c58abe3b` (all third-wave integrations merged).  Owned changes:
+`vine-city/librw/render/render.vi` (MatFX/material-batch parts only),
+`vine-city/librw/scene/{geometry,clump,draw,scene}.vi`,
+`vine-city/experiments/librw-scene/{per_material.vi,plugins_synth.vi,run.py,verify.py,README.md}`,
+`slop/LIBRW_SCENE.md`; no core/plugins/reference/asset edits.
+
+### Selected design: per-material override on render::Material (not atomic split)
+
+- `render::Material` gains `matfx: Option[MatFX]` and `pipeline: Option[N32]`
+  with builders `.with_matfx`, `.without_matfx`, `.with_pipeline`; existing
+  `Material::new/with_texture/with_env_texture/with_surface` defaults stay
+  `None` (inherit atomic `MatFX`/pipeline), so every existing render test and
+  raw atomic caller keeps its old behavior.
+- `MatFX` gains env builders `.with_env_color`, `.with_use_mat_color`,
+  `.with_apply_light`, `.with_fb_alpha` (plus existing env/dual/UV/env-matrix
+  builders).  `draw_geometry_into` resolves the effective pipeline/MatFX per
+  material batch (per `Tri.mat` batch):
+  - `None` override falls back to the atomic `MatFX` only for MATFX pipelines
+    (legacy skin priority preserved).
+  - `Some` override uses that material's env texture/coefficient/fbAlpha/
+    envColor/useMatColor/applyLight/envMatrix, dual texture/blends and UV
+    transform; an explicit `MatFX::none()` prevents atomic bleed.
+  - Default/skin/matfx selection: per-material `pipeline` id is resolved via
+    `Device.pipelines`; `PIPELINE_SKIN` still applies skinning, and a skin
+    pipeline with a per-material MatFX override also runs MatFX (combined
+    skin+MatFX) instead of dropping MatFX.
+- Scene conversion (`convert_material_common`) now builds one override per
+  material from the resolved core `MatFXMaterial` + UVAnim plugin: env
+  coefficient/fbAlpha, default librw config `apply_light=false`,
+  `use_mat_color=false`, `env_color=white`; dual texture + mapped RW blend
+  factors; UVAnim transform flag/matrices.  Every geometry material is
+  independent (no first-material coefficient/dual/env fallback).
+- `convert_atomics` sets atomic `pipeline = MATFX` when the atomic plugin is
+  enabled (or UVAnim exists) and any material override has an active stage;
+  atomic `matfx` is a neutral fallback (`MatFX::none()`).  Skin atomics keep
+  metadata pipeline `SKIN` and now combine with per-material MatFX in draw.
+- `scene_advance_uvanim` updates each bound material's own `uv_base`/`uv_dual`
+  (and promotes default-pipeline atomics to MATFX), rewriting the canonical
+  scene geometry and every atomic/world copy referencing it.  `world_for_camera`
+  refreshes camera-relative `env_matrix` on every material override (and legacy
+  atomic MatFX) and copies only atomics with env overrides; all scene draw
+  paths (`render_world_to_target`, `render_world_atomics_to_target`) use it.
+- Env map sampling in the software rasterizer now computes perspective-correct
+  env UV derivatives and samples through `compute_lod`/`sample_texture` (or
+  `sample_texture_derivs` when env anisotropy > 1), matching GL3 stage-1 mip
+  filtering.  The envColor formula was corrected to `max(preMaterialLit,
+  clamp) * envColor` (previous code also multiplied by material color, wrong
+  when `useMatColor=false`/non-white material colors).
+
+### Evidence (latest run 84/84)
+
+- `python3 vine-city/experiments/librw-scene/run.py` -> **84/84 PASS**
+  (`out/verification.json ok=true`), including prior 66 checks plus:
+  - `plugins_synth.vi` mixed-material DFF geometry (one geometry, 3 materials
+    at env/dual/plain panels): rendered panels exactly `(0,0,90)` env blue
+    (coefficient .5), `(0,180,0)` dual green (ONE/ZERO), `(180,0,0)` plain
+    red, gaps clear; confirms per-material state in scene conversion + draw.
+  - `per_material.vi` renderer tests: one geometry with six material batches
+    and conflicting global atomic MatFX (magenta) renders per-material env
+    applyLight `(0,0,39)`, env coefficient/envColor `(0,100,0)`, useMatColor
+    `(0,223,0)`, dual `(0,0,200)`, plain `(200,100,50)` (no bleed), per-material
+    UV transform four-quadrant colors; per-material fbAlpha `(0,100,0)` vs
+    `(0,200,0)` and env matrices red/white/green `(255,0,0)/(255,255,255)/
+    (0,255,0)`; combined skin+MatFX translated quad renders env blue at
+    shifted location (old location clear).
+  - Infernus+wheels vs corrected GL3 wheels fixture: exact bbox/non-bg 12,359,
+    IoU **1.0**; MAE improved **1.0173 -> 0.8856**/channel (body-only oracle
+    MAE **4.8423 -> 4.7886**); corrected mesh-tiled reference MAE 4.428 ->
+    4.3816.
+- `python3 vine-city/testbench/librw/run_scene_parity.py --runs 1` ->
+  `ok=True`: wheels IoU 1.0 / MAE 0.8753, no-wheels IoU 0.9148 / MAE 4.7881,
+  metadata 10/10.
+- Regression: `librw-render/run_tests.py` **64/64**, `librw-render2/run_tests.py`
+  **40/40**, `librw-caps-scene/run_tests.py` **26/26** (scene checksum updated
+  to 128357165 and matches `librw-scene`), `librw-engine/run_tests.py` **61/61**
+  (canonical golden byte-identical, scene direct/engine equal),
+  `librw-render/run_bench.py` canonical golden byte-identical (`verification=True`).
+
+### Alternatives considered / rejected / deferred (fourth wave)
+
+1. **Split scene geometry into one render::Atomic per material** (rejected for
+   this branch): would change atomic/geometry counts in oracle metadata and
+   break metadata parity tests, require index remapping and duplicate shared
+   geometry/skin state per batch, and multiply atomics for 44-material
+   vehicles.  Extending `render::Material` with an optional per-material
+   `MatFX`/pipeline override preserves all counts/metadata and keeps atomic
+   fallback compatibility.
+2. **Change `render::Atomic` / `MatFX` defaults for all callers** (rejected):
+   old render/render2 tests and external callers rely on atomic-level MatFX;
+   kept `Material.matfx=None` inheritance and neutral scene atomic fallback.
+3. **Always apply atomic MatFX to scene materials when material override is
+   absent** (rejected): caused first/atomic env bleed into plain batches; scene
+   materials without MatFX keep `None` while atomic fallback is
+   `MatFX::none()`, and mixed geometries still render correctly.
+4. **Apply GL3 `1-v` flip to env sampler** (tested, rejected): with derivative
+   LOD in place, flipping env V regressed Infernus+wheels oracle MAE 0.8856 ->
+   1.6147 and body MAE 4.7886 -> 5.0714; direct V convention retained (matching
+   existing base-texture/TXD orientation).  Derivative LOD was measurable and
+   kept.
+5. **Keep old envColor multiply by material color** (rejected): did not match
+   gl3 `v_envColor = max(v_color, u_colorClamp) * u_envColor`; corrected and
+   covered by per-material tests (current Infernus default white/applyLight
+   false path was unaffected).
+6. **Per-material `applyLight`/`envColor` config from DFF** (not applicable):
+   DFF/matfx plugin stream carries only effect types/coefficients/fbAlpha/
+   textures; `envMapApplyLight`/`envMapUseMatColor`/`envMapColor` are librw
+   globals.  Scene uses librw defaults per material; renderer exposes per
+   material fields/builders for callers.
+7. **Combined skin+MatFX as a new pipeline kind** (deferred; implemented as
+   orthogonal stages): a `SKIN` pipeline with per-material MatFX override runs
+   both skinning and MatFX; public pipeline metadata remains `SKIN` (existing
+   oracle/tests), no new registered pipeline id needed.  If later a distinct
+   `PIPELINE_SKIN_MATFX` metadata kind is required, it can be added without
+   changing this override path.
+8. **Scene `enable_matfx=false` with UVAnim materials** (edge noted): UVAnim
+   still promotes a geometry to MATFX; env/dual overrides are per-material
+   and would also be eligible on that atomic.  Default config is true and
+   Infernus/wheels/assets unaffected; a future config-gated strip can rebuild
+   overrides if needed.
+
+### Remaining limitations after fourth wave
+
+- `envMapFlipU`/non-camera MatFX env frames still not represented in DFF
+  material data; scene uses camera-relative env matrix per material.
+- Per-material MatFX/pipeline state is optional override on renderer Material;
+  legacy atomic-level MatFX remains for direct callers (scene uses neutral
+  fallback; no first-material state).  No per-material bump-map pipeline.
+- Texture/UVAnim channel transforms are sampled at explicit API time only; no
+  implicit clock/thread/animation playback in library.
+- Other documented gaps (mip/platform/raster formats, world streaming, full
+  `.ifp` loading, tiled backend, etc.) remain as in earlier sections.
+
 ## Experiment and evidence
 
-Files: `vine-city/experiments/librw-scene/{infernus,smoke,tests}.vi`,
+Files: `vine-city/experiments/librw-scene/{infernus,smoke,tests,per_material,plugins_synth,skin}.vi`,
 `run.py`, `verify.py`, `README.md`, `out/**`.  Run:
 
 ```sh
@@ -453,13 +589,14 @@ Evidence:
 
 ## Limitations / open questions
 
-- MatFX: per-atomic single coefficient/fbAlpha/dual texture/UV matrix (scene
-  wires first env/dual material and UVAnim binding per atomic); env map
-  sampling in renderer has no derivative LOD (always mip 0) and samples V
-  without gl3 shader's V flip; scene supplies camera-frame env matrix;
-  bump/UV transform plug-in fields parsed in metadata; UVAnim runtime feeds
-  base/dual matrices but mixed per-material UVAnim channels collapse to last
-  binding per atomic. Geometry target-0 only (morph animation not played).
+- MatFX: third-wave per-atomic single coefficient/fbAlpha/dual/UV limitation
+  is **fixed in fourth wave** (`exp/librw-scene4`): per-material overrides on
+  `render::Material` carry env/dual/UV state per triangle batch; env sampling
+  now uses derivative mip LOD (direct V convention; 1-v flip rejected as it
+  regressed oracle MAE); scene supplies camera-relative env matrix per
+  material; UVAnim base/dual matrices update the bound material.  Bump map
+  pipeline remains unimplemented (metadata only). Geometry target-0 only
+  (morph animation not played).
 - Skin/HAnim: rigs expose explicit-time update API and clean bind/legacy/new/
   old Skin conversion; HAnim `Push/Pop/Local` matrices and attached-frame
   atomic world updates implemented, but animation database `.ifp`/ANPK

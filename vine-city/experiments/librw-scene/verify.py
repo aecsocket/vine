@@ -434,6 +434,64 @@ def diff_ppm(a, b):
     return sum(1 for i in range(0, len(pa), 3) if pa[i:i+3] != pb[i:i+3])
 
 
+def verify_per_material(r: Results):
+    log_path = OUT / "per_material.log"
+    if not log_path.exists():
+        r.check("per_material.log_present", False)
+        return {}
+    text = log_path.read_text()
+    lines = [l for l in text.splitlines() if l.startswith((
+        "per_material.renderer", "per_material.skin_matfx",
+        "per_material.fbalpha_envmatrix", "ALL_PER_MATERIAL"))]
+    got = {}
+    for l in lines:
+        name = l.split()[0]
+        m = re.search(r"ok=(\w+)", l)
+        got[name] = bool(m and m.group(1) == "true")
+        r.check(f"per_material.{name}", got[name], l)
+    r.check("per_material.renderer_ok", got.get("per_material.renderer", False))
+    r.check("per_material.skin_matfx_ok", got.get("per_material.skin_matfx", False))
+    r.check("per_material.fbalpha_envmatrix_ok",
+            got.get("per_material.fbalpha_envmatrix", False))
+    r.check("per_material.all_ok", got.get("ALL_PER_MATERIAL", False))
+    jp = OUT / "per_material.json"
+    info = {}
+    if jp.exists():
+        info = json.loads(jp.read_text())
+        r.check("per_material.json",
+                info.get("ok") is True
+                and info.get("renderer_ok") is True
+                and abs(info.get("env_light_blue", -1) - 39) <= 2
+                and abs(info.get("env_coef_green", -1) - 100) <= 2
+                and abs(info.get("env_matcol_green", -1) - 223) <= 3
+                and abs(info.get("dual_blue", -1) - 200) <= 2
+                and info.get("plain_rgb") == [200, 100, 50]
+                and info.get("uv_four_colors") is True
+                and info.get("skin_matfx_ok") is True
+                and abs(info.get("skin_blue", -1) - 39) <= 2
+                and info.get("fb_env_ok") is True
+                and abs(info.get("fb_true_green", -1) - 100) <= 3
+                and abs(info.get("fb_false_green", -1) - 200) <= 3
+                and info.get("env_id_rgb") == [255, 0, 0]
+                and info.get("env_def_rgb") == [255, 255, 255]
+                and info.get("env_shift_rgb") == [0, 255, 0],
+                json.dumps(info))
+    else:
+        r.check("per_material.json", False)
+    for name, dims in (("per_material.ppm", (180, 72)),
+                       ("per_material_skin.ppm", (64, 32)),
+                       ("per_material_fx.ppm", (180, 80))):
+        path = OUT / name
+        if not path.exists():
+            r.check(f"per_material.{name}", False)
+            continue
+        img = read_ppm(path)
+        r.check(f"per_material.{name}", (img[0], img[1]) == dims
+                and img_stats(img)[0]["non_background_pixels"] > 0,
+                f"{img[0]}x{img[1]}")
+    return info
+
+
 def verify_plugins_synth(r: Results):
     log_path = OUT / "plugins_synth.log"
     if not log_path.exists():
@@ -442,7 +500,7 @@ def verify_plugins_synth(r: Results):
     text = log_path.read_text()
     lines = [l for l in text.splitlines() if l.startswith((
         "plugins_scene", "plugins_skin", "plugins_oldskin",
-        "plugins_legacy_skin", "ALL_PLUGIN_SYNTH"))]
+        "plugins_legacy_skin", "plugins_mixed", "ALL_PLUGIN_SYNTH"))]
     got = {}
     for l in lines:
         name = l.split()[0]
@@ -460,8 +518,30 @@ def verify_plugins_synth(r: Results):
             and meta.get("lights") == 1 and meta.get("cameras") == 1
             and meta.get("uvanim_materials") == 1
             and meta.get("uvanim_advance") == 1
-            and meta.get("skin_rigs") == 1 and meta.get("skin_atomics") == 1,
+            and meta.get("skin_rigs") == 1 and meta.get("skin_atomics") == 1
+            and meta.get("mixed_ok") is True,
             json.dumps(meta))
+
+    # Mixed-material synthetic geometry: env vs dual vs plain batches in one
+    # geometry must take their own per-material MatFX state.
+    mixed_path = OUT / "plugins_mixed.ppm"
+    if mixed_path.exists():
+        mimg = read_ppm(mixed_path)
+        mw, mh, mp = mimg
+        def mpx(x, y):
+            i = (y * mw + x) * 3
+            return (mp[i], mp[i + 1], mp[i + 2])
+        r.check("plugins_synth.mixed_dims", (mw, mh) == (160, 120), f"{mw}x{mh}")
+        r.check("plugins_synth.mixed_env_material", mpx(27, 60) == (0, 0, 90),
+                f"{mpx(27, 60)}")
+        r.check("plugins_synth.mixed_dual_material", mpx(80, 60) == (0, 180, 0),
+                f"{mpx(80, 60)}")
+        r.check("plugins_synth.mixed_plain_material", mpx(133, 60) == (180, 0, 0),
+                f"{mpx(133, 60)}")
+        r.check("plugins_synth.mixed_gaps_clear",
+                mpx(54, 60) == (0, 0, 0) and mpx(106, 60) == (0, 0, 0))
+    else:
+        r.check("plugins_synth.mixed_ppm_present", False)
 
     base = read_ppm(OUT / "plugins_synth_base.ppm")
     uv = read_ppm(OUT / "plugins_synth_uv.ppm")
@@ -612,6 +692,7 @@ def main() -> int:
     comparisons = verify_renders(r, meta)
     smoke_info = verify_smoke(r)
     plugin_info = verify_plugins_synth(r)
+    per_material_info = verify_per_material(r)
     skin_info = verify_skin(r)
     comps = comparisons.get("comparisons", {})
     wo = comps.get("wheels_vs_librw_gl3_wheels_oracle", {})
@@ -646,17 +727,19 @@ def main() -> int:
             "rgba_target_option_tested": True,
             "plugin_scene_evidence": plugin_info.get("json", {}),
         },
+        "per_material": per_material_info,
         "player_skin": skin_info,
         "smoke_assets": smoke_info,
         "known_differences": [
-            "MatFX env sampler uses LOD 0 and does not flip V like gl3 matfx_env; "
-            "scene supplies camera-frame normal->env UV matrix; residual MAE ~1.02/channel vs "
+            "MatFX env sampler now uses derivative-based env mip LOD, but keeps the direct "
+            "V convention (a 1-v flip regressed oracle MAE 0.886 -> 1.615 and was rejected); "
+            "scene supplies camera-frame normal->env UV matrix; residual MAE ~0.89/channel vs "
             "librw GL3 wheels fixture with exact coverage/bbox.",
             "GL3 llvmpipe vs Vine software rasterizer fill/top-left raster rules and mip "
             "filtering differ on edge pixels; material constants/MatFX alpha use RenderWare order.",
-            "Per-atomic MatFX coefficient/fbAlpha/dual texture/UV transform matrix is single-valued "
-            "in renderer Atomic; scene preserves per-material metadata but fixes first env/dual/UV "
-            "binding per geometry/atomic (all Infernus env materials share coefficient 0.3).",
+            "Per-material MatFX/UVAnim/dual/env state is carried on render::Material overrides "
+            "and selected per triangle batch; the legacy Atomic.matfx block remains only as a "
+            "fallback for non-scene callers (scene atomics carry a neutral fallback).",
         ],
     }
     (OUT / "render_parity.json").write_text(json.dumps(parity, indent=2) + "\n")

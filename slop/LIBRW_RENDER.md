@@ -591,6 +591,14 @@ unt textured opaque draws is a next optimization (semantics unchanged).
   scenarios; extend oracle corpus for skin >4 weights if a platform/format
   appears (currently not in librw GL3 PC path).
 
+## Per-material MatFX / material-batch extension (`exp/librw-scene4`)
+
+Renderer-owned MatFX/material-batch changes only (plus scene integration):
+- `Material` now carries optional `matfx: Option[MatFX]` and `pipeline: Option[N32]` overrides (`.with_matfx`, `.without_matfx`, `.with_pipeline`); defaults `None` inherit `Atomic.matfx`/pipeline so all existing render/render2 tests and canonical golden output are unchanged. `MatFX` adds builders `.with_env_color`, `.with_use_mat_color`, `.with_apply_light`, `.with_fb_alpha`.
+- `draw_geometry_into` resolves effective pipeline/MatFX per material batch: material overrides win over atomic fallback; explicit `MatFX::none()` disables bleed; skin pipeline + per-material MatFX runs both stages (combined skin+MatFX). No atomic splitting needed in scene.
+- Env-map sampling uses perspective-correct env UV derivatives for mip LOD (`compute_lod`/`sample_texture`, `sample_texture_derivs` when env anisotropy > 1), matching GL3 stage-1 filtering. EnvColor formula corrected to `max(preMaterialLit, clamp) * envColor` (removed erroneous extra material-color multiply). GL3 `1-v` env flip was tested and rejected: oracle wheels MAE regressed 0.8856 -> 1.6147.
+- Verification: `librw-render/run_tests.py` 64/64, `librw-render2/run_tests.py` 40/40, canonical bench golden byte-identical, scene `run.py` 84/84 with `per_material.vi` covering per-material env fields/dual/plain/UV/fbAlpha/envMatrix and combined skin+MatFX. Alternatives/rejected options are documented in `slop/LIBRW_SCENE.md` (fourth-wave section).
+
 ## Reproduce
 
 ```sh

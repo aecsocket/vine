@@ -32,6 +32,8 @@ use #librw::scene::texture::{
 };
 use #librw::scene::geometry::{
   GeometryMeta, convert_geometry, convert_geometry_resolved,
+  geometry_has_render_matfx, geometry_has_uv_transform,
+  geometry_with_material_matfx,
 };
 use #librw::scene::rwparse::{
   SceneCamera, SceneLight, CameraMeta, LightMeta, matrix_to_m4,
@@ -270,57 +272,18 @@ fn convert_atomics(
         mut_bindings.push_back(binding);
       }
 
-      // Material-level MatFX: env coefficient/fbAlpha from first env effect,
-      // dual texture/blend from first resolved dual material.
-      let mut_mfx_has_dual = false;
-      let mut_mfx_dual_tex: Option[render::Texture] = None();
-      let mut_mfx_dual_src: N32 = render::BLEND_SRCALPHA;
-      let mut_mfx_dual_dst: N32 = render::BLEND_INVSRCALPHA;
-      let di = 0;
-      while di < gmeta.material_metas.len() and !mut_mfx_has_dual {
-        let mm = gmeta.material_metas.get(di).assume();
-        if mm.has_matfx and mm.matfx_has_dual {
-          mut_mfx_has_dual = true;
-          match mm.matfx_dual_texture {
-            Some(t) { mut_mfx_dual_tex = Some(t); }
-            None() {}
-          }
-          let sb = mm.matfx_dual_src_blend;
-          let db = mm.matfx_dual_dst_blend;
-          if sb >= +1 and sb <= +11 { mut_mfx_dual_src = sb as N32; }
-          if db >= +1 and db <= +11 { mut_mfx_dual_dst = db as N32; }
-        }
-        di += 1;
-      }
-      let has_dual_tex = mut_mfx_dual_tex is Some(_);
-      let use_mfx = config.enable_matfx and mut_enabled
-        and gmeta.matfx_textures_resolved > 0
-        and gmeta.matfx_first_coefficient != 0.0;
-      let use_dual = config.enable_matfx and mut_enabled
-        and mut_mfx_has_dual and has_dual_tex;
+      // Per-material MatFX/UVAnim/dual state now lives on each
+      // render::Material override.  The atomic carries a neutral fallback and
+      // selects the pipeline when any material batch has an active stage; no
+      // first-material coefficient/dual state bleeds into sibling batches.
+      let geo_has_fx = geometry_has_render_matfx(&geo);
+      let geo_has_uv = geometry_has_uv_transform(&geo);
+      let use_mfx = (config.enable_matfx and mut_enabled and geo_has_fx) or geo_has_uv;
       let use_skin = skinnable and mut_atomic_skin.bones.len() > 0;
       let mut_pipeline = if use_skin { render::PIPELINE_SKIN } else {
-        if use_mfx or use_dual { render::PIPELINE_MATFX } else { render::PIPELINE_DEFAULT }
+        if use_mfx { render::PIPELINE_MATFX } else { render::PIPELINE_DEFAULT }
       };
       let mut_mfx = render::MatFX::none();
-      if use_mfx or use_dual {
-        let base_mfx = render::MatFX::none();
-        mut_mfx = render::MatFX({
-          env_texture: None(),
-          env_color: render::RGBA_WHITE,
-          coefficient: if use_mfx { gmeta.matfx_first_coefficient } else { 0.0 },
-          fb_alpha: gmeta.matfx_first_fb_alpha,
-          apply_light: false,
-          use_mat_color: false,
-          env_matrix: base_mfx.env_matrix,
-          dual_texture: mut_mfx_dual_tex,
-          dual_src_blend: mut_mfx_dual_src,
-          dual_dst_blend: mut_mfx_dual_dst,
-          uv_transform: false,
-          uv_base: render::M4::identity(),
-          uv_dual: render::M4::identity(),
-        });
-      }
       let ren_at = render::Atomic({
         geometry: geo,
         world,
@@ -457,6 +420,69 @@ fn replace_atomic(&scene: &Scene, idx: N32, &new_atomic: &render::Atomic) {
   }
 }
 
+fn replace_geometry(&scene: &Scene, gi: N32, &new_geo: &render::Geometry) {
+  if gi < scene.geometries.len() {
+    let ng = render::Geometry::new(
+      new_geo.flags, new_geo.vertices, new_geo.triangles, new_geo.materials,
+    );
+    scene.geometries.at(gi).assume().* = ng;
+  }
+  let ai = 0;
+  while ai < scene.atomics.len() {
+    let matches = ai < scene.atomic_metas.len()
+      and scene.atomic_metas.get(ai).assume().geometry == gi;
+    if matches {
+      let at = scene.atomics.get(ai).assume();
+      let ng = render::Geometry::new(
+        new_geo.flags, new_geo.vertices, new_geo.triangles, new_geo.materials,
+      );
+      let na = render::Atomic({
+        geometry: ng, world: at.world, pipeline: at.pipeline,
+        flags: at.flags, skin: at.skin, matfx: at.matfx,
+      });
+      let ngw = render::Geometry::new(
+        new_geo.flags, new_geo.vertices, new_geo.triangles, new_geo.materials,
+      );
+      let naw = render::Atomic({
+        geometry: ngw, world: at.world, pipeline: at.pipeline,
+        flags: at.flags, skin: at.skin, matfx: at.matfx,
+      });
+      if ai < scene.atomics.len() {
+        scene.atomics.at(ai).assume().* = na;
+      }
+      if ai < scene.world.atomics.len() {
+        scene.world.atomics.at(ai).assume().* = naw;
+      }
+    }
+    ai += 1;
+  }
+}
+
+fn promote_geometry_atomics_to_matfx(&scene: &Scene, gi: N32) -> N32 {
+  let ai = 0;
+  let mut_n: N32 = 0;
+  while ai < scene.atomics.len() {
+    let matches = ai < scene.atomic_metas.len()
+      and scene.atomic_metas.get(ai).assume().geometry == gi;
+    if matches {
+      let am = scene.atomic_metas.get(ai).assume();
+      if am.pipeline == render::PIPELINE_DEFAULT {
+        let at = scene.atomics.get(ai).assume();
+        let nat = render::Atomic({
+          geometry: at.geometry, world: at.world,
+          pipeline: render::PIPELINE_MATFX,
+          flags: at.flags, skin: at.skin, matfx: at.matfx,
+        });
+        replace_atomic(&scene, ai, &nat);
+        scene.atomic_metas.at(ai).assume().*.pipeline = render::PIPELINE_MATFX;
+        mut_n += 1;
+      }
+    }
+    ai += 1;
+  }
+  mut_n
+}
+
 /// Update rig animation matrices at `time` and recompute skin palettes and
 /// atomic world matrices for frames attached to hierarchy nodes.
 pub fn scene_update_rig_time(&scene: &Scene, rig_idx: N32, time: F32) -> N32 {
@@ -534,8 +560,9 @@ pub fn scene_set_rig_animation(
   true
 }
 
-/// Advance all UVAnim material channels by `dt` and feed base/dual UV
-/// matrices into bound atomic MatFX state.  Passing `dt = 0.0` re-samples
+/// Advance all UVAnim material channels by `dt` and feed per-material
+/// base/dual UV matrices into that material's MatFX override (and promote
+/// affected atomic pipelines to MATFX).  Passing `dt = 0.0` re-samples
 /// current time (used at load).
 pub fn scene_advance_uvanim(&scene: &Scene, dt: F32) -> N32 {
   let bi = 0;
@@ -557,32 +584,35 @@ pub fn scene_advance_uvanim(&scene: &Scene, dt: F32) -> N32 {
     });
     scene.uvanim_bindings.at(bi).assume().* = nb;
     if b.atomic_index < scene.atomics.len() {
-      let at = scene.atomics.get(b.atomic_index).assume();
-      let base = at.matfx;
-      let newmfx = render::MatFX({
-        env_texture: base.env_texture,
-        env_color: base.env_color,
-        coefficient: base.coefficient,
-        fb_alpha: base.fb_alpha,
-        apply_light: base.apply_light,
-        use_mat_color: base.use_mat_color,
-        env_matrix: base.env_matrix,
-        dual_texture: base.dual_texture,
-        dual_src_blend: base.dual_src_blend,
-        dual_dst_blend: base.dual_dst_blend,
-        uv_transform: true,
-        uv_base: uv0,
-        uv_dual: uv1,
-      });
-      let mut_pipe = at.pipeline;
-      if mut_pipe == render::PIPELINE_DEFAULT { mut_pipe = render::PIPELINE_MATFX; }
-      let nat = render::Atomic({
-        geometry: at.geometry, world: at.world, pipeline: mut_pipe,
-        flags: at.flags, skin: at.skin, matfx: newmfx,
-      });
-      replace_atomic(&scene, b.atomic_index, &nat);
-      if b.atomic_index < scene.atomic_metas.len() {
-        scene.atomic_metas.at(b.atomic_index).assume().*.pipeline = mut_pipe;
+      let gi = b.geometry_index;
+      let mi = b.material_index;
+      if gi < scene.geometries.len() {
+        let geo = scene.geometries.get(gi).assume();
+        if mi < geo.materials.len() {
+          let cur_mat = geo.materials.get(mi).assume();
+          let base_mfx = match cur_mat.matfx {
+            Some(x) { x }
+            None() { render::MatFX::none() }
+          };
+          let newmfx = render::MatFX({
+            env_texture: base_mfx.env_texture,
+            env_color: base_mfx.env_color,
+            coefficient: base_mfx.coefficient,
+            fb_alpha: base_mfx.fb_alpha,
+            apply_light: base_mfx.apply_light,
+            use_mat_color: base_mfx.use_mat_color,
+            env_matrix: base_mfx.env_matrix,
+            dual_texture: base_mfx.dual_texture,
+            dual_src_blend: base_mfx.dual_src_blend,
+            dual_dst_blend: base_mfx.dual_dst_blend,
+            uv_transform: true,
+            uv_base: uv0,
+            uv_dual: uv1,
+          });
+          let new_geo = geometry_with_material_matfx(&geo, mi, Some(newmfx));
+          replace_geometry(&scene, gi, &new_geo);
+          let _promoted = promote_geometry_atomics_to_matfx(&scene, gi);
+        }
       }
       mut_count += 1;
     }

@@ -215,6 +215,10 @@ fn resolve_matfx_texture(
   empty_resolved_tex()
 }
 
+fn map_matfx_blend(v: I32, def: N32) -> N32 {
+  if v >= +1 and v <= +11 { v as N32 } else { def }
+}
+
 fn convert_material_common(
   &src: &Buffer,
   &m: &#librw::material::Material,
@@ -254,6 +258,7 @@ fn convert_material_common(
   let mut_mfx_idx: I32 = -1;
   let mut_mfx_resolved = false;
   let mut_mfx_embedded = false;
+  let mut_env_tex: Option[render::Texture] = None();
 
   if has_mfx and has_env_type {
     let tref = matfx_get_env_texture(&mfx);
@@ -268,7 +273,10 @@ fn convert_material_common(
       mut_mfx_resolved = rt.resolved;
       mut_mfx_embedded = rt.embedded;
       match rt.texture {
-        Some(texture) { mut_mat = mut_mat.with_env_texture(Some(texture)); }
+        Some(texture) {
+          mut_env_tex = Some(texture);
+          mut_mat = mut_mat.with_env_texture(Some(texture));
+        }
         None() {}
       }
     }
@@ -307,6 +315,39 @@ fn convert_material_common(
       if uvm.channels.get(ci).assume().present { mut_uv_count += 1; }
       ci += 1;
     }
+  }
+
+  // Per-material MatFX override: env coefficient/fbAlpha/envColor/
+  // useMatColor/applyLight/env matrix + dual texture/blends + UVAnim
+  // transform.  Every material is independent (no first-material bleed into
+  // sibling batches).  librw default MatFX config: envMapApplyLight=false,
+  // envMapUseMatColor=false, envMapColor=white.
+  let has_renderable_matfx = has_mfx and (has_env_type or has_dual_type);
+  if has_renderable_matfx or uv_ok {
+    let base_mfx = render::MatFX::none();
+    let env_coef = if has_mfx and has_env_type { mut_mfx_coef } else { 0.0 };
+    let mut_dual_src_rw = render::BLEND_SRCALPHA;
+    let mut_dual_dst_rw = render::BLEND_INVSRCALPHA;
+    if has_mfx and has_dual_type {
+      mut_dual_src_rw = map_matfx_blend(mut_dual_src, render::BLEND_SRCALPHA);
+      mut_dual_dst_rw = map_matfx_blend(mut_dual_dst, render::BLEND_INVSRCALPHA);
+    }
+    let mat_mfx = render::MatFX({
+      env_texture: mut_env_tex,
+      env_color: render::RGBA_WHITE,
+      coefficient: env_coef,
+      fb_alpha: mut_mfx_fb,
+      apply_light: false,
+      use_mat_color: false,
+      env_matrix: base_mfx.env_matrix,
+      dual_texture: mut_dual_tex,
+      dual_src_blend: mut_dual_src_rw,
+      dual_dst_blend: mut_dual_dst_rw,
+      uv_transform: uv_ok,
+      uv_base: render::M4::identity(),
+      uv_dual: render::M4::identity(),
+    });
+    mut_mat = mut_mat.with_matfx(mat_mfx);
   }
 
   let mut_ud_arrays: N32 = 0;
@@ -436,6 +477,99 @@ fn find_resolved_material(
   while i < mats.len() {
     let rm = mats.get(i).assume();
     if rm.geometry == geom_idx and rm.index == mat_idx { found = Some(rm); }
+    i += 1;
+  }
+  found
+}
+
+/// Copy a renderer material with a replaced per-material MatFX override.
+pub fn material_with_matfx_option(
+  &mat: &render::Material,
+  mfx: Option[render::MatFX],
+) -> render::Material {
+  render::Material({
+    color: mat.color,
+    ambient: mat.ambient,
+    specular: mat.specular,
+    diffuse: mat.diffuse,
+    texture: mat.texture,
+    env_texture: mat.env_texture,
+    matfx: mfx,
+    pipeline: mat.pipeline,
+  })
+}
+
+/// Return a renderer geometry with one material's MatFX override replaced.
+pub fn geometry_with_material_matfx(
+  &geo: &render::Geometry,
+  mat_index: N32,
+  mfx: Option[render::MatFX],
+) -> render::Geometry {
+  let mats: Array[render::Material] = Array::empty;
+  let mut_mats = mats;
+  let i = 0;
+  while i < geo.materials.len() {
+    mut_mats.push_back(geo.materials.get(i).assume());
+    i += 1;
+  }
+  if mat_index < mut_mats.len() {
+    let cur = mut_mats.get(mat_index).assume();
+    let nm = material_with_matfx_option(&cur, mfx);
+    mut_mats.at(mat_index).assume().* = nm;
+  }
+  render::Geometry::new(geo.flags, geo.vertices, geo.triangles, mut_mats)
+}
+
+/// True when any material carries a per-material MatFX override with an
+/// environment texture (so camera-relative env matrix needs refreshing).
+pub fn geometry_has_matfx_env_override(&geo: &render::Geometry) -> Bool {
+  let found = false;
+  let i = 0;
+  while i < geo.materials.len() and !found {
+    let m = geo.materials.get(i).assume();
+    match m.matfx {
+      Some(fx) {
+        if fx.env_texture is Some(_) { found = true; }
+      }
+      None() {}
+    }
+    i += 1;
+  }
+  found
+}
+
+/// True when any material has an active renderable MatFX stage (env map,
+/// dual texture or UV transform).
+pub fn geometry_has_render_matfx(&geo: &render::Geometry) -> Bool {
+  let found = false;
+  let i = 0;
+  while i < geo.materials.len() and !found {
+    let m = geo.materials.get(i).assume();
+    match m.matfx {
+      Some(fx) {
+        if fx.env_texture is Some(_) and fx.coefficient != 0.0 { found = true; }
+        if fx.dual_texture is Some(_) { found = true; }
+        if fx.uv_transform { found = true; }
+      }
+      None() {}
+    }
+    i += 1;
+  }
+  found
+}
+
+/// True when any material has a UVAnim/UV-transform stage.
+pub fn geometry_has_uv_transform(&geo: &render::Geometry) -> Bool {
+  let found = false;
+  let i = 0;
+  while i < geo.materials.len() and !found {
+    let m = geo.materials.get(i).assume();
+    match m.matfx {
+      Some(fx) {
+        if fx.uv_transform { found = true; }
+      }
+      None() {}
+    }
     i += 1;
   }
   found

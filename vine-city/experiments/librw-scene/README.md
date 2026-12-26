@@ -27,7 +27,14 @@ Material/Vertex/Tri/Atomic/World/Device`) through the new
   UserData/2dfx/Breakable/Collision/NativeData/VertexFormat metadata, parsed
   DFF point light + perspective camera, RGBA target option; plus synthetic
   Skin new/old format, legacy atomic Skin, BinMesh-only fallback and HAnim
-  animation pixel-change tests. Writes `out/plugins_synth*.ppm/.json/.log`.
+  animation pixel-change tests; plus a one-geometry/three-material mixed
+  env+dual+plain DFF proving per-material MatFX batches (`plugins_mixed.ppm`).
+  Writes `out/plugins_synth*.ppm/.json/.log` and `out/plugins_mixed.ppm`.
+- `per_material.vi` — renderer-level per-material MatFX/UVAnim tests: one
+  geometry with six material batches and conflicting atomic MatFX verifying
+  per-material env applyLight/envColor/coefficient/useMatColor/dual/plain/UV
+  transform, fbAlpha and env matrices; combined skin+MatFX skinned quad.
+  Writes `out/per_material*.ppm/.json/.log`.
 - `skin.vi` — real skinned ped (`/tmp/opencode/librw_corpus/player.*`):
   Skin 24-bone palette + HAnim 25-frame/24-node rig load, bind-pose render,
   reconstructed bind local keyframes with one bone moved, animation render
@@ -38,9 +45,9 @@ Material/Vertex/Tri/Atomic/World/Device`) through the new
   renderer `Texture` data, mip sampling offsets, filter/address/alpha
   mapping, material/BinMesh batch metadata, missing UV/normal conversion,
   RW camera chunk parsing and explicit camera helpers.
-- `run.py` — runs `tests.vi`, `infernus.vi`, `smoke.vi`, `plugins_synth.vi`,
-  `skin.vi` and calls `verify.py`; writes `run.log` and
-  `out/{tests,infernus,smoke,plugins_synth,skin}.log`.
+- `run.py` — runs `tests.vi`, `infernus.vi`, `smoke.vi`, `per_material.vi`,
+  `plugins_synth.vi`, `skin.vi` and calls `verify.py`; writes `run.log` and
+  `out/{tests,infernus,smoke,per_material,plugins_synth,skin}.log`.
 - `verify.py` — independent Python verification: scene metadata vs
   `vine-city/testbench/librw/fixtures/librw_oracle_infernus_wheels.json`
   (all 16 textures / 49 levels hashes/sizes/dims/alpha, geometry/material/
@@ -62,7 +69,7 @@ cargo build -q --release --bin hivm
 python3 vine-city/experiments/librw-scene/run.py
 ```
 
-## Results (latest run, 66/66 checks pass)
+## Results (latest run, 84/84 checks pass)
 
 - Scene load: 16 textures / 49 real mip levels, 13 geometries, 10 rendered
   atomics (6 base + 4 wheel), 6 hidden of 12 requested, 21 MatFX materials
@@ -78,33 +85,35 @@ python3 vine-city/experiments/librw-scene/run.py
   bbox `[91,82,268,201]`, non-bg IoU `1.0`; MAE `4.428`/channel because
   RenderWare byte order + MatFX env map vs legacy reference).
 - Infernus body only vs librw GL3 oracle fixture `librw_render_infernus_
-  front34.ppm`: non-bg IoU `0.9148`, MAE `4.8423`/channel, 16.8% pixels any
+  front34.ppm`: non-bg IoU `0.9148`, MAE `4.7886`/channel, 16.8% pixels any
   diff (oracle is raw unprocessed clump with hidden atomics/full camera
   bounds and GL3 raster/mips; Vine side is corrected filtered clump with
-  real TXD mips/MatFX camera env matrix).
+  real TXD mips + per-material MatFX camera env matrix + env mip LOD).
 - Wheels-only: 2,443 non-background pixels, bbox `[93,96,249,187]`; full
   coverage mask equals body ∪ wheels-only exactly.
 - Smoke: admiral (7 tex/24 geom/12 atomics, 3,001 non-bg px), banshee
   (6/16/8, 2,765), player (1 texture with 9 mip levels/1/1, 1,219) all load
   and render with 0 unresolved texture refs.
 
-Limitations: single generic renderer target/state path; MatFX uses a
-single coefficient/fbAlpha per atomic (per-material env maps otherwise
-resolved; Infernus materials share 0.3/false), environment map sampling uses
-LOD 0 and camera-frame matrix computed in scene draw; skinning/animation
-plugins are not wired into scene atomics (renderer supports Skin/MatFX data
-hooks); RGB888 destination target has no alpha channel; TXD platforms
-without core decode fall back to a 1×1 placeholder (not exercised by PC
-assets); see `slop/LIBRW_SCENE.md` for API/alternatives.
+Limitations: single generic renderer target/state path; per-material
+MatFX/UVAnim/dual/env state is carried on `render::Material` overrides
+(atomic `MatFX` remains legacy fallback; scene atomics carry neutral fallback),
+env sampling keeps the direct V convention (GL3 1-v flip measured worse) while
+using derivative mip LOD; skinning/animation rigs are explicit-time APIs with
+combined skin+per-material-MatFX supported in draw; RGB888 destination target
+has no alpha channel; TXD platforms without core decode fall back to a 1×1
+placeholder (not exercised by PC assets); see `slop/LIBRW_SCENE.md` for
+API/alternatives.
 
 
-## Plugin / skin / UVAnim / camera-light integration (latest)
+## Plugin / skin / UVAnim / camera-light integration (third wave)
 
 - `#librw::scene` now parses through `plugins::wire::parse_clump_with_plugins_uv`
   / `resolve_clump_plugins`; new `scene/rig.vi` builds HAnim rigs, Skin bone
   palettes, and UVAnim bindings from typed records.  `Scene` records rigs,
   skin bindings, UVAnim bindings and plugin metadata (also in report JSON).
-- Tests: `run.py` **66/66 PASS** (`out/verification.json ok=true`):
+- Third-wave tests then: `run.py` **66/66 PASS**; current fourth-wave run
+  **84/84 PASS** (`out/verification.json ok=true`):
   - synthetic MatFX DUAL outputs blue quad `(0,0,255)` for 1444 pixels while
     UVAnim linear UV translation changes 1444 pixels on the separate UV quad;
     `scene_advance_uvanim` updates atomic MatFX `uv_base/uv_dual`; parsed DFF
@@ -121,4 +130,26 @@ assets); see `slop/LIBRW_SCENE.md` for API/alternatives.
     animation moving one bone changes 2374 pixels (`skin_player.json`).
   - Infernus+wheels vs corrected `librw_render_infernus_wheels_front34.ppm`:
     bbox `[91,82,268,201]` matches, non-bg 12359 vs 12359, IoU **1.0**,
-    MAE **1.0173**/channel; body-only oracle IoU 0.9148/MAE 4.8423.
+    MAE **0.8856**/channel (was 1.0173); body-only oracle IoU 0.9148/MAE
+    4.7886 (was 4.8423).
+
+## Per-material MatFX / UVAnim parity (fourth wave, `exp/librw-scene4`)
+
+- Per-material `render::Material` overrides (`matfx`, `pipeline`) replace
+  first-material/atomic-global MatFX in scene draw: env
+  coefficient/fbAlpha/envColor/useMatColor/applyLight/envMatrix, dual
+  texture/blends and UVAnim transforms are all per triangle material batch.
+  `scene_advance_uvanim` updates the bound material's UV matrices and
+  `world_for_camera` refreshes camera-relative env matrices per material;
+  skin pipelines combine with per-material MatFX.
+- Env sampling uses derivative-based mip LOD (and anisotropy when present);
+  envColor formula fixed to match gl3 (`max(preMaterialLit, clamp) * envColor`);
+  V flip rejected after measurement (worse oracle MAE).
+- Mixed scene test `plugins_synth.vi`: one geometry with env/dual/plain
+  materials renders exact `(0,0,90)`, `(0,180,0)`, `(180,0,0)` panels.
+- Renderer test `per_material.vi`: per-material env fields, dual, plain,
+  UV transform, fbAlpha, env matrix, and combined skin+MatFX pass.
+- Full checks: `run.py` **84/84**, render **64/64**, render2 **40/40**,
+  caps-scene **26/26**, engine **61/61**, oracle scene parity `ok=true`
+  (wheels IoU 1.0 / MAE 0.8753, body IoU 0.9148 / MAE 4.7881), canonical
+  bench golden byte-identical.
