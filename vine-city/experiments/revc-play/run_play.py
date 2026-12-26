@@ -51,6 +51,8 @@ def main() -> int:
     ap.add_argument("--borderless", action="store_true", help="use a borderless window")
     ap.add_argument("--title", default="Vine City", help="window title")
     ap.add_argument("--screenshot", help="optional frame screenshot prefix/path for headless runs")
+    ap.add_argument("--no-loading-screen", action="store_true", help="disable the host loading screen before first frame")
+    ap.add_argument("--loading-message", help="custom message shown on the loading screen")
     args, extra = ap.parse_known_args()
     if not HV.exists():
         print(f"missing {HV}; run: cargo build --release --bin hivm", file=sys.stderr)
@@ -68,6 +70,10 @@ def main() -> int:
         cmd += ["--scale", str(args.scale)]
         if not args.borderless:
             cmd += ["--windowed"]
+        if args.no_loading_screen:
+            cmd += ["--no-loading-screen"]
+        if args.loading_message:
+            cmd += ["--loading-message", args.loading_message]
     if args.max_presents > 0:
         cmd += ["--max-presents", str(args.max_presents)]
     cmd += extra

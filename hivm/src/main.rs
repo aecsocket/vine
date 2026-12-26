@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
 use anyhow::{Context, Result, anyhow};
-use hivm::{Window, bench, buffer::BufferRuntime, caps, display, input::WindowInput};
+use hivm::{Window, bench, buffer::BufferRuntime, caps, display, input::WindowInput, loading};
 use ivm::{
   host::{Host, IVM, ext::{common, platform}, runner::Runner},
   runtime::{StdHooks, heap::Heap},
@@ -56,6 +56,12 @@ struct Cli {
   /// Stop accepting presents after this many frames (0 = unlimited).
   #[arg(long, default_value_t = 0)]
   max_presents: usize,
+  /// Disable the host-drawn loading screen shown until the first game frame.
+  #[arg(long)]
+  no_loading_screen: bool,
+  /// Message shown on the loading screen while startup runs.
+  #[arg(long, default_value_t = loading::DEFAULT_MESSAGE.to_string())]
+  loading_message: String,
 }
 
 fn root_source() -> PathBuf {
@@ -252,8 +258,20 @@ fn main() -> Result<()> {
   });
 
   let mut input_pump = WindowInput::new(input_feed);
+  let mut loading = if cli.no_loading_screen {
+    None
+  } else {
+    Some(loading::LoadingScreen::new(width, height, cli.loading_message.clone()))
+  };
+  let mut display_state = display::WindowUpdate::new(loading.is_some());
   while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {
-    display::update(&mut window, &rx_window_command).context("updating display")?;
+    display::update(
+      &mut window,
+      &rx_window_command,
+      &mut display_state,
+      loading.as_mut(),
+    )
+    .context("updating display")?;
     input_pump.poll(&window.window);
   }
   // If the worker finished (e.g. max-presents reached or game loop returned),

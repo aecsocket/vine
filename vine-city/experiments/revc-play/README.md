@@ -28,8 +28,28 @@ python3 vine-city/experiments/revc-play/run_play.py
 
 This opens a decorated 640x360 window (`320x180` framebuffer scaled 2x).
 Loading the full VC city data (`gta_vc.dat` + 31 IDE/36 IPL/33 COL files)
-takes roughly two minutes on this host before the first playable frame; the
-window stays responsive and queues input events during load.
+takes roughly two to five minutes on this host before the first playable
+frame; the window stays responsive and queues input events during load.
+
+While startup runs, the host draws a responsive procedural loading screen
+directly into the window (title/subtitle, animated `LOADING...` spinner/dots,
+indeterminate progress bar, elapsed seconds, loading message and controls hint).
+It is rendered at ~15 fps animation cadence while OS input/close events keep
+polling at 60 fps, and disappears as soon as the first real game frame is
+presented (the loading screen never overwrites game frames). It is host-only
+and independent of game assets/renderer, and is disabled automatically for
+`--headless` / not included in `--screenshot` output.
+
+Loading screen options (also passed through by `run_play.py`):
+
+```sh
+# disable the loading screen (shows the old blank window until first frame)
+python3 vine-city/experiments/revc-play/run_play.py --no-loading-screen
+
+# customize the detail line under the animation
+python3 vine-city/experiments/revc-play/run_play.py \
+  --loading-message "Warming up the city..."
+```
 
 Headless smoke test (exit after 3 presented frames):
 
@@ -85,6 +105,8 @@ cargo test --release -p hivm --lib
 - `run_play.py` — launcher wrapper (windowed or headless smoke).
 - Host plumbing lives in `hivm/src/input.rs` (window event pump),
   `hivm/src/caps.rs` (`InputFeed` -> linear device rings),
+  `hivm/src/loading.rs` (procedural 5x7-font loading screen/animation/bar),
   `hivm/src/display.rs` (single-present polling per loop so input edges are
-  never skipped) and `hivm/src/main.rs` (`--title`, `--windowed`, `--scale`,
-  `--max-presents`).
+  never skipped; `WindowUpdate` loading -> first-present state machine) and
+  `hivm/src/main.rs` (`--title`, `--windowed`, `--scale`, `--max-presents`,
+  `--no-loading-screen`, `--loading-message`).

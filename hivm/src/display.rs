@@ -49,7 +49,11 @@ use ivm::{
 use ivy::name::Table;
 use vine_util::register::Register;
 
-use crate::{Window, buffer::{BufferHandle, BufferRuntime}};
+use crate::{
+  Window,
+  buffer::{BufferHandle, BufferRuntime},
+  loading::LoadingScreen,
+};
 
 /// Pixel format 0: 0x00RRGGBB (32-bit, top byte ignored).
 pub const FORMAT_RGB888: u32 = 0;
@@ -686,17 +690,87 @@ pub fn extrinsics<'ivm>(config: DisplayConfig, buffers: &'ivm BufferRuntime) -> 
   )
 }
 
-pub fn update(window: &mut Window, rx_command: &mpsc::Receiver<WindowCommand>) -> Result<()> {
+/// What the host window loop did for a display update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+  /// A real game `Present` frame was blitted.
+  Present,
+  /// No game frame has arrived yet; the host loading screen was blitted.
+  Loading,
+  /// No new game frame and no loading screen (events were polled only).
+  Idle,
+}
+
+/// Tracks whether the first real game frame has arrived.
+///
+/// Kept as a pure state machine (independent of `minifb::Window`) so the
+/// loading-screen -> game-frame transition is unit-testable and so the loading
+/// screen can never overwrite a game frame once presentation has started.
+#[derive(Debug, Clone)]
+pub struct WindowUpdate {
+  loading_enabled: bool,
+  presented: bool,
+}
+
+impl WindowUpdate {
+  pub fn new(loading_enabled: bool) -> Self {
+    Self { loading_enabled, presented: false }
+  }
+
+  pub fn has_presented(&self) -> bool {
+    self.presented
+  }
+
+  pub fn mode_for(&mut self, present_available: bool) -> UpdateMode {
+    if present_available {
+      self.presented = true;
+      UpdateMode::Present
+    } else if self.loading_enabled && !self.presented {
+      UpdateMode::Loading
+    } else {
+      UpdateMode::Idle
+    }
+  }
+}
+
+pub fn update(
+  window: &mut Window,
+  rx_command: &mpsc::Receiver<WindowCommand>,
+  state: &mut WindowUpdate,
+  mut loading: Option<&mut LoadingScreen>,
+) -> Result<UpdateMode> {
   // Handle at most one present per call so the caller can poll input between
   // every window update (a backing queue can hold several frames).
-  if let Ok(WindowCommand::Present { fb }) = rx_command.try_recv() {
-    let (width, height) = (window.width, window.height);
-    window.update_with_buffer(&fb, width, height).context("updating window buffer")?;
-  } else {
-    // Keep polling OS events while the game loads / computes a frame.
-    window.update();
+  let present = match rx_command.try_recv() {
+    Ok(WindowCommand::Present { fb }) => Some(fb),
+    Err(_) => None,
+  };
+  let mode = state.mode_for(present.is_some());
+  match present {
+    Some(fb) => {
+      let (width, height) = (window.width, window.height);
+      window.update_with_buffer(&fb, width, height).context("updating window buffer")?;
+    }
+    None if mode == UpdateMode::Loading => {
+      if let Some(loading) = loading.as_deref_mut() {
+        if let Some(buffer) = loading.frame(std::time::Instant::now()) {
+          let (width, height) = (window.width, window.height);
+          window.update_with_buffer(buffer, width, height).context("updating loading screen")?;
+        } else {
+          // Animation tick unchanged: keep polling OS events at target FPS
+          // without re-blitting the loading buffer every loop.
+          window.update();
+        }
+      } else {
+        window.update();
+      }
+    }
+    None => {
+      // Keep polling OS events while the game loads / computes a frame.
+      window.update();
+    }
   }
-  Ok(())
+  Ok(mode)
 }
 
 #[cfg(test)]
@@ -724,5 +798,29 @@ mod tests {
     assert!(table.create(0, 4, FORMAT_RGB888).is_err());
     assert!(table.create(4, 0, FORMAT_RGB888).is_err());
     assert!(table.create(4, 4, 1).is_err());
+  }
+
+  #[test]
+  fn window_update_shows_loading_until_first_present() {
+    let mut state = WindowUpdate::new(true);
+    assert!(!state.has_presented());
+    assert_eq!(state.mode_for(false), UpdateMode::Loading);
+    assert_eq!(state.mode_for(false), UpdateMode::Loading);
+    // First real present retires the loading screen permanently.
+    assert_eq!(state.mode_for(true), UpdateMode::Present);
+    assert!(state.has_presented());
+    assert_eq!(state.mode_for(false), UpdateMode::Idle);
+    // Later presents still draw normally; subsequent idle loops stay idle.
+    assert_eq!(state.mode_for(true), UpdateMode::Present);
+    assert_eq!(state.mode_for(false), UpdateMode::Idle);
+  }
+
+  #[test]
+  fn window_update_with_loading_disabled_is_idle_until_present() {
+    let mut state = WindowUpdate::new(false);
+    assert_eq!(state.mode_for(false), UpdateMode::Idle);
+    assert!(!state.has_presented());
+    assert_eq!(state.mode_for(true), UpdateMode::Present);
+    assert_eq!(state.mode_for(false), UpdateMode::Idle);
   }
 }
