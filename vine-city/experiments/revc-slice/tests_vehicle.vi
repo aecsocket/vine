@@ -1,0 +1,685 @@
+/// V0 tests for the reVC handling/transmission/kinematic vehicle slice.
+///
+/// Parses the real `vine-city/references/gtavc/data/handling.cfg` into a
+/// `HandlingDB` and verifies parsed/converted fields, gear ratios, drive
+/// acceleration, simple-car gear selection, and the deterministic kinematic
+/// vehicle step.  Expected numbers were computed independently from the reVC
+/// C++ formulas (Transmission.cpp / HandlingMgr.cpp) with float32 rounding.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_vehicle.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3, HALF_PI};
+use #revc::pad::{
+  ControllerState, controller_state_new, Pad, pad_new, pad_set_new_state,
+};
+use #revc::vehicle::{
+  Gear, Transmission, HandlingData, HandlingDB, Vehicle,
+  handling_db_parse, handling_db_count, handling_db_get, handling_db_find,
+  handling_db_find_name, handling_db_find_by_name,
+  transmission_new, transmission_init_gear_ratios,
+  transmission_calculate_gear_for_simple_car,
+  transmission_calculate_drive_acceleration,
+  vehicle_new, vehicle_forward, vehicle_matrix, vehicle_update_slice,
+  vehicle_update_slice_pad,
+  HANDLING_INFERNUS, HANDLING_CHEETAH, HANDLING_ADMIRAL,
+};
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("VEHICLE {name} ok=true"); true }
+  else { io.println("VEHICLE {name} ok=false"); false }
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn gear_near(g: Gear, max_v: F32, up_v: F32, down_v: F32, eps: F32) -> Bool {
+  approx(g.max_velocity, max_v, eps)
+    and approx(g.shift_up_velocity, up_v, eps)
+    and approx(g.shift_down_velocity, down_v, eps)
+}
+
+fn finite(x: F32) -> Bool {
+  x == x and x < 1000000.0 and x > -1000000.0
+}
+
+// ---------------------------------------------------------------------------
+// handling.cfg parsing / LoadHandlingData / ConvertDataToGameUnits
+// ---------------------------------------------------------------------------
+
+fn handling_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  let count = handling_db_count(&db);
+  io.println("VEHICLE handling.count={count} (expected 106 main rows)");
+  ok = check(&io, "handling.count_ge_90_and_exact", count >= 90 and count == 106) and ok;
+
+  let idx_inf = handling_db_find_name(&db, "INFERNUS");
+  let idx_che = handling_db_find_name(&db, "CHEETAH");
+  let idx_adm = handling_db_find_name(&db, "ADMIRAL");
+  let idx_missing = handling_db_find_name(&db, "NO_SUCH_CAR");
+  io.println("VEHICLE handling.indices infernus={idx_inf} cheetah={idx_che} admiral={idx_adm}");
+  ok = check(&io, "handling.find_name_indices",
+    idx_inf == +11 and idx_che == +14 and idx_adm == +50
+    and idx_inf == (HANDLING_INFERNUS as I32)
+    and idx_che == (HANDLING_CHEETAH as I32)
+    and idx_adm == (HANDLING_ADMIRAL as I32)) and ok;
+  ok = check(&io, "handling.find_name_case_insensitive_and_missing",
+    handling_db_find_name(&db, "infernus") == +11
+    and idx_missing == -1) and ok;
+
+  // All 106 main rows parsed in VehicleNames order with identity lookup.
+  let names_ok = true;
+  let i = 0;
+  while i < count {
+    let e = db.entries.get(i).assume();
+    if e.identifier != i {
+      names_ok = false;
+    }
+    if e.name.len() == 0 {
+      names_ok = false;
+    }
+    if handling_db_find_name(&db, e.name) != (i as I32) {
+      names_ok = false;
+    }
+    i += 1;
+  }
+  let first_name = db.entries.get(0).assume().name;
+  let last_name = db.entries.get(count - 1).assume().name;
+  io.println("VEHICLE handling.names first={first_name} last={last_name}");
+  ok = check(&io, "handling.all_names_order_unique",
+    names_ok and first_name == "LANDSTAL" and last_name == "RCCOPTER") and ok;
+
+  // Find by tVehicleType id / get / find_by_name / out-of-range Option.
+  let find_ok = false;
+  match handling_db_find(&db, HANDLING_INFERNUS) {
+    Some(h) { find_ok = h.identifier == HANDLING_INFERNUS and h.name == "INFERNUS"; }
+    None() { find_ok = false; }
+  }
+  let find_none = true;
+  match handling_db_find(&db, 999) {
+    Some(_) { find_none = false; }
+    None() { find_none = true; }
+  }
+  let get_none = true;
+  match handling_db_get(&db, 999) {
+    Some(_) { get_none = false; }
+    None() { get_none = true; }
+  }
+  let by_name_ok = false;
+  match handling_db_find_by_name(&db, "Admiral") {
+    Some(h) { by_name_ok = h.identifier == HANDLING_ADMIRAL and h.name == "ADMIRAL"; }
+    None() { by_name_ok = false; }
+  }
+  ok = check(&io, "handling.find_and_get_apis",
+    find_ok and find_none and get_none and by_name_ok) and ok;
+
+  // INFERNUS row: raw + converted values.
+  ok = infernus_row_tests(&io, &db) and ok;
+  ok = cheetah_row_tests(&io, &db) and ok;
+  ok = admiral_row_tests(&io, &db) and ok;
+  ok
+}
+
+fn infernus_row_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  match handling_db_find(&db, HANDLING_INFERNUS) {
+    Some(h) {
+      let ok = true;
+      io.println("VEHICLE infernus raw_max={h.raw_max_velocity} raw_eng={h.raw_engine_acceleration} raw_brake={h.raw_brake_deceleration}");
+      io.println("VEHICLE infernus maxv={h.transmission.max_velocity} cruise={h.transmission.max_cruise_velocity} eng={h.transmission.engine_acceleration} brake={h.brake_deceleration} turn_mass={h.turn_mass} buoy={h.buoyancy}");
+      io.println("VEHICLE infernus flags=0x{h.flags} tflags=0x{h.transmission.flags} drive={h.transmission.n_drive_type} engine={h.transmission.n_engine_type} gears={h.transmission.n_number_of_gears}");
+      let g0 = h.transmission.gears.get(0).assume();
+      let g1 = h.transmission.gears.get(1).assume();
+      let g2 = h.transmission.gears.get(2).assume();
+      let g3 = h.transmission.gears.get(3).assume();
+      let g4 = h.transmission.gears.get(4).assume();
+      let g5 = h.transmission.gears.get(5).assume();
+      io.println("VEHICLE infernus gear1=max {g1.max_velocity},{g1.shift_up_velocity},{g1.shift_down_velocity}; gear5={g5.max_velocity},{g5.shift_up_velocity},{g5.shift_down_velocity}");
+      ok = check(&io, "infernus.identity_fields",
+        h.identifier == 11 and h.name == "INFERNUS"
+        and approx(h.mass, 1600.0, 0.001)
+        and approx(h.inv_mass, 0.000624999986, 0.00000001)
+        and approx(h.turn_mass, 3114.666748, 0.001)
+        and vec_near(h.dimension, 2.0, 4.4000001, 1.3, 0.0001)
+        and vec_near(h.centre_of_mass, 0.0, 0.0, -0.30000001, 0.0001)
+        and h.percent_submerged == 70) and ok;
+      ok = check(&io, "infernus.traction_buoyancy_brakes",
+        approx(h.buoyancy, 18.2857151, 0.001)
+        and approx(h.traction_multiplier, 0.95, 0.0001)
+        and approx(h.traction_loss, 0.80, 0.0001)
+        and approx(h.traction_bias, 0.52, 0.0001)
+        and approx(h.brake_deceleration, 0.00439999998, 0.000001)
+        and approx(h.brake_bias, 0.52, 0.0001)
+        and !h.abs) and ok;
+      ok = check(&io, "infernus.suspension_other_flags",
+        approx(h.steering_lock, 30.0, 0.0001)
+        and approx(h.suspension_force_level, 1.8, 0.0001)
+        and approx(h.suspension_damping_level, 0.19, 0.0001)
+        and approx(h.suspension_upper_limit, 0.25, 0.0001)
+        and approx(h.suspension_lower_limit, -0.17, 0.0001)
+        and approx(h.suspension_bias, 0.5, 0.0001)
+        and approx(h.suspension_antidive_multiplier, 0.4, 0.0001)
+        and approx(h.collision_damage_multiplier, 0.899999976, 0.0001)
+        and approx(h.seat_offset_distance, 0.37, 0.0001)
+        and h.monetary_value == +95000
+        and h.front_lights == +1 and h.rear_lights == +1
+        and h.flags == 0x1208182
+        and h.transmission.flags == 0x82) and ok;
+      ok = check(&io, "infernus.transmission_raw_and_converted",
+        approx(h.raw_max_velocity, 240.0, 0.0001)
+        and approx(h.raw_engine_acceleration, 11.6, 0.0001)
+        and approx(h.raw_brake_deceleration, 11.0, 0.0001)
+        and h.transmission.n_drive_type == 52 // '4'
+        and h.transmission.n_engine_type == 80 // 'P'
+        and h.transmission.n_number_of_gears == 5
+        and approx(h.transmission.engine_acceleration, 0.001159999985, 0.0000001)
+        and approx(h.transmission.max_velocity, 1.1800005436, 0.000001)
+        and approx(h.transmission.max_cruise_velocity, 0.9833337069, 0.000001)
+        and approx(h.transmission.max_reverse_velocity, -0.2, 0.000001)) and ok;
+      ok = check(&io, "infernus.gear_ratios",
+        h.transmission.gears.len() == 6
+        and gear_near(g0, -0.2, -0.01, -0.2, 0.00001)
+        and gear_near(g1, 0.2360001057, 0.1573412716, -0.01, 0.00001)
+        and gear_near(g2, 0.4720002115, 0.3933413625, 0.0991200432, 0.00001)
+        and gear_near(g3, 0.7080003619, 0.6293414831, 0.3351201415, 0.00001)
+        and gear_near(g4, 0.9440004230, 0.8653416038, 0.5711202621, 0.00001)
+        and gear_near(g5, 1.1800005436, 1.1800005436, 0.8071203828, 0.00001)) and ok;
+      ok
+    }
+    None() { check(&io, "infernus.found", false) }
+  }
+}
+
+fn cheetah_row_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  match handling_db_find(&db, HANDLING_CHEETAH) {
+    Some(h) {
+      let ok = true;
+      let g1 = h.transmission.gears.get(1).assume();
+      let g5 = h.transmission.gears.get(5).assume();
+      io.println("VEHICLE cheetah raw_max={h.raw_max_velocity} raw_eng={h.raw_engine_acceleration} raw_brake={h.raw_brake_deceleration}");
+      io.println("VEHICLE cheetah maxv={h.transmission.max_velocity} cruise={h.transmission.max_cruise_velocity} eng={h.transmission.engine_acceleration} brake={h.brake_deceleration} flags=0x{h.flags} tflags=0x{h.transmission.flags}");
+      ok = check(&io, "cheetah.identity_converted",
+        h.identifier == 14 and h.name == "CHEETAH"
+        and approx(h.mass, 1200.0, 0.001)
+        and approx(h.inv_mass, 0.00083333335, 0.00000001)
+        and approx(h.turn_mass, 2425.0, 0.001)
+        and vec_near(h.dimension, 2.0, 4.5, 1.39999998, 0.0001)
+        and vec_near(h.centre_of_mass, 0.0, 0.100000001, -0.300000012, 0.0001)
+        and h.percent_submerged == 70
+        and approx(h.buoyancy, 13.7142868, 0.001)
+        and approx(h.traction_multiplier, 1.3, 0.0001)
+        and approx(h.traction_loss, 0.89, 0.0001)
+        and approx(h.traction_bias, 0.5, 0.0001)) and ok;
+      ok = check(&io, "cheetah.brakes_trans_raw_converted",
+        approx(h.brake_deceleration, 0.00443999982, 0.000001)
+        and approx(h.brake_bias, 0.48, 0.0001)
+        and !h.abs
+        and h.flags == 0x1008181
+        and h.transmission.flags == 0x81
+        and h.monetary_value == +105000
+        and h.front_lights == +0 and h.rear_lights == +0
+        and approx(h.raw_max_velocity, 230.0, 0.0001)
+        and approx(h.raw_engine_acceleration, 12.8, 0.0001)
+        and approx(h.raw_brake_deceleration, 11.1, 0.0001)
+        and h.transmission.n_drive_type == 82 // 'R'
+        and h.transmission.n_engine_type == 80 // 'P'
+        and h.transmission.n_number_of_gears == 5
+        and approx(h.transmission.engine_acceleration, 0.00255999994, 0.0000001)
+        and approx(h.transmission.max_velocity, 1.07733381, 0.000001)
+        and approx(h.transmission.max_cruise_velocity, 0.897778153, 0.000001)
+        and approx(h.transmission.max_reverse_velocity, -0.2, 0.000001)) and ok;
+      ok = check(&io, "cheetah.gear_samples",
+        gear_near(g1, 0.215466768, 0.143651694, -0.01, 0.00001)
+        and gear_near(g5, 1.07733381, 1.07733381, 0.736896336, 0.00001)) and ok;
+      ok
+    }
+    None() { check(&io, "cheetah.found", false) }
+  }
+}
+
+fn admiral_row_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  match handling_db_find(&db, HANDLING_ADMIRAL) {
+    Some(h) {
+      let ok = true;
+      let g0 = h.transmission.gears.get(0).assume();
+      let g1 = h.transmission.gears.get(1).assume();
+      let g5 = h.transmission.gears.get(5).assume();
+      io.println("VEHICLE admiral raw_max={h.raw_max_velocity} raw_eng={h.raw_engine_acceleration} raw_brake={h.raw_brake_deceleration}");
+      io.println("VEHICLE admiral maxv={h.transmission.max_velocity} cruise={h.transmission.max_cruise_velocity} eng={h.transmission.engine_acceleration} brake={h.brake_deceleration} flags=0x{h.flags} tflags=0x{h.transmission.flags}");
+      ok = check(&io, "admiral.identity_converted",
+        h.identifier == 50 and h.name == "ADMIRAL"
+        and approx(h.mass, 1650.0, 0.001)
+        and approx(h.inv_mass, 0.00060606061, 0.00000001)
+        and approx(h.turn_mass, 3851.375, 0.001)
+        and vec_near(h.dimension, 2.0, 4.9, 1.5, 0.0001)
+        and vec_near(h.centre_of_mass, 0.0, 0.0, -0.05, 0.0001)
+        and h.percent_submerged == 75
+        and approx(h.buoyancy, 17.6000023, 0.001)
+        and approx(h.traction_multiplier, 0.85, 0.0001)
+        and approx(h.traction_loss, 0.80, 0.0001)
+        and approx(h.traction_bias, 0.51, 0.0001)) and ok;
+      ok = check(&io, "admiral.brakes_trans_raw_converted",
+        approx(h.brake_deceleration, 0.00339999981, 0.000001)
+        and approx(h.brake_bias, 0.52, 0.0001)
+        and approx(h.collision_damage_multiplier, 0.678787887, 0.0001)
+        and approx(h.seat_offset_distance, 0.2, 0.0001)
+        and h.flags == 0x8002
+        and h.transmission.flags == 0x02
+        and h.monetary_value == +35000
+        and h.front_lights == +0 and h.rear_lights == +1
+        and approx(h.raw_max_velocity, 165.0, 0.0001)
+        and approx(h.raw_engine_acceleration, 8.8, 0.0001)
+        and approx(h.raw_brake_deceleration, 8.5, 0.0001)
+        and h.transmission.n_drive_type == 70 // 'F'
+        and h.transmission.n_engine_type == 80 // 'P'
+        and h.transmission.n_number_of_gears == 5
+        and approx(h.transmission.engine_acceleration, 0.00176000001, 0.0000001)
+        and approx(h.transmission.max_velocity, 1.02800012, 0.000001)
+        and approx(h.transmission.max_cruise_velocity, 0.856666744, 0.000001)
+        and approx(h.transmission.max_reverse_velocity, -0.2, 0.000001)) and ok;
+      ok = check(&io, "admiral.gear_samples",
+        gear_near(g0, -0.2, -0.01, -0.2, 0.00001)
+        and gear_near(g1, 0.205600023, 0.137073532, -0.01, 0.00001)
+        and gear_near(g5, 1.02800012, 1.02800012, 0.703152061, 0.00001)) and ok;
+      ok
+    }
+    None() { check(&io, "admiral.found", false) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transmission::InitGearRatios / CalculateDriveAcceleration /
+// CalculateGearForSimpleCar
+// ---------------------------------------------------------------------------
+
+fn transmission_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  ok = synthetic_gear_ratios_tests(&io) and ok;
+  match handling_db_find(&db, HANDLING_INFERNUS) {
+    Some(h) { ok = infernus_transmission_tests(&io, &h) and ok; }
+    None() { ok = check(&io, "transmission.infernus_found", false) and ok; }
+  }
+  match handling_db_find(&db, HANDLING_CHEETAH) {
+    Some(h) { ok = cheetah_boost_transmission_test(&io, &h) and ok; }
+    None() { ok = check(&io, "transmission.cheetah_found", false) and ok; }
+  }
+  ok
+}
+
+fn synthetic_gear_ratios_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let t = transmission_new();
+  ok = check(&io, "transmission.new_defaults",
+    t.gears.len() == 6
+    and approx(t.max_velocity, 0.0, 0.0)
+    and t.n_number_of_gears == 0
+    and approx(t.cur_velocity, 0.0, 0.0)) and ok;
+
+  // n=5, max=1.0, reverse=-0.2.  Expected from exact InitGearRatios formulas.
+  t.n_number_of_gears = 5;
+  t.max_velocity = 1.0;
+  t.max_reverse_velocity = -0.2;
+  transmission_init_gear_ratios(&t);
+  let g0 = t.gears.get(0).assume();
+  let g1 = t.gears.get(1).assume();
+  let g2 = t.gears.get(2).assume();
+  let g3 = t.gears.get(3).assume();
+  let g4 = t.gears.get(4).assume();
+  let g5 = t.gears.get(5).assume();
+  io.println("VEHICLE synthetic_gears g1={g1.max_velocity},{g1.shift_up_velocity},{g1.shift_down_velocity} g5={g5.max_velocity},{g5.shift_up_velocity},{g5.shift_down_velocity}");
+  ok = check(&io, "transmission.init_5_gears",
+    gear_near(g0, -0.2, -0.01, -0.2, 0.000001)
+    and gear_near(g1, 0.2, 0.133340001, -0.01, 0.000001)
+    and gear_near(g2, 0.4, 0.333339989, 0.0839999989, 0.000001)
+    and gear_near(g3, 0.6, 0.533340037, 0.284000009, 0.000001)
+    and gear_near(g4, 0.8, 0.733340025, 0.484000027, 0.000001)
+    and gear_near(g5, 1.0, 1.0, 0.684000015, 0.000001)) and ok;
+
+  // n=1: loop i=1 sets gear1.max=fMaxVelocity, up=fMaxVelocity;
+  // higher gears stay zero; reverse + gear1.down overrides.
+  let t1 = transmission_new();
+  t1.n_number_of_gears = 1;
+  t1.max_velocity = 0.8;
+  t1.max_reverse_velocity = -0.1;
+  transmission_init_gear_ratios(&t1);
+  let a0 = t1.gears.get(0).assume();
+  let a1 = t1.gears.get(1).assume();
+  let a2 = t1.gears.get(2).assume();
+  ok = check(&io, "transmission.init_1_gear",
+    gear_near(a0, -0.1, -0.01, -0.1, 0.000001)
+    and gear_near(a1, 0.8, 0.8, -0.01, 0.000001)
+    and gear_near(a2, 0.0, 0.0, 0.0, 0.000001)) and ok;
+  ok
+}
+
+fn infernus_transmission_tests(&io: &IO, &h: &HandlingData) -> Bool {
+  let ok = true;
+  let t = h.transmission;
+  let g1 = t.gears.get(1).assume();
+  let g2 = t.gears.get(2).assume();
+  let g3 = t.gears.get(3).assume();
+
+  // CalculateDriveAcceleration: gear1 from rest, 2G_BOOST -> accelMul 1.6.
+  let (a1, gear1) = transmission_calculate_drive_acceleration(&t, 1.0, 1, 1.0, 0.0, false);
+  io.println("VEHICLE accel.rest gas=1 gear={gear1} accel={a1} cur={t.cur_velocity}");
+  ok = check(&io, "transmission.accel_rest",
+    approx(a1, 0.001856000046, 0.00000001)
+    and gear1 == 1
+    and approx(t.cur_velocity, 0.0, 0.0000001)) and ok;
+
+  // Recursive shift-up: velocity just above gear1 shiftUp -> gear2, accelMul 1.3.
+  let vup = g1.shift_up_velocity + 0.001;
+  let (a2, gear2) = transmission_calculate_drive_acceleration(&t, 1.0, 1, 1.0, vup, false);
+  io.println("VEHICLE accel.shift_up v={vup} gear={gear2} accel={a2} cur={t.cur_velocity}");
+  ok = check(&io, "transmission.accel_shift_up",
+    approx(a2, 0.001381528214, 0.00000001)
+    and gear2 == 2
+    and approx(t.cur_velocity, 0.158341274, 0.0000001)) and ok;
+
+  // Recursive shift-down with gas=0 from gear3 at v=0 -> lands in gear1.
+  let (a3, gear3) = transmission_calculate_drive_acceleration(&t, 0.0, 3, 1.0, 0.0, false);
+  io.println("VEHICLE accel.shift_down v=0 gear={gear3} accel={a3}");
+  ok = check(&io, "transmission.accel_shift_down_to_1",
+    approx(a3, 0.0, 0.00000001)
+    and gear3 == 1
+    and approx(t.cur_velocity, 0.0, 0.0000001)) and ok;
+
+  // Cheat flag (fCheat=1.2) changes target and reported acceleration.
+  let (a4, gear4) = transmission_calculate_drive_acceleration(&t, 1.0, 1, 1.0, 0.1, true);
+  io.println("VEHICLE accel.cheat v=0.1 gear={gear4} accel={a4}");
+  ok = check(&io, "transmission.accel_cheat_flag",
+    approx(a4, 0.001692158286, 0.00000001)
+    and gear4 == 1
+    and approx(t.cur_velocity, 0.1, 0.0000001)) and ok;
+
+  // One shift down from gear3 (velocity below gear3 shiftDown, above gear2).
+  let vdown = g3.shift_down_velocity - 0.001;
+  let (a5, gear5) = transmission_calculate_drive_acceleration(&t, 0.0, 3, 1.0, vdown, false);
+  io.println("VEHICLE accel.down_one v={vdown} gear={gear5} accel={a5}");
+  ok = check(&io, "transmission.accel_shift_down_once",
+    approx(a5, 0.0, 0.00000001)
+    and gear5 == 2
+    and approx(t.cur_velocity, 0.334120154, 0.0000001)) and ok;
+
+  // Out of range: velocity > max or < maxReverse returns 0 and keeps gear,
+  // without touching cur_velocity (reVC returns before fCurVelocity update).
+  let sentinel = t.cur_velocity;
+  // Precompute bounds into locals: avoid reading t fields in the same call
+  // expression that borrows &t (Vine net linearity quirk).
+  let v_too_high = t.max_velocity + 0.1;
+  let v_too_low = t.max_reverse_velocity - 0.1;
+  let (a_hi, g_hi) = transmission_calculate_drive_acceleration(
+    &t, 1.0, 3, 1.0, v_too_high, false);
+  let (a_lo, g_lo) = transmission_calculate_drive_acceleration(
+    &t, 1.0, 0, 1.0, v_too_low, false);
+  ok = check(&io, "transmission.accel_out_of_range",
+    approx(a_hi, 0.0, 0.0) and g_hi == 3
+    and approx(a_lo, 0.0, 0.0) and g_lo == 0
+    and approx(t.cur_velocity, sentinel, 0.0)) and ok;
+
+  // Reverse gear (<1) uses speedMul=-1, accelMul=2 for 2G_BOOST flag.
+  let (a_rev, g_rev) = transmission_calculate_drive_acceleration(
+    &t, -1.0, 0, 1.0, -0.1, false);
+  io.println("VEHICLE accel.reverse gear={g_rev} accel={a_rev}");
+  ok = check(&io, "transmission.accel_reverse_boost",
+    approx(a_rev, -0.003479999955, 0.00000001) and g_rev == 0) and ok;
+
+  // Null transmission test for nNumberOfGears == 1 branch in drive accel.
+  let t_single = transmission_new();
+  t_single.n_number_of_gears = 1;
+  t_single.max_velocity = 1.0;
+  t_single.max_reverse_velocity = -0.5;
+  t_single.engine_acceleration = 0.5;
+  transmission_init_gear_ratios(&t_single);
+  let (a_n1, g_n1) = transmission_calculate_drive_acceleration(
+    &t_single, 1.0, 1, 1.0, 0.0, false);
+  ok = check(&io, "transmission.accel_single_gear",
+    approx(a_n1, 0.5, 0.000001) and g_n1 == 1) and ok;
+
+  // CalculateGearForSimpleCar (updates cur_velocity).
+  let up_g = transmission_calculate_gear_for_simple_car(
+    &t, g1.shift_up_velocity + 0.01, 1);
+  ok = check(&io, "transmission.simple_gear_shift_up",
+    up_g == 2 and approx(t.cur_velocity, 0.167341277, 0.0000001)) and ok;
+
+  let stay_g = transmission_calculate_gear_for_simple_car(
+    &t, g1.shift_up_velocity, 1);
+  let stay_down = transmission_calculate_gear_for_simple_car(
+    &t, g1.shift_down_velocity, 1);
+  ok = check(&io, "transmission.simple_gear_boundaries_stay",
+    stay_g == 1 and stay_down == 1) and ok;
+
+  let down1 = transmission_calculate_gear_for_simple_car(&t, -0.02, 1);
+  let down2 = transmission_calculate_gear_for_simple_car(
+    &t, g2.shift_down_velocity - 0.01, 2);
+  let down0 = transmission_calculate_gear_for_simple_car(&t, -0.30, 0);
+  ok = check(&io, "transmission.simple_gear_shift_down",
+    down1 == 0 and down2 == 1 and down0 == 0
+    and approx(t.cur_velocity, -0.30, 0.000001)) and ok;
+  ok
+}
+
+fn cheetah_boost_transmission_test(&io: &IO, &h: &HandlingData) -> Bool {
+  // CHEETAH flags low byte 0x81 = HANDLING_1G_BOOST only (not 2G).
+  let t = h.transmission;
+  let (a, g) = transmission_calculate_drive_acceleration(&t, 1.0, 1, 1.0, 0.0, false);
+  io.println("VEHICLE cheetah.accel_1g_boost gear={g} accel={a} tflags=0x{t.flags}");
+  check(&io, "transmission.accel_1g_boost",
+    approx(a, 0.005119999871, 0.00000001) and g == 1)
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle kinematic slice
+// ---------------------------------------------------------------------------
+
+fn vehicle_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  match handling_db_find(&db, HANDLING_INFERNUS) {
+    Some(h) { vehicle_infernus_tests(&io, &h) }
+    None() { check(&io, "vehicle.infernus_found", false) }
+  }
+}
+
+fn vehicle_infernus_tests(&io: &IO, &h: &HandlingData) -> Bool {
+  let ok = true;
+  let step: F32 = 50.0 / 30.0;
+  let start = vec3(-1080.0, -540.0, 11.5);
+
+  // Constructor and heading conventions.
+  let v0 = vehicle_new(+11, start, 0.0);
+  let fw0 = vehicle_forward(&v0);
+  let m0 = vehicle_matrix(&v0);
+  io.println("VEHICLE vehicle.new gear={v0.gear} fw=({fw0.x},{fw0.y},{fw0.z})");
+  ok = check(&io, "vehicle.new_heading0_forward_plus_y",
+    v0.handling_index == +11 and v0.gear == 1
+    and approx(v0.speed, 0.0, 0.0)
+    and approx(v0.heading, 0.0, 0.0)
+    and vec_near(v0.pos, -1080.0, -540.0, 11.5, 0.0001)
+    and approx(fw0.x, 0.0, 0.0001) and approx(fw0.y, 1.0, 0.0001)
+    and approx(fw0.z, 0.0, 0.0001)
+    and vec_near(m0.pos, -1080.0, -540.0, 11.5, 0.0001)
+    and vec_near(m0.forward, 0.0, 1.0, 0.0, 0.0001)) and ok;
+  ok = check(&io, "vehicle.heading_half_pi_forward_minus_x",
+    vec_near(vehicle_forward(&vehicle_new(+11, start, HALF_PI)), -1.0, 0.0, 0.0, 0.0001)) and ok;
+
+  // 60 ticks gas=1 at 30fps (time_step = 50/30): +Y from rest, speed/gear up.
+  let v = vehicle_new(+11, start, 0.0);
+  let i = 0;
+  while i < 60 {
+    vehicle_update_slice(&v, &h, 1.0, 0.0, 0.0, 0.0, step);
+    i += 1;
+  }
+  io.println("VEHICLE vehicle.straight60 pos=({v.pos.x},{v.pos.y},{v.pos.z}) heading={v.heading} speed={v.speed} gear={v.gear} handling_id={v.handling_id}");
+  ok = check(&io, "vehicle.straight60_deterministic_values",
+    v.handling_id == 11
+    and vec_near(v.pos, -1080.0, -531.434326, 11.5, 0.0001)
+    and approx(v.heading, 0.0, 0.0001)
+    and approx(v.speed, 0.160432756, 0.000001)
+    and v.gear == 2
+    and approx(v.steering, 0.0, 0.0)
+    and v.pos.y > -540.0) and ok;
+  let m = vehicle_matrix(&v);
+  ok = check(&io, "vehicle.matrix_tracks_pose",
+    vec_near(m.pos, -1080.0, -531.434326, 11.5, 0.0001)
+    and vec_near(m.right, 1.0, 0.0, 0.0, 0.0001)
+    and vec_near(m.forward, 0.0, 1.0, 0.0, 0.0001)
+    and vec_near(m.up, 0.0, 0.0, 1.0, 0.0001)) and ok;
+
+  // Steering +1 (left) for 60 ticks: heading increases, curved path (-X/+Y),
+  // speed/gear stay on the straight-line acceleration curve.
+  let vl = vehicle_new(+11, start, 0.0);
+  let il = 0;
+  while il < 60 {
+    vehicle_update_slice(&vl, &h, 1.0, 0.0, 0.0, 1.0, step);
+    il += 1;
+  }
+  let fwl = vehicle_forward(&vl);
+  io.println("VEHICLE vehicle.left60 pos=({vl.pos.x},{vl.pos.y},{vl.pos.z}) heading={vl.heading} speed={vl.speed} gear={vl.gear} steer_angle={vl.steer_angle} fw=({fwl.x},{fwl.y},{fwl.z})");
+  ok = check(&io, "vehicle.left_turn_curved",
+    vec_near(vl.pos, -1084.352539, -533.154602, 11.5, 0.0001)
+    and approx(vl.heading, 1.116093755, 0.0001)
+    and approx(vl.speed, 0.160432756, 0.000001)
+    and vl.gear == 2
+    and approx(vl.steer_angle, 0.523598731, 0.000001)
+    and vl.pos.x < -1080.0 and vl.pos.y > -540.0
+    and fwl.x < 0.0 and fwl.y > 0.0) and ok;
+
+  // Steering -1 (right): mirrored heading/position sign.
+  let vr = vehicle_new(+11, start, 0.0);
+  let ir = 0;
+  while ir < 60 {
+    vehicle_update_slice(&vr, &h, 1.0, 0.0, 0.0, -1.0, step);
+    ir += 1;
+  }
+  io.println("VEHICLE vehicle.right60 pos=({vr.pos.x},{vr.pos.y},{vr.pos.z}) heading={vr.heading} steer_angle={vr.steer_angle}");
+  ok = check(&io, "vehicle.right_turn_curved",
+    vec_near(vr.pos, -1075.647461, -533.154602, 11.5, 0.0001)
+    and approx(vr.heading, -1.116093755, 0.0001)
+    and approx(vr.steer_angle, -0.523598731, 0.000001)
+    and vr.pos.x > -1080.0) and ok;
+
+  // Brake and handbrake after the same 60-tick straight run.
+  let vb = vehicle_new(+11, start, 0.0);
+  let bi = 0;
+  while bi < 60 {
+    vehicle_update_slice(&vb, &h, 1.0, 0.0, 0.0, 0.0, step);
+    bi += 1;
+  }
+  let before_brake = vb.speed;
+  let bj = 0;
+  while bj < 10 {
+    vehicle_update_slice(&vb, &h, 0.0, 1.0, 0.0, 0.0, step);
+    bj += 1;
+  }
+  io.println("VEHICLE vehicle.brake10 before={before_brake} after={vb.speed} pos=({vb.pos.x},{vb.pos.y},{vb.pos.z}) gear={vb.gear}");
+  let vh = vehicle_new(+11, start, 0.0);
+  let hi = 0;
+  while hi < 60 {
+    vehicle_update_slice(&vh, &h, 1.0, 0.0, 0.0, 0.0, step);
+    hi += 1;
+  }
+  let before_hand = vh.speed;
+  let hj = 0;
+  while hj < 10 {
+    vehicle_update_slice(&vh, &h, 0.0, 0.0, 1.0, 0.0, step);
+    hj += 1;
+  }
+  io.println("VEHICLE vehicle.handbrake10 before={before_hand} after={vh.speed} pos=({vh.pos.x},{vh.pos.y},{vh.pos.z}) gear={vh.gear}");
+  ok = check(&io, "vehicle.brake_slows",
+    vb.speed < before_brake
+    and approx(vb.speed, 0.0851143673, 0.000001)
+    and vec_near(vb.pos, -1080.0, -529.452576, 11.5, 0.0001)
+    and vb.gear == 1) and ok;
+  ok = check(&io, "vehicle.handbrake_stronger_than_brake",
+    vh.speed < before_hand and vh.speed < vb.speed
+    and approx(vh.speed, 0.0124499239, 0.000001)
+    and vec_near(vh.pos, -1080.0, -530.120361, 11.5, 0.0001)
+    and vh.gear == 1) and ok;
+
+  // Brake from rest selects reverse (reVC ProcessControlInputs behavior).
+  let vrev = vehicle_new(+11, start, 0.0);
+  let ri = 0;
+  while ri < 60 {
+    vehicle_update_slice(&vrev, &h, 0.0, 1.0, 0.0, 0.0, step);
+    ri += 1;
+  }
+  io.println("VEHICLE vehicle.reverse60 pos=({vrev.pos.x},{vrev.pos.y},{vrev.pos.z}) speed={vrev.speed} gear={vrev.gear} gas_pedal={vrev.gas_pedal}");
+  ok = check(&io, "vehicle.brake_from_rest_reverses",
+    vec_near(vrev.pos, -1080.0, -553.032898, 11.5, 0.0001)
+    and approx(vrev.speed, -0.2, 0.000001)
+    and vrev.gear == 0
+    and approx(vrev.gas_pedal, -1.0, 0.000001)) and ok;
+
+  // Deterministic repeat over a mixed accel/steer/brake sequence.
+  let va = vehicle_new(+11, start, 0.0);
+  let vs = vehicle_new(+11, start, 0.0);
+  let k = 0;
+  while k < 90 {
+    let gas: F32 = if k >= 75 { 0.0 } else { 1.0 };
+    let brake: F32 = if k >= 75 { 1.0 } else { 0.0 };
+    let steer: F32 = if k < 30 { 0.0 } else { if k < 60 { 1.0 } else { -1.0 } };
+    vehicle_update_slice(&va, &h, gas, brake, 0.0, steer, step);
+    vehicle_update_slice(&vs, &h, gas, brake, 0.0, steer, step);
+    k += 1;
+  }
+  ok = check(&io, "vehicle.deterministic_repeat",
+    approx(va.pos.x, vs.pos.x, 0.0000001)
+    and approx(va.pos.y, vs.pos.y, 0.0000001)
+    and approx(va.pos.z, vs.pos.z, 0.0000001)
+    and approx(va.heading, vs.heading, 0.0000001)
+    and approx(va.speed, vs.speed, 0.0000001)
+    and va.gear == vs.gear
+    and approx(va.steering, vs.steering, 0.0000001)) and ok;
+
+  let mul = vehicle_matrix(&va);
+  let fwa = vehicle_forward(&va);
+  ok = check(&io, "vehicle.no_nan_invariants",
+    finite(va.pos.x) and finite(va.pos.y) and finite(va.pos.z)
+    and finite(va.heading) and finite(va.speed) and finite(va.steering)
+    and finite(va.steer_angle)
+    and finite(fwa.x) and finite(fwa.y) and finite(fwa.z)
+    and finite(mul.pos.x) and finite(mul.pos.y)
+    and approx(fwa.x * fwa.x + fwa.y * fwa.y, 1.0, 0.0001)) and ok;
+
+  // Pad-driven wrapper (gas from Cross=255, no brake/steer).
+  let pad = pad_new();
+  let cs = controller_state_new();
+  cs.cross = +255;
+  pad_set_new_state(&pad, cs);
+  let vp = vehicle_new(+11, start, 0.0);
+  vehicle_update_slice_pad(&vp, &h, &pad, step);
+  io.println("VEHICLE vehicle.pad_wrapper speed={vp.speed} gas_pedal={vp.gas_pedal} gear={vp.gear}");
+  ok = check(&io, "vehicle.pad_wrapper_accelerates",
+    vp.speed > 0.0 and approx(vp.gas_pedal, 1.0, 0.000001) and vp.gear == 1) and ok;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  match Buffer::from_file("vine-city/references/gtavc/data/handling.cfg") {
+    Err(code) {
+      io.println("VEHICLE handling.load ok=false err={code}");
+      all_ok = false;
+    }
+    Ok(buf) {
+      let len = buf.byte_len();
+      io.println("VEHICLE handling.loaded bytes={len}");
+      let db = handling_db_parse(&buf, len);
+      if !handling_tests(&io, &db) { all_ok = false; }
+      if !transmission_tests(&io, &db) { all_ok = false; }
+      if !vehicle_tests(&io, &db) { all_ok = false; }
+      buf.free().or_use(());
+    }
+  }
+  io.println("ALL_REVC_VEHICLE_TESTS ok={all_ok}");
+}

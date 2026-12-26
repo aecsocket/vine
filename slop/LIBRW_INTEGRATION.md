@@ -1,7 +1,8 @@
 # LIBRW_INTEGRATION — merged subsystems, gaps and parity plan
 
 Next game-side port scope and effort estimate (reVC source index):
-`slop/REVC_PORT_INDEX.md`.
+`slop/REVC_PORT_INDEX.md`. V0 vertical-slice goal/result:
+`slop/REVC_VERTICAL_SLICE.md` (branch `exp/revc-port`).
 
 Status: all five first-wave subsystem branches merged into `exp/librw-port`;
 core↔plugins wiring + DFF/TXD writers are tracked in `slop/LIBRW_WIRE.md`.

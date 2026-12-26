@@ -1,6 +1,8 @@
 # REVC_PORT_INDEX — reVC source index and Vine port effort estimate
 
-Status: analysis/index (no game code ported yet).
+Status: source index/effort estimate; V0 vertical slice implemented on
+branch `exp/revc-port` — see `slop/REVC_VERTICAL_SLICE.md` for the V0 goal,
+implementation and evidence.
 Reference snapshot: read-only `vine-city/references/reVC`, branch `miami`,
 commit `a26fff4a` (2026-10-02).
 Asset/data corpus referenced read-only: `vine-city/references/gtavc`
