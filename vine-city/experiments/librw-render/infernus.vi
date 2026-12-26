@@ -1,0 +1,293 @@
+/// Corrected Infernus + wheels textured render through the Vine RenderWare
+/// render/immediate subsystem, using mesh-tiled/mesh_lib temporarily for
+/// DFF/TXD parsing, DXT decoding and reVC-style vehicle preprocessing.
+///
+/// Outputs (320x240):
+///   out/infernus_front34.ppm          corrected car + four wheel rims
+///   out/infernus_nowheels_front34.ppm infernus only (for librw oracle comparison)
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
+use #librw::render;
+use #mesh_lib::{
+  TextureInfo, GeometryInfo, Clump, Mat4, AtomicInfo, Vec3 as MV3,
+  parse_txd, parse_dff, decode_texture, frame_name, find_frame,
+  find_frame_atomic_geometry, scale_geometry_positions, add_wheel_atomic,
+  compute_bounds, frame_ltm,
+};
+
+const OUT: String = "vine-city/experiments/librw-render/out/";
+const W: N32 = 320;
+const H: N32 = 240;
+
+fn rm4(m: Mat4) -> render::M4 {
+  let Mat4((c0, c1, c2, c3)) = m;
+  render::M4((
+    render::V4::new(c0.x, c0.y, c0.z, c0.w),
+    render::V4::new(c1.x, c1.y, c1.z, c1.w),
+    render::V4::new(c2.x, c2.y, c2.z, c2.w),
+    render::V4::new(c3.x, c3.y, c3.z, c3.w),
+  ))
+}
+
+fn convert_geometry(&geo: &GeometryInfo, &textures: &Array[render::Texture]) -> render::Geometry {
+  let nv = geo.positions.len();
+  let has_n = geo.normals.len() == nv;
+  let has_uv = geo.uvs.len() == nv;
+  let has_col = geo.colors.len() == nv;
+  let verts: Array[render::Vertex] = Array::empty;
+  let i = 0;
+  while i < nv {
+    let p = geo.positions.get(i).assume();
+    let n = if has_n { geo.normals.get(i).assume() } else { MV3({ x: 0.0, y: 0.0, z: 0.0 }) };
+    let c = if has_col { geo.colors.get(i).assume() } else { render::RGBA_WHITE };
+    let rp = render::V3::new(p.x, p.y, p.z);
+    let rn = render::V3::new(n.x, n.y, n.z);
+    if has_uv {
+      let uv = geo.uvs.get(i).assume();
+      verts.push_back(render::Vertex::new(rp, rn, c, uv.u, uv.v));
+    } else {
+      verts.push_back(render::Vertex::new(rp, rn, c, 0.0, 0.0));
+    }
+    i += 1;
+  }
+  let nm = geo.materials.len();
+  let mats: Array[render::Material] = Array::empty;
+  i = 0;
+  while i < nm {
+    let m = geo.materials.get(i).assume();
+    let tex: Option[render::Texture] = None();
+    let mut_tex = tex;
+    if m.textured and m.tex_index >= +0 {
+      let ti = m.tex_index as N32;
+      if ti < textures.len() {
+        mut_tex = Some(textures.get(ti).assume());
+      }
+    }
+    mats.push_back(render::Material::new(m.color, mut_tex)
+      .with_surface(m.surf_ambient, m.surf_specular, m.surf_diffuse));
+    i += 1;
+  }
+  let tris: Array[render::Tri] = Array::empty;
+  let nt = geo.tris.len();
+  i = 0;
+  while i < nt {
+    let t = geo.tris.get(i).assume();
+    if t.a < nv and t.b < nv and t.c < nv {
+      let mat = if nm == 0 { 0 } else { if t.mat < nm { t.mat } else { 0 } };
+      tris.push_back(render::Tri::new(t.a, t.b, t.c, mat));
+    }
+    i += 1;
+  }
+  let mut_flags = render::GEOM_POSITIONS | render::GEOM_MODULATE;
+  if has_n { mut_flags |= render::GEOM_NORMALS; }
+  if has_uv { mut_flags |= render::GEOM_TEXTURED; }
+  if has_col { mut_flags |= render::GEOM_PRELIT; }
+  if (geo.flags & 0x20) != 0 { mut_flags |= render::GEOM_LIGHT; }
+  render::Geometry::new(mut_flags, verts, tris, mats)
+}
+
+fn build_textures(
+  &txd_buf: &Buffer,
+  &wheels_txd_buf: &Buffer,
+  &textures: &Array[TextureInfo],
+  n_inf: N32,
+) -> Array[render::Texture] {
+  let out: Array[render::Texture] = Array::empty;
+  let i = 0;
+  while i < textures.len() {
+    let t = textures.get(i).assume();
+    let n = t.width * t.height;
+    let tmp = Buffer::alloc(n).assume();
+    let kind = if i < n_inf {
+      decode_texture(&txd_buf, &tmp, t)
+    } else {
+      decode_texture(&wheels_txd_buf, &tmp, t)
+    };
+    let rw = Buffer::alloc(n).assume();
+    let p = 0;
+    while p < n {
+      let w = tmp.load_u32(p).or_use(0);
+      let a = (w >> 24) & 0xFF;
+      let r = (w >> 16) & 0xFF;
+      let g = (w >> 8) & 0xFF;
+      let b = w & 0xFF;
+      rw.store_u32(p, render::rgba(r, g, b, a)).or_use(());
+      p += 1;
+    }
+    tmp.free().or_use(());
+    let blob = Blob::freeze(rw).assume();
+    let fa = t.filter_addressing;
+    let fr = fa & 0xFF;
+    let filt = if fr >= 1 and fr <= 6 { fr } else { render::FILTER_NEAREST };
+    let au = (fa >> 8) & 0xF;
+    let au = if au >= 1 and au <= 4 { au } else { render::ADDRESS_WRAP };
+    let av = (fa >> 12) & 0xF;
+    let av = if av >= 1 and av <= 4 { av } else { render::ADDRESS_WRAP };
+    let tex = render::Texture::from_rgba_blob(t.width, t.height, blob, kind != 0)
+      .with_alpha_kind(kind)
+      .with_filter(filt)
+      .with_address(au, av);
+    let tex = if filt >= render::FILTER_MIPNEAREST and t.num_levels > 1 {
+      render::texture_with_mipmaps(&tex)
+    } else {
+      tex
+    };
+    out.push_back(tex);
+    i += 1;
+  }
+  out
+}
+
+
+pub fn main(&io: &IO) {
+  let dff_path = "vine-city/references/gtavc/extracted/infernus.dff";
+  let txd_path = "vine-city/references/gtavc/extracted/infernus.txd";
+  let wdff_path = "vine-city/references/gtavc/models/generic/wheels.DFF";
+  let wtxd_path = "vine-city/references/gtavc/models/generic/wheels.TXD";
+  let dff = Buffer::from_file(dff_path).assume();
+  let txd = Buffer::from_file(txd_path).assume();
+  let wdff = Buffer::from_file(wdff_path).assume();
+  let wtxd = Buffer::from_file(wtxd_path).assume();
+  let dff_len = dff.byte_len();
+  let txd_len = txd.byte_len();
+  let wdff_len = wdff.byte_len();
+  let wtxd_len = wtxd.byte_len();
+  let txd_dict = parse_txd(&txd, txd_len);
+  let wtxd_dict = parse_txd(&wtxd, wtxd_len);
+  let textures: Array[TextureInfo] = Array::empty;
+  let i = 0;
+  while i < txd_dict.textures.len() {
+    textures.push_back(txd_dict.textures.get(i).assume());
+    i += 1;
+  }
+  let n_inf = textures.len();
+  i = 0;
+  while i < wtxd_dict.textures.len() {
+    textures.push_back(wtxd_dict.textures.get(i).assume());
+    i += 1;
+  }
+  let clump0 = parse_dff(&dff, dff_len, &textures);
+  let wheels_clump = parse_dff(&wdff, wdff_len, &textures);
+
+  // reVC-style static preprocessing (same choices as mesh-vine-tiled).
+  let visible_atomics: Array[AtomicInfo] = Array::empty;
+  let ai = 0;
+  while ai < clump0.atomics.len() {
+    let at = clump0.atomics.get(ai).assume();
+    let name = frame_name(&clump0, at.frame);
+    let hidden = name.ends_with(&"_dam") or name.ends_with(&"_vlo") or name.ends_with(&"_lo");
+    if !hidden { visible_atomics.push_back(at); }
+    ai += 1;
+  }
+  let base_atomic_count = visible_atomics.len();
+  let geometries = clump0.geometries;
+  let wframe = find_frame(&wheels_clump, "wheel_rim_l0");
+  let wgeo = find_frame_atomic_geometry(&wheels_clump, wframe as N32);
+  if wgeo >= +0 and (wgeo as N32) < wheels_clump.geometries.len() {
+    let wg = wheels_clump.geometries.get(wgeo as N32).assume();
+    let wheel_geo = scale_geometry_positions(wg, 0.74);
+    let idx = geometries.len();
+    geometries.push_back(wheel_geo);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rf_dummy", idx);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_rb_dummy", idx);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lf_dummy", idx);
+    add_wheel_atomic(&visible_atomics, &clump0, "wheel_lb_dummy", idx);
+  }
+  let clump = Clump({
+    version: clump0.version, build: clump0.build,
+    requested_atomics: clump0.requested_atomics,
+    num_lights: clump0.num_lights, num_cameras: clump0.num_cameras,
+    frames: clump0.frames, frame_names: clump0.frame_names,
+    geometries,
+    atomics: visible_atomics,
+    num_materials: clump0.num_materials,
+    skipped_plugin_chunks: clump0.skipped_plugin_chunks,
+  });
+  let bounds = compute_bounds(&clump);
+  io.println("infernus: {textures.len()} textures ({n_inf}+{wtxd_dict.textures.len()}), {clump.atomics.len()} atomics ({base_atomic_count} base), {clump.geometries.len()} geoms, {clump.frames.len()} frames");
+
+  let ren_tex = build_textures(&txd, &wtxd, &textures, n_inf);
+  let ren_geoms: Array[render::Geometry] = Array::empty;
+  let gi = 0;
+  while gi < clump.geometries.len() {
+    ren_geoms.push_back(convert_geometry(&clump.geometries.get(gi).assume(), &ren_tex));
+    gi += 1;
+  }
+  let ren_atomics: Array[render::Atomic] = Array::empty;
+  let nowheels_atomics: Array[render::Atomic] = Array::empty;
+  let k = 0;
+  while k < clump.atomics.len() {
+    let at = clump.atomics.get(k).assume();
+    if at.frame < clump.frames.len() and at.geometry < ren_geoms.len() {
+      let ltm = frame_ltm(&clump.frames, at.frame as I32);
+      let world = rm4(ltm);
+      let geo = ren_geoms.get(at.geometry).assume();
+      let flags = if (at.flags & 0x04) != 0 { render::ATOMIC_RENDER } else { 0 };
+      let a = render::Atomic({
+        geometry: geo, world, pipeline: render::PIPELINE_DEFAULT,
+        flags, skin: render::Skin::empty(), matfx: render::MatFX::none(),
+      });
+      ren_atomics.push_back(a);
+      if k < base_atomic_count { nowheels_atomics.push_back(a); }
+    }
+    k += 1;
+  }
+
+  // RenderWare lighting matching librw testbench render_capture: ambient 0.4,
+  // directional 0.7 rotated 150 degrees about X => direction (0,-0.5,-0.8660254).
+  let lights: Array[render::Light] = Array::empty;
+  lights.push_back(render::Light::ambient(render::V3::new(0.4, 0.4, 0.4)));
+  lights.push_back(render::Light::directional(render::V3::new(0.0, -0.5, -0.8660254), render::V3::new(0.7, 0.7, 0.7)));
+
+  let center = render::V3::new(bounds.center.x, bounds.center.y, bounds.center.z);
+  let dir = render::V3::normalize(render::V3::new(0.75, 1.25, 0.55));
+  let dist = bounds.radius * 2.15;
+  let eye = render::V3::add(center, render::V3::scale(dir, dist));
+  let target = center;
+  let up = render::V3::new(0.0, 0.0, 1.0);
+  let view = render::M4::look_at(eye, target, up);
+  let proj = render::M4::perspective_focal(2.1, W as F32 / H as F32, 0.5, 200.0);
+  let cam = render::Camera::new(view, proj, W, H, 0.5, 200.0, 100.0, 200.0);
+  io.println("camera eye={eye.x},{eye.y},{eye.z} target={target.x},{target.y},{target.z} radius={bounds.radius}");
+
+  let ren_lights = render::LightSet::from_lights(&lights);
+  let color = Buffer::alloc(W * H).assume();
+  let depth = Buffer::alloc(W * H).assume();
+  let stencil = Buffer::alloc(W * H).assume();
+  let dev = render::Device::new(W, H);
+  dev.begin_camera(cam);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_BACK);
+  dev.set_render_state(render::RS_DEPTHFUNC, render::DEPTH_LESS);
+  dev.set_render_state(render::RS_ZTESTENABLE, 1);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.set_render_state(render::RS_FOGENABLE, 0);
+  dev.set_render_state(render::RS_ALPHATESTENABLE, 1);
+  dev.set_render_state(render::RS_ALPHATESTFUNC, render::ALPHA_GREATEREQUAL);
+  dev.set_render_state(render::RS_ALPHATESTREF, 10);
+  dev.set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  dev.set_render_state(render::RS_SHADEMODE, render::SHADE_SMOOTH);
+  dev.clear(&color, &depth, &stencil, render::rgba(27, 34, 44, 255), render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL);
+
+  // Full corrected car + wheels.
+  let world = render::World({ atomics: ren_atomics, lights });
+  render::draw_world_two_pass(&dev, &color, &depth, &stencil, &world);
+  let st = dev.stats();
+  io.println("wheels render: tris={st.triangles} clipped={st.triangles_clipped} culled={st.triangles_culled} frags={st.fragments} passed={st.fragments_passed} wrote={st.pixels_written} blend={st.blend_fragments}");
+  color.export_ppm("{OUT}infernus_front34.ppm", W, H).or_use(());
+
+  // Infernus-only pass for direct comparison with the librw oracle fixture.
+  dev.reset_stats();
+  dev.clear(&color, &depth, &stencil, render::rgba(27, 34, 44, 255), render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL);
+  let world2 = render::World({ atomics: nowheels_atomics, lights });
+  render::draw_world_two_pass(&dev, &color, &depth, &stencil, &world2);
+  let st2 = dev.stats();
+  io.println("nowheels render: tris={st2.triangles} clipped={st2.triangles_clipped} culled={st2.triangles_culled} frags={st2.fragments} passed={st2.fragments_passed} wrote={st2.pixels_written} blend={st2.blend_fragments}");
+  color.export_ppm("{OUT}infernus_nowheels_front34.ppm", W, H).or_use(());
+
+  color.free().or_use(());
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  dff.free().or_use(()); txd.free().or_use(()); wdff.free().or_use(()); wtxd.free().or_use(());
+}
+

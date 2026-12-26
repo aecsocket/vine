@@ -1,2 +1,999 @@
-/// librw immediate module — stub created for subsystem owners.
-pub const module_name: String = "immediate";
+/// RenderWare immediate mode (im2d / im3d), VGA charset/fonts, and primitive
+/// builders for Vine City.
+///
+/// All drawing routes through `#librw::render`'s state pipeline and the
+/// caller-owned linear color/depth/stencil Buffers.  No host rasterization.
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
+use #librw::render;
+
+mod vgafont;
+
+fn v3(x: F32, y: F32, z: F32) -> render::V3 { render::V3::new(x, y, z) }
+
+// ---------------------------------------------------------------------------
+// im2d
+// ---------------------------------------------------------------------------
+
+/// RenderWare-style im2d vertex. `x`,`y` are screen pixels; `z` is NDC depth
+/// (-1..1) mapped to window depth 0..1; `w` is used for fog (`DoFog(w)`).
+pub struct* Im2DVertex(pub {
+  x: F32,
+  y: F32,
+  z: F32,
+  w: F32,
+  color: N32, // RW RGBA
+  u: F32,
+  v: F32,
+});
+
+pub mod Im2DVertex {
+  pub fn new(x: F32, y: F32, z: F32, w: F32, color: N32, u: F32, v: F32) -> Im2DVertex {
+    Im2DVertex({ x, y, z, w, color, u, v })
+  }
+
+  /// Convenience vertex at near NDC depth with w=1.
+  pub fn at(x: F32, y: F32, color: N32) -> Im2DVertex {
+    Im2DVertex({ x, y, z: -1.0, w: 1.0, color, u: 0.0, v: 0.0 })
+  }
+
+  pub fn .with_uv(self: Im2DVertex, u: F32, v: F32) -> Im2DVertex {
+    Im2DVertex({ x: self.x, y: self.y, z: self.z, w: self.w, color: self.color, u, v })
+  }
+
+  pub fn .with_z(self: Im2DVertex, z: F32) -> Im2DVertex {
+    Im2DVertex({ x: self.x, y: self.y, z, w: self.w, color: self.color, u: self.u, v: self.v })
+  }
+}
+
+pub mod im2d {
+  pub fn get_near_z(&device: &render::Device) -> F32 {
+    // RenderWare exposes device.zNear; our im2d z is NDC, near NDC is -1.
+    -1.0
+  }
+
+  pub fn get_far_z(&device: &render::Device) -> F32 { 1.0 }
+
+  fn to_screen(&device: &render::Device, v: Im2DVertex) -> render::ScreenTriVertex {
+    let z01 = render::clamp_public(v.z * 0.5 + 0.5, 0.0, 1.0);
+    let fog = render::fog_visibility(&device.state, v.w);
+    render::ScreenTriVertex::new(v.x, v.y, z01, v.color, v.u, v.v, fog)
+  }
+
+  fn point_quad(&device: &render::Device, &color: &Buffer, &depth: &Buffer, &stencil: &Buffer, v: Im2DVertex) -> N32 {
+    let a = Im2DVertex({ x: v.x, y: v.y, z: v.z, w: v.w, color: v.color, u: v.u, v: v.v });
+    let b = Im2DVertex({ x: v.x + 1.0, y: v.y, z: v.z, w: v.w, color: v.color, u: v.u, v: v.v });
+    let c = Im2DVertex({ x: v.x, y: v.y + 1.0, z: v.z, w: v.w, color: v.color, u: v.u, v: v.v });
+    let d = Im2DVertex({ x: v.x + 1.0, y: v.y + 1.0, z: v.z, w: v.w, color: v.color, u: v.u, v: v.v });
+    let sa = to_screen(&device, a);
+    let sb = to_screen(&device, b);
+    let sc = to_screen(&device, c);
+    let sd = to_screen(&device, d);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sa, sb, sc);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sc, sb, sd);
+    0
+  }
+
+  fn line_quad(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    a: Im2DVertex,
+    b: Im2DVertex,
+  ) -> N32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.0001 {
+      return point_quad(&device, &color, &depth, &stencil, a);
+    }
+    let nx = -dy / len * 0.5;
+    let ny = dx / len * 0.5;
+    let p0 = Im2DVertex({ x: a.x + nx, y: a.y + ny, z: a.z, w: a.w, color: a.color, u: a.u, v: a.v });
+    let p1 = Im2DVertex({ x: a.x - nx, y: a.y - ny, z: a.z, w: a.w, color: a.color, u: a.u, v: a.v });
+    let p2 = Im2DVertex({ x: b.x + nx, y: b.y + ny, z: b.z, w: b.w, color: b.color, u: b.u, v: b.v });
+    let p3 = Im2DVertex({ x: b.x - nx, y: b.y - ny, z: b.z, w: b.w, color: b.color, u: b.u, v: b.v });
+    let s0 = to_screen(&device, p0);
+    let s1 = to_screen(&device, p1);
+    let s2 = to_screen(&device, p2);
+    let s3 = to_screen(&device, p3);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, s0, s1, s2);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, s2, s1, s3);
+    0
+  }
+
+  /// librw im2d::RenderLine(verts, numVerts, vert1, vert2).
+  pub fn render_line(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &verts: &Array[Im2DVertex],
+    vert1: N32,
+    vert2: N32,
+  ) -> N32 {
+    if vert1 >= verts.len() or vert2 >= verts.len() {
+      return 1;
+    }
+    let a = verts.get(vert1).assume();
+    let b = verts.get(vert2).assume();
+    line_quad(&device, &color, &depth, &stencil, a, b)
+  }
+
+  /// librw im2d::RenderTriangle(verts, numVerts, vert1, vert2, vert3).
+  pub fn render_triangle(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &verts: &Array[Im2DVertex],
+    vert1: N32,
+    vert2: N32,
+    vert3: N32,
+  ) -> N32 {
+    if vert1 >= verts.len() or vert2 >= verts.len() or vert3 >= verts.len() {
+      return 1;
+    }
+    let a = to_screen(&device, verts.get(vert1).assume());
+    let b = to_screen(&device, verts.get(vert2).assume());
+    let c = to_screen(&device, verts.get(vert3).assume());
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, a, b, c);
+    0
+  }
+
+  /// librw im2d::RenderPrimitive for all PrimitiveType values.
+  pub fn render_primitive(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    prim: N32,
+    &verts: &Array[Im2DVertex],
+  ) -> N32 {
+    let n = verts.len();
+    when {
+      prim == render::PRIM_POINTLIST {
+        let i = 0;
+        while i < n {
+          point_quad(&device, &color, &depth, &stencil, verts.get(i).assume());
+          i += 1;
+        }
+      }
+      prim == render::PRIM_LINELIST {
+        let i = 0;
+        while i + 1 < n {
+          line_quad(&device, &color, &depth, &stencil, verts.get(i).assume(), verts.get(i + 1).assume());
+          i += 2;
+        }
+      }
+      prim == render::PRIM_POLYLINE {
+        let i = 0;
+        while i + 1 < n {
+          line_quad(&device, &color, &depth, &stencil, verts.get(i).assume(), verts.get(i + 1).assume());
+          i += 1;
+        }
+      }
+      prim == render::PRIM_TRILIST {
+        let i = 0;
+        while i + 2 < n {
+          render_triangle(&device, &color, &depth, &stencil, &verts, i, i + 1, i + 2);
+          i += 3;
+        }
+      }
+      prim == render::PRIM_TRISTRIP {
+        let i = 0;
+        while i + 2 < n {
+          if (i & 1) == 0 {
+            render_triangle(&device, &color, &depth, &stencil, &verts, i, i + 1, i + 2);
+          } else {
+            render_triangle(&device, &color, &depth, &stencil, &verts, i + 1, i, i + 2);
+          }
+          i += 1;
+        }
+      }
+      prim == render::PRIM_TRIFAN {
+        let i = 1;
+        while i + 1 < n {
+          render_triangle(&device, &color, &depth, &stencil, &verts, 0, i, i + 1);
+          i += 1;
+        }
+      }
+      _ {}
+    }
+    0
+  }
+
+  /// librw im2d::RenderIndexedPrimitive.
+  pub fn render_indexed_primitive(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    prim: N32,
+    &verts: &Array[Im2DVertex],
+    &indices: &Array[N32],
+  ) -> N32 {
+    let selected: Array[Im2DVertex] = Array::empty;
+    let n = indices.len();
+    let nv = verts.len();
+    let i = 0;
+    while i < n {
+      let idx = indices.get(i).assume();
+      if idx < nv {
+        selected.push_back(verts.get(idx).assume());
+      }
+      i += 1;
+    }
+    render_primitive(&device, &color, &depth, &stencil, prim, &selected)
+  }
+
+  /// Convenience: axis-aligned 2D rectangle (two triangles) with current state.
+  pub fn render_rect(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    x: F32, y: F32, w: F32, h: F32, rgba_color: N32,
+  ) -> N32 {
+    let a = Im2DVertex::at(x, y, rgba_color);
+    let b = Im2DVertex::at(x + w, y, rgba_color);
+    let c = Im2DVertex::at(x, y + h, rgba_color);
+    let d = Im2DVertex::at(x + w, y + h, rgba_color);
+    let sa = to_screen(&device, a);
+    let sb = to_screen(&device, b);
+    let sc = to_screen(&device, c);
+    let sd = to_screen(&device, d);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sa, sb, sc);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sc, sb, sd);
+    0
+  }
+
+  /// Convenience textured rectangle / sprite. Binds `texture` temporarily and
+  /// restores the previous Device state, mirroring Charset/im2d usage.
+  pub fn render_sprite(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &texture: &render::Texture,
+    x: F32, y: F32, w: F32, h: F32, rgba_color: N32,
+  ) -> N32 {
+    let saved = render::device_save_state(&device);
+    device.bind_texture(Some(texture));
+    device.set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+    let a = Im2DVertex::at(x, y, rgba_color).with_uv(0.0, 0.0);
+    let b = Im2DVertex::at(x + w, y, rgba_color).with_uv(1.0, 0.0);
+    let c = Im2DVertex::at(x, y + h, rgba_color).with_uv(0.0, 1.0);
+    let d = Im2DVertex::at(x + w, y + h, rgba_color).with_uv(1.0, 1.0);
+    let sa = to_screen(&device, a);
+    let sb = to_screen(&device, b);
+    let sc = to_screen(&device, c);
+    let sd = to_screen(&device, d);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sa, sb, sc);
+    render::draw_screen_triangle(&device, &color, &depth, &stencil, sc, sb, sd);
+    render::device_restore_state(&device, saved);
+    0
+  }
+}
+
+// ---------------------------------------------------------------------------
+// im3d (transform + render primitives through the 3D pipeline)
+// ---------------------------------------------------------------------------
+
+pub const IM3D_VERTEXUV: N32 = 1;
+pub const IM3D_ALLOPAQUE: N32 = 2;
+pub const IM3D_NOCLIP: N32 = 4;
+pub const IM3D_VERTEXXYZ: N32 = 8;
+pub const IM3D_VERTEXRGBA: N32 = 16;
+pub const IM3D_LIGHTING: N32 = 32;
+
+pub struct* Im3DVertex(pub {
+  pos: render::V3,
+  normal: render::V3,
+  color: N32,
+  u: F32,
+  v: F32,
+});
+
+pub mod Im3DVertex {
+  pub fn new(pos: render::V3, normal: render::V3, color: N32, u: F32, v: F32) -> Im3DVertex {
+    Im3DVertex({ pos, normal, color, u, v })
+  }
+}
+
+pub struct* Im3DAttrib(pub {
+  vertices: Array[Im3DVertex],
+  world: render::M4,
+  flags: N32,
+  geom_flags: N32,
+  texture: Option[render::Texture],
+});
+
+pub mod im3d {
+  pub fn transform(
+    &device: &render::Device,
+    &vertices: &Array[Im3DVertex],
+    world: render::M4,
+    flags: N32,
+  ) -> Im3DAttrib {
+    let mut_flags = render::GEOM_POSITIONS | render::GEOM_MODULATE | render::GEOM_PRELIT;
+    if (flags & IM3D_VERTEXUV) != 0 {
+      mut_flags |= render::GEOM_TEXTURED;
+    }
+    if (flags & IM3D_LIGHTING) != 0 {
+      mut_flags |= render::GEOM_NORMALS | render::GEOM_LIGHT;
+    }
+    let tex = if (flags & IM3D_VERTEXUV) != 0 {
+      device.state.texture
+    } else {
+      None()
+    };
+    Im3DAttrib({ vertices, world, flags, geom_flags: mut_flags, texture: tex })
+  }
+
+  fn render_primitive_internal(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &attrib: &Im3DAttrib,
+    prim: N32,
+    &indices: &Array[N32],
+    &lights: &render::LightSet,
+  ) -> N32 {
+    let n = indices.len();
+    let nv = attrib.vertices.len();
+    let rverts: Array[render::Vertex] = Array::empty;
+    if prim == render::PRIM_TRILIST or prim == render::PRIM_TRISTRIP or prim == render::PRIM_TRIFAN {
+      let i = 0;
+      while i < nv {
+        let v = attrib.vertices.get(i).assume();
+        rverts.push_back(render::Vertex::new(v.pos, v.normal, v.color, v.u, v.v));
+        i += 1;
+      }
+      let tris: Array[render::Tri] = Array::empty;
+      when {
+        prim == render::PRIM_TRILIST {
+          let i = 0;
+          while i + 2 < n {
+            tris.push_back(render::Tri::new(indices.get(i).assume(), indices.get(i + 1).assume(), indices.get(i + 2).assume(), 0));
+            i += 3;
+          }
+        }
+        prim == render::PRIM_TRISTRIP {
+          let i = 0;
+          while i + 2 < n {
+            if (i & 1) == 0 {
+              tris.push_back(render::Tri::new(indices.get(i).assume(), indices.get(i + 1).assume(), indices.get(i + 2).assume(), 0));
+            } else {
+              tris.push_back(render::Tri::new(indices.get(i + 1).assume(), indices.get(i).assume(), indices.get(i + 2).assume(), 0));
+            }
+            i += 1;
+          }
+        }
+        _ {
+          let i = 1;
+          while i + 1 < n {
+            tris.push_back(render::Tri::new(indices.get(0).assume(), indices.get(i).assume(), indices.get(i + 1).assume(), 0));
+            i += 1;
+          }
+        }
+      }
+      let mats: Array[render::Material] = Array::empty;
+      mats.push_back(render::Material::new(render::RGBA_WHITE, attrib.texture));
+      let geo = render::Geometry::new(attrib.geom_flags, rverts, tris, mats);
+      let saved_stats = device.stats;
+      // Use the default geometry path; note texture binding comes from material snapshot.
+      render::draw_geometry(&device, &color, &depth, &stencil, &geo, attrib.world, &lights);
+      0
+    } else {
+      // Lines / points via projected screen quads.
+      let cam = device.camera;
+      let mvp = render::M4::mul(cam.proj, render::M4::mul(cam.view, attrib.world));
+      let saved = render::device_save_state(&device);
+      if (attrib.flags & IM3D_VERTEXUV) == 0 {
+        device.set_render_state(render::RS_ALPHATESTENABLE, 0);
+      }
+      let i = 0;
+      while i < nv {
+        let v = attrib.vertices.get(i).assume();
+        let clip = render::M4::mul_vec4(mvp, render::V4::new(v.pos.x, v.pos.y, v.pos.z, 1.0));
+        let invw = if clip.w > 0.0001 { 1.0 / clip.w } else { 0.0 };
+        // Stored back into a local side table is avoided; line/point loops
+        // below query the original vertices directly.
+        i += 1;
+      }
+      // Implement lines and points using direct clip transforms.
+      when {
+        prim == render::PRIM_POINTLIST {
+          let i = 0;
+          while i < n {
+            let idx = indices.get(i).assume();
+            if idx < nv {
+              let v = attrib.vertices.get(idx).assume();
+              let clip = render::M4::mul_vec4(mvp, render::V4::new(v.pos.x, v.pos.y, v.pos.z, 1.0));
+              if clip.w > 0.0001 {
+                let invw = 1.0 / clip.w;
+                let x = (clip.x * invw * 0.5 + 0.5) * device.vp_w as F32 + device.vp_x as F32;
+                let y = (0.5 - clip.y * invw * 0.5) * device.vp_h as F32 + device.vp_y as F32;
+                let z = render::clamp_public((clip.z * invw) * 0.5 + 0.5, 0.0, 1.0);
+                let fog = render::fog_visibility(&device.state, clip.w);
+                let q = render::ScreenTriVertex::new(x - 0.5, y - 0.5, z, v.color, v.u, v.v, fog);
+                let q2 = render::ScreenTriVertex::new(x + 0.5, y - 0.5, z, v.color, v.u, v.v, fog);
+                let q3 = render::ScreenTriVertex::new(x - 0.5, y + 0.5, z, v.color, v.u, v.v, fog);
+                let q4 = render::ScreenTriVertex::new(x + 0.5, y + 0.5, z, v.color, v.u, v.v, fog);
+                render::draw_screen_triangle(&device, &color, &depth, &stencil, q, q2, q3);
+                render::draw_screen_triangle(&device, &color, &depth, &stencil, q3, q2, q4);
+              }
+            }
+            i += 1;
+          }
+        }
+        prim == render::PRIM_LINELIST or prim == render::PRIM_POLYLINE {
+          let step = if prim == render::PRIM_LINELIST { 2 } else { 1 };
+          let i = 0;
+          while i + 1 < n {
+            let ia = indices.get(i).assume();
+            let ib = indices.get(i + 1).assume();
+            if ia < nv and ib < nv {
+              let va = attrib.vertices.get(ia).assume();
+              let vb = attrib.vertices.get(ib).assume();
+              let ca = render::M4::mul_vec4(mvp, render::V4::new(va.pos.x, va.pos.y, va.pos.z, 1.0));
+              let cb = render::M4::mul_vec4(mvp, render::V4::new(vb.pos.x, vb.pos.y, vb.pos.z, 1.0));
+              let oka = ca.w > 0.0001;
+              let okb = cb.w > 0.0001;
+              let a0 = ca; let b0 = cb;
+              if oka and !okb {
+                let t = ca.w / (ca.w - cb.w);
+                b0 = render::V4::new(ca.x + (cb.x - ca.x) * t, ca.y + (cb.y - ca.y) * t, ca.z + (cb.z - ca.z) * t, 0.001);
+                okb = true;
+              }
+              if !oka and okb {
+                let t = cb.w / (cb.w - ca.w);
+                a0 = render::V4::new(cb.x + (ca.x - cb.x) * t, cb.y + (ca.y - cb.y) * t, cb.z + (ca.z - cb.z) * t, 0.001);
+                oka = true;
+              }
+              if oka and okb {
+                let iwa = 1.0 / a0.w; let iwb = 1.0 / b0.w;
+                let ax = (a0.x * iwa * 0.5 + 0.5) * device.vp_w as F32 + device.vp_x as F32;
+                let ay = (0.5 - a0.y * iwa * 0.5) * device.vp_h as F32 + device.vp_y as F32;
+                let az = render::clamp_public((a0.z * iwa) * 0.5 + 0.5, 0.0, 1.0);
+                let bx = (b0.x * iwb * 0.5 + 0.5) * device.vp_w as F32 + device.vp_x as F32;
+                let by = (0.5 - b0.y * iwb * 0.5) * device.vp_h as F32 + device.vp_y as F32;
+                let bz = render::clamp_public((b0.z * iwb) * 0.5 + 0.5, 0.0, 1.0);
+                let fa = render::fog_visibility(&device.state, a0.w);
+                let fb = render::fog_visibility(&device.state, b0.w);
+                let dx = bx - ax; let dy = by - ay; let len = (dx * dx + dy * dy).sqrt();
+                if len > 0.0001 {
+                  let nx = -dy / len * 0.5; let ny = dx / len * 0.5;
+                  let p0 = render::ScreenTriVertex::new(ax + nx, ay + ny, az, va.color, va.u, va.v, fa);
+                  let p1 = render::ScreenTriVertex::new(ax - nx, ay - ny, az, va.color, va.u, va.v, fa);
+                  let p2 = render::ScreenTriVertex::new(bx + nx, by + ny, bz, vb.color, vb.u, vb.v, fb);
+                  let p3 = render::ScreenTriVertex::new(bx - nx, by - ny, bz, vb.color, vb.u, vb.v, fb);
+                  render::draw_screen_triangle(&device, &color, &depth, &stencil, p0, p1, p2);
+                  render::draw_screen_triangle(&device, &color, &depth, &stencil, p2, p1, p3);
+                }
+              }
+            }
+            i += step;
+          }
+        }
+        _ {}
+      }
+      render::device_restore_state(&device, saved);
+      0
+    }
+  }
+
+  pub fn render_primitive(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &attrib: &Im3DAttrib,
+    prim: N32,
+    &lights: &render::LightSet,
+  ) -> N32 {
+    let indices: Array[N32] = Array::empty;
+    let n = attrib.vertices.len();
+    let i = 0;
+    while i < n {
+      indices.push_back(i);
+      i += 1;
+    }
+    render_primitive_internal(&device, &color, &depth, &stencil, &attrib, prim, &indices, &lights)
+  }
+
+  pub fn render_indexed_primitive(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &attrib: &Im3DAttrib,
+    prim: N32,
+    &indices: &Array[N32],
+    &lights: &render::LightSet,
+  ) -> N32 {
+    render_primitive_internal(&device, &color, &depth, &stencil, &attrib, prim, &indices, &lights)
+  }
+
+  pub fn render_line(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &attrib: &Im3DAttrib,
+    v0: N32,
+    v1: N32,
+    &lights: &render::LightSet,
+  ) -> N32 {
+    let idx: Array[N32] = Array::empty;
+    idx.push_back(v0);
+    idx.push_back(v1);
+    render_indexed_primitive(&device, &color, &depth, &stencil, &attrib, render::PRIM_LINELIST, &idx, &lights)
+  }
+
+  pub fn render_triangle(
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    &attrib: &Im3DAttrib,
+    v0: N32,
+    v1: N32,
+    v2: N32,
+    &lights: &render::LightSet,
+  ) -> N32 {
+    let idx: Array[N32] = Array::empty;
+    idx.push_back(v0);
+    idx.push_back(v1);
+    idx.push_back(v2);
+    render_indexed_primitive(&device, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights)
+  }
+
+  pub fn end(&attrib: &Im3DAttrib) {}
+}
+
+// ---------------------------------------------------------------------------
+// Charset / VGA font
+// ---------------------------------------------------------------------------
+
+/// RenderWare Charset-compatible VGA bitmap font.  ASCII 0..127 glyphs are
+/// embedded from librw's vgafont; glyphs 128..255 are blank (count=256).
+pub struct* Charset(pub {
+  texture: render::Texture,
+  foreground: N32,
+  background: N32,
+  count: N32,
+  tile_width: N32,
+  tile_height: N32,
+  char_width: N32,
+  char_height: N32,
+  char_width_internal: N32,
+  char_height_internal: N32,
+});
+
+fn hex_nibble(c: N32) -> N32 {
+  when {
+    c >= 48 and c <= 57 { c - 48 }
+    c >= 97 and c <= 102 { c - 97 + 10 }
+    c >= 65 and c <= 70 { c - 65 + 10 }
+    _ { 0 }
+  }
+}
+fn decode_font_rows() -> Blob {
+  let hex = vgafont::vga_font_hex();
+  let buf = Buffer::alloc(2048).assume();
+  let row = 0;
+  let nib = 0;
+  let acc = 0;
+  let pos = 0;
+  for ch in hex {
+    acc = (acc << 4) | hex_nibble(ch as N32);
+    nib += 1;
+    if nib == 4 {
+      buf.store_u32(row, acc).or_use(());
+      row += 1;
+      nib = 0;
+      acc = 0;
+    }
+    pos += 1;
+  }
+  Blob::freeze(buf).assume()
+}
+
+fn make_font_texture(foreground: N32, background: N32) -> render::Texture {
+  let rows = decode_font_rows();
+  let bg = render::rgba(render::rgba_r(background), render::rgba_g(background), render::rgba_b(background), render::rgba_a(background));
+  let fg = render::rgba(render::rgba_r(foreground), render::rgba_g(foreground), render::rgba_b(foreground), render::rgba_a(foreground));
+  let pixels = Buffer::alloc(256 * 256).assume();
+  pixels.fill(0, 256 * 256, bg).or_use(());
+  let c = 0;
+  while c < 128 {
+    let tx = (c % 28) * 9;
+    let ty = (c / 28) * 16;
+    let r = 0;
+    while r < 16 {
+      let mask = rows.load_u32(c * 16 + r);
+      let x = 0;
+      while x < 9 {
+        if ((mask >> x) & 1) != 0 {
+          pixels.store_u32((ty + r) * 256 + tx + x, fg).or_use(());
+        }
+        x += 1;
+      }
+      r += 1;
+    }
+    c += 1;
+  }
+  let blob = Blob::freeze(pixels).assume();
+  let has_alpha = render::rgba_a(foreground) != 255 or render::rgba_a(background) != 255;
+  render::Texture::from_rgba_blob(256, 256, blob, has_alpha)
+    .with_filter(render::FILTER_NEAREST)
+    .with_address(render::ADDRESS_WRAP, render::ADDRESS_WRAP)
+    .with_alpha_kind(if has_alpha { 1 } else { 0 })
+}
+
+pub mod Charset {
+  pub fn create(foreground: N32, background: N32) -> Charset {
+    let tex = make_font_texture(foreground, background);
+    Charset({
+      texture: tex,
+      foreground, background,
+      count: 256,
+      tile_width: 28, tile_height: 10,
+      char_width: 9, char_height: 16,
+      char_width_internal: 9, char_height_internal: 16,
+    })
+  }
+
+  pub fn .with_colors(self: Charset, foreground: N32, background: N32) -> Charset {
+    let tex = make_font_texture(foreground, background);
+    Charset({
+      texture: tex, foreground, background,
+      count: self.count, tile_width: self.tile_width, tile_height: self.tile_height,
+      char_width: self.char_width, char_height: self.char_height,
+      char_width_internal: self.char_width_internal, char_height_internal: self.char_height_internal,
+    })
+  }
+
+  pub fn .raster(&self: &Charset) -> render::Texture {
+    self.texture
+  }
+
+  /// Print one character (ASCII code) at screen pixel (x, y) using the current
+  /// Device state; temporarily binds the font raster and 2D-safe states.
+  pub fn .print_char(
+    &self: &Charset,
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    ch: N32,
+    x: N32,
+    y: N32,
+  ) -> N32 {
+    let saved = render::device_save_state(&device);
+    device.bind_texture(Some(self.texture));
+    device.set_render_state(render::RS_TEXTUREADDRESS, render::ADDRESS_WRAP);
+    device.set_render_state(render::RS_TEXTUREFILTER, render::FILTER_NEAREST);
+    let old_cull = device.get_render_state(render::RS_CULLMODE);
+    let old_ztest = device.get_render_state(render::RS_ZTESTENABLE);
+    device.set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+    device.set_render_state(render::RS_ZTESTENABLE, 0);
+    let verts: Array[Im2DVertex] = Array::empty;
+    let idx: Array[N32] = Array::empty;
+    append_char_quad(&verts, &idx, &self, ch, x, y);
+    if verts.len() > 0 {
+      im2d::render_indexed_primitive(&device, &color, &depth, &stencil, render::PRIM_TRILIST, &verts, &idx);
+    }
+    device.set_render_state(render::RS_CULLMODE, old_cull);
+    device.set_render_state(render::RS_ZTESTENABLE, old_ztest);
+    render::device_restore_state(&device, saved);
+    0
+  }
+
+  /// Print a string (librw Charset::print / printBuffered equivalent; no
+  /// hidden global batch buffer: every call immediately renders its quads).
+  pub fn .print(
+    &self: &Charset,
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    text: String,
+    x: N32,
+    y: N32,
+    hide_spaces: Bool,
+  ) -> N32 {
+    let saved = render::device_save_state(&device);
+    device.bind_texture(Some(self.texture));
+    device.set_render_state(render::RS_TEXTUREADDRESS, render::ADDRESS_WRAP);
+    device.set_render_state(render::RS_TEXTUREFILTER, render::FILTER_NEAREST);
+    let old_cull = device.get_render_state(render::RS_CULLMODE);
+    let old_ztest = device.get_render_state(render::RS_ZTESTENABLE);
+    device.set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+    device.set_render_state(render::RS_ZTESTENABLE, 0);
+    let verts: Array[Im2DVertex] = Array::empty;
+    let idx: Array[N32] = Array::empty;
+    let cx = x;
+    for ch in text {
+      let code = ch as N32;
+      if code != 32 or !hide_spaces {
+        append_char_quad(&verts, &idx, &self, code, cx, y);
+      }
+      cx += self.char_width;
+    }
+    if verts.len() > 0 {
+      im2d::render_indexed_primitive(&device, &color, &depth, &stencil, render::PRIM_TRILIST, &verts, &idx);
+    }
+    device.set_render_state(render::RS_CULLMODE, old_cull);
+    device.set_render_state(render::RS_ZTESTENABLE, old_ztest);
+    render::device_restore_state(&device, saved);
+    0
+  }
+
+  pub fn .print_buffered(
+    &self: &Charset,
+    &device: &render::Device,
+    &color: &Buffer,
+    &depth: &Buffer,
+    &stencil: &Buffer,
+    text: String,
+    x: N32,
+    y: N32,
+    hide_spaces: Bool,
+  ) -> N32 {
+    self.print(&device, &color, &depth, &stencil, text, x, y, hide_spaces)
+  }
+
+  pub fn .flush(&self: &Charset) {}
+}
+
+fn append_char_quad(
+  &verts: &Array[Im2DVertex],
+  &indices: &Array[N32],
+  &charset: &Charset,
+  ch: N32,
+  x: N32,
+  y: N32,
+) {
+  if ch >= charset.count {
+    return;
+  }
+  let tw = charset.texture.width;
+  let th = charset.texture.height;
+  let tx = (ch % charset.tile_width) * charset.char_width_internal;
+  let ty = (ch / charset.tile_width) * charset.char_height_internal;
+  let u0 = tx as F32 / tw as F32;
+  let v0 = ty as F32 / th as F32;
+  let u1 = (tx + charset.char_width_internal) as F32 / tw as F32;
+  let v1 = (ty + charset.char_height_internal) as F32 / th as F32;
+  let x0 = x as F32;
+  let y0 = y as F32;
+  let x1 = x0 + charset.char_width_internal as F32;
+  let y1 = y0 + charset.char_height_internal as F32;
+  let base = verts.len();
+  verts.push_back(Im2DVertex::at(x0, y0, render::RGBA_WHITE).with_uv(u0, v0));
+  verts.push_back(Im2DVertex::at(x1, y0, render::RGBA_WHITE).with_uv(u1, v0));
+  verts.push_back(Im2DVertex::at(x0, y1, render::RGBA_WHITE).with_uv(u0, v1));
+  verts.push_back(Im2DVertex::at(x1, y1, render::RGBA_WHITE).with_uv(u1, v1));
+  indices.push_back(base);
+  indices.push_back(base + 1);
+  indices.push_back(base + 2);
+  indices.push_back(base + 2);
+  indices.push_back(base + 1);
+  indices.push_back(base + 3);
+}
+
+// ---------------------------------------------------------------------------
+// prim.cpp parity: BBox + procedural primitive meshes
+// ---------------------------------------------------------------------------
+
+pub struct* BBox(pub {
+  inf: render::V3,
+  sup: render::V3,
+});
+
+pub mod BBox {
+  pub fn new(p: render::V3) -> BBox { BBox({ inf: p, sup: p }) }
+
+  pub fn .initialize(&self: &BBox, p: render::V3) {
+    self.inf = p;
+    self.sup = p;
+  }
+
+  pub fn .add_point(&self: &BBox, p: render::V3) {
+    if p.x < self.inf.x { self.inf = render::V3::new(p.x, self.inf.y, self.inf.z); }
+    if p.y < self.inf.y { self.inf = render::V3::new(self.inf.x, p.y, self.inf.z); }
+    if p.z < self.inf.z { self.inf = render::V3::new(self.inf.x, self.inf.y, p.z); }
+    if p.x > self.sup.x { self.sup = render::V3::new(p.x, self.sup.y, self.sup.z); }
+    if p.y > self.sup.y { self.sup = render::V3::new(self.sup.x, p.y, self.sup.z); }
+    if p.z > self.sup.z { self.sup = render::V3::new(self.sup.x, self.sup.y, p.z); }
+  }
+
+  pub fn calculate(&points: &Array[render::V3]) -> BBox {
+    let n = points.len();
+    if n == 0 { return BBox::new(render::V3::zero()); }
+    let b = BBox::new(points.get(0).assume());
+    let i = 1;
+    while i < n {
+      b.add_point(points.get(i).assume());
+      i += 1;
+    }
+    b
+  }
+
+  pub fn .contains_point(&self: &BBox, p: render::V3) -> Bool {
+    p.x >= self.inf.x and p.x <= self.sup.x
+      and p.y >= self.inf.y and p.y <= self.sup.y
+      and p.z >= self.inf.z and p.z <= self.sup.z
+  }
+}
+
+pub mod Primitives {
+  fn add_quad(
+    &verts: &Array[render::Vertex],
+    &tris: &Array[render::Tri],
+    p0: render::V3, p1: render::V3, p2: render::V3, p3: render::V3,
+    normal: render::V3,
+  ) {
+    let base = verts.len();
+    verts.push_back(render::Vertex::new(p0, normal, render::RGBA_WHITE, 0.0, 0.0));
+    verts.push_back(render::Vertex::new(p1, normal, render::RGBA_WHITE, 1.0, 0.0));
+    verts.push_back(render::Vertex::new(p2, normal, render::RGBA_WHITE, 1.0, 1.0));
+    verts.push_back(render::Vertex::new(p3, normal, render::RGBA_WHITE, 0.0, 1.0));
+    tris.push_back(render::Tri::new(base, base + 1, base + 2, 0));
+    tris.push_back(render::Tri::new(base, base + 2, base + 3, 0));
+  }
+
+  fn one_material(color: N32, tex: Option[render::Texture]) -> Array[render::Material] {
+    let mats: Array[render::Material] = Array::empty;
+    mats.push_back(render::Material::new(color, tex));
+    mats
+  }
+
+  /// Axis-aligned unit box with half extents (hx,hy,hz), normals and UVs.
+  pub fn box_mesh(hx: F32, hy: F32, hz: F32, color: N32, texture: Option[render::Texture]) -> render::Geometry {
+    let verts: Array[render::Vertex] = Array::empty;
+    let tris: Array[render::Tri] = Array::empty;
+    // +Z
+    add_quad(&verts, &tris, v3(-hx,-hy,hz), v3(hx,-hy,hz), v3(hx,hy,hz), v3(-hx,hy,hz), v3(0.0,0.0,1.0));
+    // -Z
+    add_quad(&verts, &tris, v3(hx,-hy,-hz), v3(-hx,-hy,-hz), v3(-hx,hy,-hz), v3(hx,hy,-hz), v3(0.0,0.0,-1.0));
+    // +X
+    add_quad(&verts, &tris, v3(hx,-hy,hz), v3(hx,-hy,-hz), v3(hx,hy,-hz), v3(hx,hy,hz), v3(1.0,0.0,0.0));
+    // -X
+    add_quad(&verts, &tris, v3(-hx,-hy,-hz), v3(-hx,-hy,hz), v3(-hx,hy,hz), v3(-hx,hy,-hz), v3(-1.0,0.0,0.0));
+    // +Y
+    add_quad(&verts, &tris, v3(-hx,hy,hz), v3(hx,hy,hz), v3(hx,hy,-hz), v3(-hx,hy,-hz), v3(0.0,1.0,0.0));
+    // -Y
+    add_quad(&verts, &tris, v3(-hx,-hy,-hz), v3(hx,-hy,-hz), v3(hx,-hy,hz), v3(-hx,-hy,hz), v3(0.0,-1.0,0.0));
+    render::Geometry::new(
+      render::GEOM_POSITIONS | render::GEOM_NORMALS | render::GEOM_TEXTURED | render::GEOM_MODULATE,
+      verts, tris, one_material(color, texture),
+    )
+  }
+
+  /// UV sphere tessellated with `rings` latitude and `segments` longitude steps.
+  pub fn sphere_mesh(radius: F32, rings: N32, segments: N32, color: N32, texture: Option[render::Texture]) -> render::Geometry {
+    let verts: Array[render::Vertex] = Array::empty;
+    let tris: Array[render::Tri] = Array::empty;
+    let pi = 3.141592653589793;
+    let lat = 0;
+    while lat <= rings {
+      let theta = pi * (lat as F32) / (rings as F32);
+      let ct = render::cos_f32(theta);
+      let st = render::sin_f32(theta);
+      let j = 0;
+      while j <= segments {
+        let phi = 2.0 * pi * (j as F32) / (segments as F32);
+        let x = st * render::cos_f32(phi);
+        let y = ct;
+        let z = st * render::sin_f32(phi);
+        let n = render::V3::new(x, y, z);
+        verts.push_back(render::Vertex::new(render::V3::scale(n, radius), n, render::RGBA_WHITE, (j as F32) / (segments as F32), (lat as F32) / (rings as F32)));
+        j += 1;
+      }
+      lat += 1;
+    }
+    let row = segments + 1;
+    lat = 0;
+    while lat < rings {
+      let lon = 0;
+      while lon < segments {
+        let a = lat * row + lon;
+        let b = a + 1;
+        let c = a + row;
+        let d = c + 1;
+        tris.push_back(render::Tri::new(a, c, b, 0));
+        tris.push_back(render::Tri::new(b, c, d, 0));
+        lon += 1;
+      }
+      lat += 1;
+    }
+    render::Geometry::new(
+      render::GEOM_POSITIONS | render::GEOM_NORMALS | render::GEOM_TEXTURED | render::GEOM_MODULATE,
+      verts, tris, one_material(color, texture),
+    )
+  }
+
+  /// Plane on XZ (y=0) with normal +Y, half extents hx/hz.
+  pub fn plane_mesh(hx: F32, hz: F32, color: N32, texture: Option[render::Texture]) -> render::Geometry {
+    let verts: Array[render::Vertex] = Array::empty;
+    let tris: Array[render::Tri] = Array::empty;
+    add_quad(&verts, &tris, v3(-hx,0.0,hz), v3(hx,0.0,hz), v3(hx,0.0,-hz), v3(-hx,0.0,-hz), v3(0.0,1.0,0.0));
+    render::Geometry::new(
+      render::GEOM_POSITIONS | render::GEOM_NORMALS | render::GEOM_TEXTURED | render::GEOM_MODULATE,
+      verts, tris, one_material(color, texture),
+    )
+  }
+
+  /// Cylinder along Y, base at y=0, top at y=height.
+  pub fn cylinder_mesh(radius: F32, height: F32, segments: N32, color: N32, texture: Option[render::Texture]) -> render::Geometry {
+    let verts: Array[render::Vertex] = Array::empty;
+    let tris: Array[render::Tri] = Array::empty;
+    let pi = 3.141592653589793;
+    // side ring
+    let side_base = verts.len();
+    let i = 0;
+    while i <= segments {
+      let phi = 2.0 * pi * (i as F32) / (segments as F32);
+      let x = render::cos_f32(phi);
+      let z = render::sin_f32(phi);
+      let n = render::V3::new(x, 0.0, z);
+      let u = (i as F32) / (segments as F32);
+      verts.push_back(render::Vertex::new(render::V3::new(x * radius, 0.0, z * radius), n, render::RGBA_WHITE, u, 1.0));
+      verts.push_back(render::Vertex::new(render::V3::new(x * radius, height, z * radius), n, render::RGBA_WHITE, u, 0.0));
+      i += 1;
+    }
+    i = 0;
+    while i < segments {
+      let a = side_base + i * 2;
+      let b = a + 1;
+      let c = a + 2;
+      let d = a + 3;
+      tris.push_back(render::Tri::new(a, c, b, 0));
+      tris.push_back(render::Tri::new(b, c, d, 0));
+      i += 1;
+    }
+    // top cap (normal +Y), bottom cap (normal -Y)
+    let top_center = verts.len();
+    verts.push_back(render::Vertex::new(render::V3::new(0.0, height, 0.0), render::V3::new(0.0, 1.0, 0.0), render::RGBA_WHITE, 0.5, 0.5));
+    let top_start = verts.len();
+    i = 0;
+    while i <= segments {
+      let phi = 2.0 * pi * (i as F32) / (segments as F32);
+      let x = render::cos_f32(phi);
+      let z = render::sin_f32(phi);
+      verts.push_back(render::Vertex::new(render::V3::new(x * radius, height, z * radius), render::V3::new(0.0, 1.0, 0.0), render::RGBA_WHITE, 0.5 + 0.5 * x, 0.5 + 0.5 * z));
+      i += 1;
+    }
+    i = 0;
+    while i < segments {
+      tris.push_back(render::Tri::new(top_center, top_start + i, top_start + i + 1, 0));
+      i += 1;
+    }
+    let bot_center = verts.len();
+    verts.push_back(render::Vertex::new(render::V3::new(0.0, 0.0, 0.0), render::V3::new(0.0, -1.0, 0.0), render::RGBA_WHITE, 0.5, 0.5));
+    let bot_start = verts.len();
+    i = 0;
+    while i <= segments {
+      let phi = 2.0 * pi * (i as F32) / (segments as F32);
+      let x = render::cos_f32(phi);
+      let z = render::sin_f32(phi);
+      verts.push_back(render::Vertex::new(render::V3::new(x * radius, 0.0, z * radius), render::V3::new(0.0, -1.0, 0.0), render::RGBA_WHITE, 0.5 + 0.5 * x, 0.5 - 0.5 * z));
+      i += 1;
+    }
+    i = 0;
+    while i < segments {
+      tris.push_back(render::Tri::new(bot_center, bot_start + i + 1, bot_start + i, 0));
+      i += 1;
+    }
+    render::Geometry::new(
+      render::GEOM_POSITIONS | render::GEOM_NORMALS | render::GEOM_TEXTURED | render::GEOM_MODULATE,
+      verts, tris, one_material(color, texture),
+    )
+  }
+}
