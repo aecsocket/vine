@@ -15,9 +15,13 @@ OUT = HERE / "librw_port_test_report.json"
 
 TESTS = [
     ("core", ["python3", "vine-city/experiments/librw-port/run.py"]),
+    ("wire", ["python3", "vine-city/experiments/librw-wire/run.py"]),
+    ("scene", ["python3", "vine-city/experiments/librw-scene/run.py"]),
     ("render", ["python3", "vine-city/experiments/librw-render/run_tests.py"]),
+    ("render2", ["python3", "vine-city/experiments/librw-render2/run_tests.py"]),
     ("plugins", ["python3", "vine-city/experiments/librw-plugins/run.py"]),
     ("caps", ["bash", "vine-city/experiments/librw-caps/run_tests.sh"]),
+    ("caps_scene", ["python3", "vine-city/experiments/librw-caps-scene/run_tests.py", "--workers", "16"]),
     ("canonical_bench", ["python3", "vine-city/experiments/librw-render/run_bench.py"]),
 ]
 
