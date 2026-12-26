@@ -62,6 +62,9 @@ struct Cli {
   /// Message shown on the loading screen while startup runs.
   #[arg(long, default_value_t = loading::DEFAULT_MESSAGE.to_string())]
   loading_message: String,
+  /// Arguments forwarded to the Vine program (after `--`).
+  #[arg(last = true)]
+  prog_args: Vec<String>,
 }
 
 fn root_source() -> PathBuf {
@@ -137,8 +140,9 @@ fn run_headless(
   compile_ms: Option<f64>,
   process_start: Instant,
   workers: usize,
+  prog_args: Vec<String>,
 ) -> Result<()> {
-  let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+  let args: &'static [String] = Box::leak(prog_args.into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
   let buffers = BufferRuntime::new();
   let mut heap = Heap::new();
@@ -169,6 +173,9 @@ fn run_headless(
   let normalize_wall_ms = normalize_start.elapsed().as_secs_f64() * 1000.0;
   if !flags.success() {
     eprintln!("{}", flags.error_message(false));
+    if let Some(path) = bench_raw.clone() {
+      let _ = bench::write_raw_json(&path, &recorder, &buffers, &stats, compile_ms, normalize_wall_ms, process_start.elapsed().as_secs_f64() * 1000.0);
+    }
     std::process::exit(1);
   }
   if let Some(path) = bench_raw {
@@ -196,8 +203,9 @@ fn main() -> Result<()> {
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone())
     .with_max_presents(cli.max_presents);
 
+  let prog_args = cli.prog_args;
   if cli.headless {
-    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers, prog_args)?;
     return Ok(());
   }
 
@@ -228,7 +236,7 @@ fn main() -> Result<()> {
   config = config.with_window(tx_window_command);
 
   let worker = thread::spawn(move || {
-    let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+    let args: &'static [String] = Box::leak(prog_args.into_boxed_slice());
     let buffers = BufferRuntime::new();
     let mut heap = Heap::new();
     let mut ivm = IVM::new();

@@ -43,6 +43,14 @@ impl<'ivm> Wire<'ivm> {
     unsafe { Port::option_from_bits(old) }
   }
 
+  /// Single-threaded equivalent of `swap_target`: plain load + store.
+  #[inline(always)]
+  pub(crate) fn swap_target_single(&self, new: Option<Port<'ivm>>) -> Option<Port<'ivm>> {
+    let old = self.load_target();
+    self.target().store(unsafe { transmute::<Option<Port>, Word>(new) });
+    old
+  }
+
   #[inline(always)]
   pub fn addr(&self) -> Addr {
     self.0

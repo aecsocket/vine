@@ -80,26 +80,75 @@ pub fn split_fields(line: String) -> Array[String] {
 }
 
 /// Split a whole ASCII text buffer into lines (handles CRLF and final line).
+/// Reads the buffer in bulk words instead of one `load_u8` Ext interaction
+/// per byte; identical line splitting semantics.
 pub fn buffer_lines(&b: &Buffer, len: N32) -> Array[String] {
   let out: Array[String] = Array::empty;
-  let cur: List[Char] = [];
+  if len <= 0 { return out; }
+  let nwords = (len + 3) / 4;
+  let mut_words = match b.read_u32s(0, nwords) {
+    Ok(l) { l }
+    Err(_) { return out; }
+  };
+  let mut_cur: List[Char] = [];
+  let mut_word: N32 = 0;
+  let mut_shift: N32 = 32;
   let i = 0;
   while i < len {
-    let byte = match b.load_u8(i) { Ok(v) { v } Err(_) { 0 } };
+    if mut_shift >= 32 {
+      mut_word = match mut_words.pop_front() { Some(v) { v } None() { 0 } };
+      mut_shift = 0;
+    }
+    let byte = (mut_word >> mut_shift) & 0xFF;
+    mut_shift += 8;
     if byte == 10 {
-      out.push_back(cur as String);
-      cur = [];
+      out.push_back(mut_cur as String);
+      mut_cur = [];
     } else {
       if byte != 13 and byte != 0 {
-        cur.push_back(byte as Char);
+        mut_cur.push_back(byte as Char);
       }
     }
     i += 1;
   }
-  if cur.len() > 0 {
-    out.push_back(cur as String);
+  if mut_cur.len() > 0 {
+    out.push_back(mut_cur as String);
   }
   out
+}
+
+/// Case-insensitive check that the first token of `line` equals `word`
+/// (ASCII), without allocating a fields array or lowercase copy.  Blank and
+/// `#`-comment lines return false.
+pub fn line_head_eq(line: String, word: String) -> Bool {
+  let wlen = word.len();
+  let mut_w = word as List[Char];
+  let wi = 0;
+  let started = false;
+  let matched = true;
+  for c in line {
+    let v = c as N32;
+    let sep = v == 44 or v == 9 or v == 10 or v == 13 or v == 32;
+    if !started {
+      if sep { continue; }
+      if v == 35 { return false; } // '#'
+      started = true;
+    }
+    if sep {
+      return matched and wi >= wlen;
+    }
+    if matched {
+      if wi >= wlen { matched = false; }
+      else {
+        let wv = match mut_w.pop_front() { Some(ch) { ch as N32 } None() { 0 } };
+        let lc = if v >= 65 and v <= 90 { v + 32 } else { v };
+        let lw = if wv >= 65 and wv <= 90 { wv + 32 } else { wv };
+        if lc != lw { matched = false; }
+        wi += 1;
+      }
+    }
+  }
+  started and matched and wi >= wlen
 }
 
 /// First non-empty, non-comment token stream of a line; callers getting
@@ -129,10 +178,118 @@ pub fn parse_i32(s: String, fallback: I32) -> I32 {
   }
 }
 
+fn parse_f32_fast_opt(s: String) -> Option[F32] {
+  let chars = s as List[Char];
+  let first = match chars.pop_front() { Some(v) { v } None() { return None(); } };
+  let neg = false;
+  let c0 = first as N32;
+  if c0 == 45 {
+    neg = true;
+  } else {
+    if c0 == 43 {
+      // plus sign consumed
+    } else {
+      chars.push_front(first);
+    }
+  }
+  let mantissa: N32 = 0;
+  let frac_digits: I32 = +0;
+  let seen_digit = false;
+  let seen_dot = false;
+  let exp_part: I32 = +0;
+  let seen_exp = false;
+  let exp_neg = false;
+  let exp_digits = false;
+  let done = false;
+  let mut_chars = chars;
+  while !done {
+    match mut_chars.pop_front() {
+      Some(ch) {
+        let v = ch as N32;
+        if !seen_exp {
+          if v >= 48 and v <= 57 {
+            let d = v - 48;
+            if !seen_dot { seen_digit = true; }
+            else { frac_digits -= +1; }
+            // N32 overflow guard (fallback for >9 digit mantissas near max)
+            if mantissa > 429496729 {
+              return None();
+            }
+            if mantissa == 429496729 and d > 5 { return None(); }
+            mantissa = mantissa * 10 + d;
+            seen_digit = true;
+          } else {
+            if v == 46 {
+              if seen_dot { return None(); }
+              seen_dot = true;
+            } else {
+              if v == 101 or v == 69 {
+                seen_exp = true;
+                seen_dot = true;
+              } else {
+                return None();
+              }
+            }
+          }
+        } else {
+          if v == 45 {
+            if exp_digits { return None(); }
+            exp_neg = true;
+          } else {
+            if v == 43 {
+              if exp_digits { return None(); }
+            } else {
+              if v >= 48 and v <= 57 {
+                let d = v - 48;
+                if exp_part > +1000 { return None(); }
+                exp_part = exp_part * +10 + (d as I32);
+                exp_digits = true;
+              } else {
+                return None();
+              }
+            }
+          }
+        }
+      }
+      None() { done = true; }
+    }
+  }
+  if !seen_digit { return None(); }
+  if seen_exp and !exp_digits { return None(); }
+  let mut_e = exp_part;
+  if exp_neg { mut_e = +0 - mut_e; }
+  mut_e += frac_digits;
+  if mut_e > +22 or mut_e < -22 { return None(); }
+  if mantissa == 0 {
+    return Some(if neg { 0.0 - 0.0 } else { 0.0 });
+  }
+  let mf = mantissa as F64;
+  let ten = 10.0 as F64;
+  let p: F64 = 1.0 as F64;
+  let mut_p = p;
+  let ae = if mut_e < +0 { +0 - mut_e } else { mut_e };
+  let k = 0;
+  while k < (ae as N32) {
+    mut_p *= ten;
+    k += 1;
+  }
+  let fv: F32 = if mut_e >= +0 {
+    (mf * mut_p) as F32
+  } else {
+    (mf / mut_p) as F32
+  };
+  if neg { Some(0.0 - fv) } else { Some(fv) }
+}
+
 pub fn parse_f32(s: String, fallback: F32) -> F32 {
-  match F32::parse(s) {
+  match parse_f32_fast_opt(s) {
     Some(v) { v }
-    None() { fallback }
+    None() {
+      match F32::parse(s) {
+        Some(v) { v }
+        None() { fallback }
+      }
+    }
   }
 }
 
@@ -141,4 +298,216 @@ pub fn section_is(line: String, word: String) -> Bool {
   let f = fields_of_line(line);
   if f.len() == 0 { return false; }
   ci_eq(f.get(0).assume(), word)
+}
+
+/// Sequential ASCII byte/token cursor over a Buffer read in bulk words.
+/// Avoids materializing per-line Strings for large ignored GTA text sections.
+pub struct* ByteCursor(pub {
+  words: List[N32],
+  w: N32,
+  sh: N32,
+  left: N32,
+  line_done: Bool,
+});
+
+pub fn cursor_new(&b: &Buffer, len: N32) -> ByteCursor {
+  let words: List[N32] = if len > 0 {
+    let nwords = (len + 3) / 4;
+    match b.read_u32s(0, nwords) { Ok(l) { l } Err(_) { [] } }
+  } else { [] };
+  ByteCursor({ words, w: 0, sh: 32, left: len, line_done: false })
+}
+
+pub mod ByteCursor {
+  pub fn .next_byte(&self: &ByteCursor) -> I32 {
+    if self.left <= 0 { return -1; }
+    if self.sh >= 32 {
+      self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+      self.sh = 0;
+    }
+    let b = (self.w >> self.sh) & 0xFF;
+    self.sh += 8;
+    self.left -= 1;
+    b as I32
+  }
+
+  /// Consume the rest of the current line (up to and including '\n').
+  /// Skips newline-free 32-bit words in bulk.
+  pub fn .skip_line(&self: &ByteCursor) {
+    self.line_done = false;
+    let running = true;
+    while running {
+      if self.left <= 0 {
+        running = false;
+      } else {
+        if self.sh >= 32 {
+          self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+          self.sh = 0;
+        }
+        if self.sh == 0 and self.left >= 4 {
+          let x = self.w ^ 0x0A0A0A0A;
+          let has_nl = ((x - 0x01010101) & (x ^ 0xFFFFFFFF) & 0x80808080) != 0;
+          if !has_nl {
+            self.sh = 32;
+            self.left -= 4;
+          } else {
+            let scanned = 0;
+            while scanned < 4 and self.left > 0 and running {
+              let b = (self.w >> self.sh) & 0xFF;
+              self.sh += 8;
+              self.left -= 1;
+              scanned += 1;
+              if b == 10 { running = false; }
+            }
+          }
+        } else {
+          let b = (self.w >> self.sh) & 0xFF;
+          self.sh += 8;
+          self.left -= 1;
+          if b == 10 { running = false; }
+        }
+      }
+    }
+  }
+
+  /// Consume one ignored-section line.  Returns true when its first token is
+  /// "end" (case-insensitive); fast path skips lines starting with any other
+  /// non-'e' byte via word-level skip_line without allocating tokens.
+  pub fn .skip_ignored_line(&self: &ByteCursor) -> Bool {
+    let first: N32 = 0xFFFFFFFF;
+    let scanning = true;
+    while scanning {
+      if self.left <= 0 { return false; }
+      if self.sh >= 32 {
+        self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+        self.sh = 0;
+      }
+      let b = (self.w >> self.sh) & 0xFF;
+      self.sh += 8;
+      self.left -= 1;
+      if b == 10 { return false; }
+      if b == 44 or b == 9 or b == 13 or b == 32 { continue; }
+      first = b;
+      scanning = false;
+    }
+    let is_e = first == 101 or first == 69;
+    if !is_e {
+      // not "end": skip the rest of this line and return false
+      self.skip_line();
+      return false;
+    }
+    // check remaining chars of first token against "nd"
+    let want: N32 = 110; // 'n'
+    let matched = true;
+    let len: N32 = 1;
+    let tok_done = false;
+    while !tok_done {
+      if self.left <= 0 { tok_done = true; }
+      else {
+        if self.sh >= 32 {
+          self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+          self.sh = 0;
+        }
+        let b = (self.w >> self.sh) & 0xFF;
+        self.sh += 8;
+        self.left -= 1;
+        if b == 10 {
+          self.line_done = false;
+          if matched and len == 3 { return true; }
+          return false;
+        }
+        if b == 44 or b == 9 or b == 13 or b == 32 {
+          tok_done = true;
+        } else {
+          let lc = if b >= 65 and b <= 90 { b + 32 } else { b };
+          let w = if len == 1 { 110 } else { if len == 2 { 100 } else { 0 } };
+          if lc != w { matched = false; }
+          len += 1;
+        }
+      }
+    }
+    let is_end = matched and len == 3;
+    self.skip_line();
+    is_end
+  }
+
+  /// Read the next comma/whitespace-delimited token; returns "" at end of line,
+  /// empty line, comment line, or EOF.  Quotes are stripped and keep their
+  /// contents as one token (matching split_fields).
+  pub fn .next_token(&self: &ByteCursor) -> String {
+    if self.line_done {
+      self.line_done = false;
+      return "";
+    }
+    let out: List[Char] = [];
+    let started = false;
+    while !started {
+      if self.left <= 0 { return ""; }
+      if self.sh >= 32 {
+        self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+        self.sh = 0;
+      }
+      let v = (self.w >> self.sh) & 0xFF;
+      self.sh += 8;
+      self.left -= 1;
+      if v > 44 {
+        out.push_back(v as Char);
+        started = true;
+      } else {
+        if v == 10 { return ""; }
+        if v == 35 { self.skip_line(); return ""; }
+        if v == 34 {
+          started = true;
+        } else {
+          if v == 44 or v == 9 or v == 13 or v == 32 {
+            // skip separator before token
+          } else {
+            out.push_back(v as Char);
+            started = true;
+          }
+        }
+      }
+    }
+    let in_quote = false;
+    let collecting = true;
+    while collecting {
+      if self.left <= 0 {
+        collecting = false;
+      } else {
+        if self.sh >= 32 {
+          self.w = match self.words.pop_front() { Some(v) { v } None() { 0 } };
+          self.sh = 0;
+        }
+        let v = (self.w >> self.sh) & 0xFF;
+        self.sh += 8;
+        self.left -= 1;
+        if in_quote {
+          if v == 34 { in_quote = false; } else {
+            if v == 10 { self.line_done = true; collecting = false; }
+            else { out.push_back(v as Char); }
+          }
+        } else {
+          if v > 44 {
+            out.push_back(v as Char);
+          } else {
+            if v == 10 {
+              self.line_done = true;
+              collecting = false;
+            } else {
+              if v == 44 or v == 9 or v == 13 or v == 32 {
+                collecting = false;
+              } else {
+                if v == 34 { in_quote = true; }
+                else {
+                  if v == 35 { out.push_back(v as Char); }
+                  else { out.push_back(v as Char); }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    out as String
+  }
 }

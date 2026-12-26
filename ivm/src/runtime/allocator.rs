@@ -1,3 +1,7 @@
+const FALLBACK_HEAP_BYTES: usize = 1 << 29; // 512 MiB fallback heap chunks
+
+use alloc::boxed::Box;
+
 use crate::runtime::{
   Runtime,
   addr::Addr,
@@ -68,11 +72,21 @@ impl<'ivm> Runtime<'ivm, '_> {
     unsafe {
       let free = Word::from_bits(!0b111);
       let addr = wire.addr();
-      addr.as_word().store(free);
-      if addr.other_half().as_word().load() == free {
-        let addr = addr.left_half();
-        if addr.as_word().compare_exchange(free, Word::from_ptr(self.alloc.head.0)).is_ok() {
-          self.alloc.head = addr;
+      if self.single_threaded {
+        if addr.other_half().as_word().load() == free {
+          let left = addr.left_half();
+          left.as_word().store(Word::from_ptr(self.alloc.head.0));
+          self.alloc.head = left;
+        } else {
+          addr.as_word().store(free);
+        }
+      } else {
+        addr.as_word().store(free);
+        if addr.other_half().as_word().load() == free {
+          let addr = addr.left_half();
+          if addr.as_word().compare_exchange(free, Word::from_ptr(self.alloc.head.0)).is_ok() {
+            self.alloc.head = addr;
+          }
         }
       }
     }
@@ -90,7 +104,22 @@ impl<'ivm> Runtime<'ivm, '_> {
     } else {
       self.stats.mem_heap += 2;
       let Some(node) = self.alloc.empty.bump() else {
-        self.alloc = self.alloc_pool.pop().expect("OOM");
+        self.alloc = self.alloc_pool.pop().unwrap_or_else(|| {
+          // All per-worker heap slices are in use (or this single runtime
+          // exhausted the initial heap); grow with an additional heap chunk
+          // instead of panicking and stranding other workers.
+          let mut bytes = FALLBACK_HEAP_BYTES;
+          loop {
+            if let Some(heap) = Heap::with_size(bytes) {
+              let heap: &'ivm mut Heap = Box::leak(heap);
+              return Allocator::new(heap);
+            }
+            if bytes == 0 {
+              panic!("heap allocation failed");
+            }
+            bytes /= 2;
+          }
+        });
         return self.alloc_node();
       };
       Addr(node as *const Node as *const ())
@@ -114,7 +143,13 @@ impl<'ivm> Runtime<'ivm, '_> {
   /// `addr` must be the address of an allocated pair.
   pub unsafe fn take_pair(&mut self, addr: Addr) -> (Word, Word) {
     unsafe {
-      let a = addr.as_word().swap(Word::from_ptr(self.alloc.head.0));
+      let a = if self.single_threaded {
+        let a = addr.as_word().load();
+        addr.as_word().store(Word::from_ptr(self.alloc.head.0));
+        a
+      } else {
+        addr.as_word().swap(Word::from_ptr(self.alloc.head.0))
+      };
       let b = addr.other_half().as_word().load();
       self.alloc.head = addr;
       self.stats.mem_free += 2;
