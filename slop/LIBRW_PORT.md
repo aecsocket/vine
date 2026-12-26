@@ -69,10 +69,20 @@ and topic notes.
       capture, 64x64 tiling optional/abstract.
 - [ ] **Immediate mode/fonts**: im2d/im3d primitives/lines/triangles/sprites,
       RwCharset/fonts, framebuffer/raster handling, canonical scene/UI tests.
-- [ ] **Plugins/animation**: Skin (weights/bones/palette), Anim/HAnim
-      parse+queries/interpolation, MatFX (env/dual/bump/UV), UVAnim,
-      UserData, ExtraVertColour, Breakable, geoplg/collision, 2dfx/NodeName,
-      AtomicRights/MaterialRights/Mesh/NativeData/WEM/vertex format.
+- [x] **Plugins/animation subsystem ported** (merged `22106c78`, from
+      `exp/librw-plugins` `dc91e078`; 97/97 tests pass in
+      `experiments/librw-plugins/run.py`): World/WorldSector streaming/render
+      ordering/culling/LOD hooks, Camera/light structs/stream + device hooks,
+      Anim/HAnim/Skin/morph, plugin registry/stream, UserData, MatFX, UVAnim,
+      BinMesh/NativeData/VertexFormat/Atomic+Material rights/Visibility/GTA
+      plugins, `.col` collision parse/roundtrip/NodeName/ExtraColours/raw 2dfx.
+      Open integration items: World sector binary stream uses documented
+      Vine layout (librw has no sector stream; IDE/IPL text loading not yet
+      ported), MatFX embedded textures raw till core texture reader, 2dfx/
+      Breakable/Collision raw, native platform skin variants deferred,
+      camera platform matrices and polygon scanner exact raster edge details,
+      renderer pipeline/world wiring with core modules. See
+      `slop/LIBRW_PLUGINS.md`.
 - [x] **Capabilities/IO** (merged `14e59b51`, from `exp/librw-caps`
       `4b43a3c8`): Asset/Display/Input(Keyboard/Mouse) split, generic
       Ring<T>, ring-buffer overrun policies, Clock tick/next_frame via
