@@ -831,28 +831,31 @@ pub fn decode_xbox_level(
   &palette: &Array[N32],
 ) -> Bool {
   let n = width * height;
-  if xbox_format == XBOX_D3DFMT_DXT1 or xbox_format == XBOX_D3DFMT_DXT3 or
-     xbox_format == XBOX_D3DFMT_DXT5 {
-    let comp = if xbox_format == XBOX_D3DFMT_DXT1 { 1 }
-      else { if xbox_format == XBOX_D3DFMT_DXT3 { 3 } else { 5 } };
-    let ok = decode_dxt(&src, &out, width, height, comp, data_off);
-    if ok and xbox_format == XBOX_D3DFMT_DXT1 and !has_alpha {
-      // rasterToImage: if(!natras->hasAlpha) image->removeMask()
-      let i = 0;
-      while i < n {
-        let w = out.load_u32(i).or_use(0);
-        out.store_u32(i, w | 0xFF000000).or_use(());
-        i += 1;
+  if xbox_format != 0 {
+    // readNativeTexture sets customFormat for any non-zero header byte;
+    // rasterToImage only handles DXT1/3/5 (DXT2/4 alias 0x0E/0x0F).
+    if xbox_format == XBOX_D3DFMT_DXT1 or xbox_format == XBOX_D3DFMT_DXT3 or
+       xbox_format == XBOX_D3DFMT_DXT5 {
+      let comp = if xbox_format == XBOX_D3DFMT_DXT1 { 1 }
+        else { if xbox_format == XBOX_D3DFMT_DXT3 { 3 } else { 5 } };
+      let ok = decode_dxt(&src, &out, width, height, comp, data_off);
+      if ok and xbox_format == XBOX_D3DFMT_DXT1 and !has_alpha {
+        // rasterToImage: if(!natras->hasAlpha) image->removeMask()
+        let i = 0;
+        while i < n {
+          let w = out.load_u32(i).or_use(0);
+          out.store_u32(i, w | 0xFF000000).or_use(());
+          i += 1;
+        }
       }
+      return ok;
     }
-    return ok;
+    return false;
   }
   let fmt = rw_format & 0xF00;
-  // Reference Xbox native/PAL4 palette paths are not usable (xbox.cpp
-  // rasterToImage treats any non-zero native format byte as DXT); reject
-  // PAL4 explicitly instead of decoding raw bytes as 32-bit pixels.
-  if (rw_format & RASTER_PAL4) != 0 { return false; }
-  let pal8 = (rw_format & RASTER_PAL8) != 0 and (rw_format & RASTER_PAL4) == 0;
+  // Uncompressed (header byte 0): PAL4/PAL8 are stored one byte per pixel
+  // (createTexture uses P8 sizes); palette is BGRA->RGBA in texture parse.
+  let pal8 = (rw_format & (RASTER_PAL4 | RASTER_PAL8)) != 0;
   let mut_bpp: N32 = 0;
   if pal8 { mut_bpp = 1; }
   else {
@@ -934,11 +937,35 @@ fn ps2_swizzle_xy(x: N32, y: N32, logw: N32) -> N32 {
   nn | (nx << 2) | (ny << (logw - 1 + 2))
 }
 
-fn ps2_swizzle_flags(rw_format: N32, style_version: N32, header_version: N32) -> (Bool, Bool) {
-  let sw8 = (rw_format & RASTER_PAL8) != 0;
-  let sw4 = (rw_format & RASTER_PAL4) != 0 and
-    style_version >= 2 and header_version > 0x31000;
-  (sw8, sw4)
+pub fn ps2_is_newstyle(style_version: N32, width: N32, height: N32, depth: N32) -> Bool {
+  if style_version < 2 { return false; }
+  let raw_bytes = (width * height * depth) / 8;
+  (raw_bytes / 0x10) < 0x7FFF
+}
+
+/// ps2raster.cpp rasterCreateTexture + readNativeTexture swizzle flags.
+pub fn ps2_swizzle_flags3(
+  rw_format: N32,
+  style_version: N32,
+  header_version: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+) -> (Bool, Bool, Bool) {
+  let newstyle = ps2_is_newstyle(style_version, width, height, depth);
+  let pal8 = (rw_format & RASTER_PAL8) != 0 and (rw_format & RASTER_PAL4) == 0;
+  let pal4 = (rw_format & RASTER_PAL4) != 0;
+  let mut_flags: N32 = 0;
+  if newstyle {
+    mut_flags |= 1;
+    if pal8 { mut_flags |= 2; }
+    if pal4 and header_version > 0x31000 { mut_flags |= 4; }
+  } else {
+    if depth == 8 { mut_flags |= 2; }
+    if style_version == 1 { mut_flags |= 2; }
+    else { if style_version == 0 { mut_flags &= !2; } }
+  }
+  (newstyle, (mut_flags & 2) != 0, (mut_flags & 4) != 0)
 }
 
 /// Decode one PS2 native raster level per ps2raster.cpp rasterToImage.
@@ -963,7 +990,11 @@ pub fn decode_ps2_level(
   let is_pal8 = (rw_format & RASTER_PAL8) != 0 and (rw_format & RASTER_PAL4) == 0;
   let is_pal4 = (rw_format & RASTER_PAL4) != 0;
   if is_pal8 {
-    let (sw8, _) = ps2_swizzle_flags(rw_format, style_version, header_version);
+    // Palette C1555 conversion is broken in reference (raw 2-byte entries
+    // copied into 4-byte RGBA palette); reject here as well.
+    if fmt == RASTER_C1555 { return false; }
+    let (_, sw8, _) = ps2_swizzle_flags3(rw_format, style_version, header_version,
+                                          width, height, depth);
     let (minw, minh) = ps2_transfer_min_size(PS2_PSMT8, sw8, false);
     let w = if width > minw { width } else { minw };
     let h = if height > minh { height } else { minh };
@@ -1020,7 +1051,9 @@ pub fn decode_ps2_level(
     return true;
   }
   if is_pal4 {
-    let (_, sw4) = ps2_swizzle_flags(rw_format, style_version, header_version);
+    if fmt == RASTER_C1555 { return false; }
+    let (_, _, sw4) = ps2_swizzle_flags3(rw_format, style_version, header_version,
+                                          width, height, depth);
     let (minw, minh) = ps2_transfer_min_size(PS2_PSMT4, false, sw4);
     let w = if width > minw { width } else { minw };
     let h = if height > minh { height } else { minh };
@@ -1152,6 +1185,67 @@ fn flip_output_rows(&out: &Buffer, width: N32, height: N32) {
     i += 1;
   }
   tmp.free().or_use(());
+}
+
+/// PS2 raster image-conversion support classification matching ps2raster.cpp:
+/// 0 = converted by reference, 1 = reference rejects/README-broken
+/// (metadata only), 2 = unknown format.
+pub fn ps2_format_image_support(
+  rw_format: N32,
+  style_version: N32,
+  header_version: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+  raster_type: N32,
+) -> N32 {
+  let fmt = rw_format & 0xF00;
+  let pal4 = (rw_format & RASTER_PAL4) != 0;
+  let pal8 = (rw_format & RASTER_PAL8) != 0 and !pal4;
+  let has_mip = (rw_format & (RASTER_MIPMAP | RASTER_AUTOMIPMAP)) != 0;
+  // getRasterFormat(): NORMAL/CAMERATEXTURE reject palettes and mipmaps.
+  if raster_type != 4 and (pal4 or pal8 or has_mip) { return 1; }
+  if raster_type == 1 or fmt == 0x0700 or fmt == 0x0800 or fmt == 0x0900 {
+    return 1; // ZBUFFER/D16/D24/D32: Raster::create/DONTALLOCATE or
+              // rasterToImage asserts unsupported.
+  }
+  if fmt == RASTER_C555 { return 1; } // getRasterFormat rejects C555 for PS2.
+  if pal4 or pal8 {
+    if fmt == RASTER_C1555 { return 1; } // broken 2-byte palette copy/CSM1 typo.
+    if fmt == RASTER_C8888 { return 0; }
+    return 1;
+  }
+  if fmt == RASTER_C8888 or fmt == RASTER_C888 or fmt == RASTER_C1555 { return 0; }
+  if fmt == RASTER_C565 or fmt == RASTER_C4444 or fmt == RASTER_LUM8 { return 1; }
+  let _ = (style_version, header_version, width, height, depth);
+  2
+}
+
+/// Xbox native raster conversion classification matching xbox.cpp:
+/// 0 = converted by reference, 1 = reference rejects (nil) / broken,
+/// 2 = unknown.  `xbox_byte` is the header compression/native-format byte.
+pub fn xbox_format_image_support(rw_format: N32, xbox_byte: N32) -> N32 {
+  if xbox_byte != 0 {
+    // readNativeTexture treats any non-zero byte as compression/custom
+    // format; rasterToImage customFormat only handles DXT1/3/5.
+    if xbox_byte == XBOX_D3DFMT_DXT1 or xbox_byte == XBOX_D3DFMT_DXT3 or
+       xbox_byte == XBOX_D3DFMT_DXT5 { return 0; }
+    return 1;
+  }
+  if (rw_format & (RASTER_PAL4 | RASTER_PAL8)) != 0 {
+    // Palette rasters are one byte per pixel (P8 allocation) and converted
+    // by xbox::rasterToImage with BGRA->RGBA palette + unswizzle(bpp1).
+    return 0;
+  }
+  let fmt = rw_format & 0xF00;
+  when {
+    fmt == RASTER_C8888 or fmt == RASTER_C1555 or fmt == RASTER_C555 { 0 }
+    // C888: rasterToImage asserts image->bpp == natras->bpp (3 vs 4)
+    // and unswizzles with bpp 3; reference output is corrupt.
+    fmt == RASTER_C888 { 1 }
+    fmt == RASTER_C565 or fmt == RASTER_C4444 or fmt == RASTER_LUM8 { 1 }
+    _ { 2 }
+  }
 }
 
 /// Decode a level (legacy entry point without PS2/Xbox native metadata).

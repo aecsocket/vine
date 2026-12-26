@@ -135,11 +135,25 @@ def string_chunk(s: bytes, version=0x34003, build=0xFFFF):
     padded = (len(s) + 4) & ~3
     return chunk(ID_STRING, s + b"\0" * (padded - len(s)), version, build)
 
+def _ensure_ext(native_chunk, version=0x34003, build=0xFFFF):
+    typ, length, lib = struct.unpack_from("<III", native_chunk, 0)
+    body = native_chunk[12:12+length]
+    p = 0; last = None
+    while p + 12 <= len(body):
+        t, l, _ = struct.unpack_from("<III", body, p)
+        last = t
+        p += 12 + l
+    if last != ID_EXTENSION:
+        body += chunk(ID_EXTENSION, b"", version, build)
+    return chunk(typ, body, version, build)
+
 def txd (native_chunks, num_tex=None, device=0, version=0x34003, build=0xFFFF):
     if num_tex is None:
         num_tex = len(native_chunks)
+    native_chunks = [_ensure_ext(c, version, build) for c in native_chunks]
     payload = struct_chunk(struct.pack("<HH", num_tex, device), version, build)
     payload += b"".join(native_chunks)
+    payload += chunk(ID_EXTENSION, b"", version, build)
     return chunk(ID_TEXDICTIONARY, payload, version, build)
 
 def fixed_name(s: str) -> bytes:
@@ -705,7 +719,7 @@ def write_all():
             a128 = [0, 16, 64, 128][(x + y) % 4]
             raw += bytes((r, g, b, a128))
             px32.append((r, g, b, ((a128 * 255) // 128) & 0xFF))
-    tx = make_ps2_texture("ps2_ct32_new", w, h, 32, 0x0500, 2, 0x34003,
+    tx = make_ps2_texture("ps2_ct32_new", w, h, 32, 0x0504, 2, 0x34003,
                           0x50 + w*h*4, 0, w*h*4, (0 << 20), 0,
                           bytes(raw), b"")
     FIX.joinpath("ps2_ct32_new.txd").write_bytes(txd([tx]))
@@ -719,7 +733,7 @@ def write_all():
         r = i * 11 & 255; g = i * 7 & 255; b = i * 3 & 255; a128 = (i * 8) & 127
         raw += bytes((r, g, b, a128))
         pxold.append((r, g, b, ((a128 * 255) // 128) & 0xFF))
-    tx = make_ps2_texture("ps2_ct32_old", 4, 4, 32, 0x0500, 0, 0x34003,
+    tx = make_ps2_texture("ps2_ct32_old", 4, 4, 32, 0x0504, 0, 0x34003,
                           len(raw), 0, len(raw), 0, 0, bytes(raw), b"")
     FIX.joinpath("ps2_ct32_old.txd").write_bytes(txd([tx]))
     mt["ps2_ct32_old"] = {"platform": 4, "w": 4, "h": 4, "levels": 1,
@@ -732,7 +746,7 @@ def write_all():
         r = (i*13)&255; g = (i*17)&255; b = (i*19)&255
         raw += bytes((r, g, b, 0x80))
         px24.append((r, g, b, 255))
-    tx = make_ps2_texture("ps2_ct24", 4, 4, 24, 0x0600, 2, 0x34003,
+    tx = make_ps2_texture("ps2_ct24", 4, 4, 24, 0x0604, 2, 0x34003,
                           0x50 + 64, 0, 64, 0, 0, bytes(raw), b"")
     FIX.joinpath("ps2_ct24.txd").write_bytes(txd([tx]))
     mt["ps2_ct24"] = {"platform": 4, "w": 4, "h": 4, "levels": 1,
@@ -749,7 +763,7 @@ def write_all():
         g = ((wd >> 5) & 31) * 255 // 31
         b = ((wd >> 10) & 31) * 255 // 31
         px1555.append((r, g, b, a))
-    tx = make_ps2_texture("ps2_c1555", 4, 4, 16, 0x0100, 2, 0x34003,
+    tx = make_ps2_texture("ps2_c1555", 4, 4, 16, 0x0104, 2, 0x34003,
                           0x50 + 32, 0, 32, 0, 0, bytes(raw), b"")
     FIX.joinpath("ps2_c1555.txd").write_bytes(txd([tx]))
     mt["ps2_c1555"] = {"platform": 4, "w": 4, "h": 4, "levels": 1,
@@ -765,11 +779,10 @@ def write_all():
         g = ((wd >> 5) & 31) * 255 // 31
         b = ((wd >> 10) & 31) * 255 // 31
         px555.append((r, g, b, 255))
-    tx = make_ps2_texture("ps2_c555", 4, 4, 16, 0x0A00, 2, 0x34003,
+    tx = make_ps2_texture("ps2_c555", 4, 4, 16, 0x0A04, 2, 0x34003,
                           0x50 + 32, 0, 32, 0, 0, bytes(raw), b"")
     FIX.joinpath("ps2_c555.txd").write_bytes(txd([tx]))
-    mt["ps2_c555"] = {"platform": 4, "w": 4, "h": 4, "levels": 1,
-                      "hash": fnv_pixels(px555)}
+    mt["ps2_c555"] = {"platform": 4, "w": 4, "h": 4, "levels": 1, "reject": True}
 
     # PS2 PAL8 SWIZZLED8 newstyle, CSM1 palette swap + alpha /128
     w, h = 16, 8
@@ -801,7 +814,7 @@ def write_all():
     palette_packet = bytes(b"\0" * 0x50) + bytes(rawpal)
     assert len(pixel_packet) == 0x50 + w*h
     assert len(palette_packet) == 0x50 + 1024
-    tx = make_ps2_texture("ps2_pal8_new", w, h, 8, 0x2500, 2, 0x34003,
+    tx = make_ps2_texture("ps2_pal8_new", w, h, 8, 0x2504, 2, 0x34003,
                           len(pixel_packet), len(palette_packet),
                           w*h + 256, (0x13 << 20), 0,
                           pixel_packet, palette_packet)
@@ -809,8 +822,9 @@ def write_all():
     mt["ps2_pal8_new"] = {"platform": 4, "w": w, "h": h, "levels": 1,
                           "palette_len": 256, "hash": fnv_pixels(px)}
 
-    # PS2 PAL8 oldstyle version 0: swizzled data at offset 0, palette after pixel bytes
-    sw = ps2_encode_swizzled8(lin, w, h)
+    # PS2 PAL8 oldstyle version 0: unswizzled (SWIZZLED8 cleared) data
+    # at offset 0, palette after pixel bytes
+    sw = bytes(lin)
     rawpal2 = bytes(rawpal)
     # oldstyle palette in file is after pixelSize; expected same formula
     entries2 = [tuple(rawpal2[i*4:i*4+4]) for i in range(256)]
@@ -820,7 +834,7 @@ def write_all():
             entries2[i], entries2[j] = entries2[j], entries2[i]
     dec_pal2 = [(r, g, b, ((a*255)//128)&0xFF) for r, g, b, a in entries2]
     px2 = [dec_pal2[lin[y*w + x]] for y in range(h) for x in range(w)]
-    tx = make_ps2_texture("ps2_pal8_old", w, h, 8, 0x2500, 0, 0x34003,
+    tx = make_ps2_texture("ps2_pal8_old", w, h, 8, 0x2504, 0, 0x34003,
                           len(sw), len(rawpal2), w*h + 256, (0x13 << 20), 0,
                           sw, rawpal2)
     FIX.joinpath("ps2_pal8_old.txd").write_bytes(txd([tx]))
@@ -844,7 +858,7 @@ def write_all():
     palette_packet = bytes(b"\0" * 0x50) + bytes(rawpal4)
     assert len(pixel_packet) == 0x50 + len(packed_lin)
     assert len(palette_packet) == 0x50 + 64
-    tx = make_ps2_texture("ps2_pal4_new", w, h, 4, 0x4500, 2, 0x34003,
+    tx = make_ps2_texture("ps2_pal4_new", w, h, 4, 0x4504, 2, 0x34003,
                           len(pixel_packet), len(palette_packet),
                           w*h//2 + 16, (0x14 << 20), 0,
                           pixel_packet, palette_packet)
@@ -888,7 +902,7 @@ def write_all():
             desired.append((r, g, b, a))
             rawpix += bytes((b, g, r, a))  # linear raw bytes stored as BGRA
     sw, _ = xbox_encode_swizzled(bytes(rawpix), w, h, 4)
-    tx = make_xbox_texture("xbox_c8888", 0x0500, 0x06, w, h, 32, 1, True, len(sw), sw)
+    tx = make_xbox_texture("xbox_c8888", 0x0500, 0x00, w, h, 32, 1, True, len(sw), sw)
     FIX.joinpath("xbox_c8888.txd").write_bytes(txd([tx]))
     mt["xbox_c8888"] = {"platform": 5, "w": w, "h": h, "levels": 1,
                         "hash": fnv_pixels(desired)}
@@ -907,7 +921,7 @@ def write_all():
             rawpix += struct.pack("<H", word)
             desired.append((r5*255//31, g5*255//31, b5*255//31, 255 if a else 0))
     sw, _ = xbox_encode_swizzled(bytes(rawpix), w, h, 2)
-    tx = make_xbox_texture("xbox_c1555", 0x0100, 0x02, w, h, 16, 1, True, len(sw), sw)
+    tx = make_xbox_texture("xbox_c1555", 0x0100, 0x00, w, h, 16, 1, True, len(sw), sw)
     FIX.joinpath("xbox_c1555.txd").write_bytes(txd([tx]))
     mt["xbox_c1555"] = {"platform": 5, "w": w, "h": h, "levels": 1,
                         "hash": fnv_pixels(desired)}
@@ -922,14 +936,14 @@ def write_all():
         dec_pal.append((r, g, b, a))
     idxs = [(x + y * 2) % 16 for y in range(h) for x in range(w)]
     sw, _ = xbox_encode_swizzled(bytes(idxs), w, h, 1)
-    tx = make_xbox_texture("xbox_p8", 0x2500, 0x0B, w, h, 8, 1, True, len(sw), sw,
+    tx = make_xbox_texture("xbox_p8", 0x2500, 0x00, w, h, 8, 1, True, len(sw), sw,
                            palette=bytes(palraw))
     FIX.joinpath("xbox_p8.txd").write_bytes(txd([tx]))
     mt["xbox_p8"] = {"platform": 5, "w": w, "h": h, "levels": 1,
                      "palette_len": 256, "hash": fnv_pixels([dec_pal[i] for i in idxs])}
 
     # Xbox unsupported C565 -> librw xbox rasterToImage asserts unsupported
-    tx = make_xbox_texture("xbox_c565_reject", 0x0200, 0x05, 4, 4, 16, 1,
+    tx = make_xbox_texture("xbox_c565_reject", 0x0200, 0x00, 4, 4, 16, 1,
                            True, 32, bytes(32))
     FIX.joinpath("xbox_c565_reject.txd").write_bytes(txd([tx]))
     mt["xbox_c565_reject"] = {"platform": 5, "w": 4, "h": 4, "levels": 1, "reject": True}

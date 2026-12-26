@@ -238,3 +238,54 @@ Remaining documented parity gaps to track (not blockers for VC PC assets):
 - Full-city GTA streaming/LOD/collision/water/sky/timecycle/weather and game-side effects beyond current curated world cluster; IDE/IPL/IMG core loaders done; geometry instance sharing (renderer Atomic owns Geometry).
 - PS2/Xbox native writers / instance vertex stream decode / multi-level PS2 fixtures / PSMZ depth / non-C8888 palettes; PNG 16-bit precision/APNG extra frames; D3D9 depth/float/cube/volume conversion rejected (matching librw documented unsupported).
 - Renderer performance fast path after feature additions (~20% canonical bench regression), tiled/parallel device backend not wired into engine.
+
+## Core3 native-format parity wave (`exp/librw-core3`, base `c58abe3b`)
+
+Status: **merged into branch `exp/librw-core3`** (owned librw core paths +
+new `vine-city/experiments/librw-core3/**`, tiny documented fix in
+`plugins/wire.vi`, core2 fixture/expectation updates).  Full details,
+evidence, oracle commands and alternatives: `slop/LIBRW_CORE.md` core3
+addendum and `experiments/librw-core3/README.md`.
+
+Closed / improved gaps from previous remaining list:
+- **PS2/Xbox native TXD writers** implemented in `texture/texture.vi` and
+  dispatched by wire TXD writer; writer bytes match reference librw writer
+  byte-for-byte across core3 and selected core2 PS2/Xbox/D3D fixtures.
+- **PS2 multi-level/PAL4/palette formats**: newstyle multi-level C8888 and
+  swizzled PAL8 verified vs oracle; version/header swizzle flags,
+  PAL4/PAL8 old/new layouts, palette C1555 parse/metadata + documented
+  rejection, C555/depth/PSMZ rejection, oldstyle multi-level level>0
+  rejection (reference rasterLock OOB bug).
+- **Xbox semantics**: compressed (DXT1/3/5) vs uncompressed header byte
+  rules, C8888/C888/C1555/C555/PAL4/PAL8 metadata/decode, effective
+  depth/hasAlpha, uncompressed writer byte roundtrip asymmetry documented;
+  oracle verified DXT/PAL/C555/custom reject cases.
+- **D3D9/GL3**: D16/D24/D32 depth reject, cube metadata/reject (oracle
+  crash evidence), customFormat non-DXT reject, GL3 palette metadata/reject;
+  documented reference d3dformat-ignoring/palette-overflow divergences (Vine
+  keeps safe direct decoders for core2 supported formats).
+- **Native instance/vertex-format decode**: `uninstance_native_geometry`
+  decodes Xbox NativeData+VertexFormat, D3D8 fixed layout, D3D9 declaration/
+  streams to canonical arrays with exact oracle hashes; PS2 VU1/pipeline-
+  dependent conversion rejected with metadata retained.
+- **PNG reference semantics**: `decode_png_librw` exact `readPNG` subset
+  (16-bit/gray1-4 nil, 8-bit conversion/tRNS/palette/APNG/even pal4);
+  extended `decode_png` retained; odd-width pal4 reference bug documented.
+
+Remaining documented reference limitations after core3:
+- PS2 native instance conversion requires PS2 VU1/PDS pipeline data/DMA
+  fixups; only metadata parse is portable (no reference PMD/PDS decode).
+  PS2 oldstyle multi-level >0 and PSMZ/depth/C555/C1555-palette conversion
+  remain reference-unsupported/broken (metadata retained, decode rejected).
+- Xbox uncompressed writer->reader asymmetry stays (reference writes effective
+  native format into compression byte); PAL8/PAL4 decode matches one-byte-
+  per-pixel reference layout, C888 corrupt bpp mismatch rejected.
+- D3D9 depth/float/exotic d3dformat conversion nuances remain documented
+  divergences; no volume/cube RW object model in librw core; D3D palette
+  rasterToImage buffer overflow remains reference bug (Vine decodes palette
+  correctly); GL3 compressed `rasterToImage`/palette reference rejects while
+  Vine decodes GL3 DXT as extension.
+- PNG 16-bit precision / APNG extra frames remain out of canonical 8-bit
+  scope; exact reference nil/odd-width pal4 behavior documented/tested.
+- Scene/renderer/world gaps unchanged (per-material MatFX mixed binding,
+  full-city streaming/effects, performance/tiled backend).

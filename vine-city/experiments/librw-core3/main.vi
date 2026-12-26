@@ -1,0 +1,498 @@
+/// Vine librw core3 parity experiment.
+///
+/// Exercises PS2/Xbox native writers + multi-level/PAL4/palette-C1555/depth
+/// metadata, Xbox compression/uncompressed/custom format rules, D3D9
+/// depth/cube/custom rejection, GL3 palette metadata, PNG reference-vs-extended
+/// semantics, and Xbox/D3D8/D3D9 native instance-data decode with oracle
+/// comparison.
+use #root::data::Array;
+use #root::IO::File;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  V2d, V3d, RGBA, PluginChunk, GEO_NATIVE, GEO_PRELIT, GEO_NORMALS,
+  GEO_TEXTURED, GEO_TEXTURED2, ID_STRUCT, ID_NATIVEDATA, ID_VERTEXFMT,
+  PLATFORM_PS2, PLATFORM_XBOX, PLATFORM_D3D8, PLATFORM_D3D9, PLATFORM_GL3,
+};
+use #librw::stream::{
+  u8_at, u16_at, u32_at, i32_at, f32_at, cstr_at, set_u8_at, set_u32_at,
+  read_chunk_header,
+};
+use #librw::geometry::{
+  Geometry, Mesh, MeshHeader, empty_geometry, empty_mesh_header,
+  uninstance_native_geometry, NativeInstance,
+};
+use #librw::texture::{
+  Texture, TexDictionary, parse_txd, decode_level,
+  ps2_texture_native_stream_size, xbox_texture_native_stream_size,
+};
+use #librw::raster::{
+  fnv1a_pixels, ps2_format_image_support, xbox_format_image_support,
+};
+use #librw::image::{
+  Image, decode_png, decode_png_librw, png_librw_read_supported,
+};
+use #librw::plugins::wire::{
+  write_texture_dictionary, texture_dictionary_chunk_size,
+};
+
+fn hash_words(&arr: &Array[N32]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < arr.len() {
+    let w = arr.get(i).assume();
+    h = (h ^ (w & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+    h = (h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+    i += 1;
+  }
+  h
+}
+
+fn hash_push(h: N32, w: N32) -> N32 {
+  let mut_h = (h ^ (w & 0xFF)) * 0x01000193;
+  mut_h = (mut_h ^ ((w >> 8) & 0xFF)) * 0x01000193;
+  mut_h = (mut_h ^ ((w >> 16) & 0xFF)) * 0x01000193;
+  mut_h = (mut_h ^ ((w >> 24) & 0xFF)) * 0x01000193;
+  mut_h
+}
+
+fn hash_v3(&arr: &Array[V3d]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < arr.len() {
+    let v = arr.get(i).assume();
+    h = hash_push(h, v.x.to_bits());
+    h = hash_push(h, v.y.to_bits());
+    h = hash_push(h, v.z.to_bits());
+    i += 1;
+  }
+  h
+}
+
+fn hash_uv(&uvs: &Array[Array[V2d]]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let s = 0;
+  while s < uvs.len() {
+    let a = uvs.get(s).assume();
+    let i = 0;
+    while i < a.len() {
+      let v = a.get(i).assume();
+      h = hash_push(h, v.x.to_bits());
+      h = hash_push(h, v.y.to_bits());
+      i += 1;
+    }
+    s += 1;
+  }
+  h
+}
+
+fn hash_indices(&arr: &Array[Array[N32]]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let m = 0;
+  while m < arr.len() {
+    let a = arr.get(m).assume();
+    let i = 0;
+    while i < a.len() {
+      h = hash_push(h, a.get(i).assume());
+      i += 1;
+    }
+    m += 1;
+  }
+  h
+}
+
+fn hash_triangles(&arr: &Array[#librw::geometry::Triangle]) -> N32 {
+  let h: N32 = 0x811C9DC5;
+  let i = 0;
+  while i < arr.len() {
+    let t = arr.get(i).assume();
+    h = hash_push(h, t.v0);
+    h = hash_push(h, t.v1);
+    h = hash_push(h, t.v2);
+    h = hash_push(h, t.mat_id);
+    i += 1;
+  }
+  h
+}
+
+fn write_buffer_file(&io: &IO, path: String, &buf: &Buffer, len: N32) {
+  let bytes: List[N32] = [];
+  let i = 0;
+  while i < len {
+    let v = match buf.load_u8(i) { Ok(x) { x } Err(_) { 0 } };
+    bytes.push_back(v);
+    i += 1;
+  }
+  match File::create(&io, path) {
+    Ok(f) {
+      f.write_bytes(&io, bytes).or_use(());
+      f.close(&io);
+    }
+    Err(_) { io.println("FAIL file.write {path}"); }
+  }
+}
+
+fn main_d3d_eff_depth(format: N32) -> N32 {
+  let fmt = format & 0xFF00;
+  if (fmt & (0x2000 | 0x4000)) != 0 { return 8; }
+  let idx = (fmt >> 8) & 0xF;
+  when {
+    idx == 1 { 16 } idx == 2 { 16 } idx == 3 { 16 } idx == 4 { 8 }
+    idx == 5 { 32 } idx == 6 { 32 } idx == 7 { 16 }
+    idx == 8 { 32 } idx == 9 { 32 } idx == 10 { 16 }
+    _ { 0 }
+  }
+}
+
+fn main_d3d_eff_d3dfmt(format: N32) -> N32 {
+  let fmt = format & 0xFF00;
+  if (fmt & (0x2000 | 0x4000)) != 0 { return 41; }
+  let idx = (fmt >> 8) & 0xF;
+  when {
+    idx == 1 { 25 } idx == 2 { 23 } idx == 3 { 26 } idx == 4 { 50 }
+    idx == 5 { 21 } idx == 6 { 22 } idx == 7 { 80 } idx == 8 { 77 }
+    idx == 9 { 71 } idx == 10 { 24 } _ { 0 }
+  }
+}
+
+fn txd_fixture_lines(&io: &IO, name: String, path: String) -> N32 {
+  let fails = 0;
+  match Buffer::from_file(path) {
+    Err(_) {
+      io.println("TXDFIX {name} tex=0");
+      1
+    }
+    Ok(buf) {
+      let len = buf.byte_len();
+      let dict = parse_txd(&buf, len);
+      let ntex = dict.textures.len();
+      if ntex == 0 {
+        io.println("TXDFIX {name} tex=0");
+        fails += 1;
+      } else {
+        let t = dict.textures.get(0).assume();
+        let f = (t.ps2_flags & 1) != 0;
+        let s8 = (t.ps2_flags & 2) != 0;
+        let s4 = (t.ps2_flags & 4) != 0;
+        let xcus = t.xbox_format != 0;
+        let mut_palhash = hash_words(&t.palette);
+        io.println("TXDFIX {name} tex={ntex} platform={t.platform} w={t.width} h={t.height} depth={t.depth} fmt={t.format.to_hex()} type={t.tex_type} levels={t.levels.len()} pal={t.palette.len()} palhash={mut_palhash} ref={t.ref_count} ext={t.plugins.len()} xboxfmt={t.xbox_format} xboxcustom={xcus} style={t.ps2_style_version} flags={t.ps2_flags} newstyle={f} sw8={s8} sw4={s4}");
+        let lv = 0;
+        while lv < t.levels.len() {
+          let l = t.levels.get(lv).assume();
+          let scratch = Buffer::alloc(l.width * l.height + 4).assume();
+          let dl = decode_level(&buf, &t, lv, &scratch);
+          let mut_h: N32 = 0;
+          if dl.ok {
+            mut_h = fnv1a_pixels(&scratch, 0, dl.width * dl.height);
+          }
+          io.println("TXDLV {name} {lv} ok={dl.ok} w={dl.width} h={dl.height} hash={mut_h} inb={l.in_bounds} off={l.offset} size={l.size}");
+          scratch.free().or_use(());
+          lv += 1;
+        }
+        // Roundtrip through the core/wire TXD writer.
+        let wtd = write_texture_dictionary(&dict, &buf);
+        let wtlen = texture_dictionary_chunk_size(&dict);
+        write_buffer_file(&io, "/tmp/opencode/librw-core3/vine_out/{name}.txd", &wtd, wtlen);
+        let dict2 = parse_txd(&wtd, wtlen);
+        let mut_rt_ok = dict2.textures.len() == dict.textures.len();
+        let mut_rt_hash = true;
+        let mut_xbox_rewrite = false;
+        if mut_rt_ok and dict2.textures.len() > 0 {
+          let b = dict2.textures.get(0).assume();
+          // librw xbox::writeNativeTexture writes the effective native format
+          // into the header's compression byte.  For uncompressed source
+          // (header byte 0) this becomes a non-zero customFormat on re-read
+          // (reference roundtrip asymmetry); allow that exact change.
+          let mut_d3d_norm = false;
+          let mut_d3d_hash_norm = false;
+          if t.platform == PLATFORM_XBOX and t.xbox_format == 0 and b.xbox_format != 0 {
+            mut_xbox_rewrite = true;
+            let expected_depth = if (t.format & (0x2000 | 0x4000)) != 0 { 8 } else { t.depth };
+            if b.depth != expected_depth { mut_rt_ok = false; }
+            // logical target must be rejected unless effective is DXT
+            if b.xbox_format == 0x0C or b.xbox_format == 0x0E or b.xbox_format == 0x0F {
+              mut_rt_ok = false;
+            }
+          } else {
+            if t.platform == PLATFORM_D3D8 or t.platform == PLATFORM_D3D9 {
+              // Reference D3D writers emit effective raster->depth and (D3D9)
+              // effective formatInfoRW d3dformat.
+              let ed = main_d3d_eff_depth(t.format);
+              if b.depth != ed or t.depth != ed { mut_d3d_norm = true; }
+              if t.platform == PLATFORM_D3D9 and (t.flags & 8) == 0 and
+                 t.d3d_format != main_d3d_eff_d3dfmt(t.format) {
+                mut_d3d_hash_norm = true;
+              }
+            } else {
+              if t.depth != b.depth { mut_rt_ok = false; }
+            }
+          }
+          if t.platform != b.platform or t.width != b.width or t.height != b.height or
+             t.format != b.format or t.tex_type != b.tex_type or
+             t.levels.len() != b.levels.len() or t.palette.len() != b.palette.len() or
+             (t.xbox_format != b.xbox_format and !mut_xbox_rewrite) or
+             t.ps2_style_version != b.ps2_style_version or
+             t.ps2_flags != b.ps2_flags or t.name != b.name or t.mask != b.mask {
+            mut_rt_ok = false;
+          }
+          let li = 0;
+          while li < t.levels.len() and li < b.levels.len() and mut_rt_hash {
+            let la = t.levels.get(li).assume();
+            let lb = b.levels.get(li).assume();
+            if mut_xbox_rewrite {
+              if la.size != lb.size { mut_rt_hash = false; }
+              else {
+                let k = 0;
+                while k < la.size and mut_rt_hash {
+                  if u8_at(&buf, la.offset + k) != u8_at(&wtd, lb.offset + k) {
+                    mut_rt_hash = false;
+                  }
+                  k += 1;
+                }
+              }
+            } else {
+              let s1 = Buffer::alloc(la.width * la.height + 4).assume();
+              let s2 = Buffer::alloc(lb.width * lb.height + 4).assume();
+              let d1 = decode_level(&wtd, &b, li, &s2);
+              let d0 = decode_level(&buf, &t, li, &s1);
+              if mut_d3d_hash_norm {
+                // Reference writer normalizes D3D9 d3d_format from d3d_format
+                // to formatInfoRW[format]; raw level bytes are unchanged.
+                let k = 0;
+                while k < la.size and k < lb.size and mut_rt_hash {
+                  if la.size != lb.size or u8_at(&buf, la.offset + k) != u8_at(&wtd, lb.offset + k) {
+                    mut_rt_hash = false;
+                  }
+                  k += 1;
+                }
+              } else {
+                if t.platform == PLATFORM_D3D9 and (t.flags & 2) != 0 {
+                  // Reference d3d9::writeNativeTexture never writes the cube
+                  // flag ("no cube supported yet"); re-read becomes non-cube.
+                } else {
+                  if d0.ok != d1.ok or (d0.ok and fnv1a_pixels(&s1, 0, d0.width * d0.height) !=
+                                        fnv1a_pixels(&s2, 0, d1.width * d1.height)) {
+                    mut_rt_hash = false;
+                  }
+                }
+              }
+              s1.free().or_use(()); s2.free().or_use(());
+            }
+            li += 1;
+          }
+        }
+        io.println("TXDRT {name} ok={mut_rt_ok} hash_ok={mut_rt_hash} bytes={wtlen}");
+        if !mut_rt_ok or !mut_rt_hash { fails += 1; }
+        wtd.free().or_use(());
+      }
+      buf.free().or_use(());
+      fails
+    }
+  }
+  fails
+}
+
+fn txd_tests(&io: &IO) -> N32 {
+  let fails = 0;
+  let c3names: Array[String] = Array::empty;
+  c3names.push_back("ps2_multi_new"); c3names.push_back("ps2_multi_pal8");
+  c3names.push_back("ps2_pal8_v1"); c3names.push_back("ps2_pal4_v0");
+  c3names.push_back("ps2_pal8_c1555"); c3names.push_back("ps2_c555");
+  c3names.push_back("ps2_depth_d16"); c3names.push_back("ps2_multi_old");
+  c3names.push_back("xbox_dxt3"); c3names.push_back("xbox_c555");
+  c3names.push_back("xbox_c888"); c3names.push_back("xbox_pal4");
+  c3names.push_back("xbox_custom_bad"); c3names.push_back("d3d9_depth_d32");
+  c3names.push_back("d3d9_custom_unknown"); c3names.push_back("d3d9_cube_flags");
+  c3names.push_back("gl3_pal8");
+  let i = 0;
+  while i < c3names.len() {
+    let n = c3names.get(i).assume();
+    fails += txd_fixture_lines(&io, n,
+      "/tmp/opencode/librw-core3/fixtures/" ++ n ++ ".txd");
+    i += 1;
+  }
+  let c2names: Array[String] = Array::empty;
+  c2names.push_back("d3d8_pal8_noalpha"); c2names.push_back("d3d8_pal4_alpha");
+  c2names.push_back("d3d9_p8"); c2names.push_back("d3d9_a8p8");
+  c2names.push_back("d3d9_g16r16"); c2names.push_back("d3d9_a16b16g16r16");
+  c2names.push_back("d3d9_l16"); c2names.push_back("d3d9_depth_reject");
+  c2names.push_back("d3d9_float_reject"); c2names.push_back("d3d9_cube_reject");
+  c2names.push_back("gl3_c8888"); c2names.push_back("gl3_c888");
+  c2names.push_back("gl3_c1555"); c2names.push_back("gl3_c8888_rows");
+  c2names.push_back("gl3_c888_rows"); c2names.push_back("gl3_dxt1");
+  c2names.push_back("ps2_ct32_new"); c2names.push_back("ps2_ct32_old");
+  c2names.push_back("ps2_ct24"); c2names.push_back("ps2_c1555");
+  c2names.push_back("ps2_c555"); c2names.push_back("ps2_pal8_new");
+  c2names.push_back("ps2_pal8_old"); c2names.push_back("ps2_pal4_new");
+  c2names.push_back("xbox_dxt1_noalpha"); c2names.push_back("xbox_dxt1_alpha");
+  c2names.push_back("xbox_dxt5"); c2names.push_back("xbox_c8888");
+  c2names.push_back("xbox_c1555"); c2names.push_back("xbox_p8");
+  c2names.push_back("xbox_c565_reject");
+  i = 0;
+  while i < c2names.len() {
+    let n = c2names.get(i).assume();
+    fails += txd_fixture_lines(&io, n,
+      "/tmp/opencode/librw-core2/fixtures/" ++ n ++ ".txd");
+    i += 1;
+  }
+  // Support matrix spot checks (kernel format functions).
+  io.println("PS2SUP pal8={ps2_format_image_support(0x2504, 2, 0x34003, 16, 8, 8, 4)} c1555pal={ps2_format_image_support(0x2104, 2, 0x34003, 16, 8, 8, 4)} c555={ps2_format_image_support(0x0A04, 2, 0x34003, 4, 4, 16, 4)} d16z={ps2_format_image_support(0x0701, 2, 0x34003, 4, 4, 16, 1)} normalpal={ps2_format_image_support(0x2500, 2, 0x34003, 16, 8, 8, 0)} c888_t4={ps2_format_image_support(0x0604, 2, 0x34003, 4, 4, 24, 4)}");
+  io.println("XBOXSUP dxt1={xbox_format_image_support(0x200, 0x0C)} bad={xbox_format_image_support(0x500, 0x06)} c8888={xbox_format_image_support(0x500, 0)} pal4={xbox_format_image_support(0x4500, 0)} c888={xbox_format_image_support(0x600, 0)} c565={xbox_format_image_support(0x200, 0)}");
+  fails
+}
+
+// ---------------------------------------------------------------------------
+// PNG tests
+// ---------------------------------------------------------------------------
+
+fn png_one(&io: &IO, name: String, path: String) -> N32 {
+  match Buffer::from_file(path) {
+    Err(_) { io.println("PNGEXT {name} ok=false"); io.println("PNGLIBRW {name} ok=false"); 1 }
+    Ok(b) {
+      let len = b.byte_len();
+      let ext = decode_png(&b, len);
+      io.println("PNGEXT {name} ok={ext.ok} w={ext.width} h={ext.height} depth={ext.depth} hash={Image::hash(&ext)}");
+      let sup = png_librw_read_supported(&b, len);
+      let refimg = decode_png_librw(&b, len);
+      io.println("PNGLIBRW {name} supported={sup} ok={refimg.ok} w={refimg.width} h={refimg.height} depth={refimg.depth} bpp={refimg.bpp} stride={refimg.stride} hash={Image::hash(&refimg)}");
+      b.free().or_use(());
+      0
+    }
+  }
+}
+
+fn png_tests(&io: &IO) -> N32 {
+  let fails = 0;
+  let c2names: Array[String] = Array::empty;
+  c2names.push_back("adam7_rgba.png"); c2names.push_back("adam7_rgb.png");
+  c2names.push_back("adam7_gray4.png"); c2names.push_back("adam7_gray1.png");
+  c2names.push_back("adam7_la.png"); c2names.push_back("adam7_pal.png");
+  c2names.push_back("adam7_pal4.png"); c2names.push_back("adam7_rgb16.png");
+  c2names.push_back("apng.png");
+  let i = 0;
+  while i < c2names.len() {
+    let n = c2names.get(i).assume();
+    fails += png_one(&io, n, "/tmp/opencode/librw-core2/fixtures/" ++ n);
+    i += 1;
+  }
+  let c3names: Array[String] = Array::empty;
+  c3names.push_back("gray8.png"); c3names.push_back("gray8_trns.png");
+  c3names.push_back("la8.png"); c3names.push_back("pal8_20.png");
+  c3names.push_back("pal8_8_trns.png"); c3names.push_back("pal4_8.png");
+  c3names.push_back("gray16.png");
+  c3names.push_back("rgba16.png"); c3names.push_back("apng.png");
+  c3names.push_back("gray4.png"); c3names.push_back("gray1.png");
+  i = 0;
+  while i < c3names.len() {
+    let n = c3names.get(i).assume();
+    fails += png_one(&io, n, "/tmp/opencode/librw-core3/fixtures/" ++ n);
+    i += 1;
+  }
+  fails
+}
+
+// ---------------------------------------------------------------------------
+// Native geometry fixtures
+// ---------------------------------------------------------------------------
+
+fn native_geo_tests(&io: &IO) -> N32 {
+  let fails = 0;
+  match Buffer::from_file("/tmp/opencode/librw-core3/native_geo.bin") {
+    Err(_) { io.println("NATIVEGEO fail=true"); return 1; }
+    Ok(b) {
+      let mut_p: N32 = 0;
+      let ncases = u32_at(&b, mut_p);
+      mut_p += 4;
+      let ci = 0;
+      while ci < ncases {
+        let name = cstr_at(&b, mut_p, 16);
+        mut_p += 16;
+        let platform = u32_at(&b, mut_p);
+        let flags_raw = u32_at(&b, mut_p + 4);
+        let num_vertices = u32_at(&b, mut_p + 8);
+        let _num_triangles = u32_at(&b, mut_p + 12);
+        let num_meshes = u32_at(&b, mut_p + 16);
+        let mesh_flags = u32_at(&b, mut_p + 20);
+        let vfmt = u32_at(&b, mut_p + 24);
+        mut_p += 28;
+        let meshes: Array[Mesh] = Array::empty;
+        let mut_total: N32 = 0;
+        let mi = 0;
+        while mi < num_meshes {
+          let ni = u32_at(&b, mut_p);
+          let mat_i = i32_at(&b, mut_p + 4) as I32;
+          mut_p += 8;
+          meshes.push_back(Mesh({ num_indices: ni, material_index: mat_i, indices: Array::empty }));
+          mut_total += ni;
+          mi += 1;
+        }
+        let plen = u32_at(&b, mut_p);
+        mut_p += 4;
+        let payload_off = mut_p;
+        let tmp = Buffer::alloc((plen + 8 + 3) / 4 + 1).assume();
+        let k = 0;
+        while k < plen {
+          set_u8_at(&tmp, k, u8_at(&b, payload_off + k));
+          k += 1;
+        }
+        set_u32_at(&tmp, plen, vfmt);
+        mut_p += plen;
+        let mut_g = empty_geometry();
+        let mut_flags = flags_raw & 0xFF00FFFF;
+        let mut_tex_sets = (flags_raw >> 16) & 0xFF;
+        if mut_tex_sets == 0 {
+          mut_tex_sets = if (mut_flags & GEO_TEXTURED) != 0 { 1 }
+            else { if (mut_flags & GEO_TEXTURED2) != 0 { 2 } else { 0 } };
+        }
+        mut_g.version = 0x34003; mut_g.build = 0xFFFF;
+        mut_g.flags_raw = flags_raw; mut_g.flags = mut_flags;
+        mut_g.num_vertices = num_vertices; mut_g.num_tex_coord_sets = mut_tex_sets;
+        mut_g.has_prelit = (mut_flags & GEO_PRELIT) != 0;
+        mut_g.native = true;
+        let mut_mh = empty_mesh_header();
+        mut_mh.present = true; mut_mh.flags = mesh_flags;
+        mut_mh.num_meshes = num_meshes; mut_mh.total_indices = mut_total;
+        mut_mh.meshes = meshes;
+        mut_g.mesh_header = mut_mh;
+        let plugs: Array[PluginChunk] = Array::empty;
+        plugs.push_back(PluginChunk({
+          id: ID_NATIVEDATA, version: 0, build: 0, payload: 0,
+          end: plen, length: plen,
+        }));
+        if vfmt != 0 {
+          plugs.push_back(PluginChunk({
+            id: ID_VERTEXFMT, version: 0, build: 0, payload: plen,
+            end: plen + 4, length: 4,
+          }));
+        }
+        mut_g.plugins = plugs;
+        let ni = uninstance_native_geometry(&tmp, &mut_g);
+        if ni.ok {
+          let vh = hash_v3(&ni.positions);
+          let nh = if ni.has_normals { hash_v3(&ni.normals) } else { 0 };
+          let ch = if ni.has_prelit { hash_words(&ni.colors) } else { 0 };
+          let uh = hash_uv(&ni.tex_coords);
+          let ih = hash_indices(&ni.mesh_indices);
+          let th = hash_triangles(&ni.triangles);
+          io.println("NATIVEGEO {name} platform={ni.platform} ok=true verts={ni.num_vertices} tris={ni.triangles.len()} normals={ni.has_normals} colors={ni.has_prelit} texsets={ni.num_tex_coord_sets} vhash={vh} nhash={nh} chash={ch} uvhash={uh} idxhash={ih} trihash={th}");
+        } else {
+          io.println("NATIVEGEO {name} platform={ni.platform} ok=false verts=0 tris=0 normals=0 colors=0 texsets=0 vhash=0 nhash=0 chash=0 uvhash=0 idxhash=0 trihash=0");
+        }
+        tmp.free().or_use(());
+        ci += 1;
+      }
+      b.free().or_use(());
+    }
+  }
+  fails
+}
+
+pub fn main(&io: &IO) {
+  let fails = 0;
+  fails += txd_tests(&io);
+  fails += png_tests(&io);
+  fails += native_geo_tests(&io);
+  io.println("fails={fails}");
+}

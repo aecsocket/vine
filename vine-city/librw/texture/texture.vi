@@ -16,11 +16,14 @@ use #librw::base::{
   RASTER_PAL4, RASTER_PAL8, RASTER_C8888, RASTER_C888, RASTER_C565,
   RASTER_C1555, RASTER_C4444, RASTER_C555, RASTER_LUM8,
   RASTER_MIPMAP, RASTER_AUTOMIPMAP, RASTER_TYPE_DONTALLOCATE,
+  RASTER_D16, RASTER_D24, RASTER_D32,
   RW_DEFAULT_VERSION, RW_DEFAULT_BUILD,
 };
 use #librw::stream::{
   ChunkHdr, u8_at, u16_at, u32_at, i32_at, find_chunk, find_struct, cstr_at,
   fixed_string_at, plugin_chunks,
+  begin_chunk, end_chunk, set_u8_at, set_u16_at, set_u32_at,
+  write_string_chunk_padded_at,
 };
 use #librw::raster::{
   DecodedLevel, decode_level as raster_decode_level, classify_alpha,
@@ -28,6 +31,7 @@ use #librw::raster::{
   D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5,
   decode_ps2_level as raster_decode_ps2_level,
   decode_xbox_level as raster_decode_xbox_level,
+  ps2_format_image_support, xbox_format_image_support,
   ps2_transfer_min_size, PS2_PSMT8, PS2_PSMT4,
   XBOX_D3DFMT_DXT1, XBOX_D3DFMT_DXT3, XBOX_D3DFMT_DXT5,
 };
@@ -71,6 +75,11 @@ pub struct* Texture(pub {
   ps2_mipmap_val: N32,
   ps2_style_version: N32,
   ps2_header_version: N32,
+  ps2_miptbp1_lo: N32,
+  ps2_miptbp1_hi: N32,
+  ps2_miptbp2_lo: N32,
+  ps2_miptbp2_hi: N32,
+  ps2_flags: N32, // Ps2Raster::Flags: NEWSTYLE=1 SWIZZLED8=2 SWIZZLED4=4
   // Xbox native raster metadata.
   xbox_format: N32,
   xbox_has_alpha: Bool,
@@ -119,6 +128,11 @@ pub fn empty_texture() -> Texture {
     ps2_mipmap_val: 0,
     ps2_style_version: 0,
     ps2_header_version: 0,
+    ps2_miptbp1_lo: 0,
+    ps2_miptbp1_hi: 0,
+    ps2_miptbp2_lo: 0,
+    ps2_miptbp2_hi: 0,
+    ps2_flags: 0,
     xbox_format: 0,
     xbox_has_alpha: false,
     xbox_total_size: 0,
@@ -213,17 +227,33 @@ fn read_palette_ps2(
   swap_csm1: Bool,
 ) -> Array[N32] {
   let out: Array[N32] = Array::new(count, 0xFF000000);
+  let fmt = pixel_format & 0xF00;
+  let c1555 = fmt == RASTER_C1555;
   let i = 0;
   while i < count {
-    let o = off + i * 4;
-    let r = u8_at(&b, o);
-    let g = u8_at(&b, o + 1);
-    let bl = u8_at(&b, o + 2);
-    let mut_a = u8_at(&b, o + 3);
-    if (pixel_format & 0xF00) == RASTER_C8888 {
-      mut_a = ((mut_a * 255) / 128) & 0xFF;
+    if c1555 {
+      // PSMCT16S palette entries are 2-byte ABGR1555; librw's PS2
+      // rasterToImage copies raw 2-byte entries into a 4-byte RGBA palette
+      // buffer (and convertPalette's C1555 branch is dead due to a typo),
+      // so reference conversion is unusable; see ps2_format_image_support.
+      let o = off + i * 2;
+      let c = u16_at(&b, o);
+      let mut_a = if (c & 0x8000) != 0 { 255 } else { 0 };
+      let r = (c & 31) * 255 / 31;
+      let g = ((c >> 5) & 31) * 255 / 31;
+      let bl = ((c >> 10) & 31) * 255 / 31;
+      out.at(i).assume().* = (mut_a << 24) | (r << 16) | (g << 8) | bl;
+    } else {
+      let o = off + i * 4;
+      let r = u8_at(&b, o);
+      let g = u8_at(&b, o + 1);
+      let bl = u8_at(&b, o + 2);
+      let mut_a = u8_at(&b, o + 3);
+      if fmt == RASTER_C8888 {
+        mut_a = ((mut_a * 255) / 128) & 0xFF;
+      }
+      out.at(i).assume().* = (mut_a << 24) | (r << 16) | (g << 8) | bl;
     }
-    out.at(i).assume().* = (mut_a << 24) | (r << 16) | (g << 8) | bl;
     i += 1;
   }
   if swap_csm1 {
@@ -265,21 +295,59 @@ fn palette_count_for_format(format: N32) -> N32 {
   else { if (format & RASTER_PAL8) != 0 { 256 } else { 0 } }
 }
 
-fn xbox_level_size(width: N32, height: N32, format: N32, xbox_format: N32) -> N32 {
-  if xbox_format == XBOX_D3DFMT_DXT1 {
-    return ((width + 3) / 4) * ((height + 3) / 4) * 8;
-  }
-  if xbox_format == XBOX_D3DFMT_DXT3 or xbox_format == XBOX_D3DFMT_DXT5 {
-    return ((width + 3) / 4) * ((height + 3) / 4) * 16;
-  }
-  let n = width * height;
-  if (format & (RASTER_PAL4 | RASTER_PAL8)) != 0 { return n; }
-  let fmt = format & 0xF00;
+/// Map a RenderWare raster format to librw xbox.cpp formatInfoRW[]
+/// native D3DFMT code (0xFFFFFFFF for UNKNOWN/D16/D24/D32).
+pub fn xbox_rw_to_d3dfmt(format: N32) -> N32 {
+  if (format & (RASTER_PAL4 | RASTER_PAL8)) != 0 { return 0x0B; }
+  let idx = (format >> 8) & 0xF;
   when {
-    fmt == RASTER_C8888 or fmt == RASTER_C888 { n * 4 }
-    fmt == RASTER_C1555 or fmt == RASTER_C555 or
-    fmt == RASTER_C565 or fmt == RASTER_C4444 { n * 2 }
-    fmt == RASTER_LUM8 { n }
+    idx == 1 { 0x02 } // C1555 -> A1R5G5B5
+    idx == 2 { 0x05 } // C565 -> R5G6B5
+    idx == 3 { 0x04 } // C4444 -> A4R4G4B4
+    idx == 4 { 0x00 } // LUM8 -> L8
+    idx == 5 { 0x06 } // C8888 -> A8R8G8B8
+    idx == 6 { 0x07 } // C888 -> X8R8G8B8
+    idx == 7 { 0xFFFFFFFF } // D16 -> UNKNOWN (xbox enum UNKNOWN)
+    idx == 8 { 0xFFFFFFFF } // D24
+    idx == 9 { 0xFFFFFFFF } // D32
+    idx == 10 { 0x03 } // C555 -> X1R5G5B5
+    _ { 0xFFFFFFFF }
+  }
+}
+
+/// Effective XboxRaster::format: non-zero header byte is the compression/native
+/// format; zero maps via formatInfoRW (xbox.cpp rasterSetFormat).
+pub fn xbox_effective_d3dfmt(format: N32, xbox_byte: N32) -> N32 {
+  if xbox_byte != 0 { return xbox_byte & 0xFF; }
+  xbox_rw_to_d3dfmt(format)
+}
+
+/// xbox.cpp calculateTextureSize() for one level (depth parameter is 1).
+fn xbox_d3dfmt_level_size(width: N32, height: N32, fmt: N32) -> N32 {
+  let n = width * height;
+  when {
+    fmt == XBOX_D3DFMT_DXT1 {
+      ((width + 3) / 4) * ((height + 3) / 4) * 8
+    }
+    fmt == XBOX_D3DFMT_DXT3 or fmt == XBOX_D3DFMT_DXT5 {
+      ((width + 3) / 4) * ((height + 3) / 4) * 16
+    }
+    // 1 byte/pixel
+    fmt == 0x00 or fmt == 0x01 or fmt == 0x0B or fmt == 0x19 or
+    fmt == 0x13 or fmt == 0x1B or fmt == 0x1F { n }
+    // 2 bytes/pixel
+    fmt == 0x02 or fmt == 0x03 or fmt == 0x04 or fmt == 0x05 or
+    fmt == 0x27 or fmt == 0x28 or fmt == 0x29 or fmt == 0x1A or
+    fmt == 0x32 or fmt == 0x2C or fmt == 0x2D or fmt == 0x24 or
+    fmt == 0x25 or fmt == 0x10 or fmt == 0x11 or fmt == 0x16 or
+    fmt == 0x17 or fmt == 0x1C or fmt == 0x1D or fmt == 0x1E or
+    fmt == 0x20 or fmt == 0x30 or fmt == 0x31 or fmt == 0x37 or
+    fmt == 0x3D or fmt == 0x3E { n * 2 }
+    // 4 bytes/pixel
+    fmt == 0x06 or fmt == 0x07 or fmt == 0x12 or fmt == 0x3A or
+    fmt == 0x3B or fmt == 0x3C or fmt == 0x3F or fmt == 0x40 or
+    fmt == 0x41 or fmt == 0x33 or fmt == 0x36 or fmt == 0x2A or
+    fmt == 0x2B or fmt == 0x2E or fmt == 0x2F { n * 4 }
     _ { 0 }
   }
 }
@@ -296,11 +364,12 @@ fn parse_xbox_levels(
 ) -> Array[TextureLevel] {
   let out: Array[TextureLevel] = Array::empty;
   let cur = data_off;
+  let eff_fmt = xbox_effective_d3dfmt(format, xbox_format);
   let i = 0;
   while i < num_levels {
     let lw = level_width(width, i);
     let lh = level_height(height, i);
-    let sz = xbox_level_size(lw, lh, format, xbox_format);
+    let sz = xbox_d3dfmt_level_size(lw, lh, eff_fmt);
     let ok = cur >= 0 and sz >= 0 and cur + sz <= end;
     out.push_back(TextureLevel({
       index: i,
@@ -316,6 +385,58 @@ fn parse_xbox_levels(
   out
 }
 
+/// ps2raster.cpp rasterCreateTexture NEWSTYLE decision.
+pub fn ps2_is_newstyle(style_version: N32, width: N32, height: N32, depth: N32) -> Bool {
+  if style_version < 2 { return false; }
+  let raw_bytes = (width * height * depth) / 8;
+  (raw_bytes / 0x10) < 0x7FFF
+}
+
+/// Ps2Raster::Flags (NEWSTYLE=1, SWIZZLED8=2, SWIZZLED4=4) as computed by
+/// ps2raster.cpp rasterCreateTexture + readNativeTexture version handling.
+pub fn ps2_raster_flags(
+  &format: &N32,
+  style_version: N32,
+  header_version: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+) -> N32 {
+  let newstyle = ps2_is_newstyle(style_version, width, height, depth);
+  let mut_flags: N32 = 0;
+  if newstyle {
+    mut_flags |= 1;
+    if (format & RASTER_PAL8) != 0 and (format & RASTER_PAL4) == 0 {
+      mut_flags |= 2;
+    }
+    if (format & RASTER_PAL4) != 0 and header_version > 0x31000 {
+      mut_flags |= 4;
+    }
+  } else {
+    if depth == 8 { mut_flags |= 2; }
+    if style_version == 1 {
+      mut_flags |= 2;
+    } else {
+      if style_version == 0 { mut_flags &= !2; }
+    }
+  }
+  mut_flags
+}
+
+/// Return (newstyle, swizzled8, swizzled4) matching reference flags.
+pub fn ps2_swizzle_flags2(
+  &format: &N32,
+  style_version: N32,
+  header_version: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+) -> (Bool, Bool, Bool) {
+  let flags = ps2_raster_flags(&format, style_version, header_version,
+                               width, height, depth);
+  ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0)
+}
+
 fn parse_ps2_levels(
   &b: &Buffer,
   data_off: N32,
@@ -326,17 +447,18 @@ fn parse_ps2_levels(
   num_levels: N32,
   style_version: N32,
   header_version: N32,
-  format: N32,
+  &format: &N32,
 ) -> Array[TextureLevel] {
   let out: Array[TextureLevel] = Array::empty;
-  let sw8 = (format & RASTER_PAL8) != 0
-    and (format & RASTER_PAL4) == 0;
-  let sw4 = (format & RASTER_PAL4) != 0 and style_version >= 2
-    and header_version > 0x31000;
+  let (newstyle, sw8, sw4) =
+    ps2_swizzle_flags2(&format, style_version, header_version, width, height, depth);
   let psm: N32 = if (format & RASTER_PAL4) != 0 { PS2_PSMT4 }
     else { if (format & RASTER_PAL8) != 0 { PS2_PSMT8 } else { 0 } };
   let (minw, minh) = ps2_transfer_min_size(psm, sw8, sw4);
-  let cur = data_off + (if style_version >= 2 { 0x50 } else { 0 });
+  // Reference rasterLock() adds ALIGN16(...) + 0x50 per level for both
+  // oldstyle and newstyle layouts; newstyle level 0 starts after its 0x50
+  // GIF header.
+  let cur = data_off + (if newstyle { 0x50 } else { 0 });
   let i = 0;
   while i < num_levels {
     let lw = level_width(width, i);
@@ -391,6 +513,12 @@ fn parse_texture_ps2(
   let tex0_hi = 0;
   let tex1low = 0;
   let palette_base = 0;
+  let miptbp1_lo = 0;
+  let miptbp1_hi = 0;
+  let miptbp2_lo = 0;
+  let miptbp2_hi = 0;
+  let ps2_flags = 0;
+  let tex_type = 0;
   let pixel_size = 0;
   let palette_size = 0;
   let total_size = 0;
@@ -407,13 +535,18 @@ fn parse_texture_ps2(
       depth = u32_at(&b, ep + 8);
       let rformat = u16_at(&b, ep + 12);
       style_version = u16_at(&b, ep + 14);
-      format = rformat & 0xFFFFFFF0;
+      format = rformat & 0xFF00;
+      tex_type = rformat & 0x7;
       header_version = inner.version;
-      tex0_lo = u32_at(&b, ep + 16);
-      tex0_hi = u32_at(&b, ep + 20);
+      // ps2raster.cpp readNativeTexture clears TBP0/CBP addresses from tex0.
+      tex0_lo = u32_at(&b, ep + 16) & !0x3FFF;
+      tex0_hi = u32_at(&b, ep + 20) & !(0x3FFF << 5);
       palette_base = u32_at(&b, ep + 24);
       tex1low = u32_at(&b, ep + 28);
-      // miptbp1/2 at 32..47
+      miptbp1_lo = u32_at(&b, ep + 32);
+      miptbp1_hi = u32_at(&b, ep + 36);
+      miptbp2_lo = u32_at(&b, ep + 40);
+      miptbp2_hi = u32_at(&b, ep + 44);
       pixel_size = u32_at(&b, ep + 48);
       palette_size = u32_at(&b, ep + 52);
       total_size = u32_at(&b, ep + 56);
@@ -425,10 +558,15 @@ fn parse_texture_ps2(
       }
     }
   }
+  ps2_flags = ps2_raster_flags(&format, style_version, header_version,
+                               width, height, depth);
+  let newstyle = (ps2_flags & 1) != 0;
   let pal_count = palette_count_for_format(format);
-  let pal_off = data_off + pixel_size + (if style_version >= 2 { 0x50 } else { 0 });
+  let pal_off = data_off + pixel_size + (if newstyle { 0x50 } else { 0 });
+  let swap_csm1 = (format & RASTER_PAL8) != 0 and
+    (format & RASTER_PAL4) == 0 and (format & 0xF00) == RASTER_C8888;
   let palette = if pal_count > 0 and data_off > 0 {
-    read_palette_ps2(&b, pal_off, pal_count, &format, (format & RASTER_PAL8) != 0)
+    read_palette_ps2(&b, pal_off, pal_count, &format, swap_csm1)
   } else { Array::empty };
   let mut_nlevels = if (format & RASTER_MIPMAP) != 0 {
     (((tex1low >> 2) & 0x3F) + 1) & 0x3F
@@ -437,7 +575,7 @@ fn parse_texture_ps2(
   if mut_nlevels > 32 { mut_nlevels = 32; }
   let levels = if data_off > 0 {
     parse_ps2_levels(&b, data_off, data_end, width, height, depth,
-                     mut_nlevels, style_version, header_version, format)
+                     mut_nlevels, style_version, header_version, &format)
   } else { Array::empty };
   let (_, plugs) = plugin_chunks(&b, if wrap.ok { wrap.end } else { ns.end }, tn.end);
   Texture({
@@ -453,7 +591,7 @@ fn parse_texture_ps2(
     height,
     depth,
     num_levels: mut_nlevels,
-    tex_type: 0,
+    tex_type,
     compression: 0,
     palette,
     palette_count: pal_count,
@@ -469,6 +607,11 @@ fn parse_texture_ps2(
     ps2_mipmap_val: mipmap_val,
     ps2_style_version: style_version,
     ps2_header_version: header_version,
+    ps2_miptbp1_lo: miptbp1_lo,
+    ps2_miptbp1_hi: miptbp1_hi,
+    ps2_miptbp2_lo: miptbp2_lo,
+    ps2_miptbp2_hi: miptbp2_hi,
+    ps2_flags,
     xbox_format: 0,
     xbox_has_alpha: false,
     xbox_total_size: 0,
@@ -496,13 +639,20 @@ fn parse_texture_xbox(
   let tex_type = u8_at(&b, p + 86);
   let xbox_format = u8_at(&b, p + 87);
   let total_size = u32_at(&b, p + 88);
-  let pal_count = palette_count_for_format(format);
-  let palette = if pal_count > 0 {
-    read_palette_xbox(&b, p + 92, pal_count)
+  // xbox.cpp reads 4*32 palette bytes for PAL4 (only first 16 used by
+  // rasterToImage) and 4*256 for PAL8.
+  let pal_file_count = if (format & RASTER_PAL4) != 0 { 32 }
+    else { if (format & RASTER_PAL8) != 0 { 256 } else { 0 } };
+  let palette = if pal_file_count > 0 {
+    read_palette_xbox(&b, p + 92, pal_file_count)
   } else { Array::empty };
-  let data_off = p + 92 + pal_count * 4;
-  let mut_nlevels = if (format & RASTER_MIPMAP) != 0 and header_levels > 0 {
-    header_levels
+  let data_off = p + 92 + pal_file_count * 4;
+  let mut_nlevels = if (format & RASTER_MIPMAP) != 0 {
+    if xbox_format != 0 {
+      if header_levels > 0 { header_levels } else { 1 }
+    } else {
+      calculate_num_levels(width, height)
+    }
   } else { 1 };
   if mut_nlevels > 32 { mut_nlevels = 32; }
   let levels = parse_xbox_levels(&b, data_off, width, height,
@@ -527,7 +677,7 @@ fn parse_texture_xbox(
     tex_type,
     compression,
     palette,
-    palette_count: pal_count,
+    palette_count: pal_file_count,
     levels,
     plugins: plugs,
     ps2_tex0_lo: 0,
@@ -540,6 +690,11 @@ fn parse_texture_xbox(
     ps2_mipmap_val: 0,
     ps2_style_version: 0,
     ps2_header_version: 0,
+    ps2_miptbp1_lo: 0,
+    ps2_miptbp1_hi: 0,
+    ps2_miptbp2_lo: 0,
+    ps2_miptbp2_hi: 0,
+    ps2_flags: 0,
     xbox_format,
     xbox_has_alpha: has_alpha,
     xbox_total_size: total_size,
@@ -566,7 +721,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
     let filter = u32_at(&b, p + 4);
     let name = fixed_string_at(&b, p + 8, 32);
     let mask = fixed_string_at(&b, p + 40, 32);
-    let format = u32_at(&b, p + 72);
+    let format = u32_at(&b, p + 72) & 0xFF00;
     let has_alpha_i = i32_at(&b, p + 76);
     let width = u16_at(&b, p + 80);
     let height = u16_at(&b, p + 82);
@@ -600,7 +755,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
       plugins: plugs,
       ps2_tex0_lo: 0, ps2_tex0_hi: 0, ps2_tex1low: 0, ps2_palette_base: 0,
       ps2_pixel_size: 0, ps2_palette_size: 0, ps2_total_size: 0,
-      ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0,
+      ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0, ps2_miptbp1_lo: 0, ps2_miptbp1_hi: 0, ps2_miptbp2_lo: 0, ps2_miptbp2_hi: 0, ps2_flags: 0,
       xbox_format: 0, xbox_has_alpha: false, xbox_total_size: 0,
       ref_count: 1,
     })
@@ -610,7 +765,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
       let filter = u32_at(&b, p + 4);
       let name = fixed_string_at(&b, p + 8, 32);
       let mask = fixed_string_at(&b, p + 40, 32);
-      let format = u32_at(&b, p + 72);
+      let format = u32_at(&b, p + 72) & 0xFF00;
       let d3dformat = u32_at(&b, p + 76);
       let width = u16_at(&b, p + 80);
       let height = u16_at(&b, p + 82);
@@ -619,20 +774,14 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
       let tex_type = u8_at(&b, p + 86);
       let flags = u8_at(&b, p + 87);
       let has_alpha = (flags & 1) != 0;
-      let compressed = (flags & 8) != 0 or
-        d3dformat == D3DFMT_DXT1 or d3dformat == D3DFMT_DXT2 or
-        d3dformat == D3DFMT_DXT3 or d3dformat == D3DFMT_DXT4 or
-        d3dformat == D3DFMT_DXT5;
-      let compression = if compressed {
-        when {
-          d3dformat == D3DFMT_DXT1 { 1 }
-          d3dformat == D3DFMT_DXT2 { 2 }
-          d3dformat == D3DFMT_DXT3 { 3 }
-          d3dformat == D3DFMT_DXT4 { 4 }
-          d3dformat == D3DFMT_DXT5 { 5 }
-          _ { 1 }
-        }
-      } else { 0 };
+      let compression = when {
+        d3dformat == D3DFMT_DXT1 { 1 }
+        d3dformat == D3DFMT_DXT2 { 2 }
+        d3dformat == D3DFMT_DXT3 { 3 }
+        d3dformat == D3DFMT_DXT4 { 4 }
+        d3dformat == D3DFMT_DXT5 { 5 }
+        _ { 0 }
+      };
       let (palette, pal_count, pal_after) =
         read_palette(&b, p + 88, &format, has_alpha, &ns.end);
       let levels = parse_levels(&b, pal_after, ns.end, width, height, num_levels);
@@ -658,7 +807,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
         plugins: plugs,
         ps2_tex0_lo: 0, ps2_tex0_hi: 0, ps2_tex1low: 0, ps2_palette_base: 0,
         ps2_pixel_size: 0, ps2_palette_size: 0, ps2_total_size: 0,
-        ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0,
+        ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0, ps2_miptbp1_lo: 0, ps2_miptbp1_hi: 0, ps2_miptbp2_lo: 0, ps2_miptbp2_hi: 0, ps2_flags: 0,
         xbox_format: 0, xbox_has_alpha: false, xbox_total_size: 0,
         ref_count: 1,
       })
@@ -668,7 +817,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
         let filter = u32_at(&b, p + 4);
         let name = fixed_string_at(&b, p + 8, 32);
         let mask = fixed_string_at(&b, p + 40, 32);
-        let format = u32_at(&b, p + 72);
+        let format = u32_at(&b, p + 72) & 0xFF00;
         let width = u32_at(&b, p + 76);
         let height = u32_at(&b, p + 80);
         let depth = u32_at(&b, p + 84);
@@ -700,7 +849,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
           plugins: plugs,
           ps2_tex0_lo: 0, ps2_tex0_hi: 0, ps2_tex1low: 0, ps2_palette_base: 0,
           ps2_pixel_size: 0, ps2_palette_size: 0, ps2_total_size: 0,
-          ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0,
+          ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0, ps2_miptbp1_lo: 0, ps2_miptbp1_hi: 0, ps2_miptbp2_lo: 0, ps2_miptbp2_hi: 0, ps2_flags: 0,
           xbox_format: 0, xbox_has_alpha: false, xbox_total_size: 0,
           ref_count: 1,
         })
@@ -732,7 +881,7 @@ pub fn parse_texture_native(&b: &Buffer, tn: ChunkHdr) -> Texture {
           plugins: plugs,
           ps2_tex0_lo: 0, ps2_tex0_hi: 0, ps2_tex1low: 0, ps2_palette_base: 0,
           ps2_pixel_size: 0, ps2_palette_size: 0, ps2_total_size: 0,
-          ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0,
+          ps2_mipmap_val: 0, ps2_style_version: 0, ps2_header_version: 0, ps2_miptbp1_lo: 0, ps2_miptbp1_hi: 0, ps2_miptbp2_lo: 0, ps2_miptbp2_hi: 0, ps2_flags: 0,
           xbox_format: 0, xbox_has_alpha: false, xbox_total_size: 0,
           ref_count: 1,
         })
@@ -860,6 +1009,215 @@ pub fn addressing_name(a: N32) -> String {
   }
 }
 
+// ---------------------------------------------------------------------------
+// PS2 / Xbox native texture stream writers (ps2raster.cpp/xbox.cpp)
+// ---------------------------------------------------------------------------
+
+fn padded_string_payload_len(s: String) -> N32 {
+  (s.len() + 4) & !3
+}
+
+fn stream_copy_checked(
+  &out: &Buffer,
+  dst_off: N32,
+  &src: &Buffer,
+  src_off: N32,
+  len: N32,
+) {
+  let src_len = src.byte_len();
+  let i = 0;
+  while i < len {
+    let v = if src_off + i < src_len { u8_at(&src, src_off + i) } else { 0 };
+    set_u8_at(&out, dst_off + i, v);
+    i += 1;
+  }
+}
+
+/// Size in bytes of ps2::writeNativeTexture output (streamGetSizeNative).
+pub fn ps2_texture_native_stream_size(&tex: &Texture) -> N32 {
+  let mut_total = 12 + 8;
+  mut_total += 12 + padded_string_payload_len(tex.name);
+  mut_total += 12 + padded_string_payload_len(tex.mask);
+  mut_total += 12; // wrapper ID_STRUCT header
+  mut_total += 12 + 64; // inner StreamRasterExt ID_STRUCT
+  mut_total += 12 + tex.ps2_pixel_size + tex.ps2_palette_size;
+  mut_total
+}
+
+/// Write ps2::writeNativeTexture stream (outer ID_STRUCT + strings + nested
+/// raster STRUCTs + raw pixel/palette bytes) at `off`; returns end offset.
+pub fn write_ps2_texture_native_stream_at(
+  &out: &Buffer,
+  off: N32,
+  &tex: &Texture,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let mut_p = off;
+  let start = mut_p;
+  let payload = begin_chunk(&out, mut_p, ID_STRUCT, version, build);
+  set_u32_at(&out, payload, FOURCC_PS2);
+  set_u32_at(&out, payload + 4, tex.filter_addressing);
+  mut_p = end_chunk(&out, start, payload + 8);
+  mut_p = write_string_chunk_padded_at(&out, mut_p, tex.name, version, build);
+  mut_p = write_string_chunk_padded_at(&out, mut_p, tex.mask, version, build);
+
+  let sz = tex.ps2_pixel_size + tex.ps2_palette_size;
+  let wstart = mut_p;
+  let wpayload = begin_chunk(&out, mut_p, ID_STRUCT, version, build);
+  let mut_q = wpayload;
+
+  // Inner StreamRasterExt (64 bytes).
+  let estart = mut_q;
+  let epayload = begin_chunk(&out, mut_q, ID_STRUCT, version, build);
+  set_u32_at(&out, epayload, tex.width);
+  set_u32_at(&out, epayload + 4, tex.height);
+  set_u32_at(&out, epayload + 8, tex.depth);
+  let rformat = (tex.format & 0xFF00) | (tex.tex_type & 0x7);
+  set_u16_at(&out, epayload + 12, rformat);
+  let mut_ver = 0;
+  if tex.ps2_flags == 2 and tex.depth == 8 { mut_ver = 1; }
+  if (tex.ps2_flags & 1) != 0 { mut_ver = 2; }
+  set_u16_at(&out, epayload + 14, mut_ver);
+  set_u32_at(&out, epayload + 16, tex.ps2_tex0_lo);
+  set_u32_at(&out, epayload + 20, tex.ps2_tex0_hi);
+  set_u32_at(&out, epayload + 24, tex.ps2_palette_base);
+  set_u32_at(&out, epayload + 28, tex.ps2_tex1low);
+  set_u32_at(&out, epayload + 32, tex.ps2_miptbp1_lo);
+  set_u32_at(&out, epayload + 36, tex.ps2_miptbp1_hi);
+  set_u32_at(&out, epayload + 40, tex.ps2_miptbp2_lo);
+  set_u32_at(&out, epayload + 44, tex.ps2_miptbp2_hi);
+  set_u32_at(&out, epayload + 48, tex.ps2_pixel_size);
+  set_u32_at(&out, epayload + 52, tex.ps2_palette_size);
+  set_u32_at(&out, epayload + 56, tex.ps2_total_size);
+  set_u32_at(&out, epayload + 60, tex.ps2_mipmap_val);
+  mut_q = end_chunk(&out, estart, epayload + 64);
+
+  // Pixel + palette data chunk (version <2 stores both consecutively,
+  // version >=2 stores pixelSize then paletteSize from contiguous source).
+  let dstart = mut_q;
+  let dpayload = begin_chunk(&out, mut_q, ID_STRUCT, version, build);
+  let mut_data_start = 0;
+  if tex.levels.len() > 0 {
+    let l0 = tex.levels.get(0).assume();
+    let newstyle = (tex.ps2_flags & 1) != 0;
+    mut_data_start = l0.offset - (if newstyle { 0x50 } else { 0 });
+  }
+  stream_copy_checked(&out, dpayload, &src, mut_data_start, sz);
+  mut_q = end_chunk(&out, dstart, dpayload + sz);
+  end_chunk(&out, wstart, mut_q);
+  mut_p = mut_q;
+  mut_p
+}
+
+fn xbox_rw_depth(format: N32) -> N32 {
+  if (format & (RASTER_PAL4 | RASTER_PAL8)) != 0 { return 8; }
+  let idx = (format >> 8) & 0xF;
+  when {
+    idx == 1 { 16 }
+    idx == 2 { 16 }
+    idx == 3 { 16 }
+    idx == 4 { 8 }
+    idx == 5 { 32 }
+    idx == 6 { 32 }
+    idx == 7 { 16 }
+    idx == 8 { 32 }
+    idx == 9 { 32 }
+    idx == 10 { 16 }
+    _ { 0 }
+  }
+}
+
+fn xbox_level_sum(&tex: &Texture) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < tex.levels.len() {
+    total += tex.levels.get(i).assume().size;
+    i += 1;
+  }
+  total
+}
+
+/// Size in bytes of xbox::writeNativeTexture output (streamGetSizeNative).
+pub fn xbox_texture_native_stream_size(&tex: &Texture) -> N32 {
+  let pal_bytes = if (tex.format & RASTER_PAL4) != 0 { 4 * 32 }
+    else { if (tex.format & RASTER_PAL8) != 0 { 4 * 256 } else { 0 } };
+  let total_size = (xbox_level_sum(&tex) + 3) & !3;
+  104 + pal_bytes + total_size
+}
+
+/// Write xbox::writeNativeTexture stream (ID_STRUCT header/fields + palette +
+/// contiguous levels) at `off`; returns end offset.
+pub fn write_xbox_texture_native_stream_at(
+  &out: &Buffer,
+  off: N32,
+  &tex: &Texture,
+  &src: &Buffer,
+  version: N32,
+  build: N32,
+) -> N32 {
+  let pal_count = if (tex.format & RASTER_PAL4) != 0 { 32 }
+    else { if (tex.format & RASTER_PAL8) != 0 { 256 } else { 0 } };
+  let pal_bytes = pal_count * 4;
+  let total_size = (xbox_level_sum(&tex) + 3) & !3;
+  let start = off;
+  let payload_len = 92 + pal_bytes + total_size;
+  let p = begin_chunk(&out, off, ID_STRUCT, version, build);
+  set_u32_at(&out, p + 0, PLATFORM_XBOX);
+  set_u32_at(&out, p + 4, tex.filter_addressing);
+  // fixed 32-byte name/mask
+  let i = 0;
+  for c in tex.name {
+    if i < 32 { set_u8_at(&out, p + 8 + i, c as N32); i += 1; }
+  }
+  i = 0;
+  for c in tex.mask {
+    if i < 32 { set_u8_at(&out, p + 40 + i, c as N32); i += 1; }
+  }
+  let wfmt = tex.format & 0xFF00;
+  set_u32_at(&out, p + 72, wfmt);
+  // Uncompressed Xbox rasters take hasAlpha from formatInfoRW in
+  // rasterSetFormat (header value is ignored); compressed custom rasters
+  // keep the header hasAlpha bit.
+  let eff_has_alpha = if tex.xbox_format != 0 {
+    tex.xbox_has_alpha
+  } else {
+    let idx = (wfmt >> 8) & 0xF;
+    idx == 1 or idx == 3 or idx == 5
+  };
+  set_u16_at(&out, p + 76, if eff_has_alpha { 1 } else { 0 });
+  set_u16_at(&out, p + 78, 0);
+  set_u16_at(&out, p + 80, tex.width & 0xFFFF);
+  set_u16_at(&out, p + 82, tex.height & 0xFFFF);
+  set_u8_at(&out, p + 84, xbox_rw_depth(wfmt) & 0xFF);
+  set_u8_at(&out, p + 85, tex.levels.len() & 0xFF);
+  set_u8_at(&out, p + 86, tex.tex_type & 0xFF);
+  let effective_fmt = xbox_effective_d3dfmt(wfmt, tex.xbox_format);
+  set_u8_at(&out, p + 87, effective_fmt & 0xFF);
+  set_u32_at(&out, p + 88, total_size);
+
+  let mut_p = p + 92;
+  // Xbox file palettes are BGRA; tex.palette is canonical 0xAARRGGBB.
+  let pi = 0;
+  while pi < pal_count {
+    let w = if pi < tex.palette.len() { tex.palette.get(pi).assume() } else { 0 };
+    set_u8_at(&out, mut_p + pi * 4 + 0, w & 0xFF);
+    set_u8_at(&out, mut_p + pi * 4 + 1, (w >> 8) & 0xFF);
+    set_u8_at(&out, mut_p + pi * 4 + 2, (w >> 16) & 0xFF);
+    set_u8_at(&out, mut_p + pi * 4 + 3, (w >> 24) & 0xFF);
+    pi += 1;
+  }
+  mut_p += pal_bytes;
+  let mut_data_start = 0;
+  if tex.levels.len() > 0 {
+    mut_data_start = tex.levels.get(0).assume().offset;
+  }
+  stream_copy_checked(&out, mut_p, &src, mut_data_start, total_size);
+  let _ = payload_len;
+  end_chunk(&out, start, mut_p + total_size)
+}
+
 /// Decode one mip level into `out` (level.width*level.height words).
 pub fn decode_level(
   &src: &Buffer,
@@ -871,10 +1229,44 @@ pub fn decode_level(
     return DecodedLevel({ ok: false, width: 0, height: 0, alpha_kind: 0, bytes_written: 0 });
   }
   let lvl = tex.levels.get(level).assume();
+  if !lvl.in_bounds {
+    return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+  }
   if tex.platform == PLATFORM_D3D9 and (tex.flags & 2) != 0 {
     // librw d3d9::readNativeTexture rejects cube maps ("Can't have cube
     // maps yet"); expose metadata but report decode unsupported.
     return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+  }
+  if tex.platform == PLATFORM_D3D9 and (tex.flags & 8) != 0 and tex.compression == 0 {
+    // customFormat=true with a non-DXT d3d_format: rasterToImage default
+    // returns nil.
+    return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+  }
+  if tex.platform == PLATFORM_D3D9 and (tex.format & 0xF00) >= RASTER_D16 and
+     (tex.format & 0xF00) <= RASTER_D32 {
+    return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+  }
+  if tex.platform == PLATFORM_GL3 and (tex.format & (RASTER_PAL4 | RASTER_PAL8)) != 0 {
+    // gl3 rasterToImage rejects palette rasters; rasterCreateTexture also
+    // rejects them (ERR_NOTEXTURE).
+    return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+  }
+  if tex.platform == PLATFORM_PS2 {
+    let supp = ps2_format_image_support(
+      tex.format, tex.ps2_style_version, tex.ps2_header_version,
+      tex.width, tex.height, tex.depth, tex.tex_type);
+    if supp != 0 or ((tex.ps2_flags & 1) == 0 and level > 0) {
+      // Non-newstyle multi-level offsets follow reference rasterLock's
+      // ALIGN16+0x50 stride while oldstyle files allocate packed ALIGN64
+      // levels; reference conversion reads OOB/undefined data.
+      return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+    }
+  }
+  if tex.platform == PLATFORM_XBOX {
+    let supp = xbox_format_image_support(tex.format, tex.xbox_format);
+    if supp != 0 {
+      return DecodedLevel({ ok: false, width: lvl.width, height: lvl.height, alpha_kind: 0, bytes_written: 0 });
+    }
   }
   let ok = if tex.platform == PLATFORM_PS2 {
     raster_decode_ps2_level(

@@ -16,7 +16,7 @@
 
 use #root::data::Array;
 use #hivm::buffer::Buffer;
-use #librw::base::{PluginChunk, RGBA, ID_EXTENSION, ID_STRUCT, ID_TEXTURE, ID_STRING};
+use #librw::base::{PluginChunk, RGBA, ID_EXTENSION, ID_STRUCT, ID_TEXTURE, ID_STRING, PLATFORM_PS2, PLATFORM_XBOX};
 use #librw::stream::{
   ChunkHdr, read_chunk_header, begin_chunk, end_chunk, begin_struct,
   set_u8_at, set_u16_at, set_u32_at, write_chunk_header_at, write_string_chunk_padded_at,
@@ -31,7 +31,11 @@ use #librw::material::{
   Material, TextureRef, empty_texture_ref, parse_texture_ref,
   find_texture_index_by_name,
 };
-use #librw::texture::{Texture, TexDictionary};
+use #librw::texture::{
+  Texture, TexDictionary,
+  ps2_texture_native_stream_size, write_ps2_texture_native_stream_at,
+  xbox_texture_native_stream_size, write_xbox_texture_native_stream_at,
+};
 use #librw::animation::hanim::{
   HAnimData, hanim_data_new, read_hanim_plugin_payload, register_hanim_frame_plugin,
 };
@@ -817,6 +821,39 @@ fn write_fixed32_zeroed(&out: &Buffer, off: N32, s: String) {
   }
 }
 
+/// d3d.cpp formatInfoRW[] effective depth for a RW raster format.
+fn d3d_rw_depth(format: N32) -> N32 {
+  let fmt = format & 0xFF00;
+  if (fmt & (0x2000 | 0x4000)) != 0 { return 8; }
+  let idx = (fmt >> 8) & 0xF;
+  when {
+    idx == 1 { 16 } idx == 2 { 16 } idx == 3 { 16 } idx == 4 { 8 }
+    idx == 5 { 32 } idx == 6 { 32 } idx == 7 { 16 }
+    idx == 8 { 32 } idx == 9 { 32 } idx == 10 { 16 }
+    _ { 0 }
+  }
+}
+
+/// d3d.cpp formatInfoRW[] native D3DFMT for uncompressed rasters.
+fn d3d_rw_to_d3dfmt(format: N32) -> N32 {
+  let fmt = format & 0xFF00;
+  if (fmt & (0x2000 | 0x4000)) != 0 { return 41; } // D3DFMT_P8
+  let idx = (fmt >> 8) & 0xF;
+  when {
+    idx == 1 { 25 }  // A1R5G5B5
+    idx == 2 { 23 }  // R5G6B5
+    idx == 3 { 26 }  // A4R4G4B4
+    idx == 4 { 50 }  // L8
+    idx == 5 { 21 }  // A8R8G8B8
+    idx == 6 { 22 }  // X8R8G8B8
+    idx == 7 { 80 }  // D16
+    idx == 8 { 77 }  // D24X8
+    idx == 9 { 71 }  // D32
+    idx == 10 { 24 } // X1R5G5B5
+    _ { 0 }
+  }
+}
+
 fn palette_entry_count(&tex: &Texture) -> N32 {
   if (tex.format & 0x4000) != 0 { 32 } else {
     if (tex.format & 0x2000) != 0 { 256 } else { 0 }
@@ -842,7 +879,7 @@ pub fn write_raster_header_at(&out: &Buffer, off: N32, &tex: &Texture) -> N32 {
     set_u32_at(&out, mut_p + 4, if tex.has_alpha { 1 } else { 0 });
     set_u16_at(&out, mut_p + 8, tex.width & 0xFFFF);
     set_u16_at(&out, mut_p + 10, tex.height & 0xFFFF);
-    set_u8_at(&out, mut_p + 12, tex.depth);
+    set_u8_at(&out, mut_p + 12, d3d_rw_depth(tex.format));
     set_u8_at(&out, mut_p + 13, tex.num_levels);
     set_u8_at(&out, mut_p + 14, tex.tex_type);
     set_u8_at(&out, mut_p + 15, tex.compression);
@@ -855,14 +892,27 @@ pub fn write_raster_header_at(&out: &Buffer, off: N32, &tex: &Texture) -> N32 {
     mut_p += 32;
     write_fixed32_zeroed(&out, mut_p, tex.mask);
     mut_p += 32;
-    set_u32_at(&out, mut_p, tex.format);
-    set_u32_at(&out, mut_p + 4, tex.d3d_format);
+    set_u32_at(&out, mut_p, tex.format & 0xFF00);
+    let eff_d3dfmt = if (tex.flags & 8) != 0 { tex.d3d_format }
+      else { d3d_rw_to_d3dfmt(tex.format) };
+    set_u32_at(&out, mut_p + 4, eff_d3dfmt);
     set_u16_at(&out, mut_p + 8, tex.width & 0xFFFF);
     set_u16_at(&out, mut_p + 10, tex.height & 0xFFFF);
-    set_u8_at(&out, mut_p + 12, tex.depth);
+    set_u8_at(&out, mut_p + 12, d3d_rw_depth(tex.format));
     set_u8_at(&out, mut_p + 13, tex.num_levels);
     set_u8_at(&out, mut_p + 14, tex.tex_type);
-    set_u8_at(&out, mut_p + 15, tex.flags);
+    // d3d9::writeNativeTexture recomputes flags from D3dRaster fields:
+    // hasAlpha (from formatInfoRW for uncompressed, header bit for custom),
+    // autogenMipmap, customFormat; cube is never emitted.
+    let fmt = tex.format & 0xFF00;
+    let idx = (fmt >> 8) & 0xF;
+    let fmt_alpha = idx == 1 or idx == 3 or idx == 5;
+    let eff_alpha = if (tex.flags & 8) != 0 { (tex.flags & 1) != 0 } else { fmt_alpha };
+    let mut_flags: N32 = 0;
+    if eff_alpha { mut_flags |= 1; }
+    if (fmt & 0x9000) == 0x9000 { mut_flags |= 4; }
+    if (tex.flags & 8) != 0 { mut_flags |= 8; }
+    set_u8_at(&out, mut_p + 15, mut_flags & 0xFF);
     mut_p += 16;
     }
     tex.platform == 12 {
@@ -897,6 +947,14 @@ fn texture_level_table_size(&tex: &Texture) -> N32 {
 }
 
 pub fn texture_native_chunk_size(&tex: &Texture) -> N32 {
+  if tex.platform == PLATFORM_PS2 {
+    return 12 + ps2_texture_native_stream_size(&tex) +
+      extension_chunk_size_from_chunks(&tex.plugins);
+  }
+  if tex.platform == PLATFORM_XBOX {
+    return 12 + xbox_texture_native_stream_size(&tex) +
+      extension_chunk_size_from_chunks(&tex.plugins);
+  }
   let struct_payload = raster_header_size(&tex) + texture_level_table_size(&tex);
   (12 + (12 + struct_payload)) + extension_chunk_size_from_chunks(&tex.plugins)
 }
@@ -912,6 +970,16 @@ pub fn write_texture_native_at(
   build: N32,
 ) -> N32 {
   let start = off;
+  if tex.platform == PLATFORM_PS2 or tex.platform == PLATFORM_XBOX {
+    let payload = begin_chunk(&out, off, ID_TEXTURENATIVE, version, build);
+    let mut_end = if tex.platform == PLATFORM_PS2 {
+      write_ps2_texture_native_stream_at(&out, payload, &tex, &src, version, build)
+    } else {
+      write_xbox_texture_native_stream_at(&out, payload, &tex, &src, version, build)
+    };
+    mut_end = write_extension_from_chunks_at(&out, mut_end, &src, &tex.plugins, version, build);
+    return end_chunk(&out, start, mut_end);
+  }
   let payload = begin_chunk(&out, off, ID_TEXTURENATIVE, version, build);
   let struct_start = payload;
   let sp = begin_struct(&out, struct_start, version, build);

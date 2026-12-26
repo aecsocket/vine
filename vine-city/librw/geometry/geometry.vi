@@ -11,13 +11,15 @@ use #hivm::buffer::Buffer;
 use #librw::base::{
   V2d, V3d, RGBA, SurfaceProperties, PluginChunk, Sphere,
   ID_GEOMETRY, ID_STRUCT, ID_MATLIST, ID_EXTENSION, ID_MESH,
+  ID_NATIVEDATA, ID_VERTEXFMT,
+  PLATFORM_PS2, PLATFORM_XBOX, PLATFORM_D3D8, PLATFORM_D3D9,
   GEO_TRISTRIP, GEO_POSITIONS, GEO_TEXTURED, GEO_PRELIT, GEO_NORMALS,
   GEO_LIGHT, GEO_MODULATE, GEO_TEXTURED2, GEO_NATIVE,
   RW_DEFAULT_VERSION, RW_DEFAULT_BUILD,
 };
 use #librw::stream::{
   ChunkHdr, u8_at, u16_at, u32_at, i32_at, f32_at, find_chunk, plugin_chunks,
-  plugin_chunk_from_hdr,
+  plugin_chunk_from_hdr, read_chunk_header,
   begin_chunk, end_chunk, begin_struct, set_u16_at, set_u32_at, set_f32_at,
   write_chunk_header_at, stream_copy_bytes_at,
   write_extension_from_chunks_at, plugins_payload_size, extension_chunk_size_from_chunks,
@@ -1196,5 +1198,666 @@ pub fn write_geometry(&geo: &Geometry, &src: &Buffer) -> Buffer {
   let total = geometry_chunk_size(&geo, &src);
   let out = Buffer::alloc((total + 3) / 4).assume();
   let _unused_end = write_geometry_at(&out, 0, &geo, &src);
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Native instance data / vertex format -> canonical arrays
+// ---------------------------------------------------------------------------
+
+pub struct* NativeInstance(pub {
+  ok: Bool,
+  platform: N32,
+  has_normals: Bool,
+  has_prelit: Bool,
+  num_vertices: N32,
+  num_tex_coord_sets: N32,
+  positions: Array[V3d],
+  normals: Array[V3d],
+  colors: Array[N32],
+  tex_coords: Array[Array[V2d]],
+  mesh_indices: Array[Array[N32]],
+  triangles: Array[Triangle],
+});
+
+pub fn empty_native_instance() -> NativeInstance {
+  NativeInstance({
+    ok: false,
+    platform: 0,
+    has_normals: false,
+    has_prelit: false,
+    num_vertices: 0,
+    num_tex_coord_sets: 0,
+    positions: Array::empty,
+    normals: Array::empty,
+    colors: Array::empty,
+    tex_coords: Array::empty,
+    mesh_indices: Array::empty,
+    triangles: Array::empty,
+  })
+}
+
+fn find_geo_plugin(&geo: &Geometry, id: N32) -> PluginChunk {
+  let i = 0;
+  let out = PluginChunk({ id: 0, version: 0, build: 0, payload: 0, end: 0, length: 0 });
+  while i < geo.plugins.len() {
+    let pc = geo.plugins.get(i).assume();
+    if pc.id == id and out.id == 0 {
+      out = pc;
+    }
+    i += 1;
+  }
+  out
+}
+
+fn native_vfmt_size(v: N32) -> N32 {
+  when {
+    v == 1 { 1 }
+    v == 2 { 2 }
+    v == 3 { 2 }
+    v == 4 { 4 }
+    v == 5 { 4 }
+    _ { 0 }
+  }
+}
+
+fn decode_compnorm_u32(raw: N32) -> V3d {
+  let nx: N32 = raw & 0x7FF;
+  let ny: N32 = (raw >> 11) & 0x7FF;
+  let nz: N32 = (raw >> 22) & 0x3FF;
+  let fx = if (nx & 0x400) != 0 { ((nx as F32) - 2048.0) / 1023.0 }
+    else { (nx as F32) / 1023.0 };
+  let fy = if (ny & 0x400) != 0 { ((ny as F32) - 2048.0) / 1023.0 }
+    else { (ny as F32) / 1023.0 };
+  let fz = if (nz & 0x200) != 0 { ((nz as F32) - 1024.0) / 511.0 }
+    else { (nz as F32) / 511.0 };
+  V3d({ x: fx, y: fy, z: fz })
+}
+
+fn decode_v3d_native(
+  sel: N32,
+  &b: &Buffer,
+  off: N32,
+) -> (Bool, V3d) {
+  if sel == 5 {
+    (true, V3d({ x: f32_at(&b, off), y: f32_at(&b, off + 4), z: f32_at(&b, off + 8) }))
+  } else {
+    if sel == 4 {
+      (true, decode_compnorm_u32(u32_at(&b, off)))
+    } else {
+      (false, V3d({ x: 0.0, y: 0.0, z: 0.0 }))
+    }
+  }
+}
+
+fn v3d_advance(sel: N32) -> N32 {
+  if sel == 4 { 4 } else { 3 * native_vfmt_size(sel) }
+}
+
+fn triangulate_native_meshes(
+  &mesh_indices: &Array[Array[N32]],
+  &mesh_mats: &Array[N32],
+  mesh_flags: N32,
+) -> Array[Triangle] {
+  let out: Array[Triangle] = Array::empty;
+  let mi = 0;
+  while mi < mesh_indices.len() {
+    let idx = mesh_indices.get(mi).assume();
+    let mat = if mi < mesh_mats.len() { mesh_mats.get(mi).assume() } else { 0 };
+    let n = idx.len();
+    if mesh_flags == 1 {
+      let j = 0;
+      while j + 2 < n {
+        let a = idx.get(j).assume();
+        let b0 = idx.get(j + 1 + (j % 2)).assume();
+        let c0 = idx.get(j + 2 - (j % 2)).assume();
+        if a != b0 and a != c0 and b0 != c0 {
+          out.push_back(Triangle({ v0: a, v1: b0, v2: c0, mat_id: mat }));
+        }
+        j += 1;
+      }
+    } else {
+      let j = 0;
+      while j + 2 < n {
+        out.push_back(Triangle({
+          v0: idx.get(j).assume(), v1: idx.get(j + 1).assume(),
+          v2: idx.get(j + 2).assume(), mat_id: mat,
+        }));
+        j += 3;
+      }
+    }
+    mi += 1;
+  }
+  out
+}
+
+fn native_mesh_materials(&geo: &Geometry, count: N32) -> Array[N32] {
+  let mats: Array[N32] = Array::empty;
+  let i = 0;
+  while i < count {
+    let m = if i < geo.mesh_header.meshes.len() {
+      let mi = geo.mesh_header.meshes.get(i).assume().material_index;
+      if mi >= +0 { mi as N32 } else { 0 }
+    } else { 0 };
+    mats.push_back(m);
+    i += 1;
+  }
+  mats
+}
+
+fn fill_zeros_v3(count: N32) -> Array[V3d] {
+  Array::new(count, V3d({ x: 0.0, y: 0.0, z: 0.0 }))
+}
+
+fn fill_zeros_v2(count: N32) -> Array[V2d] {
+  Array::new(count, V2d({ x: 0.0, y: 0.0 }))
+}
+
+fn native_color_from_bgra(&b: &Buffer, off: N32) -> N32 {
+  let bl = u8_at(&b, off);
+  let g = u8_at(&b, off + 1);
+  let r = u8_at(&b, off + 2);
+  let a = u8_at(&b, off + 3);
+  ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (bl & 0xFF)
+}
+
+fn decode_xbox_native(
+  platform: N32,
+  &b: &Buffer,
+  &geo: &Geometry,
+  st: ChunkHdr,
+  &nd: &PluginChunk,
+) -> NativeInstance {
+  let out = empty_native_instance();
+  out.platform = platform;
+  if st.version < 0x35000 { return out; }
+  let base = st.payload + 4; // after platform word -> i32 size
+  let size = u32_at(&b, base);
+  if size < 4 { return out; }
+  let content = base + 4;
+  let content_end = base + size;
+  if content_end > st.end { return out; }
+  let num_meshes = u16_at(&b, content + 2);
+  let prim_type = u32_at(&b, content + 4);
+  let num_verts = u32_at(&b, content + 8);
+  let stride = u32_at(&b, content + 12);
+  if num_meshes == 0 or num_verts == 0 { return out; }
+  let table_end = content + 32 + num_meshes * 24;
+  if table_end > content_end { return out; }
+  let vbuf = content_end;
+  if vbuf + stride * num_verts > nd.end { return out; }
+
+  let mut_fmt: N32 = 0;
+  let vf = find_geo_plugin(&geo, ID_VERTEXFMT);
+  if vf.id != 0 and vf.length >= 4 { mut_fmt = u32_at(&b, vf.payload); }
+  let fmt = mut_fmt;
+  if fmt == 0 { return out; }
+  let sel_pos = fmt & 0xF;
+  let sel_nor = (fmt >> 4) & 0xF;
+  let has_col = (fmt & 0x1000000) != 0;
+  if sel_pos != 5 and sel_pos != 4 { return out; }
+  if sel_nor != 0 and sel_nor != 4 and sel_nor != 5 { return out; }
+
+  let out_n = if geo.num_vertices > 0 { geo.num_vertices } else { num_verts };
+  let positions = fill_zeros_v3(out_n);
+  let normals = fill_zeros_v3(out_n);
+  let colors: Array[N32] = if has_col { Array::new(out_n, 0xFF000000) } else { Array::empty };
+  let num_tex_sets = geo.num_tex_coord_sets;
+  if num_tex_sets > 4 { return out; }
+  let tex_sel = Array::new(4, 0);
+  let ti = 0;
+  while ti < 4 {
+    tex_sel.at(ti).assume().* = (fmt >> (8 + ti * 4)) & 0xF;
+    if tex_sel.get(ti).assume() != 0 and tex_sel.get(ti).assume() != 5 { return out; }
+    ti += 1;
+  }
+  let has_normals = sel_nor != 0 or geo.has_prelit and false;
+  let mut_off: N32 = 0;
+  let pos_off = mut_off;
+  mut_off += v3d_advance(sel_pos);
+  let nor_off = mut_off;
+  if sel_nor != 0 { mut_off += v3d_advance(sel_nor); }
+  let col_off = mut_off;
+  if has_col { mut_off += 4; }
+  let uv_off0 = mut_off;
+  let tv = Array::new(4, 0);
+  let s = 0;
+  while s < 4 and tex_sel.get(s).assume() != 0 {
+    tv.at(s).assume().* = mut_off;
+    mut_off += 2 * native_vfmt_size(tex_sel.get(s).assume());
+    s += 1;
+  }
+  let _ = col_off;
+  if s < num_tex_sets { return out; }
+  // struct layout order in defaultUninstanceCB is pos, normals, color, uvs
+  let mut_i = 0;
+  while mut_i < num_verts {
+    let vbase = vbuf + mut_i * stride;
+    let (okp, p) = decode_v3d_native(sel_pos, &b, vbase + pos_off);
+    if !okp { return out; }
+    if mut_i < positions.len() { positions.at(mut_i).assume().* = p; }
+    if sel_nor != 0 {
+      let (okn, n) = decode_v3d_native(sel_nor, &b, vbase + nor_off);
+      if !okn { return out; }
+      if mut_i < normals.len() { normals.at(mut_i).assume().* = n; }
+    }
+    if has_col and mut_i < colors.len() {
+      colors.at(mut_i).assume().* = native_color_from_bgra(&b, vbase + col_off);
+    }
+    mut_i += 1;
+  }
+  let uvs: Array[Array[V2d]] = Array::empty;
+  let ts = 0;
+  while ts < num_tex_sets {
+    let base_off = tv.get(ts).assume();
+    let arr = fill_zeros_v2(out_n);
+    let vi = 0;
+    while vi < num_verts {
+      let voff = vbuf + vi * stride + base_off;
+      if vi < arr.len() {
+        arr.at(vi).assume().* = V2d({ x: f32_at(&b, voff), y: f32_at(&b, voff + 4) });
+      }
+      vi += 1;
+    }
+    uvs.push_back(arr);
+    ts += 1;
+  }
+
+  let mesh_indices: Array[Array[N32]] = Array::empty;
+  let m = 0;
+  while m < num_meshes {
+    let mo = content + 32 + m * 24;
+    let min_vert = u32_at(&b, mo);
+    let _mesh_nverts = u32_at(&b, mo + 4);
+    let num_idx = u32_at(&b, mo + 8);
+    let idx_off_abs = u32_at(&b, mo + 12);
+    // header->data+offset corresponds to content offset (offset - 0x1c).
+    if idx_off_abs < 0x1C { return out; }
+    let idx_content = idx_off_abs - 0x1C;
+    let content_len = content_end - content;
+    if idx_content + num_idx * 2 > content_len {
+      return out;
+    }
+    let arr: Array[N32] = Array::empty;
+    let j = 0;
+    while j < num_idx {
+      // Xbox instance() stores absolute indices (no minVert bias); minVert
+      // only describes the mesh's vertex range.
+      arr.push_back(u16_at(&b, content + idx_content + j * 2));
+      j += 1;
+    }
+    mesh_indices.push_back(arr);
+    let _ = min_vert;
+    m += 1;
+  }
+  let mats = native_mesh_materials(&geo, num_meshes);
+  let mesh_flags = if prim_type == 6 { 1 } else { 0 };
+  let tris = triangulate_native_meshes(&mesh_indices, &mats, mesh_flags);
+  out.ok = true;
+  out.has_normals = has_normals;
+  out.has_prelit = has_col;
+  out.num_vertices = out_n;
+  out.num_tex_coord_sets = num_tex_sets;
+  out.positions = positions;
+  out.normals = normals;
+  out.colors = colors;
+  out.tex_coords = uvs;
+  out.mesh_indices = mesh_indices;
+  out.triangles = tris;
+  out
+}
+
+fn decode_d3d8_native(
+  platform: N32,
+  &b: &Buffer,
+  &geo: &Geometry,
+  st: ChunkHdr,
+) -> NativeInstance {
+  let out = empty_native_instance();
+  out.platform = platform;
+  let base = st.payload + 4;
+  let size = u32_at(&b, base);
+  if size < 6 { return out; }
+  let blob = base + 4;
+  if blob + size > st.end { return out; }
+  let num_meshes = u16_at(&b, blob + 2);
+  if num_meshes == 0 { return out; }
+  let table_need = 4 + num_meshes * 43;
+  if table_need > size { return out; }
+  let has_normals = (geo.flags & GEO_NORMALS) != 0;
+  let has_prelit = (geo.flags & GEO_PRELIT) != 0;
+  let ntex = geo.num_tex_coord_sets;
+  let out_n = if geo.num_vertices > 0 { geo.num_vertices } else { 0 };
+  if out_n == 0 { return out; }
+  let positions = fill_zeros_v3(out_n);
+  let normals = if has_normals { fill_zeros_v3(out_n) } else { Array::empty };
+  let colors: Array[N32] = if has_prelit { Array::new(out_n, 0xFF000000) } else { Array::empty };
+  let mesh_indices: Array[Array[N32]] = Array::empty;
+  let mut_data = blob + size;
+  let mi = 0;
+  while mi < num_meshes {
+    let e = blob + 4 + mi * 43;
+    let min_vert = u32_at(&b, e);
+    let stride = u32_at(&b, e + 4);
+    let num_verts = u32_at(&b, e + 8);
+    let num_idx = u32_at(&b, e + 12);
+    let layout = 12 + (if has_normals { 12 } else { 0 }) +
+      (if has_prelit { 4 } else { 0 }) + ntex * 8;
+    if stride < layout { return out; }
+    if mut_data + num_idx * 2 > st.end { return out; }
+    let arr: Array[N32] = Array::empty;
+    let j = 0;
+    while j < num_idx {
+      let raw_idx = u16_at(&b, mut_data + j * 2);
+      arr.push_back(if min_vert != 0 { raw_idx + min_vert } else { raw_idx });
+      j += 1;
+    }
+    mesh_indices.push_back(arr);
+    mut_data += num_idx * 2;
+    if mut_data + num_verts * stride > st.end { return out; }
+    let vi = 0;
+    while vi < num_verts {
+      let dst_i = min_vert + vi;
+      let vb = mut_data + vi * stride;
+      let mut_off = vb;
+      if dst_i < out_n {
+        positions.at(dst_i).assume().* = V3d({
+          x: f32_at(&b, mut_off), y: f32_at(&b, mut_off + 4), z: f32_at(&b, mut_off + 8),
+        });
+      }
+      mut_off += 12;
+      if has_normals {
+        if dst_i < out_n {
+          normals.at(dst_i).assume().* = V3d({
+            x: f32_at(&b, mut_off), y: f32_at(&b, mut_off + 4), z: f32_at(&b, mut_off + 8),
+          });
+        }
+        mut_off += 12;
+      }
+      if has_prelit {
+        if dst_i < out_n {
+          colors.at(dst_i).assume().* = native_color_from_bgra(&b, mut_off);
+        }
+        mut_off += 4;
+      }
+      mut_off += ntex * 8;
+      vi += 1;
+    }
+    mut_data += num_verts * stride;
+    mi += 1;
+  }
+  let uvs: Array[Array[V2d]] = Array::empty;
+  let ts = 0;
+  while ts < ntex {
+    let arr = fill_zeros_v2(out_n);
+    let mi2 = 0;
+    let mut_scan = blob + size;
+    while mi2 < num_meshes {
+      let e = blob + 4 + mi2 * 43;
+      let min_vert = u32_at(&b, e);
+      let stride = u32_at(&b, e + 4);
+      let num_verts = u32_at(&b, e + 8);
+      let num_idx = u32_at(&b, e + 12);
+      let layout = 12 + (if has_normals { 12 } else { 0 }) +
+        (if has_prelit { 4 } else { 0 }) + ntex * 8;
+      let vb = mut_scan + num_idx * 2;
+      let uv_off = 12 + (if has_normals { 12 } else { 0 }) +
+        (if has_prelit { 4 } else { 0 }) + ts * 8;
+      let vi = 0;
+      while vi < num_verts {
+        let dst_i = min_vert + vi;
+        if dst_i < out_n {
+          arr.at(dst_i).assume().* = V2d({
+            x: f32_at(&b, vb + vi * stride + uv_off),
+            y: f32_at(&b, vb + vi * stride + uv_off + 4),
+          });
+        }
+        vi += 1;
+      }
+      mut_scan = vb + num_verts * stride;
+      mi2 += 1;
+    }
+    uvs.push_back(arr);
+    ts += 1;
+  }
+  let mats = native_mesh_materials(&geo, num_meshes);
+  let tris = triangulate_native_meshes(&mesh_indices, &mats, geo.mesh_header.flags);
+  out.ok = true;
+  out.has_normals = has_normals;
+  out.has_prelit = has_prelit;
+  out.num_vertices = out_n;
+  out.num_tex_coord_sets = ntex;
+  out.positions = positions;
+  out.normals = normals;
+  out.colors = colors;
+  out.tex_coords = uvs;
+  out.mesh_indices = mesh_indices;
+  out.triangles = tris;
+  out
+}
+
+struct* D3D9Decl(pub {
+  stream: N32,
+  offset: N32,
+  typ: N32,
+  usage: N32,
+  uidx: N32,
+});
+
+fn d3d9_find_decl(
+  &ds: &Array[D3D9Decl],
+  usage: N32,
+  uidx: N32,
+) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < ds.len() and found < +0 {
+    let d = ds.get(i).assume();
+    if d.usage == usage and d.uidx == uidx { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+fn decode_d3d9_native(
+  platform: N32,
+  &b: &Buffer,
+  &geo: &Geometry,
+  st: ChunkHdr,
+) -> NativeInstance {
+  let out = empty_native_instance();
+  out.platform = platform;
+  let base = st.payload + 4;
+  let blob_size = u32_at(&b, base);
+  if blob_size < 64 { return out; }
+  let blob = base + 4;
+  if blob + blob_size > st.end { return out; }
+  let num_meshes = u32_at(&b, blob + 4);
+  let total_num_index = u32_at(&b, blob + 56);
+  let total_num_vertex = u32_at(&b, blob + 60);
+  if num_meshes == 0 or total_num_vertex == 0 { return out; }
+  let table_need = 64 + num_meshes * 36;
+  if table_need > blob_size { return out; }
+  let mut_pos = blob + blob_size;
+  let num_decls = u32_at(&b, mut_pos);
+  mut_pos += 4;
+  if mut_pos + num_decls * 8 > st.end { return out; }
+  let ds: Array[D3D9Decl] = Array::empty;
+  let di = 0;
+  while di < num_decls {
+    let dpos = mut_pos + di * 8;
+    let stream = u16_at(&b, dpos);
+    if stream == 0xFF { di = num_decls; }
+    else {
+      ds.push_back(D3D9Decl({
+        stream,
+        offset: u16_at(&b, dpos + 2),
+        typ: u8_at(&b, dpos + 4),
+        usage: u8_at(&b, dpos + 6),
+        uidx: u8_at(&b, dpos + 7),
+      }));
+      di += 1;
+    }
+  }
+  mut_pos += num_decls * 8;
+  if mut_pos + total_num_index * 2 > st.end { return out; }
+  let ib_off = mut_pos;
+  mut_pos += total_num_index * 2;
+  // Two vertex stream descriptors (+ buffers when vertexBuffer ptr != 0).
+  let sdata = Array::new(2, 0xFFFFFFFF);
+  let sstride = Array::new(2, 0);
+  let si = 0;
+  while si < 2 {
+    if mut_pos + 16 > st.end { return out; }
+    let ptr = u32_at(&b, mut_pos);
+    let stride = u32_at(&b, mut_pos + 8);
+    mut_pos += 16;
+    if ptr != 0 {
+      if mut_pos + stride * total_num_vertex > st.end { return out; }
+      sdata.at(si).assume().* = mut_pos;
+      sstride.at(si).assume().* = stride;
+      mut_pos += stride * total_num_vertex;
+    }
+    si += 1;
+  }
+  let has_normals = (geo.flags & GEO_NORMALS) != 0;
+  let has_prelit = (geo.flags & GEO_PRELIT) != 0;
+  let ntex = geo.num_tex_coord_sets;
+  let out_n = if geo.num_vertices > 0 { geo.num_vertices } else { total_num_vertex };
+  let positions = fill_zeros_v3(out_n);
+  let normals = if has_normals { fill_zeros_v3(out_n) } else { Array::empty };
+  let colors: Array[N32] = if has_prelit { Array::new(out_n, 0xFF000000) } else { Array::empty };
+  let uvs: Array[Array[V2d]] = Array::empty;
+  // POSITION
+  let dp = d3d9_find_decl(&ds, 0, 0);
+  if dp < +0 { return out; }
+  let dposv = ds.get(dp as N32).assume();
+  if dposv.typ != 2 or dposv.stream >= 2 { return out; }
+  let pdata = sdata.get(dposv.stream).assume();
+  let pstride = sstride.get(dposv.stream).assume();
+  if pdata == 0xFFFFFFFF { return out; }
+  let mut_i = 0;
+  while mut_i < total_num_vertex {
+    let voff = pdata + mut_i * pstride + dposv.offset;
+    if mut_i < out_n {
+      positions.at(mut_i).assume().* = V3d({
+        x: f32_at(&b, voff), y: f32_at(&b, voff + 4), z: f32_at(&b, voff + 8),
+      });
+    }
+    mut_i += 1;
+  }
+  if has_prelit {
+    let dc = d3d9_find_decl(&ds, 10, 0);
+    if dc < +0 { return out; }
+    let dcv = ds.get(dc as N32).assume();
+    if dcv.typ != 4 or dcv.stream >= 2 { return out; }
+    let cdata = sdata.get(dcv.stream).assume();
+    let cstride = sstride.get(dcv.stream).assume();
+    if cdata == 0xFFFFFFFF { return out; }
+    mut_i = 0;
+    while mut_i < total_num_vertex {
+      let voff = cdata + mut_i * cstride + dcv.offset;
+      if mut_i < out_n { colors.at(mut_i).assume().* = native_color_from_bgra(&b, voff); }
+      mut_i += 1;
+    }
+  }
+  if has_normals {
+    let dn = d3d9_find_decl(&ds, 3, 0);
+    if dn < +0 { return out; }
+    let dnv = ds.get(dn as N32).assume();
+    if dnv.typ != 2 or dnv.stream >= 2 { return out; }
+    let ndata = sdata.get(dnv.stream).assume();
+    let nstride = sstride.get(dnv.stream).assume();
+    if ndata == 0xFFFFFFFF { return out; }
+    mut_i = 0;
+    while mut_i < total_num_vertex {
+      let voff = ndata + mut_i * nstride + dnv.offset;
+      if mut_i < out_n {
+        normals.at(mut_i).assume().* = V3d({
+          x: f32_at(&b, voff), y: f32_at(&b, voff + 4), z: f32_at(&b, voff + 8),
+        });
+      }
+      mut_i += 1;
+    }
+  }
+  let ts = 0;
+  while ts < ntex {
+    let dt = d3d9_find_decl(&ds, 5, ts);
+    if dt < +0 { return out; }
+    let dtv = ds.get(dt as N32).assume();
+    if dtv.typ != 1 or dtv.stream >= 2 { return out; }
+    let tdata = sdata.get(dtv.stream).assume();
+    let tstride = sstride.get(dtv.stream).assume();
+    if tdata == 0xFFFFFFFF { return out; }
+    let arr = fill_zeros_v2(out_n);
+    mut_i = 0;
+    while mut_i < total_num_vertex {
+      let voff = tdata + mut_i * tstride + dtv.offset;
+      if mut_i < out_n {
+        arr.at(mut_i).assume().* = V2d({ x: f32_at(&b, voff), y: f32_at(&b, voff + 4) });
+      }
+      mut_i += 1;
+    }
+    uvs.push_back(arr);
+    ts += 1;
+  }
+  let mesh_indices: Array[Array[N32]] = Array::empty;
+  let m = 0;
+  while m < num_meshes {
+    let mo = blob + 64 + m * 36;
+    let num_idx = u32_at(&b, mo);
+    let min_vert = u32_at(&b, mo + 4);
+    let start_index = u32_at(&b, mo + 28);
+    if start_index + num_idx > total_num_index { return out; }
+    let arr: Array[N32] = Array::empty;
+    let j = 0;
+    while j < num_idx {
+      let raw_idx = u16_at(&b, ib_off + (start_index + j) * 2);
+      arr.push_back(if min_vert != 0 { raw_idx + min_vert } else { raw_idx });
+      j += 1;
+    }
+    mesh_indices.push_back(arr);
+    m += 1;
+  }
+  let mats = native_mesh_materials(&geo, num_meshes);
+  let tris = triangulate_native_meshes(&mesh_indices, &mats, geo.mesh_header.flags);
+  out.ok = true;
+  out.has_normals = has_normals;
+  out.has_prelit = has_prelit;
+  out.num_vertices = out_n;
+  out.num_tex_coord_sets = ntex;
+  out.positions = positions;
+  out.normals = normals;
+  out.colors = colors;
+  out.tex_coords = uvs;
+  out.mesh_indices = mesh_indices;
+  out.triangles = tris;
+  out
+}
+
+/// Decode native platform instance data (Xbox/D3D8/D3D9 native Geometry plugin
+/// payloads) to canonical vertex/index/triangle arrays matching librw's
+/// default pipeline uninstance callbacks.  PS2 native data is DMA/VU1-pipeline
+/// specific (ps2.cpp objUninstance + MatPipeline::collectData); reference
+/// conversion depends on PDS/VU1 pipeline state, so it is reported unsupported
+/// with metadata retained (`ok=false`, platform=4).
+pub fn uninstance_native_geometry(&b: &Buffer, &geo: &Geometry) -> NativeInstance {
+  let out = empty_native_instance();
+  if !geo.native or !geo.mesh_header.present { return out; }
+  let nd = find_geo_plugin(&geo, ID_NATIVEDATA);
+  if nd.id == 0 { return out; }
+  let st = read_chunk_header(&b, nd.payload, nd.end);
+  if !st.ok or st.typ != ID_STRUCT or st.length < 4 { return out; }
+  let platform = u32_at(&b, st.payload);
+  if platform == PLATFORM_XBOX {
+    return decode_xbox_native(platform, &b, &geo, st, &nd);
+  }
+  if platform == PLATFORM_D3D8 {
+    return decode_d3d8_native(platform, &b, &geo, st);
+  }
+  if platform == PLATFORM_D3D9 {
+    return decode_d3d9_native(platform, &b, &geo, st);
+  }
+  out.platform = platform;
   out
 }

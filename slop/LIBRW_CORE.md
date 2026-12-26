@@ -497,3 +497,181 @@ renderer/plugins/world/scene/caps except none needed).  Cross-links:
 - Image 16-bit PNG precision not preserved; APNG extra frames ignored; octree
   palettize unused palette slots zero; no TGA/BMP RLE encoding (decoders still
   superset of librw).
+
+---
+
+## Core3 parity addendum — branch `exp/librw-core3` (base `c58abe3b`)
+
+Status: **implemented and verified** on branch `exp/librw-core3` (owned
+`vine-city/librw/{base,stream,geometry,clump,material,texture,raster,image}`
+plus new experiment `vine-city/experiments/librw-core3/**`; tiny documented
+fix in `plugins/wire.vi` for PS2/Xbox writer dispatch and D3D writer
+normalization; core2 fixtures/expectations updated for corrected semantics).
+New C++ oracle `experiments/librw-core3/oracle/format_oracle.cpp` links the
+unmodified reference NULL build and validates TXD decode/writer bytes, PNG
+`readPNG` semantics, and native geometry uninstance output.
+
+### Closed gaps / added APIs
+
+- **PS2/Xbox native writers** (`texture/texture.vi`, dispatch in
+  `plugins/wire.vi`):
+  `ps2_texture_native_stream_size`, `write_ps2_texture_native_stream_at`,
+  `xbox_texture_native_stream_size`, `write_xbox_texture_native_stream_at`.
+  Port `ps2::writeNativeTexture`/`getSizeNativeTexture` (nested
+  STRUCT/STRING stream, 64-byte `StreamRasterExt`, masked tex0 address bits,
+  `Ps2Raster::Flags` version selection, raw pixel+palette region) and
+  `xbox::writeNativeTexture`/`getSizeNativeTexture` (header fields,
+  effective format/depth/hasAlpha, 32/256 BGRA palettes, contiguous levels,
+  `align4` totalSize).  `wire::write_texture_native_at` /
+  `texture_native_chunk_size` dispatch PS2/Xbox; D3D8/D3D9 writers emit
+  reference-normalized format/depth/d3dformat/flags (D3D9 drops cube flag).
+  Writer bytes match reference writer byte-for-byte for core3 fixtures and
+  selected core2 fixtures.
+- **PS2 native formats** (`texture/texture.vi`, `raster/raster.vi`):
+  type bits retained (`tex_type`), `ps2_raster_flags`/`ps2_is_newstyle`/
+  `ps2_swizzle_flags3` port rasterCreateTexture/readNativeTexture NEWSTYLE,
+  SWIZZLED8/SWIZZLED4/version rules; corrected v0 unswizzled PSMT8;
+  PAL4/PAL8 C8888 new/oldstyle; multi-level newstyle levels with GIF header
+  offsets; C1555 2-byte palette parser; `ps2_format_image_support`
+  classification.  Depth/PSMZ, C555, palette C1555 reject; oldstyle
+  multi-level level>0 rejects (reference rasterLock OOB bug); C888/C1555/
+  C8888/PAL4/PAL8 C8888 decode and match oracle.
+- **Xbox native formats**: `xbox_rw_to_d3dfmt`, `xbox_effective_d3dfmt`,
+  `xbox_d3dfmt_level_size`, `xbox_format_image_support`: header byte 0 =
+  uncompressed (C8888/C888/C1555/C555/PAL4/PAL8; C888 rejected as reference
+  bpp-mismatch bug, C565/C4444/LUM8 rejected), non-zero = custom compression
+  (only DXT1 0x0C / DXT3 0x0E / DXT5 0x0F; others rejected); 32-entry PAL4
+  file palette offset; effective hasAlpha/depth writer rules.
+- **D3D9/GL3 rules**: D16/D24/D32 RW format rejects; cube (`flags&2`) reject
+  metadata (reference read crashes); `flags&8` non-DXT custom rejects; GL3
+  palette reject metadata; exotic d3dformat/depth-float divergences
+  documented (reference ignores d3dformat for uncompressed; Vine keeps safe
+  direct decoders where core2 expected).
+- **Native instance / vertex format decode**
+  (`geometry/geometry.vi`): `NativeInstance`,
+  `uninstance_native_geometry` decodes Xbox NativeData+VertexFormat, D3D8
+  fixed native data, and D3D9 header/declarations/index/vertex streams to
+  canonical positions/normals/colors/UV/index/triangle arrays matching
+  `xbox/d3d8/d3d9::defaultUninstanceCB` (oracle exact hashes). PS2 NativeData
+  is VU1/DMA + PDS-pipeline dependent (`ps2::objUninstance`/`collectData`);
+  returns `ok=false`, platform=4 retained.
+- **PNG reference semantics** (`image/image.vi`): added `png_ihdr`,
+  `png_librw_read_supported`, `decode_png_librw` matching `png.cpp::readPNG`
+  (lodepng `color_convert=0` source-mode semantics): 16-bit and gray 1/2/4
+  non-palette return nil (not downscaled); 8-bit gray/LA second decode
+  RGBA32; palette tRNS; palette depth4 for <=16 entries; APNG default image;
+  odd-width pal4 reference `expandPal4_BE` bug documented, even-width pal4
+  matches. Extended `decode_png` retained for existing callers/tests.
+
+### Reference evidence / limitations (core3)
+
+- `ps2/pds.cpp` only registers PDS pipeline IDs (plugin rights callbacks),
+  not raster layouts; native PS2 raster writing is `ps2raster.cpp`.
+- `ps2raster.cpp`: `getRasterFormat` rejects C555/24-bit assertions disabled
+  in NDEBUG; ZBUFFER rasterCreate DONTALLOCATE nil pixels -> read crash;
+  `rasterLock` adds `ALIGN16+0x50` for oldstyle levels with packed ALIGN64
+  allocation -> level>0 OOB; `convertPalette` C1555 branch typo (`C8888`
+  twice) + `rasterToImage` `memcpy(pallength*2)` into 4-byte palette ->
+  broken C1555 palette; read masks tex0 TBP0/CBP bits.
+- `xbox.cpp`: non-zero header byte treated as customFormat; `rasterToImage`
+  custom switch only DXT1/3/5; uncompressed `rasterSetFormat` overrides
+  depth/hasAlpha; C888 image bpp3 vs raster bpp4; C565/C4444/LUM8 assert
+  unsupported (UB in NDEBUG); PAL8/4 one byte/pixel; writer writes
+  `ras->format` into compression byte -> uncompressed write/re-read
+  asymmetry (reference limitation tested).
+- `d3d9.cpp`/`d3d.cpp`: cube assert/UB; uncompressed raster uses RW
+  `formatInfoRW` and ignores header d3dformat; palette `rasterToImage` conv
+  writes 4 bytes into bpp1 buffers; no volume support in Texture/header.
+- `png.cpp`: `color_convert=0`; only bitdepth4 palette and bitdepth8
+  branches; second lodepng decode for gray8/LA; 16-bit falls through nil;
+  `expandPal4_BE` w/2 bug for odd widths; APNG chunks ignored by lodepng.
+- `geoplg.cpp`/backends: Xbox uses VertexFormat plugin + defaultUninstanceCB
+  (only FLOAT3/COMPNORM/UINT8 color/FLOAT2 UV meaningful; other selectors
+  assert/no-op in release); D3D8 fixed FVF layout ignores stored
+  vertexShader; D3D9 declaration map supports FLOAT2/FLOAT3/FLOAT4/ARGB/RGBA
+  but uninstance supports only FLOAT3/ARGB/FLOAT2; PS2 requires VU1
+  pipelines/PDS rights and `RW_PS2` DMA address fixing.
+
+### Alternatives considered / rejected / deferred (core3)
+
+1. **Synthesize PS2/Xbox native raster bytes from decoded canonical pixels
+   instead of retaining source raw ranges** — rejected: writer needs to
+   reproduce reference byte streams including GIF headers, alignment/padding,
+   tex0 metadata and palette order; copying retained raw source regions
+   (same zero-copy policy as wire TXD writer) gives byte-exact oracle parity.
+   Downside: writer requires source Buffer like existing wire writers.
+2. **Emulate PS2 C1555 palette reference broken output** — rejected:
+   reference copies 2-byte entries into 4-byte palette and leaves remainder
+   uninitialized; not deterministic semantics. Parse metadata correctly and
+   reject conversion with support matrix documenting source evidence.
+3. **Decode oldstyle PS2 multi-level using packed ALIGN64 layout** — rejected
+   for parity: reference produces OOB/undefined for level>0; Vine rejects
+   level>0 (level0 works), preserving metadata offsets matching reference
+   rasterLock. A future non-reference extension could expose true packed
+   layout if real assets need it.
+4. **Decode D3D9 depth/float/exotic formats by ignoring header RW format like
+   reference** — rejected: reference returns raw/garbage or nil depending on
+   RW format field; Vine keeps safe direct decoders for core2 supported
+   formats (G16R16/A16B16G16R16/L16/A8P8) and rejects depth/float/cube as
+   documented divergences rather than copying corrupt bytes.
+5. **Remove extended PNG 16-bit/gray1-4 decoding to match reference nil** —
+   rejected: existing core2/port tests/callers use extended decoder as a
+   documented superset; added exact `decode_png_librw` subset and oracle tests
+   instead; core2/port expectations unchanged.
+6. **Mutate Geometry in place for native uninstance output / add typed plugin
+   fields** — rejected: kept `NativeInstance` side-car with canonical arrays
+   (same side-car pattern as `ClumpedObjects`/`ResolvedClump`) so core
+   `Geometry` structs/constructors remain compatible.
+7. **Implement PS2 native instance conversion using guessed default VU1
+   layout** — rejected: reference `objUninstance` depends on PS2
+   PDS/VU1 pipeline state, `collectData` UNPACK tags, skin/ADC flags and
+   `fixDmaOffsets` only under `RW_PS2`; without pipeline metadata/real PS2
+   runtime conversion is not portable. Metadata parse tested; `ok=false`.
+8. **Keep core2 fixtures as-is and only add core3 duplicates** — rejected:
+   core2 fixtures lacked required ID_EXTENSION chunks (librw TexDictionary
+   parse failed), PS2 fixtures omitted TEXTURE type bits, PS2 v0 fixture was
+   wrongly swizzled, and Xbox uncompressed fixtures encoded format in the
+   compression byte. Updated core2 fixture generation + expectations
+   (`ps2_c555` reject, Xbox header0) so both experiments share valid streams.
+9. **Always run oracle writer after decoding levels** — rejected: reference
+   `rasterToImage` mutates swizzled PS2 mip bytes during decode in some
+   fixtures; oracle writes raw parsed texture state before conversion for
+   fair writer byte parity.
+10. **Normalize all parser depths to reference effective Raster::depth** —
+    deferred: parser retains header depth as stream metadata (core2 tests
+    expect it); writers emit effective depth matching reference; oracle
+    tests compare hash/effective fields rather than header depth for PAL.
+
+### Verification (core3)
+
+Commands run from worktree root (`/var/home/boris/Projects/worktrees/vine-city/exp-librw-core3`):
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build -q --release --bin hivm
+python3 vine-city/experiments/librw-core3/run.py
+python3 vine-city/experiments/librw-core2/run.py
+python3 vine-city/experiments/librw-port/run.py
+python3 vine-city/experiments/librw-plugins/run.py
+python3 vine-city/experiments/librw-wire/run.py
+python3 vine-city/experiments/librw-scene/run.py
+python3 vine-city/experiments/librw-engine/run_tests.py
+```
+
+Results:
+- core3: `verification.json ok=true`, all 9 checks, `fails=0`:
+  - C++ oracle TXD hash parity across core3 fixtures + selected core2
+    fixtures; crash-fixture evidence (ps2_c555/ps2_depth_d16/d3d9_cube_flags/
+    gl3_pal8 oracle rc nonzero); writer byte parity for 13 core3 + 16 core2
+    fixtures (PS2/Xbox/D3D9 depth/unknown).
+  - PNG: extended hashes vs meta + oracle exact reference subset (16-bit/
+    gray1-4 rejection, gray/LA conversion, tRNS, palette depths, APNG,
+    even-width pal4, odd-width pal4 reference bug documented).
+  - Native geometry: Xbox/D3D8/D3D9 exact oracle hashes for positions/
+    normals/colors/UV/indices/triangles; PS2 metadata parse + Vine reject.
+  - Format support matrices PS2/XBOX assert reject/accept classifications.
+- core2: verification ok=true (10 checks), fails=0 after fixture updates.
+- port: verification ok=true incl `oracle_compare: ok`.
+- plugins: 97 passed / 0 failed.
+- wire: 89 passed / 0 failed.
+- scene: 66/66; engine: 61/61.
