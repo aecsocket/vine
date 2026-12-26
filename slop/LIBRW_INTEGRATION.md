@@ -14,6 +14,7 @@ Current evidence:
 - `python3 vine-city/experiments/librw-render2/run_tests.py` — 40/40 new parity checks pass (RGBA dest alpha, border/aniso/LOD, cube/volume/RTT, MatFX dual/UV, pipeline registry, visibility/LOD culling, immediate widths/two-sided/binding, extended VGA glyphs exact). Canonical bench still golden byte-identical (latest median 226.6 ms/frame, ~20% slower from newly added per-fragment feature branches; fast-path noted).
 - `python3 vine-city/experiments/librw-plugins/run.py` — 97/97 tests pass.
 - `./vine-city/experiments/librw-caps/run_tests.sh` — all checks pass; `cargo test -p hivm -p ivm --release` passes.
+- `python3 vine-city/experiments/librw-engine/run_tests.py` — 61/61 facade checks pass; canonical 192x144 through `#librw::engine` byte-identical to golden.ppm; scene Infernus 192x144 facade bytes equal direct scene renderer; details `slop/LIBRW_ENGINE.md`.
 - Oracle: `vine-city/testbench/librw/` NULL dump + GL3 headless capture works.
 
 ## Current gaps / duplicates to resolve
@@ -60,6 +61,7 @@ Current evidence:
    - GL3 render oracle currently single Infernus DFF/TXD without wheels; add flags for wheels/secondary DFF-TXD pair, corrected preprocessing, camera/scene matrix, and scenario fixtures for states/lighting/alpha/mips/MatFX/skin/world/im2d; add stable tolerance metrics.
    - Extract more VC corpus from `gta3.img` (vehicles, skinned peds, world/txd, MatFX/UVAnim/2dfx) using `testbench/img_archive.py`; automate oracle dumps/compare in CI script.
 8. **Feature parity matrix**: all subsystem items are implemented individually but not yet end-to-end; definition of done should be a `librw-port` demo/test suite that loads core assets/plugins and renders through renderer using capabilities and matches oracle across corpus/scenarios.
+   - **[partially addressed, `exp/librw-engine`]** top-level `#librw::engine` facade now provides Engine/Driver/Device/Pipeline/plugin lifecycle + API over existing modules, canonical 192x144 byte-identical render and scene smoke through facade (61/61 checks); remaining end-to-end work is wiring core object plugin callbacks/stream writers into engine lifecycle and broader corpus/scenario/oracle coverage. See `slop/LIBRW_ENGINE.md`.
 
 ## Next parallel work packages
 
@@ -102,3 +104,40 @@ render 2.46s, plugins 1.60s, caps 0.99s, canonical bench 1.95s).
 5. Core/oracle known gaps: raw_extensions payload hashes, plugin metadata fields not dumped, skin RLE/HAnim hierarchies, light/camera in dumper, texture raw extensions/user_data/refcounts/pair dummy behavior, exotic platform/native formats, PNG interlace/16-bit.
 6. Oracle render comparisons currently compare against existing render experiment outputs for corrected wheels; add automated scene (`#librw::scene`) renders to the parity runner for Infernus+wheels/corpus and scenario fixtures; compare structural metrics/tolerances and track known differences.
 7. Feature parity definition still needs a consolidated **Vine City RenderWare API surface** (Engine/Driver/Device registry, base/stream/plugin lifecycle, all libw objects) rather than separate module APIs; ensure old `mesh_lib` is only legacy fallback for old experiments, not used by new port.
+   - **[done, `exp/librw-engine`]** `vine-city/librw/engine/**` adds `Engine`/`Driver`/`Device`/`ObjPipeline`/plugin lifecycle + public facade over `render`/`camera`/`world`/`scene`/`caps` with explicit caller-owned Engine and data-oriented plugin/stream hooks; canonical 192x144 byte-identical and scene render parity verified; see `slop/LIBRW_ENGINE.md`.
+
+## Engine facade (`exp/librw-engine`)
+
+- `vine-city/librw/engine/**` (module added to `librw.vi`):
+  - Engine state machine (`Dead/Initialized/Opened/Started`) with
+    `Engine::new/init/init_with/open/start/stop/close/term`, per-engine error
+    codes and opaque current camera/world/dirty-frame ids.
+  - Driver registry for all platforms (`PLATFORM_NULL` + `PLATFORM_VINE=13`),
+    raster conversion hooks, default `ObjPipeline`; `ObjPipeline`/renderer
+    `PipelineRegistry` bridge (default/skin/matfx/custom).
+  - Device facade dispatching NULL no-op or `#librw::render` software backend:
+    DeviceSystem queries/subsystems/video modes/MSAA, camera begin/end/clear,
+    render states, geometry/indexed/im2d/im3d hooks, showRaster to Display
+    capability present or generic Buffer/PPM export.
+  - Plugin lifecycle registry seeded from `wire::default_plugin_registry`
+    metadata; registration offsets/flags, generic construct/destruct/copy
+    callbacks, stream read/size/always/rights hooks (no stored function
+    pointers / global `allPlugins`).
+  - Capability/closure file adapters (`engine_file_read` over `Asset`,
+    `engine_file_read_with`) and memory function descriptors/bookkeeping.
+  - Camera/World facade (`camera_begin_update/end_update/clear/
+    show_raster_*`, plugin camera command application, `world_render`,
+    `world_render_two_pass`, `world_render_visible`).
+- Experiment `vine-city/experiments/librw-engine/` (`main.vi`,
+  `canonical.vi`, `run_tests.py`, `out/verification.json`):
+  - 61/61 facade checks: NULL/Vine lifecycle and invalid transitions, system
+    queries, driver lookup/raster conversion/image roundtrip, plugin
+    lifecycle/stream callbacks, memory/file callbacks, Asset file read,
+    render state get/set, canonical 192x144 render (byte-identical
+    `golden.ppm`, `surface_checksum=2389332045`), visible culling, im2d/im3d,
+    plugin camera command bridge, Display present, Infernus scene load/render
+    through facade byte-identical to direct `scene` render.
+  - Boundary lint confirms `engine/**` has no raw `&IO`, host `from_file`,
+    `Arc<Mutex>` or thread assumptions.
+- Full mapping, reference comparison, alternatives considered and limitations:
+  `slop/LIBRW_ENGINE.md`.

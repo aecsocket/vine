@@ -1,0 +1,661 @@
+/// Plugin lifecycle registry and stream hooks for the Vine Engine facade.
+///
+/// Data-oriented port of `rwplg.h` / `plg.cpp`:
+/// - registration offsets/sizes and stream/rights/always flags reuse the
+///   existing `#librw::plugins::registry::PluginList` helpers;
+/// - callback *pointers* from librw are represented as registration flags
+///   plus explicit generic Vine callback functions (`fn F(...)`) invoked at
+///   the call site, never stored inside shared objects;
+/// - default object domains are seeded from `#librw::plugins::wire`'s
+///   `default_plugin_registry()` metadata (frame/geometry/atomic/clump/
+///   material/texture) so existing core/plugins registrations stay connected;
+/// - no process-global `allPlugins` list: lifetime is owned by the `Engine`
+///   value and reset by `Engine.term` (mirroring `PluginList::close`).
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  ID_EXTENSION, ID_SKIN, ID_HANIM, ID_USERDATA, ID_MATFX, ID_UVANIMATION,
+  ID_MESH, ID_NATIVEDATA, ID_VERTEXFMT, ID_NODENAME, ID_RIGHTTORENDER,
+  ID_ANISOT, ID_SKYMIPMAP, ID_EXTRAVERTCOLS, ID_2DFX, ID_UVANIMDICT,
+};
+use #librw::stream;
+use #librw::plugins::registry;
+use #librw::plugins::registry::{PluginList, PluginEntry, plugin_list_new};
+use #librw::plugins::stream::{
+  ID_RS_VISIBILITYATOMIC, ID_RS_VISIBILITYCLUMP, ID_RS_VISIBILITYFRAME,
+  ID_RS_COLLISIONMODEL, ID_RS_BREAKABLE,
+};
+use #librw::plugins::wire;
+use #librw::plugins::wire::ID_MORPH_PLUGIN;
+use #librw::engine::Engine;
+use #librw::engine::types::{
+  PluginLifecycleRegistry, PluginDomain, PluginMeta, PluginStreamChunk, PluginStreamReport, PluginStreamPlan, NUM_PLUGIN_DOMAINS, DOMAIN_FRAME, DOMAIN_GEOMETRY, DOMAIN_ATOMIC, DOMAIN_CLUMP, DOMAIN_MATERIAL, DOMAIN_TEXTURE,
+};
+
+fn plugin_name_for_id(id: N32) -> String {
+  when {
+    id == ID_MESH { "BinMesh PLG" }
+    id == ID_NATIVEDATA { "Native Data PLG" }
+    id == ID_VERTEXFMT { "VertexFormat" }
+    id == ID_SKIN { "Skin" }
+    id == ID_HANIM { "HAnim" }
+    id == ID_USERDATA { "UserData" }
+    id == ID_MATFX { "MatFX" }
+    id == ID_UVANIMATION { "UVAnim" }
+    id == ID_UVANIMDICT { "UVAnimDict" }
+    id == ID_NODENAME { "NodeName" }
+    id == ID_RIGHTTORENDER { "Rights" }
+    id == ID_ANISOT { "Anisotropy" }
+    id == ID_SKYMIPMAP { "SkyMipmap" }
+    id == ID_EXTRAVERTCOLS { "ExtraVertColours" }
+    id == ID_2DFX { "2DFX" }
+    id == ID_RS_VISIBILITYATOMIC { "VisibilityAtomic" }
+    id == ID_RS_VISIBILITYFRAME { "VisibilityFrame" }
+    id == ID_RS_VISIBILITYCLUMP { "VisibilityClump" }
+    id == ID_RS_COLLISIONMODEL { "CollisionModel" }
+    id == ID_RS_BREAKABLE { "Breakable" }
+    id == ID_MORPH_PLUGIN { "Morph" }
+    _ { "plugin" }
+  }
+}
+
+pub fn plugin_lifecycle_new() -> PluginLifecycleRegistry {
+  let domains: Array[PluginDomain] = Array::empty;
+  let i = 0;
+  while i < NUM_PLUGIN_DOMAINS {
+    domains.push_back(PluginDomain({
+      domain: i,
+      list: plugin_list_new(0),
+      names: Array::empty,
+      construct_calls: 0,
+      destruct_calls: 0,
+      copy_calls: 0,
+      read_calls: 0,
+      write_calls: 0,
+      rights_calls: 0,
+      always_calls: 0,
+    }));
+    i += 1;
+  }
+  PluginLifecycleRegistry({ domains })
+}
+
+fn domain_index(&reg: &PluginLifecycleRegistry, domain: N32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < reg.domains.len() and found < +0 {
+    if reg.domains.get(i).assume().domain == domain {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+/// Expose the registration list for a domain (copy; registrations mutate the
+/// engine-owned domain through the registration functions below).
+pub fn plugin_domain_list(&reg: &PluginLifecycleRegistry, domain: N32) -> PluginList {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 {
+    plugin_list_new(0)
+  } else {
+    reg.domains.get(idx as N32).assume().list
+  }
+}
+
+fn copy_plugin_list(&src: &PluginList) -> PluginList {
+  let entries: Array[PluginEntry] = Array::empty;
+  let i = 0;
+  while i < src.entries.len() {
+    let e = src.entries.get(i).assume();
+    entries.push_back(PluginEntry({
+      id: e.id, offset: e.offset, size: e.size,
+      has_plugin: e.has_plugin,
+      has_stream_read: e.has_stream_read,
+      has_stream_write: e.has_stream_write,
+      has_stream_size: e.has_stream_size,
+      has_rights: e.has_rights,
+      has_always: e.has_always,
+    }));
+    i += 1;
+  }
+  PluginList({
+    size: src.size,
+    default_size: src.default_size,
+    entries,
+    align: src.align,
+  })
+}
+
+fn set_domain_list(&reg: &PluginLifecycleRegistry, domain: N32, &src: &PluginList) {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = copy_plugin_list(&src);
+  let names: Array[PluginMeta] = Array::empty;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    names.push_back(PluginMeta({ id: e.id, name: plugin_name_for_id(e.id) }));
+    i += 1;
+  }
+  d.list = list;
+  d.names = names;
+  reg.domains.at(idxn).assume().* = d;
+}
+
+/// Build the default engine lifecycle registry seeded from the existing
+/// core/plugins default metadata (`default_plugin_registry`).
+pub fn plugin_lifecycle_default() -> PluginLifecycleRegistry {
+  let reg = plugin_lifecycle_new();
+  let info = wire::default_plugin_registry();
+  set_domain_list(&reg, DOMAIN_FRAME, &info.frame);
+  set_domain_list(&reg, DOMAIN_GEOMETRY, &info.geometry);
+  set_domain_list(&reg, DOMAIN_ATOMIC, &info.atomic);
+  set_domain_list(&reg, DOMAIN_CLUMP, &info.clump);
+  set_domain_list(&reg, DOMAIN_MATERIAL, &info.material);
+  set_domain_list(&reg, DOMAIN_TEXTURE, &info.texture);
+  reg
+}
+
+/// Clear all plugin registrations/names/counters for one registry.  Mirrors
+/// `PluginList::close` + per-domain reset when Engine.term runs.
+pub fn plugin_lifecycle_reset(&reg: &PluginLifecycleRegistry) {
+  let i = 0;
+  while i < reg.domains.len() {
+    let d = reg.domains.get(i).assume();
+    d.list = plugin_list_new(0);
+    d.names = Array::empty;
+    d.construct_calls = 0;
+    d.destruct_calls = 0;
+    d.copy_calls = 0;
+    d.read_calls = 0;
+    d.write_calls = 0;
+    d.rights_calls = 0;
+    d.always_calls = 0;
+    reg.domains.at(i).assume().* = d;
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Registration (mirrors PluginList::registerPlugin/registerStream/...)
+// ---------------------------------------------------------------------------
+
+pub fn registry_register_plugin(
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  size: N32,
+  id: N32,
+  name: String,
+) -> I32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return -1; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let offset = registry::register_plugin(&d.list, size, id);
+  if offset >= +0 {
+    let label = if name.len() > 0 { name } else { plugin_name_for_id(id) };
+    d.names.push_back(PluginMeta({ id, name: label }));
+  }
+  reg.domains.at(idxn).assume().* = d;
+  offset
+}
+
+pub fn registry_register_stream(
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  id: N32,
+) -> I32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return -1; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let offset = registry::register_stream(&d.list, id);
+  reg.domains.at(idxn).assume().* = d;
+  offset
+}
+
+pub fn registry_set_rights_callback(
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  id: N32,
+) -> I32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return -1; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let offset = registry::set_stream_rights_callback(&d.list, id);
+  reg.domains.at(idxn).assume().* = d;
+  offset
+}
+
+pub fn registry_set_always_callback(
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  id: N32,
+) -> I32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return -1; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let offset = registry::set_stream_always_callback(&d.list, id);
+  reg.domains.at(idxn).assume().* = d;
+  offset
+}
+
+pub fn registry_get_plugin_offset(
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  id: N32,
+) -> I32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return -1; }
+  let list = reg.domains.get(idx as N32).assume().list;
+  registry::get_plugin_offset(&list, id)
+}
+
+pub fn plugin_register(
+  &engine: &Engine,
+  domain: N32,
+  id: N32,
+  name: String,
+  size: N32,
+) -> I32 {
+  registry_register_plugin(&engine.plugin_lifecycle, domain, size, id, name)
+}
+
+pub fn plugin_register_stream(&engine: &Engine, domain: N32, id: N32) -> I32 {
+  registry_register_stream(&engine.plugin_lifecycle, domain, id)
+}
+
+pub fn plugin_set_rights_callback(&engine: &Engine, domain: N32, id: N32) -> I32 {
+  registry_set_rights_callback(&engine.plugin_lifecycle, domain, id)
+}
+
+pub fn plugin_set_always_callback(&engine: &Engine, domain: N32, id: N32) -> I32 {
+  registry_set_always_callback(&engine.plugin_lifecycle, domain, id)
+}
+
+pub fn plugin_get_offset(&engine: &Engine, domain: N32, id: N32) -> I32 {
+  registry_get_plugin_offset(&engine.plugin_lifecycle, domain, id)
+}
+
+pub fn plugin_metadata(&engine: &Engine, domain: N32) -> Array[PluginMeta] {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { return Array::empty; }
+  let names = engine.plugin_lifecycle.domains.get(idx as N32).assume().names;
+  let out: Array[PluginMeta] = Array::empty;
+  let i = 0;
+  while i < names.len() {
+    out.push_back(names.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
+pub fn plugin_entries(&engine: &Engine, domain: N32) -> Array[PluginEntry] {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { return Array::empty; }
+  let list = engine.plugin_lifecycle.domains.get(idx as N32).assume().list;
+  let out: Array[PluginEntry] = Array::empty;
+  let i = 0;
+  while i < list.entries.len() {
+    out.push_back(list.entries.get(i).assume());
+    i += 1;
+  }
+  out
+}
+
+pub fn plugin_entry_info(
+  &engine: &Engine,
+  domain: N32,
+  id: N32,
+) -> Option[PluginEntry] {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { return None(); }
+  let list = engine.plugin_lifecycle.domains.get(idx as N32).assume().list;
+  let i = 0;
+  let found: Option[PluginEntry] = None();
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    if e.id == id { found = Some(e); }
+    i += 1;
+  }
+  found
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle callbacks (generic closures, no stored function pointers)
+// ---------------------------------------------------------------------------
+
+pub fn registry_construct_with[F*; fn F(N32, I32, N32)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  f: F,
+) -> N32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return 0; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let count = 0;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    f(e.id, e.offset, e.size);
+    count += 1;
+    i += 1;
+  }
+  d.construct_calls += count;
+  reg.domains.at(idxn).assume().* = d;
+  count
+}
+
+pub fn registry_destruct_with[F*; fn F(N32, I32, N32)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  f: F,
+) -> N32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return 0; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let count = 0;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    f(e.id, e.offset, e.size);
+    count += 1;
+    i += 1;
+  }
+  d.destruct_calls += count;
+  reg.domains.at(idxn).assume().* = d;
+  count
+}
+
+pub fn registry_copy_with[F*; fn F(N32, I32, N32)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  f: F,
+) -> N32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return 0; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let count = 0;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    f(e.id, e.offset, e.size);
+    count += 1;
+    i += 1;
+  }
+  d.copy_calls += count;
+  reg.domains.at(idxn).assume().* = d;
+  count
+}
+
+pub fn plugin_construct_with[F*; fn F(N32, I32, N32)](
+  &engine: &Engine,
+  domain: N32,
+  f: F,
+) -> N32 {
+  registry_construct_with(&engine.plugin_lifecycle, domain, f)
+}
+
+pub fn plugin_destruct_with[F*; fn F(N32, I32, N32)](
+  &engine: &Engine,
+  domain: N32,
+  f: F,
+) -> N32 {
+  registry_destruct_with(&engine.plugin_lifecycle, domain, f)
+}
+
+pub fn plugin_copy_with[F*; fn F(N32, I32, N32)](
+  &engine: &Engine,
+  domain: N32,
+  f: F,
+) -> N32 {
+  registry_copy_with(&engine.plugin_lifecycle, domain, f)
+}
+
+/// Engine start bookkeeping: marks every registered plugin in every engine
+/// domain as constructed (matching Engine::start -> PluginList::construct)
+/// without needing stored callbacks.  Returns total plugins constructed.
+pub fn plugin_lifecycle_construct_all(&engine: &Engine) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < engine.plugin_lifecycle.domains.len() {
+    let d = engine.plugin_lifecycle.domains.get(i).assume();
+    let n = d.list.entries.len();
+    d.construct_calls += n;
+    engine.plugin_lifecycle.domains.at(i).assume().* = d;
+    total += n;
+    i += 1;
+  }
+  total
+}
+
+/// Engine stop bookkeeping: marks every registered engine plugin destructed
+/// (matching Engine::stop -> PluginList::destruct).
+pub fn plugin_lifecycle_destruct_all(&engine: &Engine) -> N32 {
+  let total = 0;
+  let i = 0;
+  while i < engine.plugin_lifecycle.domains.len() {
+    let d = engine.plugin_lifecycle.domains.get(i).assume();
+    let n = d.list.entries.len();
+    d.destruct_calls += n;
+    engine.plugin_lifecycle.domains.at(i).assume().* = d;
+    total += n;
+    i += 1;
+  }
+  total
+}
+
+// ---------------------------------------------------------------------------
+// Stream hooks (PluginList::streamRead / streamWrite / assertRights)
+// ---------------------------------------------------------------------------
+
+pub fn registry_stream_read_with[F*; fn F(PluginStreamChunk)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  f: F,
+) -> PluginStreamReport {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 {
+    return PluginStreamReport({ found: false, total: 0, dispatched: 0, skipped: 0 });
+  }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let ext = stream::find_chunk(&b, start, end, ID_EXTENSION);
+  if !ext.ok {
+    return PluginStreamReport({ found: false, total: 0, dispatched: 0, skipped: 0 });
+  }
+  let chunks = registry::extension_chunks(&b, &list, ext.payload, ext.end);
+  let mut_dispatched = 0;
+  let mut_skipped = 0;
+  let mut_total = 0;
+  let i = 0;
+  while i < chunks.len() {
+    let c = chunks.get(i).assume();
+    let view = PluginStreamChunk({
+      id: c.id, payload: c.payload, end: c.end, length: c.length,
+      registered: c.registered, has_read_cb: c.has_read_cb, has_always: c.has_always,
+    });
+    mut_total += 1;
+    if c.registered and c.has_read_cb {
+      f(view);
+      mut_dispatched += 1;
+    } else {
+      mut_skipped += 1;
+    }
+    i += 1;
+  }
+  d.read_calls += mut_dispatched;
+  reg.domains.at(idxn).assume().* = d;
+  PluginStreamReport({
+    found: true, total: mut_total,
+    dispatched: mut_dispatched, skipped: mut_skipped,
+  })
+}
+
+pub fn plugin_stream_read_with[F*; fn F(PluginStreamChunk)](
+  &engine: &Engine,
+  domain: N32,
+  &b: &Buffer,
+  start: N32,
+  end: N32,
+  f: F,
+) -> PluginStreamReport {
+  registry_stream_read_with(&engine.plugin_lifecycle, domain, &b, start, end, f)
+}
+
+pub fn registry_stream_size_with[F*; fn F(N32, I32, N32) -> I32](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  f: F,
+) -> PluginStreamPlan {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 {
+    return PluginStreamPlan({ total_size: 0, count: 0 });
+  }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let total: N32 = 0;
+  let count: N32 = 0;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    if e.has_stream_size {
+      let sz = f(e.id, e.offset, e.size);
+      if sz > +0 {
+        total += 12 + (sz as N32);
+        count += 1;
+      }
+    }
+    i += 1;
+  }
+  d.write_calls += count;
+  reg.domains.at(idxn).assume().* = d;
+  PluginStreamPlan({ total_size: total, count })
+}
+
+pub fn plugin_stream_size_with[F*; fn F(N32, I32, N32) -> I32](
+  &engine: &Engine,
+  domain: N32,
+  f: F,
+) -> PluginStreamPlan {
+  registry_stream_size_with(&engine.plugin_lifecycle, domain, f)
+}
+
+/// Always callbacks: librw invokes every registered alwaysCallback after
+/// reading an extension, whether or not the plugin chunk was present.
+pub fn registry_stream_always_with[F*; fn F(N32, I32, N32)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  f: F,
+) -> N32 {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return 0; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let count = 0;
+  let i = 0;
+  while i < list.entries.len() {
+    let e = list.entries.get(i).assume();
+    if e.has_always {
+      f(e.id, e.offset, e.size);
+      count += 1;
+    }
+    i += 1;
+  }
+  d.always_calls += count;
+  reg.domains.at(idxn).assume().* = d;
+  count
+}
+
+pub fn plugin_stream_always_with[F*; fn F(N32, I32, N32)](
+  &engine: &Engine,
+  domain: N32,
+  f: F,
+) -> N32 {
+  registry_stream_always_with(&engine.plugin_lifecycle, domain, f)
+}
+
+/// Rights callback (`PluginList::assertRights`): find plugin by id and invoke
+/// closure if it registered a rights callback.
+pub fn registry_rights_with[F*; fn F(N32, I32, N32, N32)](
+  &reg: &PluginLifecycleRegistry,
+  domain: N32,
+  plugin_id: N32,
+  data: N32,
+  f: F,
+) -> Bool {
+  let idx = domain_index(&reg, domain);
+  if idx < +0 { return false; }
+  let idxn = idx as N32;
+  let d = reg.domains.get(idxn).assume();
+  let list = d.list;
+  let i = 0;
+  let done = false;
+  while i < list.entries.len() and !done {
+    let e = list.entries.get(i).assume();
+    if e.id == plugin_id {
+      done = true;
+      if e.has_rights {
+        f(e.id, e.offset, e.size, data);
+        d.rights_calls += 1;
+        reg.domains.at(idxn).assume().* = d;
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+pub fn plugin_rights_with[F*; fn F(N32, I32, N32, N32)](
+  &engine: &Engine,
+  domain: N32,
+  plugin_id: N32,
+  data: N32,
+  f: F,
+) -> Bool {
+  registry_rights_with(&engine.plugin_lifecycle, domain, plugin_id, data, f)
+}
+
+/// Domain debug counters (construct/destruct/copy/read/write/rights/always).
+pub fn plugin_domain_construct_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().construct_calls }
+}
+pub fn plugin_domain_destruct_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().destruct_calls }
+}
+pub fn plugin_domain_read_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().read_calls }
+}
+pub fn plugin_domain_write_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().write_calls }
+}
+pub fn plugin_domain_rights_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().rights_calls }
+}
+pub fn plugin_domain_always_calls(&engine: &Engine, domain: N32) -> N32 {
+  let idx = domain_index(&engine.plugin_lifecycle, domain);
+  if idx < +0 { 0 } else { engine.plugin_lifecycle.domains.get(idx as N32).assume().always_calls }
+}
