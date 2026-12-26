@@ -341,3 +341,138 @@ library tests exist separately in `experiments/librw-render`).
 4. Investigate/remove latent hivm linear-net post-flush warning for
    generated string-heavy dumpers (valid JSON is currently accepted with
    warning).
+
+---
+
+## Integrated scene dump/compare + scenario expansion (`exp/librw-oracle3`, Dec 2026)
+
+Status: **implemented and verified** on branch `exp/librw-oracle3` (base
+`fd48cb6e`, all subsystems + second-wave merges).  Baseline/regression
+checklist: `slop/ORACLE_PARITY_STATUS.md`.  Owned files: `testbench/librw/**`,
+`experiments/librw-oracle/**`, `slop/ORACLE*.md`; no `vine-city/librw/**`
+changes.
+
+### What changed
+
+- **`#librw::scene` render parity path**:
+  - `testbench/librw/scene_render.vi` — Vine program module rendering
+    Infernus+wheels (corrected preprocessing) and filtered Infernus no-wheels
+    through `#librw::scene`/`#librw::render` at 320x240 front34 with the
+    oracle camera/lights/render options: clear `0x1b222c`, `CULL_NONE`,
+    `DEPTH_LEQUAL`, shade smooth, fog off, alpha test GE/10, single pass,
+    default ambient 0.4 + directional 0.7 rotated 150°, camera focal 2.1 /
+    near 0.5 / far 200 from scene bounds.  Also writes the new scene metadata
+    JSON.
+  - `testbench/librw/run_scene_parity.py` — generates a temporary entrypoint
+    under the external build dir, runs the scene render, compares against
+    `fixtures/librw_render_infernus_wheels_front34.ppm` and raw
+    `fixtures/librw_render_infernus_front34.ppm` with tolerance metrics
+    (nonbg/IoU/MAE/pct>8) and known-diff expectations, checks scene metadata
+    against oracle fixtures (16 textures/49 mip levels, geometry totals,
+    atomics/preprocessing, MatFX resolution, lights/cameras), and writes
+    `experiments/librw-oracle/results/scene_parity_report.json`.
+  - `run_parity.py` runs scene parity by default (`--skip-scene`,
+    `--scene-report`, `--scene-runs` options); it is independent of the
+    2.5min corpus and remains available with `--skip-corpus` (`make
+    parity-fast`).  Current scene run ~32s (single run; `--runs 2` verifies
+    determinism).
+- **GL3 scenarios/fixtures** (`src/render_capture.cpp` + 3 new fixtures):
+  - skinned peds `player_skinned_front34` and `wmyri_skinned_front34`
+    (extracted at run time from `gta3.dir`; plugins registered; explicit
+    `Skin::setPipeline`; metadata records `skinned_atomics=1`,
+    `skin_pipeline=gl3_skin`; bind pose with identity bone matrices because
+    no HAnim animation update is performed);
+  - `synthetic_matfx_env`: MatFX ENVMAP expected pixels
+    `(128,96,64)` from base 64 grey + 0.5 * env `(128,64,0)`, plus DUAL and
+    UVTRANSFORM panels documenting librw GL3 fallback (gl3matfx implements
+    ENVMAP only).  Vine dual/UV-transform expected semantics remain covered
+    by `experiments/librw-render2`.
+- **Data dumper/comparator hardening** (`vine_librw_dump.vi`,
+  `compare_librw_core.py`):
+  - emit/compare full HAnim hierarchies (flags/nodes/parent/interpolator/node
+    info), resolved MatFX embedded texture metadata (name/mask/filter/
+    addressing/raster format/dims/platform/type/alpha), material texture
+    raster metadata, triangle material-id histograms, atomic `matfx_effects`,
+    and exact raw-extension payload multiset (type/length/version/build/
+    FNV-1a64 hash);
+  - closed known gaps in report: `hanim_hierarchies`,
+    `matfx.embedded_texture`/`matfx.fx_texture_metadata`,
+    `material.texture.raster_metadata`, `geometry.triangles.material_counts`,
+    `raw_extensions.payload_hashes`; stale unconditional gaps for absent
+    UVAnim/UserData/pipeline are now conditional/null-checked;
+  - `geometry.mesh.serial_num` confirmed as a librw runtime counter (not DFF
+    stream data) and kept as a documented gap.
+
+### Findings / verification
+
+- `python3 vine-city/testbench/librw/run_parity.py --skip-build` (temp oracle
+  build in `/tmp/opencode/librw-oracle-build`) → **`summary.ok=true`**:
+  - Infernus+wheels data **5250/5250 checks**, 0 mismatches, 12 known-gap
+    fields; raw-extension payload hashes exact (135/135 on Infernus, 20/20
+    wheels).
+  - VC corpus **27917/27917 checks**, 0 mismatches across 14 TXDs + 12 clumps
+    (16 manifest assets), 14 known-gap fields (corpus includes `skin.rle_data`
+    + `txd.pair_dummy_textures`).
+  - GL3 render **10/10** scenarios deterministic and fixture-hash matching
+    (existing 7 hashes unchanged; new: `synthetic_matfx_env`
+    `fb6270b9b4cd7797`, `player_skinned_front34` `0043c702e3704834`,
+    `wmyri_skinned_front34` `f5e2625bf7755f39`).
+  - Scene parity `ok=true`: wheels nonbg 12359/12359, IoU 1.0, MAE
+    1.007/channel, pct>8 5.182%; no-wheels nonbg 11983/12875, IoU 0.9148,
+    MAE 4.8415, pct>8 13.534% (expected raw/unfiltered oracle vs corrected
+    filtered scene + GL3/software shading); scene metadata 10/10 checks.
+- `run_scene_parity.py --runs 2` repeated outputs identical sha256/fnv1a64
+  (wheels `e426810dac0dd8a4`, no-wheels `2fe0caf80c52955e`); default one-run
+  mode kept fast (~32s vs ~64s for two).
+- Existing fixtures regenerated via `--update-fixtures` retained byte-identical
+  PPM/JSON for the 7 prior scenarios.
+
+### Alternatives considered (new work)
+
+1. **Reuse old `librw-scene` / `librw-render` PPMs for scene parity** —
+   rejected: those use the old default options (cull back/depth LESS/two
+   pass) and not oracle-exact options; requirement is a new `#librw::scene`
+   dump/compare path.  New program renders fresh outputs with oracle options.
+2. **Use oracle fixture camera explicitly for no-wheels comparison** —
+   considered; scene path derives camera from filtered scene bounds, while raw
+   oracle uses raw unfiltered bounds.  Kept scene-derived camera and documented
+   the expected hidden-atomic/bounds difference (IoU 0.9148) instead of
+   hiding it by forcing raw camera; exact corrected wheels path still matches
+   oracle bounds/camera (IoU 1.0).
+3. **Render twice by default for determinism** — rejected for speed after
+   confirming determinism with `--runs 2`; default single run (~32s) and
+   `--runs 2` available.  Report records `determinism_verified`.
+4. **Make corpus opt-in / change `run_parity.py` defaults** — rejected:
+   existing full run must keep checking corpus; added fast `--skip-corpus`
+   (`make parity-fast`) and scene parity is independent of corpus assets.
+5. **Render skinned ped animation** — not done: GL3 skin pipeline and data
+   are exercised, but no animation clip is loaded/applied; fixtures are bind
+   pose with identity bone matrices.  HAnim hierarchy data parity is checked
+   in the data oracle instead.
+6. **Synthetic DUAL/UVTRANSFORM expected pixels in GL3** — rejected because
+   librw `gl3matfx` only implements ENVMAP (DUAL/UVTRANSFORM use fallback);
+   synthetic panels document fallback and Vine expected semantics remain in
+   `librw-render2` tests.  ENVMAP expected pixels are asserted by fixture +
+   metadata.
+7. **Add a separate synthetic DXT1/RGB565 mip scenario** — deferred: real
+   Infernus/wheels fixtures already exercise DXT1/DXT3 mip chains and the
+   data oracle compares every decoded level; synthetic_mip covers filter
+   modes.  Could be added if a GL3-upload-specific regression appears.
+8. **Add synthetic DFF with UVAnim/UserData for oracle compare** — deferred:
+   VC corpus assets in scope have no material UVAnim/UserData/2dfx chunks
+   (and wire notes synthetic DFF hits oracle NULL/driver issues); comparator
+   records those as known gaps only when present, and core/wire plugin
+   parsing has unit coverage in `librw-plugins`/`librw-wire`.
+
+### Known gaps / limitations
+
+- Remaining data known gaps: `atomic.bounding_spheres`, `atomic.pipeline`,
+  `cameras`/`lights` (empty in corpus), `decoded.unique_rgba`,
+  `frame.children_object_list`, `geometry.mesh.serial_num` (runtime),
+  `material.ref_count`, `skin.rle_data`, `texture.raw_stride/ref_count/
+  user_data/raw_extensions`, `txd.pair_dummy_textures`.
+- GL3 vs Vine software shading pixel differences are expected; scene parity
+  uses tolerance thresholds and exact coverage for corrected wheels, not
+  byte-exact pixels.
+- Scene render cost ~32s for two views; full corpus run ~2.5min.
+- No GPU/device acceleration; all rendering semantics remain Vine software.

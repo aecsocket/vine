@@ -23,6 +23,9 @@ FNV_FIELDS = {
 }
 
 COMP_MAP = {"DXT1": 1, "DXT2": 2, "DXT3": 3, "DXT4": 4, "DXT5": 5}
+FILTER_MAP = {"NEAREST": 1, "LINEAR": 2, "MIPNEAREST": 3, "MIPLINEAR": 4,
+              "LINEARMIPNEAREST": 5, "LINEARMIPLINEAR": 6}
+ADDR_MAP = {"WRAP": 1, "MIRROR": 2, "CLAMP": 3, "BORDER": 4}
 
 
 def hx(v) -> str:
@@ -152,6 +155,32 @@ def compare_txd(v: dict, o: dict) -> AssetCheck:
     return c
 
 
+def compare_texture_ref(c: AssetCheck, p: str, vt, ot):
+    """Compare a resolved RenderWare texture reference (material / MatFX)."""
+    if ot is None:
+        c.eq(p, vt, None)
+        return
+    if vt is None:
+        c.check(p + "_present", False, {"vine": None, "oracle": ot.get("name")})
+        return
+    c.eq(p + ".name", vt.get("name"), ot.get("name"))
+    c.eq(p + ".mask", vt.get("mask"), ot.get("mask"))
+    c.eq(p + ".filter_addressing", vt.get("filter_addressing"), ot.get("filter_addressing"))
+    if "filter_raw" in ot:
+        c.eq(p + ".filter_raw", vt.get("filter_raw"), ot.get("filter_raw"))
+    if "filter" in ot:
+        c.eq(p + ".filter", vt.get("filter_raw"), FILTER_MAP.get(ot.get("filter")))
+    if "address_u" in ot:
+        c.eq(p + ".address_u", vt.get("address_u_raw"), ADDR_MAP.get(ot.get("address_u")))
+    if "address_v" in ot:
+        c.eq(p + ".address_v", vt.get("address_v_raw"), ADDR_MAP.get(ot.get("address_v")))
+    c.eq(p + ".has_raster", vt.get("has_raster"), ot.get("has_raster"))
+    if ot.get("has_raster"):
+        for k in ("raster_format", "width", "height", "depth", "platform",
+                  "raster_type", "format_has_alpha"):
+            c.eq(f"{p}.{k}", vt.get(k), ot.get(k))
+
+
 def compare_matfx(c: AssetCheck, p: str, vm, om):
     if om is None:
         c.eq(p + ".matfx", vm, None)
@@ -172,10 +201,34 @@ def compare_matfx(c: AssetCheck, p: str, vm, om):
                             tol=1e-5)
                 else:
                     c.eq(f"{p}.matfx.fx[{i}].{k}", vf.get(k), of.get(k))
-        if of.get("texture") is not None or of.get("bumped_texture") is not None:
-            c.known_gaps.add("matfx.embedded_texture")
-    if om.get("fx") and len(om["fx"]) > 1:
-        c.known_gaps.add("matfx.fx_texture_metadata")
+        for key in ("texture", "bumped_texture"):
+            if key in of or vf.get(key) is not None:
+                compare_texture_ref(c, f"{p}.matfx.fx[{i}].{key}",
+                                    vf.get(key), of.get(key))
+
+
+def compare_hanim_hierarchy(c: AssetCheck, p: str, vh: dict, oh: dict):
+    for k in ("index", "flags", "num_nodes", "has_matrices",
+              "parent_frame", "parent_hierarchy"):
+        c.eq(f"{p}.{k}", vh.get(k), oh.get(k))
+    vi = vh.get("interpolator") or {}
+    oi = oh.get("interpolator") or {}
+    if oi is None:
+        c.eq(p + ".interpolator", vi, None)
+    else:
+        for k in ("max_interp_keyframe_size", "current_interp_keyframe_size",
+                  "current_anim_keyframe_size", "num_nodes"):
+            c.eq(f"{p}.interpolator.{k}", vi.get(k), oi.get(k))
+        c.close(f"{p}.interpolator.current_time",
+                vi.get("current_time"), oi.get("current_time"), 1e-5)
+        c.eq(f"{p}.interpolator.current_anim",
+             vi.get("current_anim"), oi.get("current_anim"))
+    vn = vh.get("node_info") or []
+    on = oh.get("node_info") or []
+    if c.eq(p + ".node_count", len(vn), len(on)):
+        for j, (nx, ny) in enumerate(zip(vn, on)):
+            for k in ("id", "index", "flags", "frame"):
+                c.eq(f"{p}.node[{j}].{k}", nx.get(k), ny.get(k))
 
 
 def compare_clump(v: dict, o: dict) -> AssetCheck:
@@ -211,14 +264,16 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                     c.eq(p + ".hanim.has_hierarchy", vhan.get("has_hierarchy"),
                          ohan.get("has_hierarchy"))
             c.known_gaps.add("frame.children_object_list")
-            c.known_gaps.add("frame.user_data")
-    # hanim hierarchies
+            if b.get("user_data") is not None:
+                c.known_gaps.add("frame.user_data")
+            else:
+                c.eq(p + ".user_data", a.get("user_data"), None)
+    # hanim hierarchies (parsed from frame ID_HANIM plugin payloads)
     oh = o.get("hanim_hierarchies") or []
     vh = v.get("hanim_hierarchies") or []
-    if oh:
-        c.known_gaps.add("hanim_hierarchies")
-    else:
-        c.eq("hanim_hierarchies", len(vh), 0)
+    if c.eq("hanim_hierarchy_count", len(vh), len(oh)):
+        for hi, (vhier, ohier) in enumerate(zip(vh, oh)):
+            compare_hanim_hierarchy(c, f"hanim[{hi}]", vhier, ohier)
     # atomics
     va = v.get("atomics") or []
     oa = o.get("atomics") or []
@@ -228,7 +283,16 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
             c.eq(p + ".frame", a.get("frame"), b.get("frame"))
             c.eq(p + ".geometry", a.get("geometry"), b.get("geometry"))
             c.eq(p + ".flags", a.get("flags"), b.get("flags"))
-            c.known_gaps.add("atomic.plugins_world_bounds")
+            c.eq(p + ".matfx_effects", a.get("matfx_effects"), b.get("matfx_effects"))
+            if b.get("legacy_skin_hierarchy", -1) != -1:
+                c.known_gaps.add("atomic.legacy_skin_hierarchy")
+            else:
+                c.eq(p + ".legacy_skin_hierarchy", a.get("legacy_skin_hierarchy"), -1)
+            if b.get("pipeline") is not None:
+                c.known_gaps.add("atomic.pipeline")
+            else:
+                c.eq(p + ".pipeline", a.get("pipeline"), None)
+            c.known_gaps.add("atomic.bounding_spheres")
     # geometries
     vg = v.get("geometries") or []
     og = o.get("geometries") or []
@@ -278,7 +342,9 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                 c.eq(p + ".triangles.count", vtri.get("count"), otri.get("count"))
                 c.eq(p + ".triangles.present", vtri.get("present"), otri.get("present"))
                 c.eq(p + ".triangles.hash", vtri.get("hash"), otri.get("hash"))
-                c.known_gaps.add("geometry.triangles.material_counts")
+                if otri.get("material_counts") is not None:
+                    c.eq(p + ".triangles.material_counts",
+                         vtri.get("material_counts"), otri.get("material_counts"))
             vmh = a.get("mesh")
             omh = b.get("mesh")
             if omh is None:
@@ -288,6 +354,9 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
             else:
                 for k in ("flags", "tristrip", "num_meshes", "total_indices"):
                     c.eq(f"{p}.mesh.{k}", vmh.get(k), omh.get(k))
+                # librw assigns MeshHeader::serialNum at runtime (buildMeshes),
+                # not in the DFF stream; Vine core leaves it 0.
+                c.known_gaps.add("geometry.mesh.serial_num")
                 vms = vmh.get("meshes") or []
                 oms = omh.get("meshes") or []
                 if c.eq(p + ".mesh.mesh_count", len(vms), len(oms)):
@@ -295,7 +364,6 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                         c.eq(f"{p}.mesh[{mi}].num_indices", x.get("num_indices"), y.get("num_indices"))
                         c.eq(f"{p}.mesh[{mi}].material_index", x.get("material_index"), y.get("material_index"))
                         c.eq(f"{p}.mesh[{mi}].indices_hash", x.get("indices_hash"), y.get("indices_hash"))
-                c.known_gaps.add("geometry.mesh.serial_num")
             # skin
             vsk = a.get("skin")
             osk = b.get("skin")
@@ -311,6 +379,10 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                           "used_bones_hash"):
                     c.eq(f"{p}.skin.{k}", vsk.get(k), osk.get(k))
                 c.known_gaps.add("skin.rle_data")
+            if b.get("user_data") is not None:
+                c.known_gaps.add("geometry.user_data")
+            else:
+                c.eq(p + ".user_data", a.get("user_data"), None)
             # morph target hashes
             vmt = a.get("morph_targets") or []
             omt = b.get("morph_targets") or []
@@ -337,23 +409,14 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                                 x.get("surface_props", {}).get(k),
                                 y.get("surface_props", {}).get(k), 1e-5)
                     c.eq(mp + ".textured", x.get("textured"), y.get("textured"))
-                    xt = x.get("texture")
-                    yt = y.get("texture")
-                    if yt is None:
-                        c.eq(mp + ".texture", xt, None)
-                    elif xt is None:
-                        c.check(mp + ".texture_present", False, {"vine": None, "oracle": yt.get("name")})
-                    else:
-                        for k in ("name", "mask", "filter_addressing"):
-                            c.eq(f"{mp}.texture.{k}", xt.get(k), yt.get(k))
-                        c.known_gaps.add("material.texture.raster_metadata")
+                    compare_texture_ref(c, mp + ".texture",
+                                        x.get("texture"), y.get("texture"))
                     compare_matfx(c, mp, x.get("matfx"), y.get("matfx"))
-                    if y.get("uvanim") is not None:
-                        c.known_gaps.add("material.uvanim")
-                    if y.get("user_data") is not None:
-                        c.known_gaps.add("material.user_data")
-                    if y.get("pipeline") is not None:
-                        c.known_gaps.add("material.pipeline")
+                    for key in ("uvanim", "user_data", "pipeline"):
+                        if y.get(key) is not None:
+                            c.known_gaps.add("material." + key)
+                        else:
+                            c.eq(f"{mp}.{key}", x.get(key), None)
                     c.known_gaps.add("material.ref_count")
     # world bounds
     vwb = v.get("world_bounds") or {}
@@ -371,7 +434,9 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
                   "indices"):
             c.eq("totals." + k, vt.get(k), ot.get(k))
     # plugin inventory (available plugin chunks) vs oracle raw extension types.
-    oc = Counter(e.get("type") for e in (o.get("raw_extensions") or []))
+    oexts = o.get("raw_extensions") or []
+    vexts = v.get("raw_extensions") or []
+    oc = Counter(e.get("type") for e in oexts)
     vc = Counter(int(x) for x in (v.get("plugin_ids") or []))
     # NODENAME names are parsed into frame names in Vine; still present in
     # core frame plugins.  Compare all plugin chunk IDs we observed.
@@ -381,11 +446,27 @@ def compare_clump(v: dict, o: dict) -> AssetCheck:
         else:
             c.check("plugin_ids_inventory", False,
                     {"vine": dict(sorted(vc.items())), "oracle": dict(sorted(oc.items()))})
-    c.known_gaps.update([
-        "geometry.plugin_ids", "geometry.user_data", "geometry.extra_colors",
-        "geometry.2dfx_collision_raw_payloads", "raw_extensions.payload_hashes",
-        "lights", "cameras",
-    ])
+    # Full plugin payload hashes/versions match the raw extension scan.
+    if oexts:
+        def ext_key(e):
+            return (int(e.get("type")), int(e.get("length", 0)),
+                    str(e.get("payload_hash", "")).lower(),
+                    int(e.get("version", 0)), int(e.get("build", 0)))
+        vtup = Counter(ext_key(e) for e in vexts)
+        otup = Counter(ext_key(e) for e in oexts)
+        c.check("raw_extensions_payloads", vtup == otup, {
+            "vine_count": len(vexts), "oracle_count": len(oexts),
+            "only_vine": list((vtup - otup).items())[:4],
+            "only_oracle": list((otup - vtup).items())[:4],
+        })
+    else:
+        c.eq("raw_extensions_empty", len(vexts), 0)
+    ext_types = set(oc)
+    if 0x0253F2F9 in ext_types:
+        c.known_gaps.add("geometry.extra_colors")
+    if ext_types & {0x0253F2F8, 0x0253F2FA}:
+        c.known_gaps.add("geometry.2dfx_collision_raw_payloads")
+    c.known_gaps.update(["lights", "cameras"])
     if (o.get("lights") or []) or (o.get("cameras") or []):
         c.known_gaps.add("clump.lights_cameras_objects")
     return c

@@ -1,7 +1,7 @@
 BUILD_DIR ?= /tmp/opencode/librw-oracle-build
 PYTHON ?= python3
 
-.PHONY: all build dump render oracle compare render-fixture parity corpus clean
+.PHONY: all build dump render oracle compare render-fixture parity parity-fast scene-parity corpus clean
 
 all: build
 
@@ -25,6 +25,12 @@ render-fixture:
 
 parity:
 	$(PYTHON) run_parity.py
+
+parity-fast:
+	$(PYTHON) run_parity.py --skip-build --skip-corpus
+
+scene-parity:
+	$(PYTHON) run_scene_parity.py
 
 corpus:
 	$(PYTHON) run_corpus.py

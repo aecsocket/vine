@@ -19,7 +19,8 @@
  *
  * Synthetic scenario mode:
  *   render_capture --scenario synthetic_alpha|synthetic_lighting|
- *                  synthetic_fog|synthetic_mip|synthetic_im2d_charset
+ *                  synthetic_fog|synthetic_mip|synthetic_matfx_env|
+ *                  synthetic_im2d_charset
  *                  --out OUT.ppm [--meta OUT.json]
  *                  [--width W --height H] [--clear RRGGBB]
  */
@@ -784,6 +785,18 @@ runModel(const Args &args)
 		}
 	}
 
+	// Attach the GL3 skin pipeline to any geometry carrying ID_SKIN data
+	// (librw's skinAlways callback normally does this on stream read; making
+	// it explicit documents the skinned-ped scenario + counts it in metadata).
+	int skinnedAtomics = 0;
+	FORLIST(lnk, clump->atomics){
+		Atomic *a = Atomic::fromClump(lnk);
+		if(a->geometry && Skin::get(a->geometry)){
+			Skin::setPipeline(a, 1);
+			skinnedAtomics++;
+		}
+	}
+
 	// Optional texture filter override (applies to loaded dictionaries).
 	if(!args.filterOverride.empty()){
 		int f = parseFilterName(args.filterOverride);
@@ -869,6 +882,12 @@ runModel(const Args &args)
 	         wheelAttached, filtered,
 	         (args.filterHidden || wheelAttached) ? "corrected" : "none",
 	         wheelDetail.c_str(), args.cull, args.ztest, args.zwrite);
+	if(skinnedAtomics > 0){
+		size_t n = strlen(extra);
+		snprintf(extra + n, sizeof(extra) - n,
+		         ",\"skinned_atomics\":%d,\"skin_pipeline\":\"gl3_skin\"",
+		         skinnedAtomics);
+	}
 	int rc = captureImage(cam, args, extra, target, up);
 
 	world->removeCamera(cam);
@@ -969,6 +988,67 @@ addQuad(Clump *clump, Frame *root, const QuadParams &q)
 	geo->destroy();
 	a->setFrame(root);
 	a->setFlags(Atomic::COLLISIONTEST | Atomic::RENDER);
+	clump->addAtomic(a);
+}
+
+static void
+addMatfxQuad(Clump *clump, Frame *root,
+             float x0, float y0, float x1, float y1, float z,
+             Texture *baseTex, Texture *envTex, Texture *dualTex,
+             uint32 fxType, float envCoef)
+{
+	uint32 flags = Geometry::POSITIONS | Geometry::MODULATE | Geometry::PRELIT;
+	if(baseTex) flags |= Geometry::TEXTURED;
+	Geometry *geo = Geometry::create(4, 2, flags);
+	V3d verts[4] = {
+		{x0, y1, z}, {x1, y1, z}, {x1, y0, z}, {x0, y0, z}
+	};
+	TexCoords uvs[4] = {{0,0}, {1,0}, {1,1}, {0,1}};
+	for(int i = 0; i < 4; i++){
+		geo->morphTargets[0].vertices[i] = verts[i];
+		geo->colors[i] = RGBA{255, 255, 255, 255};
+		if(baseTex) geo->texCoords[0][i] = uvs[i];
+	}
+	geo->triangles[0].v[0] = 0; geo->triangles[0].v[1] = 1; geo->triangles[0].v[2] = 2;
+	geo->triangles[0].matId = 0;
+	geo->triangles[1].v[0] = 0; geo->triangles[1].v[1] = 2; geo->triangles[1].v[2] = 3;
+	geo->triangles[1].matId = 0;
+
+	Material *mat = Material::create();
+	mat->color = RGBA{255, 255, 255, 255};
+	mat->surfaceProps.ambient = 0.0f;
+	mat->surfaceProps.specular = 0.0f;
+	mat->surfaceProps.diffuse = 1.0f;
+	if(baseTex) mat->setTexture(baseTex);
+	if(fxType != 0){
+		MatFX::setEffects(mat, fxType);
+		MatFX *mfx = MatFX::get(mat);
+		if(fxType == MatFX::ENVMAP){
+			mfx->setEnvTexture(envTex);
+			mfx->setEnvCoefficient(envCoef);
+			mfx->setEnvFBAlpha(false);
+		}else if(fxType == MatFX::DUAL){
+			mfx->setDualTexture(dualTex);
+			mfx->setDualSrcBlend(BLENDSRCALPHA);
+			mfx->setDualDestBlend(BLENDINVSRCALPHA);
+		}else if(fxType == MatFX::UVTRANSFORM){
+			static Matrix uvBase, uvDual;
+			uvBase.setIdentity(); uvDual.setIdentity();
+			uvBase.pos.x = 0.5f;
+			mfx->setUVTransformMatrices(&uvBase, &uvDual);
+		}
+	}
+	geo->matList.appendMaterial(mat);
+	mat->destroy();
+	geo->calculateBoundingSphere();
+	geo->buildMeshes();
+
+	Atomic *a = Atomic::create();
+	a->setGeometry(geo, 0);
+	geo->destroy();
+	a->setFrame(root);
+	a->setFlags(Atomic::COLLISIONTEST | Atomic::RENDER);
+	if(fxType != 0) MatFX::enableEffects(a);
 	clump->addAtomic(a);
 }
 
@@ -1189,6 +1269,86 @@ runSyntheticMip(const Args &args)
 	return rc;
 }
 
+static int
+runSyntheticMatfxEnv(const Args &args)
+{
+	World *world = World::create();
+	V3d center; float radius;
+	Clump *clump = makeSyntheticClump(world, center, radius);
+	Frame *root = clump->getFrame();
+
+	// Panel 0: ENVMAP (supported by librw gl3matfx): base 64 grey +
+	// coefficient 0.5 * env (128,64,0) => expected (128,96,64).
+	Texture *base0 = makeFlatTexture(8, 8, false, [](int, int, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a){
+		r = 64; g = 64; b = 64; a = 255;
+	});
+	Texture *env0 = makeFlatTexture(16, 16, false, [](int, int, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a){
+		r = 128; g = 64; b = 0; a = 255;
+	});
+	if(base0 && env0){
+		base0->setFilter(Texture::NEAREST); base0->setAddressU(Texture::CLAMP); base0->setAddressV(Texture::CLAMP);
+		env0->setFilter(Texture::NEAREST); env0->setAddressU(Texture::CLAMP); env0->setAddressV(Texture::CLAMP);
+		addMatfxQuad(clump, root, -3.4f, -1.4f, -1.2f, 1.4f, 0.0f,
+		             base0, env0, nil, MatFX::ENVMAP, 0.5f);
+	}
+	// Panel 1: DUAL — librw gl3matfx only implements ENVMAP and falls back
+	// to the default shader (base texture only) for DUAL/UVTRANSFORM.
+	Texture *base1 = makeFlatTexture(8, 8, false, [](int, int, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a){
+		r = 40; g = 80; b = 40; a = 255;
+	});
+	Texture *dual1 = makeFlatTexture(8, 8, false, [](int, int, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a){
+		r = 0; g = 0; b = 120; a = 255;
+	});
+	if(base1 && dual1){
+		base1->setFilter(Texture::NEAREST); base1->setAddressU(Texture::CLAMP); base1->setAddressV(Texture::CLAMP);
+		dual1->setFilter(Texture::NEAREST); dual1->setAddressU(Texture::CLAMP); dual1->setAddressV(Texture::CLAMP);
+		addMatfxQuad(clump, root, -1.1f, -1.4f, 1.1f, 1.4f, 0.0f,
+		             base1, nil, dual1, MatFX::DUAL, 0.0f);
+	}
+	// Panel 2: UVTRANSFORM — same GL3 fallback (base texture only; transform
+	// is not applied by librw gl3matfx).
+	Texture *base2 = makeFlatTexture(8, 8, false, [](int, int, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a){
+		r = 80; g = 40; b = 80; a = 255;
+	});
+	if(base2){
+		base2->setFilter(Texture::NEAREST); base2->setAddressU(Texture::CLAMP); base2->setAddressV(Texture::CLAMP);
+		addMatfxQuad(clump, root, 1.2f, -1.4f, 3.4f, 1.4f, 0.0f,
+		             base2, nil, nil, MatFX::UVTRANSFORM, 0.0f);
+	}
+	if(base0) base0->destroy();
+	if(env0) env0->destroy();
+	if(base1) base1->destroy();
+	if(dual1) dual1->destroy();
+	if(base2) base2->destroy();
+
+	V3d eye = args.customEye ? args.eye : V3d{0, 0, 6};
+	V3d target = args.customTarget ? args.target : V3d{0, 0, 0};
+	V3d up = args.customUp ? args.up : V3d{0, 1, 0};
+	V3d ce, ct, cu;
+	Camera *cam = createCamera(args, eye, target, up, ce, ct, cu);
+	world->addCamera(cam);
+	RGBA bg; bg.red=(args.clear>>16)&0xFF; bg.green=(args.clear>>8)&0xFF; bg.blue=args.clear&0xFF; bg.alpha=255;
+	cam->clear(&bg, Camera::CLEARIMAGE | Camera::CLEARZ);
+	cam->beginUpdate();
+	SetRenderState(CULLMODE, CULLNONE);
+	SetRenderState(ZTESTENABLE, 0);
+	SetRenderState(ZWRITEENABLE, 0);
+	world->render();
+	cam->endUpdate();
+	int rc = captureImage(cam, args,
+		"\"panels\":\"matfx_env,matfx_dual_gl3_fallback,matfx_uvtransform_gl3_fallback\","
+		"\"expected_matfx_env_rgb\":[128,96,64]"
+		",\"expected_dual_fallback_rgb\":[40,80,40]"
+		",\"expected_uvtransform_fallback_rgb\":[80,40,80]"
+		",\"gl3_matfx_supported\":\"ENVMAP only\"", target, up);
+	world->removeCamera(cam);
+	destroyCamera(cam);
+	world->removeClump(clump);
+	clump->destroy();
+	world->destroy();
+	return rc;
+}
+
 static void
 im2dVertex(RWDEVICE::Im2DVertex &v, float x, float y, float recipZ, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
@@ -1318,6 +1478,7 @@ main(int argc, char **argv)
 	else if(sc == "synthetic_lighting") rc = runSyntheticLighting(args);
 	else if(sc == "synthetic_fog") rc = runSyntheticFog(args);
 	else if(sc == "synthetic_mip") rc = runSyntheticMip(args);
+	else if(sc == "synthetic_matfx_env") rc = runSyntheticMatfxEnv(args);
 	else if(sc == "synthetic_im2d_charset") rc = runSyntheticIm2dCharset(args);
 	else if(!sc.empty()){
 		fprintf(stderr, "render_capture: unknown scenario %s\n", sc.c_str());

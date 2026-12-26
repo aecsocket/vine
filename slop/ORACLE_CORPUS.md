@@ -181,3 +181,58 @@ Requires VC install at `vine-city/references/gtavc` (override
 `GTAVC_ASSET_DIR`), librw reference clone (`LIBRW_REF` or main checkout path),
 and SDL2 runtime for GL3 scenarios.  Temp outputs:
 `/tmp/opencode/librw-oracle-build`, `/tmp/opencode/librw-oracle-parity`.
+
+---
+
+## Parity closure pass — integrated scene compare, skinned ped, MatFX, wire fields (`exp/librw-oracle3`, Dec 2026)
+
+Status: **implemented and verified** on branch `exp/librw-oracle3` (base
+`fd48cb6e`); regression baseline: `slop/ORACLE_PARITY_STATUS.md`.  Cross-links:
+`slop/ORACLE.md`, `slop/LIBRW_SCENE.md`, `slop/LIBRW_WIRE.md`.
+
+- **Data dumper/comparator hardening (`vine_librw_dump.vi`,
+  `compare_librw_core.py`)**:
+  - emits `hanim_hierarchies` from frame ID_HANIM payloads (player/wmyri
+    24-node hierarchy matches oracle exactly: flags, parent frame, interpolator,
+    node_info ids/flags/index/frame);
+  - emits MatFX embedded texture metadata via plugin-wire
+    `resolve_matfx_texture_ref` + TXD lookup (name/mask/filter/addressing/
+    raster format/dims/depth/platform/raster_type/format_has_alpha), and full
+    material texture raster metadata;
+  - emits triangle `material_counts`, atomic `matfx_effects`, and `raw_extensions`
+    entries with exact payload length/hash/version/build (multiset compare to
+    oracle raw extension scan; Infernus 135 entries, wheels 20, all corpus
+    assets exact);
+  - closed gap list to 12 fields (Infernus) / 14 (corpus) as recorded in
+    `parity_report.json`; typed UVAnim/UserData/2dfx/extra-color/collision
+    remain absent from the selected VC corpus, so those gaps are only recorded
+    if encountered; `geometry.mesh.serial_num` is a librw runtime counter and
+    stays documented as a known gap.
+  - Current results: Infernus+wheels **5250/5250 checks**, corpus
+    **27917/27917 checks** across 14 TXDs + 12 clumps, 0 mismatches.
+- **GL3 render fixtures expanded** (`render_capture.cpp` + `fixtures/`):
+  - skinned ped bind-pose fixtures `player_skinned_front34`
+    (`0043c702e3704834`, nonbg 4865) and `wmyri_skinned_front34`
+    (`f5e2625bf7755f39`, nonbg 5119); assets extracted from `gta3.img` at run
+    time into `/tmp/opencode/librw-oracle-parity/corpus`; GL3 Skin plugin
+    pipeline attached explicitly (`skinned_atomics=1`,
+    `skin_pipeline=gl3_skin`); HAnim hierarchy parsed but no animation update
+    (identity bind-pose bone matrices).
+  - `synthetic_matfx_env` (`fb6270b9b4cd7797`, 160x120, nonbg 8004, 4 colors):
+    ENVMAP panel expected RGB `(128,96,64)` verified; DUAL `(40,80,40)` and
+    UVTRANSFORM `(80,40,80)` panels document librw GL3 fallback (gl3matfx
+    implements ENVMAP only; Vine dual/UV expected semantics covered by
+    `librw-render2` tests).
+  - 10 fixtures total, all deterministic twice and fixture-hash matching;
+    existing 7 fixture hashes unchanged.
+- **Scene render parity**: `testbench/librw/scene_render.vi` +
+  `run_scene_parity.py` → `experiments/librw-oracle/results/
+  scene_parity_report.json`; integrated into `run_parity.py` (independent of
+  corpus, ~32 s; `--skip-scene`/`--scene-runs`/`--skip-corpus` options).
+  Corrected Infernus+wheels: nonbg 12359/12359, IoU 1.0, MAE 1.007/channel,
+  pct>8 5.182% (GL3 vs software shading only).  Filtered no-wheels vs raw
+  oracle: nonbg 11983/12875, IoU 0.9148, MAE 4.8415, pct>8 13.534% (hidden
+  `_dam/_vlo/_lo` atomics + raw bounds/camera vs corrected filtered scene);
+  scene metadata 10/10 checks (16 textures/49 mip levels hashes, 13 geoms /
+  2542 verts / 2025 tris / 44 mats, atomics/preprocessing, MatFX resolution,
+  lights/cameras).

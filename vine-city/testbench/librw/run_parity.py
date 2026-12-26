@@ -30,9 +30,11 @@ BUILD = Path(os.environ.get("LIBRW_ORACLE_BUILD", "/tmp/opencode/librw-oracle-bu
 WORK = Path(os.environ.get("LIBRW_PARITY_WORK", "/tmp/opencode/librw-oracle-parity"))
 ASSETS = ROOT / "vine-city/references/gtavc"
 REPORT_DEFAULT = ROOT / "vine-city/experiments/librw-oracle/results/parity_report.json"
+SCENE_REPORT_DEFAULT = ROOT / "vine-city/experiments/librw-oracle/results/scene_parity_report.json"
 VINE_RENDER_OUT = ROOT / "vine-city/experiments/librw-render/out"
 
 sys.path.insert(0, str(HERE))
+import run_corpus as corpus_runner  # noqa: E402
 
 
 def run(cmd, **kw):
@@ -110,12 +112,29 @@ def compare_ppm(a: Path, b: Path, clear_hex: str):
     }
 
 
-def scenario_defs(asset_root: Path) -> list[dict]:
+def extract_manifest_assets(ids, asset_root: Path, work_dir: Path):
+    manifest = json.loads((HERE / "corpus_manifest.json").read_text())
+    cache = {}
+    out = {}
+    for asset in manifest["assets"]:
+        if asset["id"] not in ids:
+            continue
+        paths = {}
+        for key in ("dff", "txd"):
+            if key in asset:
+                paths[key] = corpus_runner.resolve_asset(
+                    asset[key], asset_root, work_dir, cache)
+        out[asset["id"]] = paths
+    return out
+
+
+def scenario_defs(asset_root: Path, extra_assets: dict | None = None) -> list[dict]:
     inf_dff = asset_root / "extracted/infernus.dff"
     inf_txd = asset_root / "extracted/infernus.txd"
     wh_dff = asset_root / "models/generic/wheels.DFF"
     wh_txd = asset_root / "models/generic/wheels.TXD"
-    return [
+    extra_assets = extra_assets or {}
+    defs = [
         {
             "name": "infernus_front34",
             "scenario": "model",
@@ -171,7 +190,26 @@ def scenario_defs(asset_root: Path) -> list[dict]:
             "width": 160, "height": 120, "clear": "1b222c",
             "args": ["--scenario", "synthetic_im2d_charset", "--width", "160", "--height", "120"],
         },
+        {
+            "name": "synthetic_matfx_env",
+            "scenario": "synthetic_matfx_env",
+            "description": "MatFX ENVMAP expected pixels (base 64 + 0.5*env(128,64,0)=128,96,64); DUAL/UVTRANSFORM GL3 fallback panels documented",
+            "width": 160, "height": 120, "clear": "1b222c",
+            "args": ["--scenario", "synthetic_matfx_env", "--width", "160", "--height", "120"],
+        },
     ]
+    for ped in ("player", "wmyri"):
+        paths = extra_assets.get(ped)
+        if paths and "dff" in paths and "txd" in paths:
+            defs.append({
+                "name": f"{ped}_skinned_front34",
+                "scenario": "model",
+                "description": f"Skinned ped {ped} (Skin/HAnim plugins; GL3 skin pipeline attached, bind-pose identity bone matrices)",
+                "width": 320, "height": 240, "clear": "1b222c",
+                "args": ["--dff", str(paths["dff"]), "--txd", str(paths["txd"]),
+                         "--view", "front34", "--width", "320", "--height", "240"],
+            })
+    return defs
 
 
 def sha256(path: Path) -> str:
@@ -183,6 +221,9 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--skip-corpus", action="store_true")
     ap.add_argument("--skip-render", action="store_true")
+    ap.add_argument("--skip-scene", action="store_true")
+    ap.add_argument("--scene-report", default=str(SCENE_REPORT_DEFAULT))
+    ap.add_argument("--scene-runs", type=int, default=1)
     ap.add_argument("--update-fixtures", action="store_true",
                     help="write freshly captured render PPM/JSON into fixtures/")
     ap.add_argument("--work-dir", default=str(WORK))
@@ -290,7 +331,9 @@ def main() -> int:
     render_report = {"scenarios": [], "all_deterministic": True,
                      "all_fixture_matches": True}
     if not args.skip_render:
-        for idx, sc in enumerate(scenario_defs(ASSETS)):
+        extra_assets = extract_manifest_assets(
+            {"player", "wmyri"}, ASSETS, WORK / "corpus")
+        for idx, sc in enumerate(scenario_defs(ASSETS, extra_assets)):
             name = sc["name"]
             fixture_ppm = fixtures / f"librw_render_{name}.ppm"
             fixture_json = fixtures / f"librw_render_{name}.json"
@@ -394,6 +437,48 @@ def main() -> int:
         })
     report["render"] = render_report
 
+    # ------------------------------------------------------------------
+    # #librw::scene render parity (fast; independent of corpus)
+    # ------------------------------------------------------------------
+    scene_summary = {"ok": True, "skipped": True}
+    if not args.skip_scene:
+        scene_report_path = Path(args.scene_report)
+        r = run([
+            sys.executable, str(HERE / "run_scene_parity.py"),
+            "--out-dir", str(WORK / "scene"),
+            "--report", str(scene_report_path),
+            "--asset-root", str(ASSETS),
+            "--runs", str(args.scene_runs),
+        ])
+        if r.returncode != 0:
+            failures.append("scene_parity_failed")
+        if scene_report_path.exists():
+            sr = json.loads(scene_report_path.read_text())
+            scene_summary = sr.get("summary", {})
+            report["scene_parity"] = {
+                "report": str(scene_report_path),
+                "summary": scene_summary,
+                "renders": {
+                    name: {
+                        "metrics": entry.get("metrics"),
+                        "checks": entry.get("checks"),
+                        "ok": entry.get("ok"),
+                        "known_diffs": entry.get("known_diffs"),
+                    }
+                    for name, entry in sr.get("renders", {}).items()
+                },
+                "metadata": sr.get("metadata"),
+            }
+            if not scene_summary.get("ok", False):
+                if "scene_parity_failed" not in failures:
+                    failures.append("scene_parity_failed")
+        else:
+            failures.append("scene_parity_report_missing")
+            scene_summary = {"ok": False, "failures": ["report_missing"]}
+    report["scene_parity"] = report.get("scene_parity", {
+        "skipped": True, "summary": scene_summary,
+    })
+
     # Known data gaps from comparison reports (not failures; documented).
     gaps = sorted(set(
         report["data"].get("infernus_wheels", {}).get("known_gaps", [])
@@ -421,10 +506,13 @@ def main() -> int:
         render_report.get("all_deterministic", True)
         and (render_report.get("all_fixture_matches", True) or args.update_fixtures)
     )
+    scene_ok = bool(scene_summary.get("ok", True)) if not args.skip_scene else True
     report["summary"] = {
-        "ok": data_ok and render_ok and not failures,
+        "ok": data_ok and render_ok and scene_ok and not failures,
         "data_ok": data_ok,
         "render_ok": render_ok,
+        "scene_ok": scene_ok,
+        "scene_skipped": bool(args.skip_scene),
         "failures": sorted(set(failures)),
         "known_diffs": known_diffs,
         "infernus_checks": report["data"].get("infernus_wheels", {}).get("summary", {}).get("checks"),
@@ -437,13 +525,17 @@ def main() -> int:
             1 for s in render_report.get("scenarios", []) if s["deterministic"]),
         "render_scenarios_fixture_match": sum(
             1 for s in render_report.get("scenarios", []) if s["fixture_match"]),
+        "scene_deterministic": scene_summary.get("deterministic"),
+        "scene_wheels_metrics": scene_summary.get("wheels_metrics"),
+        "scene_nowheels_metrics": scene_summary.get("nowheels_metrics"),
+        "scene_metadata_checks": scene_summary.get("metadata_checks"),
     }
     out = Path(args.report)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"parity summary: ok={report['summary']['ok']} data_ok={data_ok} "
-          f"render_ok={render_ok} failures={report['summary']['failures']} "
-          f"-> {out}")
+          f"render_ok={render_ok} scene_ok={scene_ok} "
+          f"failures={report['summary']['failures']} -> {out}")
     if "infernus_wheels" in report["data"]:
         s = report["data"]["infernus_wheels"]["summary"]
         print(f"  infernus+wheels data: {s['matched']}/{s['checks']} checks, "
@@ -459,6 +551,13 @@ def main() -> int:
                   f"nonbg={sc['non_background_pixels']} colors={sc['unique_colors']}")
         for k, v in render_report.get("vs_vine_existing", {}).items():
             print(f"  vs Vine {k}: {v['diff']}")
+    if not args.skip_scene:
+        for name, entry in report.get("scene_parity", {}).get("renders", {}).items():
+            m = entry.get("metrics") or {}
+            print(f"  scene {name}: IoU={m.get('nonbg_iou')} "
+                  f"MAE={m.get('mean_abs_channel')} "
+                  f"pct>8={m.get('pct_pixels_diff_gt8')} ok={entry.get('ok')}")
+        print(f"  scene metadata: {scene_summary.get('metadata_checks')} ok={scene_ok}")
     return 0 if report["summary"]["ok"] else 1
 
 

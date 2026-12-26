@@ -13,9 +13,11 @@ Artifacts:
 - `src/render_capture.cpp` — GL3 offscreen rendering oracle.  Uses SDL2's
   `offscreen` EGL driver (Mesa llvmpipe) to render a DFF(+TXD) model scene
   (with optional corrected wheels attachment / hidden-atomic filtering and
-  configurable camera/lights/fog/render states) or a synthetic scenario
-  (alpha/blend, lighting, fog, texture filter/mip, im2d+charset), writing a P6
-  PPM + JSON metadata.  No X11/Wayland server needed.
+  configurable camera/lights/fog/render states; skinned-ped models explicitly
+  attach the GL3 Skin pipeline) or a synthetic scenario (alpha/blend,
+  lighting, fog, texture filter/mip, MatFX ENVMAP + DUAL/UVTRANSFORM fallback,
+  im2d+charset), writing a P6 PPM + JSON metadata.  No X11/Wayland server
+  needed.
 - `build.sh`, `Makefile` — direct `g++`/`gcc` build (no cmake/premake needed).
 - `compare.py` — legacy Vine `mesh_lib` parser comparison (temporary appended
   exporter over tracked `mesh-base/mesh_lib.vi`, plus existing
@@ -30,9 +32,17 @@ Artifacts:
   (relative install sources/archive entry names only, no game bytes) and
   extractor/oracle/Vine/compare runner.  Extracts archive entries to a temp
   work dir (default `/tmp/opencode/librw-oracle-corpus`).
+- `scene_render.vi` + `run_scene_parity.py` — `#librw::scene` render parity
+  harness (generated entrypoint calls `render_scene_pair`): renders
+  Infernus+wheels and filtered Infernus no-wheels through the new
+  `#librw::scene`/`#librw::render` modules with oracle camera/lights/render
+  options, compares against the committed GL3 fixtures with tolerance
+  metrics, checks scene metadata against the oracle NULL dump, and writes
+  `scene_parity_report.json`.
 - `run_parity.py` — end-to-end parity runner: builds oracle binaries, runs
-  Infernus+wheels and corpus data comparisons, captures all render scenarios
-  twice for determinism/fixture match, writes `parity_report.json`.
+  Infernus+wheels and corpus data comparisons, runs `#librw::scene` render
+  parity, captures all GL3 render scenarios twice for determinism/fixture
+  match, writes `parity_report.json`.
 - `run_oracle.py` — legacy one-command build + NULL dump + old parser compare +
   single render capture (kept working; `run_parity.py` is the new full runner).
 - `vine_dump_body.vi` + `run_vine_parser_dump.py` — read-only harness that
@@ -88,7 +98,8 @@ committed.
   lib64/lib paths).
 
 `make` convenience targets: `make dump`, `make render`, `make compare`,
-`make oracle`, `make render-fixture`, `make parity`, `make corpus`, `make
+`make oracle`, `make render-fixture`, `make parity`, `make parity-fast`
+(`--skip-build --skip-corpus`), `make scene-parity`, `make corpus`, `make
 clean` (removes only the external build dir).
 
 ## `librw_dump` CLI and output schema
@@ -233,15 +244,22 @@ python3 vine-city/testbench/librw/compare_librw_core.py \
 `compare_librw_core.py` checks TXD metadata/levels (raw level hashes and
 decoded RGBA hashes/alpha stats for **every** mip level, level0 hash),
 clump/frame/atomic/geometry/morph/mesh/material records, MatFX type/effect
-coefficients/blends, Skin counts and all four hashes (including legacy
-`0xdeaddead`-prefixed inverse matrix hashes), HAnim per-frame id/hierarchy
-flags, world bounds/totals, and plugin chunk ID inventory.  It reports fields
-not emitted/modeled yet as `known_gaps` rather than failures (unique RGBA
-count, texture refcounts/raw_stride, embedded MatFX texture refs, raw
-extension payload hashes/paths, UVAnim/UserData/pipeline, HAnim hierarchy
-tables/matrices, skin RLE split data, light/camera objects, 2dfx/extra-color/
-collision raw payloads).  Infernus+wheels: **3673/3673 checks match**; the new
-core already uses librw's `v*255/(31|63)` RGB565 expansion, so all decoded
+coefficients/blends **and resolved embedded texture metadata** (name/mask/
+filter/addressing/raster format/dims/platform/type/alpha), material texture
+raster metadata, triangle material-id histograms, Skin counts and all four
+hashes (including legacy `0xdeaddead`-prefixed inverse matrix hashes), HAnim
+per-frame id/hierarchy flags **and full HAnim hierarchy tables** (flags/nodes/
+parent frame/parent hierarchy/interpolator/node info), atomic MatFX enable
+flags, world bounds/totals, plugin chunk ID inventory, and **full raw
+extension payload-hash multiset** (type/length/version/build/FNV-1a64 payload
+hash) from the new Vine core dump.  It reports fields not emitted/modeled yet
+as `known_gaps` rather than failures (decoded unique RGBA count, texture
+refcounts/raw_stride/user_data/raw_extensions, runtime atomic bounding
+spheres/pipeline/skin-role, material refcount, runtime mesh serial_num,
+frame child object lists, skin RLE split arrays, light/camera objects, and
+UVAnim/UserData/2dfx/extra-color/collision payloads when present — the VC
+corpus has no such chunks).  Infernus+wheels: **5250/5250 checks match**; the
+new core already uses librw's `v*255/(31|63)` RGB565 expansion, so all decoded
 pixel hashes match.
 
 ## VC corpus (`corpus_manifest.json` + `run_corpus.py`)
@@ -262,7 +280,7 @@ python3 vine-city/testbench/librw/run_corpus.py \
   --summary-out /tmp/opencode/corpus_summary.json
 ```
 
-Result (current corpus): **20317/20317 checks match**, 14 TXD + 12 clump
+Result (current corpus): **27917/27917 checks match**, 14 TXD + 12 clump
 comparisons, 0 mismatches.  Known gaps are listed in
 `parity_report.json` / `slop/ORACLE_CORPUS.md`; note that
 `LODbuildws07.txd` has 29 TXD textures but paired DFF material refs for 3
@@ -313,6 +331,9 @@ SDL2 offscreen + Mesa llvmpipe):
 | `librw_render_synthetic_fog` | 160x120 | `19566968cdf50690` | 6745 / 5 |
 | `librw_render_synthetic_mip` | 160x120 | `0fe1c95e256f5b0b` | 9604 / 598 |
 | `librw_render_synthetic_im2d_charset` | 160x120 | `bb842d8a3c057cab` | 5765 / 6 |
+| `librw_render_synthetic_matfx_env` | 160x120 | `fb6270b9b4cd7797` | 8004 / 4 |
+| `librw_render_player_skinned_front34` | 320x240 | `0043c702e3704834` | 4865 / 4097 |
+| `librw_render_wmyri_skinned_front34` | 320x240 | `f5e2625bf7755f39` | 5119 / 3374 |
 
 The corrected wheels oracle coverage matches the existing Vine corrected
 render (`librw-render/out/infernus_front34.ppm`) exactly: non-bg 12359, IoU
@@ -321,15 +342,52 @@ differences are expected; fixed pixel exactness is not expected across
 backends).  The raw-atomic no-wheels fixture differs from Vine's filtered
 no-wheels output as expected (IoU 0.9148).
 
+## `#librw::scene` render parity (`scene_render.vi` + `run_scene_parity.py`)
+
+`scene_render.vi` renders Infernus+wheels (corrected preprocessing, four
+scaled `wheel_rim_l0` atomics) and Infernus no-wheels (filtered base subset)
+through the new `#librw::scene`/`#librw::render` modules at 320x240 front34
+with the librw GL3 oracle camera/lights/options:
+`clear=0x1b222c`, `CULL_NONE`, depth `LEQUAL`, smooth shading, fog off, alpha
+test GE/10, single pass (matching `render_capture`'s default single-pass GL3
+world loop).  `run_scene_parity.py` generates a temp entrypoint, runs the
+program, and compares the outputs to the committed GL3 fixtures:
+
+| scene render | oracle fixture | non-bg (scene/oracle) | IoU | MAE/ch | pct > 8 | result / known diff |
+| --- | --- | --- | --- | --- | --- | --- |
+| `scene_infernus_wheels_front34.ppm` | `librw_render_infernus_wheels_front34.ppm` | 12359 / 12359 | 1.0 | 1.007 | 5.182% | pass (IoU>=0.99, MAE<=2, pct>8<=8); GL3 vs software shading/filter differences only |
+| `scene_infernus_nowheels_front34.ppm` | `librw_render_infernus_front34.ppm` (raw) | 11983 / 12875 | 0.9148 | 4.8415 | 13.534% | pass (IoU>=0.90, MAE<=6, pct>8<=16); expected raw/unfiltered oracle (6 hidden `_dam/_vlo/_lo` atomics + raw bounds/camera) vs corrected filtered scene + GL3 vs software shading |
+
+Scene output hashes: wheels `fnv1a64=e426810dac0dd8a4`,
+`sha256=8c8d5bc40b64d8b20e0ddf50a35757cd5c6cab2b547bd2c86903296ea0d52b63`;
+no-wheels `fnv1a64=2fe0caf80c52955e`,
+`sha256=5e87915f5affd8c0d6b092907f2d6a3ff0df773db1c144a3d04200c13440c041`.
+`run_scene_parity.py --runs 2` verifies determinism (observed identical
+outputs/hashes across two runs; default `--runs 1` keeps the run ~32s).
+It also checks the emitted scene metadata against the oracle NULL dump:
+16 textures / 49 mip levels with matching dims, raw sizes, alpha kinds, and
+decoded RGBA hashes; 13 geometries (12 body + wheel rim) with 2542 vertices /
+2025 triangles / 44 materials; filtered base atomics and 4 attached wheel
+atomics; 21 MatFX env materials resolved; 2 default lights and no cameras
+(10/10 metadata checks).  Report:
+`vine-city/experiments/librw-oracle/results/scene_parity_report.json`.
+`run_parity.py` invokes this fast path by default (independent of the 2.5min
+corpus; `--skip-scene` available).
+
 ## `run_parity.py` report
 
 `run_parity.py` writes `vine-city/experiments/librw-oracle/results/
-parity_report.json` with pass/fail, per-asset checks, known gaps, render
-scenario hashes/determinism/fixture checks, and informational Vine-vs-oracle
-render diffs.  Current run: `ok=true`, data 3673/3673 + corpus 20317/20317
-checks, 7/7 render scenarios deterministic and fixture-matching.  Known
-differences are documented in the report (backend shading differences; data
-dumper known-gap fields; DXT RGB565 now matches).  Temp dirs:
+parity_report.json` with pass/fail, per-asset checks, known gaps, scene parity
+summary/metrics, render scenario hashes/determinism/fixture checks, and
+informational Vine-vs-oracle render diffs.  Current full run: `ok=true`,
+Infernus+wheels data 5250/5250, corpus 14 TXD + 12 clump records all match
+(0 mismatches; exact check count in `parity_report.json`), 10/10 render
+scenarios deterministic and fixture-matching, scene parity `ok=true` with
+metadata 10/10.  `--skip-corpus` (`make parity-fast`) gives a fast subset
+(no 2.5min corpus); `--skip-scene`/`--scene-runs N` tune the scene parity
+step.  Known differences are documented in the reports (backend shading
+differences; raw-vs-filtered no-wheels scene render; data dumper known-gap
+fields; DXT RGB565 now matches).  Temp dirs:
 `/tmp/opencode/librw-oracle-build` and `/tmp/opencode/librw-oracle-parity`.
 
 ## Comparison results (current fixtures)
