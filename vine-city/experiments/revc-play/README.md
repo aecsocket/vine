@@ -26,7 +26,18 @@ playing.
 python3 vine-city/experiments/revc-play/run_play.py
 ```
 
-This opens a decorated 640x360 window (`320x180` framebuffer scaled 2x).
+By default this opens a decorated 640x360 window (`320x180` framebuffer
+scaled 2x).  Resolution is controlled in one place — the runner's
+`--width`/`--height` flags; `play.vi` reads the actual dimensions from the
+Display capability (`display.params()`) and sizes its Surface, render target,
+camera, HUD and native backend from that, so there is no second constant to
+keep in sync:
+
+```sh
+# 480x360 framebuffer, 1x window
+python3 vine-city/experiments/revc-play/run_play.py --width 480 --height 360 --scale 1
+```
+
 Loading the full VC city data (`gta_vc.dat` + 31 IDE/36 IPL/33 COL files)
 takes roughly two to five minutes on this host before the first playable
 frame; the window stays responsive and queues input events during load.

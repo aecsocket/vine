@@ -359,6 +359,26 @@ The `env -u WAYLAND_DISPLAY ... DISPLAY=:0` workaround is still useful when a
 host has no usable Wayland session, but the keymap bug should no longer appear
 on Wayland hosts with 0.29.1.
 
+## Resolution sync (single source of truth)
+
+Previously `play.vi` had compile-time `const W = 320; const H = 180;` while
+`run_play.py` separately passed `--width 320 --height 180`; changing only one
+(especially the runner CLI) created a Surface/Display size mismatch on the
+first frame (`Display::present` returns `ERR_MISMATCH`). `play.vi` now reads
+`Display::params()` at startup and derives `width`/`height` from the
+capability, passing them through camera, render target Buffers, scene config,
+native backend sizing, HUD and `present_buffer`; `run_play.py` exposes
+`--width` / `--height` (defaults 320x180) as the single CLI source of truth.
+Loading screen already uses the same CLI dimensions. Alternatives considered:
+parsing `const W/H` in `run_play.py` (rejected: still two artifacts to edit),
+keeping duplicate constants with a mismatch check (rejected: still easy to
+desync), fixed compile-time W/H only (rejected: no runtime resolution option).
+Verified `python3 vine-city/experiments/revc-play/run_play.py --headless
+--width 480 --height 360 --max-presents 1` with no edit to `play.vi`:
+`play_first_frame pixels=222024 tris=8356 vis=50 status=0`,
+`play_ready W=480 H=360`, `ALL_REVC_PLAY ok=true`; default 320x180 path also
+unchanged.
+
 ## Cross-links
 
 - `slop/REVC_RENDER_BACKEND.md` — swappable command stream + native backend
