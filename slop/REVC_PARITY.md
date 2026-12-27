@@ -1,4 +1,4 @@
-# REVC_PARITY — faithful reVC parity plan & first-pass status
+# REVC_PARITY — faithful reVC parity plan & current status
 
 Branch/worktree: `exp/revc-parity` @ `/var/home/boris/Projects/worktrees/vine-city/exp-revc-parity`
 Base: `exp/revc-input` @ `3aac8841` (full-city free-roam slice with
@@ -21,7 +21,94 @@ Cross-links: `slop/REVC_STRUCTURE.md`, `slop/REVC_PORT_INDEX.md`,
 Screenshot evidence: `slop/screenshots/revc_parity_ocean_beach_first.png`
 (320x180, scaled 3x preview).
 
-## 1. Scope and outcome of this first pass
+## 0. Final port status (all porting waves merged)
+
+**Branch/worktree:** `exp/revc-parity` @ `/var/home/boris/Projects/worktrees/vine-city/exp-revc-parity` (current tip `ef8d15d0`, merge of the `PedDebug` port).
+Sections §1–§10 below are the historical first-pass plan/status retained for
+record; this section is the current inventory and verification summary.
+
+### Coverage
+
+- **232 of 250 reference reVC `.cpp` files are ported** into **262 `.vi` files**
+  under 19 root areas declared by `vine-city/revc/revc.vi`:
+  `math`, `core`, `control`, `vehicles`, `collision`, `peds`, `weapons`,
+  `renderer`, `entities`, `modelinfo`, `buildings`, `text`, `objects`,
+  `animation`, `audio`, `rw`, `save`, `skel`, `extras`.
+- **18 reference `.cpp` files are deliberately deferred platform/device
+  backends** (confirmed out of scope for the HIVM target / sound IO ignored
+  for now):
+  - Audio runtime/device backends (8): `audio/eax/eax-util.cpp`,
+    `audio/oal/{aldlist,channel,oal_utils,stream}.cpp`,
+    `audio/sampman_{miles,null,oal}.cpp`.
+  - Host CD/stream IO backends (2): `core/CdStream_posix.cpp`,
+    `core/CdStream_win.cpp`.
+  - PS2 frontend (1): `core/Frontend_PS2.cpp`.
+  - Host window/OS skeleton backends (7):
+    `skel/android/{AndroidMain,JavaWrapper,logger/log,signalhandler/SignalHandler}.cpp`,
+    `skel/{glfw/glfw,sdl2/sdl2,win/win}.cpp`.
+- Everything else, including game-facing audio logic/state/mixer commands
+  (`audio/audio_manager|audio_logic|sampman|dmaudio|music_manager|pol_radio|
+  audio_collision|audio_script_object`), full script command table/VM,
+  traffic/pathfinding/AI, vehicles, peds, renderer FX, animation, rw glue,
+  save logic, portable skel/extras, is ported in reVC-mirroring modules.
+- Per-area coverage matrices, alternatives considered, deferred hooks and test
+  evidence live in the topic notes: `slop/REVC_PARITY_{ANIMATION,AUDIO,
+  COLLISION_MATH_TEXT,CONTROL_SCRIPT_GAME,CONTROL_TRAFFIC,CORE_GAME_FRONTEND,
+  CORE_SYSTEMS,FINAL_PED_CDSTREAM,MODELINFO_ENTITIES,PEDS,RENDERER_FX,RW,
+  SAVE_SKEL_EXTRAS,VEHICLES,WEAPONS_OBJECTS}.md` (all copied to the main
+  workspace `slop/`).
+
+### Verification on the merged branch
+
+All 16 merged parity unit suites pass with `--lib vine-city/revc --lib
+vine-city/librw --lib hivm/hivm --lib vine-city/kernel --lib
+provider=vine-city/experiments/librw-world/asset_source.vi --lib
+backend_select=vine-city/experiments/revc-render-backend/select_vine.vi
+--headless`:
+
+| Suite | Result |
+|---|---|
+| `tests_parity_modules.vi` | PASS (`ALL_REVC_PARITY_MODULE_TESTS ok=true`) |
+| `tests_parity_collision_math_text.vi` | PASS (102 checks) |
+| `tests_parity_modelinfo_entities.vi` | PASS (193 checks) |
+| `tests_parity_weapons_objects.vi` | PASS (209 checks) |
+| `tests_parity_renderer_fx.vi` | PASS (278 checks) |
+| `tests_parity_animation.vi` | PASS (85 checks) |
+| `tests_parity_audio.vi` | PASS (142 checks) |
+| `tests_parity_rw.vi` | PASS (159 checks) |
+| `tests_parity_save_skel_extras.vi` | PASS (225 checks) |
+| `tests_parity_peds.vi` | PASS (348 checks) |
+| `tests_parity_vehicles.vi` | PASS (278 checks) |
+| `tests_parity_control_traffic.vi` | PASS (166 checks, real `paths.ipl`) |
+| `tests_parity_core_systems.vi` | PASS (301 checks) |
+| `tests_parity_control_script_game.vi` | PASS (194 checks) |
+| `tests_parity_core_game_frontend.vi` | PASS (246 checks) |
+| `tests_parity_final_ped_cdstream.vi` | PASS (20 PedDebug checks) |
+
+Per-branch regression evidence retained: `run.py` 45/45 with golden
+`slice.state_hash=1848565296` unchanged; `run_freeroam.py` 64/64 with golden
+`gameplay.golden_hash=249653925` unchanged; `tests_parity_modules`,
+`tests_script`, `tests_vehicle`, `tests_core`, `tests_camera`,
+`tests_ped`, `tests_weapon`, `tests_hud`, `tests_assets`,
+`tests_play_input` pass; headless Ocean Beach quick-launch smoke exit 0 with
+`ALL_REVC_PLAY ok=true` and `play_first_frame status=0`.
+
+Merged-tree headless Ocean Beach quick-launch smoke re-run at `ef8d15d0`
+(`python3 vine-city/experiments/revc-play/run_play.py --headless
+--max-presents 1 --quick-launch ocean-beach`, native backend, rc=0):
+`play_city directives=71 ides=31 ipls=36 ... ide_models=4418 placements=9114
+sectors=1755 col_models=4245`, `play_spawn preset=ocean-beach
+player=(485.0,-115.0,9.52950859) heading=0.0 car=(485.0,-110.0,9.52950859)
+... sectors=6 col_active=122`, `play_first_frame pixels=70454 tris=43144
+vis=83 status=0`, `play_end ticks=1 frames=1 ... key_dropped=0
+mouse_dropped=0`, `ALL_REVC_PLAY ok=true`.
+
+## 1. Scope and outcome of this first pass (historical)
+
+> The following §1–§10 describe the initial structural pass and its
+> then-current gaps; use §0 above for the completed port status.
+
+
 
 Done on this branch:
 
