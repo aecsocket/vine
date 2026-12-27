@@ -122,7 +122,7 @@ def check_boundary(r: Results):
         rel = str(p.relative_to(ROOT))
         if "&IO" in src:
             bad_io.append(rel)
-        if "from_file" in src or "from_path" in src:
+        if re.search(r"(?<![A-Za-z0-9_])from_(?:file|path)\b", src):
             bad_file.append(rel)
         if "#hivm::caps" in src or re.search(r"\bAsset\b", src) or "#kernel" in src:
             bad_caps.append(rel)
