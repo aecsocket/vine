@@ -1,0 +1,254 @@
+/// reVC `renderer/ShadowCamera.cpp` / `ShadowCamera.h` port (state + raster ops).
+///
+/// Owns the shadow camera parameters (parallel projection, frustum, view
+/// matrix from light frame, center offset) and the 2D raster helper passes
+/// (invert, gradient, outline border).  RenderWare camera/raster objects are
+/// replaced by explicit fields; scene render `Update(clump/atomic)` requires
+/// the `#librw::scene` clump graph and is deferred to integration (documented).
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #revc::math::{Vec3, vec3, vec3_add, vec3_scale, vec3_sub};
+use #revc::renderer::draw::fill_rect;
+
+pub const SHADOW_TEXEL_OFFSET: F32 = 0.5;
+
+pub struct* ShadowCamera(pub {
+  active: Bool,
+  raster_size_log2: N32,
+  raster_size: N32,
+  // Parallel projection camera state.
+  far_clip: F32,
+  near_clip: F32,
+  view_window_x: F32,
+  view_window_y: F32,
+  // Frame matrix basis/position (RwFrame/RwMatrix).
+  right: Vec3,
+  up: Vec3,
+  at: Vec3,
+  pos: Vec3,
+  // Texture/raster handles (0 = none).
+  camera_handle: I32,
+  texture_handle: I32,
+  raster_handle: I32,
+  z_raster_handle: I32,
+  texture_address_u: N32,
+  texture_address_v: N32,
+  texture_filter: N32,
+  projection_parallel: Bool,
+  last_invert_quad_count: N32,
+  last_gradient_rows: N32,
+});
+
+pub fn shadow_camera_new() -> ShadowCamera {
+  ShadowCamera({
+    active: false,
+    raster_size_log2: 0,
+    raster_size: 0,
+    far_clip: 0.0,
+    near_clip: 0.0,
+    view_window_x: 0.0,
+    view_window_y: 0.0,
+    right: vec3(1.0, 0.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    at: vec3(0.0, 1.0, 0.0),
+    pos: vec3(0.0, 0.0, 0.0),
+    camera_handle: -1,
+    texture_handle: -1,
+    raster_handle: -1,
+    z_raster_handle: -1,
+    texture_address_u: render::ADDRESS_CLAMP,
+    texture_address_v: render::ADDRESS_CLAMP,
+    texture_filter: render::FILTER_LINEAR,
+    projection_parallel: true,
+    last_invert_quad_count: 0,
+    last_gradient_rows: 0,
+  })
+}
+
+/// CShadowCamera::Create(rasterSize): size = 1 << rasterSize, parallel
+/// projection, clamp-addressed linear-filtered texture.
+pub fn shadow_camera_create(&sc: &ShadowCamera, raster_size_log2: N32) -> Bool {
+  if raster_size_log2 > 12 { return false; }
+  sc.active = true;
+  sc.raster_size_log2 = raster_size_log2;
+  sc.raster_size = 1 << raster_size_log2;
+  sc.camera_handle = +0;
+  sc.raster_handle = +0;
+  sc.z_raster_handle = +0;
+  sc.texture_handle = +0;
+  sc.texture_address_u = render::ADDRESS_CLAMP;
+  sc.texture_address_v = render::ADDRESS_CLAMP;
+  sc.texture_filter = render::FILTER_LINEAR;
+  sc.projection_parallel = true;
+  true
+}
+
+/// CShadowCamera::Destroy.
+pub fn shadow_camera_destroy(&sc: &ShadowCamera) {
+  sc.active = false;
+  sc.camera_handle = -1;
+  sc.raster_handle = -1;
+  sc.z_raster_handle = -1;
+  sc.texture_handle = -1;
+  sc.raster_size = 0;
+  sc.raster_size_log2 = 0;
+}
+
+/// CShadowCamera::SetFrustum(objectRadius): far = 2*radius, near =
+/// 0.001*radius, view window = (radius, radius).
+pub fn shadow_camera_set_frustum(&sc: &ShadowCamera, object_radius: F32) -> Bool {
+  if !sc.active { return false; }
+  sc.far_clip = 2.0 * object_radius;
+  sc.near_clip = 0.001 * object_radius;
+  sc.view_window_x = object_radius;
+  sc.view_window_y = object_radius;
+  true
+}
+
+/// CShadowCamera::SetLight(lightFrame): copies right/up/at basis from light.
+pub fn shadow_camera_set_light(&sc: &ShadowCamera, right: Vec3, up: Vec3, at: Vec3) -> Bool {
+  if !sc.active { return false; }
+  sc.right = right;
+  sc.up = up;
+  sc.at = at;
+  true
+}
+
+/// CShadowCamera::SetCenter(center): pos = center - at * 0.5 * farClip.
+pub fn shadow_camera_set_center(&sc: &ShadowCamera, center: Vec3) -> Bool {
+  if !sc.active { return false; }
+  sc.pos = vec3_add(center, vec3_scale(sc.at, -0.5 * sc.far_clip));
+  true
+}
+
+/// CShadowCamera::GetRwRenderRaster etc. handle getters.
+pub fn shadow_camera_render_raster(&sc: &ShadowCamera) -> I32 { sc.raster_handle }
+pub fn shadow_camera_z_raster(&sc: &ShadowCamera) -> I32 { sc.z_raster_handle }
+pub fn shadow_camera_render_texture(&sc: &ShadowCamera) -> I32 { sc.texture_handle }
+
+/// CShadowCamera::InvertRaster: full-raster quad with INVDESTCOLOR/ZERO blend
+/// (white quad multiplying destination by inverse dest colour).  Caller
+/// supplies the shadow raster color buffer (and optional depth/stencil);
+/// drawing routes through the shared RenderBackend.
+pub fn shadow_camera_invert_raster[B; RenderBackend[B]](
+  &sc: &ShadowCamera,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  target_w: N32,
+  target_h: N32,
+) -> N32 {
+  if !sc.active { return 0; }
+  let w = if target_w > 0 { target_w } else { sc.raster_size };
+  let h = if target_h > 0 { target_h } else { sc.raster_size };
+  if w <= 0 or h <= 0 { return 0; }
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  let old_zt = dev.backend_get_render_state(render::RS_ZTESTENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_INVDESTCOLOR);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+  fill_rect(&dev, &color, &depth, &stencil, 0.0, 0.0, w as F32, h as F32,
+    render::rgba(255, 255, 255, 255));
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, if old_zt != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  sc.last_invert_quad_count = 1;
+  1
+}
+
+/// CShadowCamera::MakeGradientRaster row colour: starts at 255 and adds
+/// (-191 / height) per scanline, truncated to uint32 (reVC casts `color`).
+pub fn shadow_camera_gradient_row_color(height: N32, row: N32) -> N32 {
+  if height < 1 { return 0; }
+  let step = -191.0 / (height as F32);
+  let c = 255.0 + step * (row as F32);
+  if c < 0.0 { 0 } else { c as N32 }
+}
+
+/// CShadowCamera::MakeGradientRaster draw pass (flat-shaded horizontal lines).
+pub fn shadow_camera_make_gradient_raster[B; RenderBackend[B]](
+  &sc: &ShadowCamera,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  target_w: N32,
+  target_h: N32,
+) -> N32 {
+  if !sc.active or target_h < 1 { return 0; }
+  let w = if target_w > 0 { target_w } else { sc.raster_size };
+  let h = target_h;
+  let old_zt = dev.backend_get_render_state(render::RS_ZTESTENABLE);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  let old_shade = dev.backend_get_render_state(render::RS_SHADEMODE);
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 0);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_INVDESTCOLOR);
+  dev.backend_set_render_state(render::RS_SHADEMODE, render::SHADE_FLAT);
+  let y = 0;
+  while y < h {
+    let c = shadow_camera_gradient_row_color(h, y);
+    fill_rect(&dev, &color, &depth, &stencil, 0.0, y as F32,
+      (w as F32) - 1.0, 1.0, render::rgba(c, c, c, c));
+    y += 1;
+  }
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, if old_zt != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_SHADEMODE, old_shade);
+  sc.last_gradient_rows = h;
+  h
+}
+
+/// CShadowCamera::DrawOutlineBorder: 4px-wide border of `size = raster - 1`.
+pub fn shadow_camera_draw_outline_border[B; RenderBackend[B]](
+  &sc: &ShadowCamera,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  target_w: N32,
+  target_h: N32,
+  r: N32, g: N32, b: N32, a: N32,
+) -> N32 {
+  if !sc.active { return 0; }
+  let w = if target_w > 0 { target_w } else { sc.raster_size };
+  let h = if target_h > 0 { target_h } else { sc.raster_size };
+  if w <= 1 or h <= 1 { return 0; }
+  let size = (w as F32) - 1.0;
+  let col = render::rgba(r, g, b, a);
+  let old_zt = dev.backend_get_render_state(render::RS_ZTESTENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 0);
+  // Four edges of the outline polyline.
+  fill_rect(&dev, &color, &depth, &stencil, 0.0, 0.0, size, 1.0, col);
+  fill_rect(&dev, &color, &depth, &stencil, 0.0, size - 1.0, size, 1.0, col);
+  fill_rect(&dev, &color, &depth, &stencil, 0.0, 0.0, 1.0, size, col);
+  fill_rect(&dev, &color, &depth, &stencil, size - 1.0, 0.0, 1.0, size, col);
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, if old_zt != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  4
+}
+
+/// CShadowCamera::Update(clump/atomic) requires the RW clump/atomic render
+/// path; this state helper marks the begin/end around a caller-provided
+/// scene render and mirrors the geometry flag mask cleared by reVC.
+pub fn shadow_camera_update_flags_clear(geometry_flags: N32) -> N32 {
+  // rpGEOMETRYPRELIT|rpGEOMETRYLIGHT|rpGEOMETRYTEXTURED|rpGEOMETRYTEXTURED2|
+  // rpGEOMETRYMODULATEMATERIALCOLOR|rpGEOMETRYNORMALS
+  geometry_flags & !(0x08 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100)
+}
+
+/// CShadowCamera::RasterResample UV offset helper (`TEXELOFFSET / size`).
+pub fn shadow_camera_resample_uv_offset(raster_size: F32) -> F32 {
+  if raster_size <= 0.0 { 0.0 } else { SHADOW_TEXEL_OFFSET / raster_size }
+}

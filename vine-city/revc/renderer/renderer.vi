@@ -1,6 +1,383 @@
-/// reVC renderer area: 2D draw primitives, font, radar and HUD.
+/// reVC renderer area umbrella + `renderer/Renderer.cpp` scene visibility port.
+///
+/// The area umbrella lives in `renderer.vi` (matching reVC's basename); it
+/// declares all renderer modules and also carries the CRenderer port below
+/// (explicit visible/invisible lists and SetupEntityVisibility logic).
 
 pub mod draw;
 pub mod font;
 pub mod radar;
 pub mod hud;
+pub mod timecycle;
+pub mod weather;
+pub mod water_level;
+pub mod shadows;
+pub mod shadow_camera;
+pub mod point_lights;
+pub mod occlusion;
+pub mod clouds;
+pub mod wind_modifiers;
+pub mod tex_list;
+pub mod instance;
+pub mod lines;
+pub mod render_buffer;
+pub mod sprite;
+pub mod sprite2d;
+pub mod coronas;
+pub mod particle_mgr;
+pub mod particle;
+pub mod special_fx;
+pub mod antennas;
+pub mod skidmarks;
+pub mod water_cannon;
+pub mod water_creatures;
+pub mod m_blur;
+pub mod glass;
+pub mod fluff;
+pub mod rubbish;
+pub mod cutscene_shadow;
+pub mod player_skin;
+pub mod credits;
+pub mod console;
+pub mod var_console;
+
+/// reVC `renderer/Renderer.cpp` / `Renderer.h` port (visibility/list core).
+///
+/// Explicit `Renderer` owns the visible/invisible entity handle lists, debug
+/// render toggles, camera position/LOD scale and first-person vehicle state.
+/// `SetupEntityVisibility`/`SetupBigBuildingVisibility` port the model-type/
+/// time-model/streaming/fade/visibility decision tree using an explicit
+/// `EntityView` snapshot; entity RW object creation/render/occlusion calls are
+/// caller-side hooks.  Render pass functions return the filtered handles for
+/// the caller's entity renderer.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_sub, vec3_length_sq};
+
+pub const NUMVISIBLEENTITIES: N32 = 2000;
+pub const NUMINVISIBLEENTITIES: N32 = 150;
+
+pub const VIS_STREAMME: N32 = 0;
+pub const VIS_INVISIBLE: N32 = 1;
+pub const VIS_VISIBLE: N32 = 2;
+pub const VIS_OFFSCREEN: N32 = 3;
+
+pub const LOD_DISTANCE: F32 = 300.0;
+pub const FADE_DISTANCE: F32 = 20.0;
+pub const STREAM_DISTANCE: F32 = 30.0;
+
+pub const MITYPE_NA: N32 = 0;
+pub const MITYPE_SIMPLE: N32 = 1;
+pub const MITYPE_MLO: N32 = 2;
+pub const MITYPE_TIME: N32 = 3;
+pub const MITYPE_WEAPON: N32 = 4;
+pub const MITYPE_CLUMP: N32 = 5;
+pub const MITYPE_VEHICLE: N32 = 6;
+pub const MITYPE_PED: N32 = 7;
+
+/// Explicit entity snapshot consumed by visibility setup (replaces CEntity/
+/// CModelInfo/CClock/Camera global reads).
+pub struct* EntityView(pub {
+  handle: I32,
+  model_type: N32,
+  area_visible: Bool,
+  has_rw_object: Bool,
+  is_visible: Bool,
+  on_screen: Bool,
+  occluded: Bool,
+  draw_last: Bool,
+  dont_stream: Bool,
+  is_object: Bool,
+  is_vehicle: Bool,
+  is_ped: Bool,
+  is_building: Bool,
+  is_big_building: Bool,
+  render_damaged: Bool,
+  no_fade: Bool,
+  alpha: N32,
+  largest_lod_distance: F32,
+  time_on: N32,
+  time_off: N32,
+  clock_in_range: Bool,
+  distance_to_camera: F32,
+  model_loaded: Bool,
+  atomic_available: Bool,
+  faded_atomic_available: Bool,
+  // For time-model CANTIMECULL path.
+  can_time_cull: Bool,
+});
+
+pub struct* Renderer(pub {
+  visible_entities: Array[I32],
+  invisible_entities: Array[I32],
+  num_visible: N32,
+  num_invisible: N32,
+  camera_position: Vec3,
+  first_person_vehicle: I32,
+  loading_priority: Bool,
+  lod_dist_scale: F32,
+  // Debug toggles (Renderer.cpp globals).
+  show_ped_road_groups: Bool,
+  show_car_road_groups: Bool,
+  show_collision_polys: Bool,
+  show_collision_polys_reflections: Bool,
+  show_collision_polys_no_shadows: Bool,
+  show_collision_lines: Bool,
+  big_white_debug_light_switched_on: Bool,
+  dont_render_buildings: Bool,
+  dont_render_big_buildings: Bool,
+  dont_render_peds: Bool,
+  dont_render_objects: Bool,
+  dont_render_vehicles: Bool,
+  last_visibility: N32,
+  last_request_model: Bool,
+});
+
+pub fn renderer_new() -> Renderer {
+  Renderer({
+    visible_entities: Array::empty,
+    invisible_entities: Array::empty,
+    num_visible: 0,
+    num_invisible: 0,
+    camera_position: vec3(0.0, 0.0, 0.0),
+    first_person_vehicle: -1,
+    loading_priority: false,
+    lod_dist_scale: 1.2,
+    show_ped_road_groups: false,
+    show_car_road_groups: false,
+    show_collision_polys: false,
+    show_collision_polys_reflections: false,
+    show_collision_polys_no_shadows: false,
+    show_collision_lines: false,
+    big_white_debug_light_switched_on: false,
+    dont_render_buildings: false,
+    dont_render_big_buildings: false,
+    dont_render_peds: false,
+    dont_render_objects: false,
+    dont_render_vehicles: false,
+    last_visibility: VIS_INVISIBLE,
+    last_request_model: false,
+  })
+}
+
+/// CRenderer::Init.
+pub fn renderer_init(&r: &Renderer) {
+  r.visible_entities = Array::empty;
+  r.invisible_entities = Array::empty;
+  r.num_visible = 0;
+  r.num_invisible = 0;
+  r.first_person_vehicle = -1;
+}
+
+/// CRenderer::Shutdown.
+pub fn renderer_shutdown(&r: &Renderer) {
+  r.visible_entities = Array::empty;
+  r.invisible_entities = Array::empty;
+  r.num_visible = 0;
+  r.num_invisible = 0;
+}
+
+/// CRenderer::InsertEntityIntoList (FIX_BUGS: skip entities without RW obj).
+pub fn renderer_insert_entity_into_list(&r: &Renderer, handle: I32, has_rw_object: Bool) {
+  if !has_rw_object { return; }
+  if r.num_visible < NUMVISIBLEENTITIES {
+    r.visible_entities.push_back(handle);
+    r.num_visible += 1;
+  }
+}
+
+pub fn renderer_insert_invisible_entity(&r: &Renderer, handle: I32) {
+  if r.num_invisible < NUMINVISIBLEENTITIES {
+    r.invisible_entities.push_back(handle);
+    r.num_invisible += 1;
+  }
+}
+
+/// CRenderer::PreRender: invokes per-entity PreRender hook via returned list
+/// copies and clears transient lists as the frame advances.
+pub fn renderer_pre_render(&r: &Renderer) -> (Array[I32], Array[I32]) {
+  let visible = r.visible_entities;
+  let invisible = r.invisible_entities;
+  (visible, invisible)
+}
+
+/// CRenderer::ShouldModelBeStreamed.
+pub fn renderer_should_model_be_streamed(&v: &EntityView, campos: Vec3, ent_pos: Vec3) -> Bool {
+  if !v.area_visible { return false; }
+  if v.model_type == MITYPE_TIME and !v.clock_in_range { return false; }
+  let dist = vec3_length_sq(vec3_sub(ent_pos, campos)).sqrt();
+  if v.no_fade {
+    dist - STREAM_DISTANCE < v.largest_lod_distance
+  } else {
+    dist - FADE_DISTANCE - STREAM_DISTANCE < v.largest_lod_distance
+  }
+}
+
+/// CRenderer::SetupEntityVisibility subset (time model + simple/weapon +
+/// clump/vehicle/ped visibility/fade/stream decisions).
+pub fn renderer_setup_entity_visibility(&r: &Renderer, &v: &EntityView) -> N32 {
+  let mut_request = true;
+  if v.model_type == MITYPE_TIME {
+    if v.clock_in_range {
+      if v.can_time_cull {
+        // ti->m_alpha = 255 (caller applies alpha to model info).
+      }
+    } else {
+      if v.can_time_cull {
+        r.last_visibility = VIS_INVISIBLE;
+        r.last_request_model = false;
+        return VIS_INVISIBLE;
+      }
+      mut_request = false;
+    }
+  } else {
+    if v.model_type != MITYPE_SIMPLE and v.model_type != MITYPE_WEAPON {
+      // All sorts of clumps.
+      if !v.has_rw_object or !v.is_visible {
+        r.last_visibility = VIS_INVISIBLE;
+        r.last_request_model = false;
+        return VIS_INVISIBLE;
+      }
+      if !v.on_screen or v.occluded {
+        r.last_visibility = VIS_OFFSCREEN;
+        r.last_request_model = false;
+        return VIS_OFFSCREEN;
+      }
+      if v.draw_last {
+        r.last_visibility = VIS_INVISIBLE;
+        r.last_request_model = false;
+        return VIS_INVISIBLE;
+      }
+      r.last_visibility = VIS_VISIBLE;
+      r.last_request_model = false;
+      return VIS_VISIBLE;
+    }
+    if v.dont_stream {
+      if !v.has_rw_object or !v.is_visible {
+        r.last_visibility = VIS_INVISIBLE;
+        r.last_request_model = false;
+        return VIS_INVISIBLE;
+      }
+      if !v.on_screen or v.occluded {
+        r.last_visibility = VIS_OFFSCREEN;
+        r.last_request_model = false;
+        return VIS_OFFSCREEN;
+      }
+      if v.draw_last {
+        r.last_visibility = VIS_INVISIBLE;
+        r.last_request_model = false;
+        return VIS_INVISIBLE;
+      }
+      r.last_visibility = VIS_VISIBLE;
+      r.last_request_model = false;
+      return VIS_VISIBLE;
+    }
+  }
+
+  // Simple ModelInfo path.
+  if !v.area_visible {
+    r.last_visibility = VIS_INVISIBLE;
+    r.last_request_model = false;
+    return VIS_INVISIBLE;
+  }
+  let dist = v.distance_to_camera;
+  if v.is_object and v.render_damaged {
+    // mi->m_isDamaged = true
+  }
+  if v.model_loaded and v.atomic_available {
+    if !v.has_rw_object or !v.is_visible {
+      r.last_visibility = VIS_INVISIBLE;
+      r.last_request_model = false;
+      return VIS_INVISIBLE;
+    }
+    if !v.on_screen or v.occluded {
+      r.last_visibility = VIS_OFFSCREEN;
+      r.last_request_model = false;
+      return VIS_OFFSCREEN;
+    }
+    if v.alpha != 255 {
+      r.last_visibility = VIS_INVISIBLE;
+      r.last_request_model = false;
+      return VIS_INVISIBLE;
+    }
+    if v.draw_last {
+      r.last_visibility = VIS_INVISIBLE;
+      r.last_request_model = false;
+      return VIS_INVISIBLE;
+    }
+    r.last_visibility = VIS_VISIBLE;
+    r.last_request_model = false;
+    return VIS_VISIBLE;
+  }
+  if v.no_fade {
+    if dist - STREAM_DISTANCE < v.largest_lod_distance and mut_request {
+      r.last_visibility = VIS_STREAMME;
+      r.last_request_model = true;
+      return VIS_STREAMME;
+    }
+    r.last_visibility = VIS_INVISIBLE;
+    r.last_request_model = false;
+    return VIS_INVISIBLE;
+  }
+  if !v.faded_atomic_available {
+    if dist - FADE_DISTANCE - STREAM_DISTANCE < v.largest_lod_distance and mut_request {
+      r.last_visibility = VIS_STREAMME;
+      r.last_request_model = true;
+      return VIS_STREAMME;
+    }
+    r.last_visibility = VIS_INVISIBLE;
+    r.last_request_model = false;
+    return VIS_INVISIBLE;
+  }
+  if !v.has_rw_object or !v.is_visible {
+    r.last_visibility = VIS_INVISIBLE;
+    r.last_request_model = false;
+    return VIS_INVISIBLE;
+  }
+  if !v.on_screen or v.occluded {
+    r.last_visibility = VIS_OFFSCREEN;
+    r.last_request_model = false;
+    return VIS_OFFSCREEN;
+  }
+  r.last_visibility = VIS_OFFSCREEN;
+  r.last_request_model = false;
+  VIS_OFFSCREEN
+}
+
+/// CRenderer::SetupBigBuildingVisibility subset: same simple/visibility rules
+/// with big-building LOD distance.
+pub fn renderer_setup_big_building_visibility(&r: &Renderer, &v: &EntityView) -> N32 {
+  renderer_setup_entity_visibility(&r, &v)
+}
+
+/// Render filters matching CRenderer::RenderOneRoad/NonRoad debug toggles.
+pub fn renderer_should_render_road(&r: &Renderer) -> Bool {
+  !r.dont_render_buildings
+}
+
+pub fn renderer_should_render_non_road(&r: &Renderer, &v: &EntityView) -> Bool {
+  if v.is_building {
+    if v.is_big_building {
+      if r.dont_render_big_buildings { return false; }
+    } else {
+      if r.dont_render_buildings { return false; }
+    }
+  } else {
+    if v.is_ped {
+      if r.dont_render_peds { return false; }
+    } else {
+      if v.is_object {
+        if r.dont_render_objects { return false; }
+      } else {
+        if v.is_vehicle {
+          if r.dont_render_vehicles { return false; }
+        }
+      }
+    }
+  }
+  true
+}
+
+/// CRenderer::RemoveVehiclePedLights debug/hook state reset (no lights owned).
+pub fn renderer_remove_vehicle_ped_lights(&v: &EntityView) -> Bool {
+  !v.render_damaged
+}

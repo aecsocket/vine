@@ -1,0 +1,699 @@
+/// reVC `renderer/Occlusion.cpp` / `Occlusion.h` port.
+///
+/// Explicit `Occlusion` owns the 350 occluder volumes, 48 active occluder
+/// polygons, linked list indices and per-occluder screen-space scratch.  The
+/// camera view matrix/FOV/screen dimensions replace reVC globals and are
+/// passed to `occlusion_process_before_rendering` and visibility queries.
+/// Debug line rendering uses `#librw::immediate::im2d`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im2d, Im2DVertex};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_dot,
+  mat4_transform_point, Mat4, sin_f32, cos_f32, TWO_PI,
+};
+
+pub const NUMOCCLUSIONVOLUMES: N32 = 350;
+pub const NUMACTIVEOCCLUDERS: N32 = 48;
+pub const MAX_OCCLUDER_LINES: N32 = 6;
+
+pub struct* ActiveOccluderLine(pub {
+  origin: Vec3,
+  direction: Vec3,
+  length: F32,
+});
+
+pub struct* ActiveOccluder(pub {
+  lines: Array[ActiveOccluderLine],
+  lines_count: N32,
+  radius: F32,
+});
+
+pub struct* Occluder(pub {
+  length: I32,
+  width: I32,
+  height: I32,
+  x: I32,
+  y: I32,
+  z: I32,
+  angle: N32,
+  list_index: I32,
+});
+
+pub struct* Occlusion(pub {
+  num_occluders_on_map: N32,
+  far_away_list: I32,
+  nearby_list: I32,
+  list_walk_through_fa: I32,
+  previous_list_walk_through_fa: I32,
+  num_active_occluders: N32,
+  occluders: Array[Occluder],
+  active_occluders: Array[ActiveOccluder],
+  // Scratch state corresponding to Occlusion.cpp file statics.
+  center_on_screen: Vec3,
+  min_y_in_occluder: F32,
+  min_x_in_occluder: F32,
+  max_y_in_occluder: F32,
+  max_x_in_occluder: F32,
+  coors_valid: Array[Bool],
+  coors_on_screen: Array[Vec3],
+  coors: Array[Vec3],
+  debug_enabled: Bool,
+  debug_lines_drawn: N32,
+});
+
+fn empty_line() -> ActiveOccluderLine {
+  ActiveOccluderLine({ origin: vec3(0.0, 0.0, 0.0), direction: vec3(0.0, 0.0, 0.0), length: 0.0 })
+}
+
+fn empty_active() -> ActiveOccluder {
+  ActiveOccluder({
+    lines: Array::new(MAX_OCCLUDER_LINES, empty_line()),
+    lines_count: 0,
+    radius: 0.0,
+  })
+}
+
+fn empty_occluder() -> Occluder {
+  Occluder({ length: +0, width: +0, height: +0, x: +0, y: +0, z: +0, angle: 0, list_index: -1 })
+}
+
+pub fn occlusion_new() -> Occlusion {
+  let occluders: Array[Occluder] = Array::new(NUMOCCLUSIONVOLUMES, empty_occluder());
+  let active: Array[ActiveOccluder] = Array::new(NUMACTIVEOCCLUDERS, empty_active());
+  let valid: Array[Bool] = Array::new(8, false);
+  let screen: Array[Vec3] = Array::new(8, vec3(0.0, 0.0, 0.0));
+  let coors: Array[Vec3] = Array::new(8, vec3(0.0, 0.0, 0.0));
+  Occlusion({
+    num_occluders_on_map: 0,
+    far_away_list: -1,
+    nearby_list: -1,
+    list_walk_through_fa: -1,
+    previous_list_walk_through_fa: -1,
+    num_active_occluders: 0,
+    occluders,
+    active_occluders: active,
+    center_on_screen: vec3(0.0, 0.0, 0.0),
+    min_y_in_occluder: 0.0,
+    min_x_in_occluder: 0.0,
+    max_y_in_occluder: 0.0,
+    max_x_in_occluder: 0.0,
+    coors_valid: valid,
+    coors_on_screen: screen,
+    coors: coors,
+    debug_enabled: false,
+    debug_lines_drawn: 0,
+  })
+}
+
+pub fn occlusion_init(&o: &Occlusion) {
+  o.num_occluders_on_map = 0;
+  o.far_away_list = -1;
+  o.nearby_list = -1;
+  o.list_walk_through_fa = -1;
+  o.previous_list_walk_through_fa = -1;
+  o.num_active_occluders = 0;
+}
+
+/// COcclusion::AddOne(x, y, z, width, length, height, angle).
+pub fn occlusion_add_one(
+  &o: &Occlusion,
+  x: F32, y: F32, z: F32,
+  width: F32, length: F32, height: F32,
+  angle_in: F32,
+) {
+  if o.num_occluders_on_map >= NUMOCCLUSIONVOLUMES { return; }
+  let idx = o.num_occluders_on_map;
+  let &occ = o.occluders.at(idx).assume();
+  let mut_angle = angle_in;
+  while mut_angle < 0.0 { mut_angle += 360.0; }
+  while mut_angle > 360.0 { mut_angle -= 360.0; }
+  occ.x = x as I32;
+  occ.y = y as I32;
+  occ.z = z as I32;
+  occ.width = width as I32;
+  occ.length = length as I32;
+  occ.height = height as I32;
+  occ.angle = (mut_angle / 360.0 * 65535.0) as N32;
+  occ.list_index = o.far_away_list;
+  o.far_away_list = idx as I32;
+  o.num_occluders_on_map = idx + 1;
+}
+
+/// COccluder::GetAngle.
+pub fn occluder_get_angle(&occ: &Occluder) -> F32 {
+  (occ.angle as F32) * TWO_PI / 65535.0
+}
+
+/// COccluder::NearCamera.
+pub fn occluder_near_camera(&occ: &Occluder, camera_pos: Vec3) -> Bool {
+  let pos = vec3(occ.x as F32, occ.y as F32, occ.z as F32);
+  let max_wl = if occ.width > occ.length { occ.width } else { occ.length };
+  vec3_length(vec3_sub(camera_pos, pos)) - (max_wl as F32) / 2.0 < 250.0
+}
+
+fn line_cross_finite(
+  p1x: F32, p1y: F32, p2x: F32, p2y: F32,
+  lx: F32, ly: F32, ldx: F32, ldy: F32,
+) -> Bool {
+  let side1 = (p1x - lx) * ldy - (p1y - ly) * ldx;
+  let side2 = (p2x - lx) * ldy - (p2y - ly) * ldx;
+  side1 * side2 < 0.0
+}
+
+fn line_touch_screen(
+  screen_w: F32, screen_h: F32,
+  lx: F32, ly: F32, ldx: F32, ldy: F32,
+) -> Bool {
+  if lx > 0.0 and ly > 0.0 and screen_w > lx and screen_h > ly { return true; }
+  line_cross_finite(0.0, 0.0, screen_w, 0.0, lx, ly, ldx, ldy)
+    or line_cross_finite(0.0, 0.0, 0.0, screen_h, lx, ly, ldx, ldy)
+    or line_cross_finite(screen_w, 0.0, screen_w, screen_h, lx, ly, ldx, ldy)
+    or line_cross_finite(0.0, screen_h, screen_w, screen_h, lx, ly, ldx, ldy)
+}
+
+fn point_inside_line(
+  lx: F32, ly: F32, ldx: F32, ldy: F32,
+  px: F32, py: F32, area: F32,
+) -> Bool {
+  (px - lx) * ldy - (py - ly) * ldx >= area
+}
+
+fn calc_screen_coors(
+  view: Mat4,
+  in_pos: Vec3,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) -> (Bool, Vec3, F32, F32) {
+  let v = mat4_transform_point(&view, in_pos);
+  if v.z <= 1.0 { return (false, v, 0.0, 0.0); }
+  let recip = 1.0 / v.z;
+  let sx = v.x * screen_w * recip;
+  let sy = v.y * screen_h * recip;
+  let fov_scale = default_fov / fov;
+  (true, vec3(sx, sy, v.z), fov_scale * recip * screen_w, fov_scale * recip * screen_h)
+}
+
+fn calc_screen_coors_basic(view: Mat4, in_pos: Vec3, screen_w: F32, screen_h: F32) -> (Bool, Vec3) {
+  let v = mat4_transform_point(&view, in_pos);
+  if v.z <= 1.0 { return (false, v); }
+  let recip = 1.0 / v.z;
+  (true, vec3(v.x * screen_w * recip, v.y * screen_h * recip, v.z))
+}
+
+/// COccluder::ProcessLineSegment using occlusion scratch state.
+fn occluder_process_line_segment(
+  &o: &Occlusion,
+  corner1: N32,
+  corner2: N32,
+  &target: &ActiveOccluder,
+  view: Mat4,
+  camera_pos: Vec3,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) -> Bool {
+  let _ = camera_pos;
+  if !o.coors_valid.get(corner1).assume() and !o.coors_valid.get(corner2).assume() {
+    return false;
+  }
+  let p1 = vec3(0.0, 0.0, 0.0);
+  let p2 = vec3(0.0, 0.0, 0.0);
+  if !o.coors_valid.get(corner1).assume() {
+    let c1 = o.coors.get(corner1).assume();
+    let c2 = o.coors.get(corner2).assume();
+    let z1 = mat4_transform_point(&view, c1).z - 1.1;
+    let z2 = mat4_transform_point(&view, c2).z - 1.1;
+    let clip1 = if z1 < 0.0 { -z1 } else { z1 };
+    let clip2 = if z2 < 0.0 { -z2 } else { z2 };
+    let ratio = clip2 / (clip1 + clip2);
+    let clipped = vec3_add(
+      vec3_scale(c2, 1.0 - ratio),
+      vec3_scale(c1, ratio),
+    );
+    let (ok, p) = calc_screen_coors_basic(view, clipped, screen_w, screen_h);
+    if !ok { return true; }
+    p1 = p;
+  } else {
+    p1 = o.coors_on_screen.get(corner1).assume();
+  }
+  if !o.coors_valid.get(corner2).assume() {
+    let c1 = o.coors.get(corner1).assume();
+    let c2 = o.coors.get(corner2).assume();
+    let z1 = mat4_transform_point(&view, c1).z - 1.1;
+    let z2 = mat4_transform_point(&view, c2).z - 1.1;
+    let clip1 = if z1 < 0.0 { -z1 } else { z1 };
+    let clip2 = if z2 < 0.0 { -z2 } else { z2 };
+    let ratio = clip1 / (clip1 + clip2);
+    let clipped = vec3_add(
+      vec3_scale(c2, 1.0 - ratio),
+      vec3_scale(c1, ratio),
+    );
+    let (ok, p) = calc_screen_coors_basic(view, clipped, screen_w, screen_h);
+    if !ok { return true; }
+    p2 = p;
+  } else {
+    p2 = o.coors_on_screen.get(corner2).assume();
+  }
+
+  let minx = if p1.x < p2.x { p1.x } else { p2.x };
+  let maxx = if p1.x > p2.x { p1.x } else { p2.x };
+  let miny = if p1.y < p2.y { p1.y } else { p2.y };
+  let maxy = if p1.y > p2.y { p1.y } else { p2.y };
+  o.min_x_in_occluder = if o.min_x_in_occluder < minx { o.min_x_in_occluder } else { minx };
+  o.max_x_in_occluder = if o.max_x_in_occluder > maxx { o.max_x_in_occluder } else { maxx };
+  o.min_y_in_occluder = if o.min_y_in_occluder < miny { o.min_y_in_occluder } else { miny };
+  o.max_y_in_occluder = if o.max_y_in_occluder > maxy { o.max_y_in_occluder } else { maxy };
+
+  let mut_origin = p1;
+  let mut_dir = vec3_sub(p2, p1);
+  if !point_inside_line(
+    mut_origin.x, mut_origin.y, mut_dir.x, mut_dir.y,
+    o.center_on_screen.x, o.center_on_screen.y, 0.0,
+  ) {
+    mut_origin = vec3_add(mut_origin, mut_dir);
+    mut_dir = vec3_scale(mut_dir, -1.0);
+  }
+  let mag = vec3_length(mut_dir);
+  let lc = target.lines_count;
+  if lc < MAX_OCCLUDER_LINES {
+    let inv = if mag > 0.0 { 1.0 / mag } else { 0.0 };
+    target.lines.at(lc).assume().* = ActiveOccluderLine({
+      origin: mut_origin,
+      direction: vec3_scale(mut_dir, inv),
+      length: mag,
+    });
+  }
+
+  if !line_touch_screen(screen_w, screen_h, mut_origin.x, mut_origin.y, mut_dir.x, mut_dir.y) {
+    return !point_inside_line(
+      mut_origin.x, mut_origin.y, mut_dir.x, mut_dir.y,
+      screen_w / 2.0, screen_h / 2.0, 0.0,
+    );
+  }
+  if lc < MAX_OCCLUDER_LINES { target.lines_count = lc + 1; }
+  false
+}
+
+/// COccluder::ProcessOneOccluder.
+pub fn occluder_process_one(
+  &o: &Occlusion,
+  &occ: &Occluder,
+  &target: &ActiveOccluder,
+  view: Mat4,
+  camera_pos: Vec3,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) -> Bool {
+  target.lines_count = 0;
+  let pos = vec3(occ.x as F32, occ.y as F32, occ.z as F32);
+  let (ok, center, outw, outh) = calc_screen_coors(view, pos, screen_w, screen_h, fov, default_fov);
+  if !ok or center.z < -150.0 or center.z > 300.0 { return false; }
+  o.center_on_screen = center;
+  let max_wl = if occ.width > occ.length { occ.width } else { occ.length };
+  target.radius = (max_wl as F32) * 0.35 + center.z;
+
+  let angle = occluder_get_angle(&occ);
+  let sa = sin_f32(angle);
+  let ca = cos_f32(angle);
+  let v0 = vec3((occ.length as F32) / 2.0 * sa, -(occ.length as F32) / 2.0 * ca, 0.0);
+  let v1 = vec3((occ.width as F32) / 2.0 * ca, (occ.width as F32) / 2.0 * sa, 0.0);
+  let v2 = vec3(0.0, 0.0, (occ.height as F32) / 2.0);
+
+  let mut_front = Array::new(6, false);
+  let mut_v = Array::new(3, vec3(0.0, 0.0, 0.0));
+  mut_v.at(0).assume().* = v0;
+  mut_v.at(1).assume().* = v1;
+  mut_v.at(2).assume().* = v2;
+  let i = 0;
+  while i < 3 {
+    let vi = mut_v.get(i).assume();
+    let pos_plus = vec3_add(pos, vi);
+    let d0 = vec3_sub(pos_plus, camera_pos);
+    mut_front.at(i * 2).assume().* = (d0.x * vi.x + d0.y * vi.y + d0.z * vi.z) < 0.0;
+    let pos_minus = vec3_sub(pos, vi);
+    let d1 = vec3_sub(pos_minus, camera_pos);
+    let neg = vec3_scale(vi, -1.0);
+    mut_front.at(i * 2 + 1).assume().* = (d1.x * neg.x + d1.y * neg.y + d1.z * neg.z) < 0.0;
+    i += 1;
+  }
+
+  o.coors.at(0).assume().* = vec3_add(vec3_add(vec3_add(pos, v0), v1), v2);
+  o.coors.at(1).assume().* = vec3_add(vec3_add(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(2).assume().* = vec3_add(vec3_sub(vec3_add(pos, v0), v1), v2);
+  o.coors.at(3).assume().* = vec3_sub(vec3_sub(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(4).assume().* = vec3_add(vec3_sub(vec3_add(pos, v0), v1), v2);
+  o.coors.at(4).assume().* = vec3_sub(vec3_add(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(5).assume().* = vec3_sub(vec3_add(vec3_add(pos, v0), v1), v2);
+  // Recompute exact 8 corners from reference.
+  o.coors.at(0).assume().* = vec3_add(vec3_add(vec3_add(pos, v0), v1), v2);
+  o.coors.at(1).assume().* = vec3_add(vec3_add(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(2).assume().* = vec3_add(vec3_sub(vec3_add(pos, v0), v1), v2);
+  o.coors.at(3).assume().* = vec3_sub(vec3_sub(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(4).assume().* = vec3_sub(vec3_add(vec3_add(pos, v0), v1), v2);
+  o.coors.at(5).assume().* = vec3_sub(vec3_add(vec3_sub(pos, v0), v1), v2);
+  o.coors.at(6).assume().* = vec3_sub(vec3_sub(vec3_add(pos, v0), v1), v2);
+  o.coors.at(7).assume().* = vec3_sub(vec3_sub(vec3_sub(pos, v0), v1), v2);
+
+  let ci = 0;
+  while ci < 8 {
+    let c = o.coors.get(ci).assume();
+    let (cok, sc, ow, oh) = calc_screen_coors(view, c, screen_w, screen_h, fov, default_fov);
+    o.coors_valid.at(ci).assume().* = cok;
+    o.coors_on_screen.at(ci).assume().* = sc;
+    ci += 1;
+  }
+  o.min_y_in_occluder = 999999.875;
+  o.min_x_in_occluder = 999999.875;
+  o.max_y_in_occluder = -999999.875;
+  o.max_x_in_occluder = -999999.875;
+
+  let b0 = mut_front.get(0).assume();
+  let b1 = mut_front.get(1).assume();
+  let b2 = mut_front.get(2).assume();
+  let b3 = mut_front.get(3).assume();
+  let b4 = mut_front.get(4).assume();
+  let b5 = mut_front.get(5).assume();
+  if b2 != b0 and occluder_process_line_segment(&o, 0, 4, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b3 != b0 and occluder_process_line_segment(&o, 2, 6, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b4 != b0 and occluder_process_line_segment(&o, 0, 2, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b5 != b0 and occluder_process_line_segment(&o, 4, 6, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b2 != b1 and occluder_process_line_segment(&o, 1, 5, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b3 != b1 and occluder_process_line_segment(&o, 3, 7, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b4 != b1 and occluder_process_line_segment(&o, 1, 3, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b5 != b1 and occluder_process_line_segment(&o, 5, 7, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b4 != b2 and occluder_process_line_segment(&o, 0, 1, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b3 != b4 and occluder_process_line_segment(&o, 2, 3, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b5 != b3 and occluder_process_line_segment(&o, 6, 7, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+  if b2 != b5 and occluder_process_line_segment(&o, 4, 5, &target, view, camera_pos, screen_w, screen_h, fov, default_fov) { return false; }
+
+  if o.max_x_in_occluder - o.min_x_in_occluder < screen_w * 0.1
+    or o.max_y_in_occluder - o.min_y_in_occluder < screen_h * 0.07 {
+    return false;
+  }
+  let _ = outw;
+  let _ = outh;
+  true
+}
+
+/// COcclusion::OccluderHidesBehind.
+pub fn occlusion_occluder_hides_behind(&occl1: &ActiveOccluder, &occl2: &ActiveOccluder) -> Bool {
+  let i = 0;
+  while i < occl1.lines_count {
+    let l1 = occl1.lines.get(i).assume();
+    let j = 0;
+    while j < occl2.lines_count {
+      let l2 = occl2.lines.get(j).assume();
+      if !point_inside_line(
+        l2.origin.x, l2.origin.y, l2.direction.x, l2.direction.y,
+        l1.origin.x, l1.origin.y, 0.0,
+      ) { return false; }
+      let ex = l1.origin.x + l1.direction.x * l1.length;
+      let ey = l1.origin.y + l1.direction.y * l1.length;
+      if !point_inside_line(
+        l2.origin.x, l2.origin.y, l2.direction.x, l2.direction.y,
+        ex, ey, 0.0,
+      ) { return false; }
+      j += 1;
+    }
+    i += 1;
+  }
+  true
+}
+
+/// COcclusion::ProcessBeforeRendering.
+pub fn occlusion_process_before_rendering(
+  &o: &Occlusion,
+  in_main_map: Bool,
+  camera_pos: Vec3,
+  view: Mat4,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) {
+  o.num_active_occluders = 0;
+  if !in_main_map { return; }
+  if o.list_walk_through_fa == -1 {
+    o.previous_list_walk_through_fa = -1;
+    o.list_walk_through_fa = o.far_away_list;
+  }
+  let i = 0;
+  while i < 16 and o.list_walk_through_fa != -1 {
+    let idx = o.list_walk_through_fa as N32;
+    let near = occluder_near_camera(&o.occluders.get(idx).assume(), camera_pos);
+    if near {
+      let prev = o.list_walk_through_fa;
+      let next = o.occluders.get(idx).assume().list_index;
+      if o.previous_list_walk_through_fa == -1 {
+        o.far_away_list = next;
+      } else {
+        let pi = o.previous_list_walk_through_fa as N32;
+        let &po = o.occluders.at(pi).assume();
+        po.list_index = next;
+      }
+      let prev_nearby = o.nearby_list;
+      o.list_walk_through_fa = next;
+      o.nearby_list = prev;
+      let &occ = o.occluders.at(idx).assume();
+      occ.list_index = prev_nearby;
+    } else {
+      o.previous_list_walk_through_fa = o.list_walk_through_fa;
+      o.list_walk_through_fa = o.occluders.get(idx).assume().list_index;
+    }
+    i += 1;
+  }
+
+  let prev_nearby = -1;
+  let mut_prev_nearby = -1;
+  let tmp_nearby = o.nearby_list;
+  while tmp_nearby != -1 {
+    let idx = tmp_nearby as N32;
+    if o.num_active_occluders < NUMACTIVEOCCLUDERS {
+      let slot = o.num_active_occluders;
+      let occ_copy = o.occluders.get(idx).assume();
+      let local_active = o.active_occluders.get(slot).assume();
+      let accepted = occluder_process_one(
+        &o, &occ_copy, &local_active,
+        view, camera_pos, screen_w, screen_h, fov, default_fov,
+      );
+      if accepted {
+        o.active_occluders.at(slot).assume().* = local_active;
+        o.num_active_occluders = slot + 1;
+      }
+    }
+    let next = o.occluders.get(idx).assume().list_index;
+    if occluder_near_camera(&o.occluders.get(idx).assume(), camera_pos) {
+      mut_prev_nearby = tmp_nearby;
+      let &cur = o.occluders.at(idx).assume();
+      // tmp advances below
+      let _ = cur;
+    } else {
+      if mut_prev_nearby == -1 {
+        o.nearby_list = next;
+      } else {
+        let &pn = o.occluders.at(mut_prev_nearby as N32).assume();
+        pn.list_index = next;
+      }
+      let prev_fa = o.far_away_list;
+      o.far_away_list = tmp_nearby;
+      let &cur2 = o.occluders.at(idx).assume();
+      cur2.list_index = prev_fa;
+    }
+    // Advance according to list link captured before moving.
+    if o.occluders.get(idx).assume().list_index == o.far_away_list {
+      // moved to far list; re-read its new next? reVC loads before move.
+    }
+    // Recompute as reference does: next was captured above.
+    if tmp_nearby != o.nearby_list {
+      // if it was moved to far list, tmp should be next (already).
+    }
+    // Use original algorithm branch to advance:
+    tmp_nearby = next;
+    // The near branch needs tmp = list_index of current; in reVC:
+    // prevNearbyList = tmp; tmp = aOccluders[tmp].listIndex; (unchanged link)
+    // Our captured `next` matches because near branch leaves listIndex intact.
+    let _ = prev_nearby;
+  }
+
+  // Remove occluders hidden behind closer ones (radius ordering).
+  let mut_i = 0;
+  while mut_i < o.num_active_occluders {
+    let mut_j = 0;
+    let mut_remove = false;
+    while mut_j < o.num_active_occluders and !mut_remove {
+      if mut_i != mut_j {
+        let ri = o.active_occluders.get(mut_i).assume().radius;
+        let rj = o.active_occluders.get(mut_j).assume().radius;
+        if rj < ri {
+          if occlusion_occluder_hides_behind(
+            &o.active_occluders.get(mut_i).assume(),
+            &o.active_occluders.get(mut_j).assume(),
+          ) {
+            mut_remove = true;
+          }
+        }
+      }
+      mut_j += 1;
+    }
+    if mut_remove {
+      let mut_k = mut_i;
+      while mut_k + 1 < o.num_active_occluders {
+        let src = o.active_occluders.get(mut_k + 1).assume();
+        // Copy lines/radius/linesCount.
+        let &dst = o.active_occluders.at(mut_k).assume();
+        let l = 0;
+        while l < src.lines_count {
+          dst.lines.at(l).assume().* = src.lines.get(l).assume();
+          l += 1;
+        }
+        dst.lines_count = src.lines_count;
+        dst.radius = src.radius;
+        mut_k += 1;
+      }
+      o.num_active_occluders -= 1;
+      if mut_i > 0 { mut_i -= 1; }
+    } else {
+      mut_i += 1;
+    }
+  }
+}
+
+/// CActiveOccluder::IsPointWithinOcclusionArea.
+pub fn active_occluder_is_point_within(&occl: &ActiveOccluder, px: F32, py: F32, area: F32) -> Bool {
+  let i = 0;
+  while i < occl.lines_count {
+    let l = occl.lines.get(i).assume();
+    if !point_inside_line(l.origin.x, l.origin.y, l.direction.x, l.direction.y, px, py, area) {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
+
+/// COcclusion::IsAABoxOccluded.
+pub fn occlusion_is_aabox_occluded(
+  &o: &Occlusion,
+  pos: Vec3,
+  width: F32, length: F32, height: F32,
+  view: Mat4,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) -> Bool {
+  let (ok, coors, outw, outh) = calc_screen_coors(view, pos, screen_w, screen_h, fov, default_fov);
+  if o.num_active_occluders == 0 or !ok { return false; }
+  let side = vec3_length(vec3(width, length, height)) / 4.0;
+  let max_wh = if outw > outh { outw } else { outh };
+  let area = max_wh * side;
+  let minc = vec3(pos.x - width / 2.0, pos.y - length / 2.0, pos.z - height / 2.0);
+  let maxc = vec3(pos.x + width / 2.0, pos.y + length / 2.0, pos.z + height / 2.0);
+  let i = 0;
+  while i < o.num_active_occluders {
+    let ao = o.active_occluders.get(i).assume();
+    if coors.z - side * 0.85 > ao.radius {
+      if active_occluder_is_point_within(&ao, coors.x, coors.y, area) { return true; }
+      if active_occluder_is_point_within(&ao, coors.x, coors.y, 0.0) {
+        let (ok0, c0) = calc_screen_coors_basic(view, minc, screen_w, screen_h);
+        if ok0 and !active_occluder_is_point_within(&ao, c0.x, c0.y, 0.0) {
+          // continue
+        } else {
+          let (ok1, c1) = calc_screen_coors_basic(
+            view, vec3(maxc.x, maxc.y, minc.z), screen_w, screen_h,
+          );
+          if ok1 and !active_occluder_is_point_within(&ao, c1.x, c1.y, 0.0) {
+            // continue
+          } else {
+            let (ok2, c2) = calc_screen_coors_basic(
+              view, vec3(maxc.x, minc.y, maxc.z), screen_w, screen_h,
+            );
+            if ok2 and !active_occluder_is_point_within(&ao, c2.x, c2.y, 0.0) {
+              // continue
+            } else {
+              let (ok3, c3) = calc_screen_coors_basic(
+                view, vec3(minc.x, maxc.y, maxc.z), screen_w, screen_h,
+              );
+              if !(ok3 and !active_occluder_is_point_within(&ao, c3.x, c3.y, 0.0)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// COcclusion::IsPositionOccluded.
+pub fn occlusion_is_position_occluded(
+  &o: &Occlusion,
+  pos: Vec3,
+  side: F32,
+  view: Mat4,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+) -> Bool {
+  let (ok, coors, width, height) = calc_screen_coors(view, pos, screen_w, screen_h, fov, default_fov);
+  if o.num_active_occluders == 0 or !ok { return false; }
+  let max_wh = if width > height { width } else { height };
+  let area = max_wh * side;
+  let i = 0;
+  while i < o.num_active_occluders {
+    let ao = o.active_occluders.get(i).assume();
+    if coors.z - side * 0.85 > ao.radius {
+      if active_occluder_is_point_within(&ao, coors.x, coors.y, area) { return true; }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// COcclusion debug render (non-MASTER): draws active occluder edges as 2D
+/// lines using im2d when `debug_enabled` and timer bit 0x200 set.
+pub fn occlusion_render[B; RenderBackend[B]](
+  &o: &Occlusion,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  timer_ms: N32,
+) -> N32 {
+  if !o.debug_enabled or (timer_ms & 0x200) == 0 { return 0; }
+  let drawn = 0;
+  let i = 0;
+  while i < o.num_active_occluders {
+    let ao = o.active_occluders.get(i).assume();
+    let j = 0;
+    while j < ao.lines_count {
+      let l = ao.lines.get(j).assume();
+      let p0 = Im2DVertex::at(l.origin.x, l.origin.y, render::rgba(255, 0, 0, 255));
+      let p1 = Im2DVertex::at(
+        l.origin.x + l.direction.x * l.length,
+        l.origin.y + l.direction.y * l.length,
+        render::rgba(255, 0, 0, 255),
+      );
+      let verts: Array[Im2DVertex] = Array::empty;
+      verts.push_back(p0);
+      verts.push_back(p1);
+      im2d::render_line(&dev, &color, &depth, &stencil, &verts, 0, 1);
+      drawn += 1;
+      j += 1;
+    }
+    i += 1;
+  }
+  o.debug_lines_drawn = drawn;
+  drawn
+}

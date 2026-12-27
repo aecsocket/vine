@@ -1,0 +1,440 @@
+/// reVC `renderer/Weather.cpp` / `Weather.h` port (state + simulation).
+///
+/// Global static weather state becomes an explicit `Weather` value.  Random
+/// draws use an owned deterministic LCG state (`rng_state`) because reVC's
+/// CGeneral::GetRandomNumber global is replaced by explicit state under Vine
+/// rules; callers needing a specific random sequence can seed it.  Audio,
+/// pad-shake, particle, interior/cutscene hooks and rain-streak rendering are
+/// exposed as state/outputs (`rain_streaks`, `lightning_*`) for integration.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_normalize, vec3_length, vec3_sub, vec3_scale};
+
+pub const WEATHER_RANDOM: I32 = -1;
+pub const WEATHER_SUNNY: N32 = 0;
+pub const WEATHER_CLOUDY: N32 = 1;
+pub const WEATHER_RAINY: N32 = 2;
+pub const WEATHER_FOGGY: N32 = 3;
+pub const WEATHER_EXTRA_SUNNY: N32 = 4;
+pub const WEATHER_HURRICANE: N32 = 5;
+pub const WEATHER_TOTAL: N32 = 6;
+pub const WEATHER_EXTRACOLOURS: N32 = 6;
+pub const WEATHER_LIST_SIZE: N32 = 64;
+pub const NUM_RAIN_STREAKS: N32 = 35;
+pub const MIN_TIME_BETWEEN_LIGHTNING_FLASH_CHANGES: N32 = 50;
+pub const RAIN_CHANGE_SPEED: F32 = 0.003;
+pub const STREAK_LIFETIME: F32 = 4.0;
+pub const STREAK_INTEROLATION_TIME: F32 = 0.3;
+
+pub struct* RainStreak(pub {
+  position: Vec3,
+  direction: Vec3,
+  timer: N32,
+});
+
+pub struct* Weather(pub {
+  sound_handle: I32,
+  weather_type_in_list: N32,
+  old_weather_type: N32,
+  new_weather_type: N32,
+  forced_weather_type: I32,
+
+  lightning_flash: Bool,
+  lightning_burst: Bool,
+  lightning_start: N32,
+  lightning_flash_last_change: N32,
+  when_to_play_lightning_sound: N32,
+  lightning_duration: N32,
+  stream_after_rain_timer: N32,
+
+  extra_sunnyness: F32,
+  foggyness: F32,
+  cloud_coverage: F32,
+  wind: F32,
+  rain: F32,
+  interpolation_value: F32,
+  wet_roads: F32,
+  rainbow: F32,
+  sun_glare: F32,
+  wind_clipped: F32,
+  traffic_light_brightness: F32,
+
+  scripts_force_rain: Bool,
+  rng_state: N32,
+  // Optional scripted output events consumed by game integration.
+  lightning_sound_pending: Bool,
+  lightning_shake_frames: N32,
+  lightning_shake_intensity: N32,
+
+  streaks: Array[RainStreak],
+  // Internal CWeather::AddRain static stream-after-rain latch.
+  start_stream_after_rain: Bool,
+});
+
+/// CWeather::Init defaults.  `rng_seed` replaces the global CGeneral seed.
+pub fn weather_new(rng_seed: N32) -> Weather {
+  let streaks: Array[RainStreak] = Array::new(
+    NUM_RAIN_STREAKS,
+    RainStreak({ position: vec3(0.0, 0.0, 0.0), direction: vec3(0.0, 0.0, 0.0), timer: 0 }),
+  );
+  Weather({
+    sound_handle: -1,
+    weather_type_in_list: 0,
+    old_weather_type: WEATHER_EXTRA_SUNNY,
+    new_weather_type: WEATHER_EXTRA_SUNNY,
+    forced_weather_type: WEATHER_RANDOM,
+    lightning_flash: false,
+    lightning_burst: false,
+    lightning_start: 0,
+    lightning_flash_last_change: 0,
+    when_to_play_lightning_sound: 0,
+    lightning_duration: 0,
+    stream_after_rain_timer: 0,
+    extra_sunnyness: 0.0,
+    foggyness: 0.0,
+    cloud_coverage: 0.0,
+    wind: 0.0,
+    rain: 0.0,
+    interpolation_value: 0.0,
+    wet_roads: 0.0,
+    rainbow: 0.0,
+    sun_glare: 0.0,
+    wind_clipped: 0.0,
+    traffic_light_brightness: 0.0,
+    scripts_force_rain: false,
+    rng_state: if rng_seed == 0 { 0x1234567 } else { rng_seed },
+    lightning_sound_pending: false,
+    lightning_shake_frames: 0,
+    lightning_shake_intensity: 0,
+    streaks,
+    start_stream_after_rain: false,
+  })
+}
+
+/// Deterministic owned replacement for CGeneral::GetRandomNumber.
+fn weather_rand(&w: &Weather) -> N32 {
+  w.rng_state = w.rng_state * 1664525 + 1013904223;
+  (w.rng_state >> 16) & 0x7FFF
+}
+
+/// CWeather::Update.  Clock/camera/timer inputs replace reVC globals.
+/// `sun_dir_z` is CTimeCycle::GetSunDirection().z; `no_more_hurricanes` is
+/// CStats::NoMoreHurricanes; `snap_shot_active` is CSpecialFX::bSnapShotActive.
+/// `in_interior`/`cutscene_running` only gate heat-haze/beastie particle hooks
+/// (not emitted here); kept for caller-side integration.
+pub fn weather_update(
+  &w: &Weather,
+  hours: N32,
+  minutes: N32,
+  seconds: N32,
+  timer_ms: N32,
+  frame_counter: N32,
+  no_more_hurricanes: Bool,
+  sun_dir_z: F32,
+  snap_shot_active: Bool,
+) {
+  // Weather type progression on hour wrap.
+  let new_interp = (minutes as F32 + (seconds as F32) / 60.0) / 60.0;
+  if new_interp < w.interpolation_value {
+    w.old_weather_type = w.new_weather_type;
+    if w.forced_weather_type >= +0 {
+      w.new_weather_type = w.forced_weather_type as N32;
+    } else {
+      w.weather_type_in_list = (w.weather_type_in_list + 1) % WEATHER_LIST_SIZE;
+      w.new_weather_type = weather_types_list(no_more_hurricanes, w.weather_type_in_list);
+    }
+  }
+  w.interpolation_value = new_interp;
+
+  let old_w = w.old_weather_type;
+  let new_w = w.new_weather_type;
+  let interp = w.interpolation_value;
+
+  // Lightning.
+  if new_w != WEATHER_RAINY or old_w != WEATHER_RAINY {
+    w.lightning_flash = false;
+    w.lightning_burst = false;
+  } else {
+    if w.lightning_burst {
+      if (weather_rand(&w) & 255) >= 32 {
+        if timer_ms - w.lightning_flash_last_change > MIN_TIME_BETWEEN_LIGHTNING_FLASH_CHANGES {
+          let old_flash = w.lightning_flash;
+          w.lightning_flash = (weather_rand(&w) & 1) != 0;
+          if w.lightning_flash != old_flash {
+            w.lightning_flash_last_change = timer_ms;
+          }
+        }
+      } else {
+        w.lightning_burst = false;
+        let elapsed = frame_counter - w.lightning_start;
+        w.lightning_duration = if elapsed < 20 { elapsed } else { 20 };
+        w.lightning_flash = false;
+        w.when_to_play_lightning_sound = timer_ms + 150 * (20 - w.lightning_duration);
+      }
+    } else {
+      if weather_rand(&w) >= 200 {
+        w.lightning_flash = false;
+      } else {
+        w.lightning_burst = true;
+        w.lightning_start = frame_counter;
+        w.lightning_flash_last_change = timer_ms;
+        w.lightning_flash = true;
+      }
+    }
+  }
+  if w.when_to_play_lightning_sound != 0 and timer_ms > w.when_to_play_lightning_sound {
+    w.lightning_sound_pending = true;
+    w.lightning_shake_frames = 40 * w.lightning_duration + 100;
+    w.lightning_shake_intensity = 2 * w.lightning_duration + 80;
+    w.when_to_play_lightning_sound = 0;
+  }
+
+  // Wet roads.
+  if old_w == WEATHER_RAINY or old_w == WEATHER_HURRICANE {
+    if new_w == WEATHER_RAINY or new_w == WEATHER_HURRICANE {
+      w.wet_roads = 1.0;
+    } else {
+      w.wet_roads = 1.0 - interp;
+    }
+  } else {
+    if new_w == WEATHER_RAINY or new_w == WEATHER_HURRICANE {
+      w.wet_roads = interp;
+    } else {
+      w.wet_roads = 0.0;
+    }
+  }
+
+  // Rain.
+  let new_rain: F32 = if new_w == WEATHER_RAINY or new_w == WEATHER_HURRICANE {
+    let mut_r = (((timer_ms >> 14) & 1) as F32) * 0.33;
+    if old_w != WEATHER_RAINY and old_w != WEATHER_HURRICANE {
+      if interp < 0.4 {
+        mut_r = 0.5;
+      } else {
+        mut_r = 0.25 + (((timer_ms >> 14) & 1) as F32) * 0.25;
+      }
+    }
+    if mut_r < 0.5 { 0.5 } else { mut_r }
+  } else { 0.0 };
+  w.rain = new_rain;
+
+  // Clouds (reVC condition uses OldWeatherType in the second test).
+  if old_w != WEATHER_SUNNY and old_w != WEATHER_EXTRA_SUNNY {
+    w.cloud_coverage = 1.0 - interp;
+  } else {
+    w.cloud_coverage = 0.0;
+  }
+  if new_w != WEATHER_SUNNY and old_w != WEATHER_EXTRA_SUNNY {
+    w.cloud_coverage += interp;
+  }
+
+  // Fog.
+  if old_w == WEATHER_FOGGY { w.foggyness = 1.0 - interp; } else { w.foggyness = 0.0; }
+  if new_w == WEATHER_FOGGY { w.foggyness += interp; }
+
+  // Extra sunnyness.
+  if old_w == WEATHER_EXTRA_SUNNY { w.extra_sunnyness = 1.0 - interp; } else { w.extra_sunnyness = 0.0; }
+  if new_w == WEATHER_EXTRA_SUNNY { w.extra_sunnyness += interp; }
+
+  // Rainbow.
+  if old_w == WEATHER_CLOUDY and (new_w == WEATHER_SUNNY or new_w == WEATHER_EXTRA_SUNNY)
+    and interp < 0.5 and hours > 6 and hours < 21 {
+    let d = interp - 0.25;
+    let ad = if d < 0.0 { -d } else { d };
+    w.rainbow = 1.0 - 4.0 * ad / 4.0;
+  } else {
+    w.rainbow = 0.0;
+  }
+
+  // Sun glare.
+  if old_w == WEATHER_EXTRA_SUNNY { w.sun_glare = 1.0 - interp; } else { w.sun_glare = 0.0; }
+  if new_w == WEATHER_EXTRA_SUNNY { w.sun_glare += interp; }
+  if w.sun_glare > 0.0 {
+    let zscale = 7.0 * sun_dir_z;
+    w.sun_glare *= if zscale < 1.0 { zscale } else { 1.0 };
+    if w.sun_glare < 0.0 { w.sun_glare = 0.0; }
+    if w.sun_glare > 1.0 { w.sun_glare = 1.0; }
+    if !snap_shot_active {
+      w.sun_glare *= 1.0 - ((weather_rand(&w) & 0x1F) as F32) * 0.007;
+    }
+  }
+
+  let wind_new = windyness(new_w);
+  let wind_old = windyness(old_w);
+  w.wind = interp * wind_new + (1.0 - interp) * wind_old;
+  w.wind_clipped = if w.wind < 1.0 { w.wind } else { 1.0 };
+
+  // Traffic light brightness.
+  if hours > 20 {
+    w.traffic_light_brightness = 1.0;
+  } else {
+    if hours > 19 {
+      w.traffic_light_brightness = (minutes as F32) / 60.0;
+    } else {
+      if hours > 6 {
+        w.traffic_light_brightness = 0.0;
+      } else {
+        if hours > 5 {
+          w.traffic_light_brightness = 1.0 - (minutes as F32) / 60.0;
+        } else {
+          w.traffic_light_brightness = 1.0;
+        }
+      }
+    }
+  }
+  if w.wet_roads > w.traffic_light_brightness { w.traffic_light_brightness = w.wet_roads; }
+  if w.foggyness > w.traffic_light_brightness { w.traffic_light_brightness = w.foggyness; }
+  if w.rain > w.traffic_light_brightness { w.traffic_light_brightness = w.rain; }
+
+  // AddRain() timer/latch state (particle emission itself is caller-side).
+  if w.rain > 0.0 {
+    w.start_stream_after_rain = true;
+    w.stream_after_rain_timer = 800;
+  } else {
+    if w.start_stream_after_rain {
+      if w.stream_after_rain_timer > 0 {
+        if hours > 6 and hours < 18 {
+          // AddStreamAfterRain particle hook would emit ground steam here.
+        } else {
+          w.start_stream_after_rain = false;
+          w.stream_after_rain_timer = 800;
+        }
+        w.stream_after_rain_timer -= 1;
+      } else {
+        w.start_stream_after_rain = false;
+        w.stream_after_rain_timer = 800;
+      }
+    }
+  }
+}
+
+pub fn weather_force(&w: &Weather, weather: I32) {
+  w.forced_weather_type = weather;
+}
+
+pub fn weather_force_now(&w: &Weather, weather: I32) {
+  w.old_weather_type = weather as N32;
+  w.new_weather_type = weather as N32;
+  w.forced_weather_type = weather;
+}
+
+pub fn weather_release(&w: &Weather) {
+  w.forced_weather_type = WEATHER_RANDOM;
+}
+
+fn weather_types_list(no_more_hurricanes: Bool, idx: N32) -> N32 {
+  let i = idx % WEATHER_LIST_SIZE;
+  // Retail WeatherTypesList / WeatherTypesList_WithHurricanes.
+  when {
+    no_more_hurricanes {
+      when {
+        i == 0 { 4 } i == 1 { 4 } i == 2 { 4 } i == 3 { 4 }
+        i == 4 { 4 } i == 5 { 4 } i == 6 { 4 } i == 7 { 4 }
+        i == 8 { 0 } i == 9 { 0 } i == 10 { 0 } i == 11 { 4 }
+        i == 12 { 4 } i == 13 { 4 } i == 14 { 0 } i == 15 { 0 }
+        i == 16 { 0 } i == 17 { 4 } i == 18 { 4 } i == 19 { 4 }
+        i == 20 { 4 } i == 21 { 0 } i == 22 { 0 } i == 23 { 4 }
+        i == 24 { 4 } i == 25 { 4 } i == 26 { 4 } i == 27 { 4 }
+        i == 28 { 4 } i == 29 { 4 } i == 30 { 4 } i == 31 { 4 }
+        i == 32 { 4 } i == 33 { 4 } i == 34 { 0 } i == 35 { 0 }
+        i == 36 { 0 } i == 37 { 0 } i == 38 { 0 } i == 39 { 0 }
+        i == 40 { 0 } i == 41 { 0 } i == 42 { 0 } i == 43 { 1 }
+        i == 44 { 2 } i == 45 { 2 } i == 46 { 2 } i == 47 { 2 }
+        i == 48 { 1 } i == 49 { 0 } i == 50 { 0 } i == 51 { 0 }
+        i == 52 { 0 } i == 53 { 4 } i == 54 { 4 } i == 55 { 4 }
+        i == 56 { 4 } i == 57 { 4 } i == 58 { 4 } i == 59 { 4 }
+        i == 60 { 4 } i == 61 { 4 } i == 62 { 4 } i == 63 { 4 }
+        _ { 4 }
+      }
+    }
+    _ {
+      when {
+        i == 0 { 4 } i == 1 { 4 } i == 2 { 4 } i == 3 { 4 }
+        i == 4 { 4 } i == 5 { 4 } i == 6 { 4 } i == 7 { 4 }
+        i == 8 { 0 } i == 9 { 0 } i == 10 { 0 } i == 11 { 4 }
+        i == 12 { 4 } i == 13 { 4 } i == 14 { 0 } i == 15 { 0 }
+        i == 16 { 0 } i == 17 { 4 } i == 18 { 4 } i == 19 { 1 }
+        i == 20 { 5 } i == 21 { 5 } i == 22 { 1 } i == 23 { 0 }
+        i == 24 { 4 } i == 25 { 4 } i == 26 { 4 } i == 27 { 4 }
+        i == 28 { 4 } i == 29 { 4 } i == 30 { 4 } i == 31 { 4 }
+        i == 32 { 4 } i == 33 { 4 } i == 34 { 0 } i == 35 { 0 }
+        i == 36 { 0 } i == 37 { 0 } i == 38 { 0 } i == 39 { 0 }
+        i == 40 { 0 } i == 41 { 0 } i == 42 { 0 } i == 43 { 0 }
+        i == 44 { 1 } i == 45 { 5 } i == 46 { 5 } i == 47 { 5 }
+        i == 48 { 1 } i == 49 { 0 } i == 50 { 0 } i == 51 { 0 }
+        i == 52 { 0 } i == 53 { 4 } i == 54 { 4 } i == 55 { 4 }
+        i == 56 { 4 } i == 57 { 4 } i == 58 { 4 } i == 59 { 4 }
+        i == 60 { 4 } i == 61 { 4 } i == 62 { 4 } i == 63 { 4 }
+        _ { 4 }
+      }
+    }
+  }
+}
+
+fn windyness(weather: N32) -> F32 {
+  when {
+    weather == WEATHER_SUNNY { 0.25 }
+    weather == WEATHER_CLOUDY { 0.7 }
+    weather == WEATHER_RAINY { 1.0 }
+    weather == WEATHER_FOGGY { 0.0 }
+    weather == WEATHER_EXTRA_SUNNY { 0.0 }
+    weather == WEATHER_HURRICANE { 2.0 }
+    _ { 0.0 }
+  }
+}
+
+/// CWeather::RenderRainStreaks simulation subset: updates streak lifetimes and
+/// spawns new 3D streaks from explicit camera/player-speed inputs, returning
+/// the visible streak records via the state array.  Rendering itself is done
+/// by a caller-provided RenderBackend pass (see weather_render_streaks).
+pub fn weather_update_streaks(
+  &w: &Weather,
+  timer_ms: N32,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+  player_speed: Vec3,
+  cutscene_running: Bool,
+  camera_average_speed: F32,
+  fog_reduction: I32,
+) -> N32 {
+  let base_intensity = ((64.0 - (fog_reduction as F32)) / 64.0 * ((255.0 * w.rain) as I32) as F32) as N32;
+  if base_intensity == 0 or camera_average_speed > 1.75 {
+    return 0;
+  }
+  let visible = 0;
+  let i = 0;
+  while i < NUM_RAIN_STREAKS {
+    let &s = w.streaks.at(i).assume();
+    if s.timer != 0 {
+      let elapsed = ((timer_ms - s.timer) as F32) / 1024.0;
+      if elapsed > STREAK_LIFETIME {
+        s.timer = 0;
+      } else {
+        visible += 1;
+      }
+    } else {
+      if (weather_rand(&w) & 0xF00) == 0 {
+        s.direction = vec3(0.0, 0.0, -12.0);
+        let base = vec3(
+          camera_pos.x + camera_forward.x * 6.0,
+          camera_pos.y + camera_forward.y * 6.0,
+          camera_pos.z + camera_forward.z * 6.0 + 8.0,
+        );
+        let mut_p = vec3(
+          base.x - 1.8 * s.direction.x,
+          base.y - 1.8 * s.direction.y,
+          base.z,
+        );
+        if !cutscene_running {
+          mut_p.x += 2.0 * player_speed.x * 60.0;
+          mut_p.y += 2.0 * player_speed.y * 60.0;
+        }
+        mut_p.x += (((weather_rand(&w) & 255) as N32) as F32 - 128.0) * 0.04;
+        mut_p.y += (((weather_rand(&w) & 255) as N32) as F32 - 128.0) * 0.04;
+        s.position = mut_p;
+        s.timer = timer_ms;
+      }
+    }
+    i += 1;
+  }
+  visible
+}

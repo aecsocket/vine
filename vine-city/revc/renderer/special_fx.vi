@@ -1,0 +1,1206 @@
+/// reVC `renderer/SpecialFX.cpp` / `SpecialFX.h` port.
+///
+/// Explicit `SpecialFx` owns CSpecialFX flags, motion-blur streak pool,
+/// bullet-trace pool, 3d marker pool, bright-light list, shiny-text list and
+/// money-message pool.  Update/registration/pulse/fade/marker placement logic
+/// follows the reference; render passes emit real geometry through the
+/// caller's RenderBackend (3d marker clump meshes and font text draw remain
+/// caller-side hooks, documented in the parity note).
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im3d, Im3DVertex, IM3D_VERTEXUV};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_sq_2d,
+  vec3_length_2d,
+  vec3_dot, vec3_normalize, sin_f32, cos_f32, TWO_PI, PI,
+};
+
+pub const NUMMBLURSTREAKS: N32 = 4;
+pub const NUMBULLETTRACES: N32 = 16;
+pub const NUM3DMARKERS: N32 = 32;
+pub const NUMBRIGHTLIGHTS: N32 = 32;
+pub const NUMSHINYTEXTS: N32 = 32;
+pub const NUMMONEYMESSAGES: N32 = 16;
+
+pub const MARKERTYPE_0: N32 = 0;
+pub const MARKERTYPE_ARROW: N32 = 1;
+pub const MARKERTYPE_2: N32 = 2;
+pub const MARKERTYPE_3: N32 = 3;
+pub const MARKERTYPE_CYLINDER: N32 = 4;
+pub const NUMMARKERTYPES: N32 = 5;
+pub const MARKERTYPE_INVALID: N32 = 0x101;
+
+pub const BRIGHTLIGHT_INVALID: N32 = 0;
+pub const BRIGHTLIGHT_TRAFFIC_GREEN: N32 = 1;
+pub const BRIGHTLIGHT_TRAFFIC_YELLOW: N32 = 2;
+pub const BRIGHTLIGHT_TRAFFIC_RED: N32 = 3;
+pub const BRIGHTLIGHT_FRONT_LONG: N32 = 4;
+pub const BRIGHTLIGHT_FRONT_SMALL: N32 = 5;
+pub const BRIGHTLIGHT_FRONT_BIG: N32 = 6;
+pub const BRIGHTLIGHT_FRONT_TALL: N32 = 7;
+pub const BRIGHTLIGHT_REAR_LONG: N32 = 8;
+pub const BRIGHTLIGHT_REAR_SMALL: N32 = 9;
+pub const BRIGHTLIGHT_REAR_BIG: N32 = 10;
+pub const BRIGHTLIGHT_REAR_TALL: N32 = 11;
+pub const BRIGHTLIGHT_SIREN: N32 = 12;
+pub const BRIGHTLIGHT_FRONT: N32 = BRIGHTLIGHT_FRONT_LONG;
+pub const BRIGHTLIGHT_REAR: N32 = BRIGHTLIGHT_REAR_LONG;
+
+pub const SHINYTEXT_WALK: N32 = 1;
+pub const SHINYTEXT_FLAT: N32 = 2;
+pub const MONEY_MESSAGE_LIFETIME_MS: N32 = 2000;
+
+pub const BRIGHTLIGHTS_MAX_DIST: F32 = 60.0;
+pub const BRIGHTLIGHTS_FADE_DIST: F32 = 45.0;
+pub const CARLIGHTS_MAX_DIST: F32 = 30.0;
+pub const CARLIGHTS_FADE_DIST: F32 = 15.0;
+
+pub struct* RegisteredMotionBlurStreak(pub {
+  id: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+  pos1: Array[Vec3],
+  pos2: Array[Vec3],
+  is_valid: Array[Bool],
+});
+
+pub struct* BulletTrace(pub {
+  start_pos: Vec3,
+  end_pos: Vec3,
+  in_use: Bool,
+  creation_time: N32,
+  life_time: N32,
+  thickness: F32,
+  visibility: N32,
+});
+
+pub struct* Marker3d(pub {
+  pos: Vec3,
+  heading: F32,
+  scale_x: F32,
+  marker_type: N32,
+  is_used: Bool,
+  find_z_on_next_placement: Bool,
+  identifier: N32,
+  color_r: N32,
+  color_g: N32,
+  color_b: N32,
+  color_a: N32,
+  pulse_period: N32,
+  rotate_rate: I32,
+  start_time: N32,
+  pulse_fraction: F32,
+  std_size: F32,
+  size: F32,
+  brightness: F32,
+  camera_range: F32,
+  has_atomic: Bool,
+});
+
+pub struct* BrightLight(pub {
+  pos: Vec3,
+  up: Vec3,
+  side: Vec3,
+  front: Vec3,
+  cam_dist: F32,
+  light_type: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+});
+
+pub struct* ShinyText(pub {
+  verts: Array[Vec3],
+  tex_coords: Array[F32],
+  cam_dist: F32,
+  shiny_type: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+});
+
+pub struct* MoneyMessage(pub {
+  time_registered: N32,
+  position: Vec3,
+  text: String,
+  red: N32,
+  green: N32,
+  blue: N32,
+  size: F32,
+  opacity: F32,
+});
+
+pub struct* SpecialFx(pub {
+  video_cam: Bool,
+  lift_cam: Bool,
+  snap_shot_active: Bool,
+  snap_shot_frames: I32,
+  smoke_trail_texture_id: I32,
+  streaks: Array[RegisteredMotionBlurStreak],
+  traces: Array[BulletTrace],
+  markers: Array[Marker3d],
+  num_active_markers: N32,
+  bright_lights: Array[BrightLight],
+  num_bright_lights: N32,
+  shiny_texts: Array[ShinyText],
+  num_shiny_texts: N32,
+  money_messages: Array[MoneyMessage],
+  rng_state: N32,
+});
+
+fn empty_streak() -> RegisteredMotionBlurStreak {
+  RegisteredMotionBlurStreak({
+    id: 0, red: 0, green: 0, blue: 0,
+    pos1: Array::new(3, vec3(0.0, 0.0, 0.0)),
+    pos2: Array::new(3, vec3(0.0, 0.0, 0.0)),
+    is_valid: Array::new(3, false),
+  })
+}
+
+fn empty_trace() -> BulletTrace {
+  BulletTrace({
+    start_pos: vec3(0.0, 0.0, 0.0), end_pos: vec3(0.0, 0.0, 0.0),
+    in_use: false, creation_time: 0, life_time: 0, thickness: 0.0, visibility: 0,
+  })
+}
+
+fn empty_marker() -> Marker3d {
+  Marker3d({
+    pos: vec3(0.0, 0.0, 0.0), heading: 0.0, scale_x: 1.0,
+    marker_type: MARKERTYPE_INVALID, is_used: false, find_z_on_next_placement: false,
+    identifier: 0, color_r: 255, color_g: 255, color_b: 255, color_a: 255,
+    pulse_period: 1024, rotate_rate: +5, start_time: 0, pulse_fraction: 0.25,
+    std_size: 1.0, size: 1.0, brightness: 1.0, camera_range: 0.0, has_atomic: false,
+  })
+}
+
+fn empty_bright_light() -> BrightLight {
+  BrightLight({
+    pos: vec3(0.0, 0.0, 0.0), up: vec3(0.0, 0.0, 0.0),
+    side: vec3(0.0, 0.0, 0.0), front: vec3(0.0, 0.0, 0.0),
+    cam_dist: 0.0, light_type: 0, red: 0, green: 0, blue: 0,
+  })
+}
+
+fn empty_shiny() -> ShinyText {
+  ShinyText({
+    verts: Array::new(4, vec3(0.0, 0.0, 0.0)),
+    tex_coords: Array::new(8, 0.0),
+    cam_dist: 0.0, shiny_type: 0, red: 0, green: 0, blue: 0,
+  })
+}
+
+fn empty_money() -> MoneyMessage {
+  MoneyMessage({
+    time_registered: 0, position: vec3(0.0, 0.0, 0.0), text: "",
+    red: 0, green: 0, blue: 0, size: 1.0, opacity: 1.0,
+  })
+}
+
+pub fn special_fx_new(rng_seed: N32) -> SpecialFx {
+  SpecialFx({
+    video_cam: false,
+    lift_cam: false,
+    snap_shot_active: false,
+    snap_shot_frames: +0,
+    smoke_trail_texture_id: -1,
+    streaks: Array::new(NUMMBLURSTREAKS, empty_streak()),
+    traces: Array::new(NUMBULLETTRACES, empty_trace()),
+    markers: Array::new(NUM3DMARKERS, empty_marker()),
+    num_active_markers: 0,
+    bright_lights: Array::new(NUMBRIGHTLIGHTS, empty_bright_light()),
+    num_bright_lights: 0,
+    shiny_texts: Array::new(NUMSHINYTEXTS, empty_shiny()),
+    num_shiny_texts: 0,
+    money_messages: Array::new(NUMMONEYMESSAGES, empty_money()),
+    rng_state: if rng_seed == 0 { 0x55AA55AA } else { rng_seed },
+  })
+}
+
+/// CSpecialFX::Init.
+pub fn special_fx_init(&s: &SpecialFx) {
+  let i = 0;
+  while i < NUMMBLURSTREAKS {
+    let &st = s.streaks.at(i).assume();
+    st.id = 0;
+    i += 1;
+  }
+  i = 0;
+  while i < NUMBULLETTRACES {
+    let &t = s.traces.at(i).assume();
+    t.in_use = false;
+    i += 1;
+  }
+  s.num_bright_lights = 0;
+  s.num_shiny_texts = 0;
+  i = 0;
+  while i < NUMMONEYMESSAGES {
+    let &m = s.money_messages.at(i).assume();
+    m.time_registered = 0;
+    i += 1;
+  }
+  i = 0;
+  while i < NUM3DMARKERS {
+    let &m = s.markers.at(i).assume();
+    m.has_atomic = false;
+    m.marker_type = MARKERTYPE_INVALID;
+    m.is_used = false;
+    m.find_z_on_next_placement = false;
+    m.identifier = 0;
+    m.color_r = 255; m.color_g = 255; m.color_b = 255; m.color_a = 255;
+    m.pulse_period = 1024;
+    m.rotate_rate = +5;
+    m.start_time = 0;
+    m.pulse_fraction = 0.25;
+    m.std_size = 1.0;
+    m.size = 1.0;
+    m.brightness = 1.0;
+    m.camera_range = 0.0;
+    i += 1;
+  }
+  s.num_active_markers = 0;
+  s.snap_shot_active = false;
+  s.video_cam = false;
+  s.snap_shot_frames = +0;
+  s.lift_cam = false;
+}
+
+pub fn special_fx_shutdown(&s: &SpecialFx) {
+  s.smoke_trail_texture_id = -1;
+  let i = 0;
+  while i < NUM3DMARKERS {
+    let &m = s.markers.at(i).assume();
+    if m.has_atomic {
+      m.identifier = 0;
+      m.start_time = 0;
+      m.is_used = false;
+      m.find_z_on_next_placement = false;
+      m.marker_type = MARKERTYPE_INVALID;
+      m.has_atomic = false;
+    }
+    i += 1;
+  }
+}
+
+fn fx_rand(&s: &SpecialFx) -> N32 {
+  s.rng_state = s.rng_state * 1664525 + 1013904223;
+  (s.rng_state >> 16) & 0x7FFF
+}
+
+/// CRegisteredMotionBlurStreak::Update.
+pub fn motion_blur_streak_update(&st: &RegisteredMotionBlurStreak) {
+  let last_was_updated = false;
+  let i = +2;
+  let was_updated = false;
+  while i > +0 {
+    let idx = i as N32;
+    st.pos1.at(idx).assume().* = st.pos1.get(idx - 1).assume();
+    st.pos2.at(idx).assume().* = st.pos2.get(idx - 1).assume();
+    st.is_valid.at(idx).assume().* = st.is_valid.get(idx - 1).assume();
+    was_updated = true;
+    if !last_was_updated and !st.is_valid.get(idx).assume() {
+      was_updated = false;
+    }
+    last_was_updated = was_updated;
+    i -= +1;
+  }
+  st.is_valid.at(0).assume().* = false;
+  if !was_updated {
+    st.id = 0;
+  }
+}
+
+/// CMotionBlurStreaks::Update.
+pub fn motion_blur_streaks_update(&s: &SpecialFx) {
+  let i = 0;
+  while i < NUMMBLURSTREAKS {
+    let &st = s.streaks.at(i).assume();
+    if st.id != 0 {
+      motion_blur_streak_update(&st);
+    }
+    i += 1;
+  }
+}
+
+/// CMotionBlurStreaks::RegisterStreak.
+pub fn motion_blur_streaks_register(
+  &s: &SpecialFx,
+  id: N32,
+  r: N32, g: N32, b: N32,
+  p1: Vec3, p2: Vec3,
+) {
+  let i = 0;
+  while i < NUMMBLURSTREAKS {
+    let &st = s.streaks.at(i).assume();
+    if st.id == id {
+      st.red = r; st.green = g; st.blue = b;
+      st.pos1.at(0).assume().* = p1;
+      st.pos2.at(0).assume().* = p2;
+      st.is_valid.at(0).assume().* = true;
+      return;
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < NUMMBLURSTREAKS and s.streaks.get(i).assume().id != 0 {
+    i += 1;
+  }
+  if i < NUMMBLURSTREAKS {
+    let &st = s.streaks.at(i).assume();
+    st.id = id;
+    st.red = r; st.green = g; st.blue = b;
+    st.pos1.at(0).assume().* = p1;
+    st.pos2.at(0).assume().* = p2;
+    st.is_valid.at(0).assume().* = true;
+    st.is_valid.at(1).assume().* = false;
+    st.is_valid.at(2).assume().* = false;
+  }
+}
+
+/// CBulletTraces::AddTrace with camera projection/audio hook inputs.  Audio
+/// sound trigger result is returned as (trace_index, sound_id) where sound_id
+/// is 0 none, 1 bullet trace 1, 2 bullet trace 2.
+pub fn bullet_traces_add(
+  &s: &SpecialFx,
+  start: Vec3,
+  end: Vec3,
+  thickness: F32,
+  life_time: N32,
+  visibility: N32,
+  timer_ms: N32,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+  camera_up: Vec3,
+  camera_right: Vec3,
+) -> (I32, N32) {
+  let enabled = 0;
+  let i = 0;
+  while i < NUMBULLETTRACES {
+    if s.traces.get(i).assume().in_use { enabled += 1; }
+    i += 1;
+  }
+  let modified = if enabled >= 10 { life_time / 4 }
+    else { if enabled >= 5 { life_time / 2 } else { life_time } };
+  let next_slot: I32 = -1;
+  i = 0;
+  while i < NUMBULLETTRACES and next_slot < +0 {
+    if !s.traces.get(i).assume().in_use { next_slot = i as I32; }
+    i += 1;
+  }
+  if next_slot >= +0 {
+    let &t = s.traces.at(next_slot as N32).assume();
+    t.start_pos = start;
+    t.end_pos = end;
+    t.in_use = true;
+    t.creation_time = timer_ms;
+    t.visibility = visibility;
+    t.thickness = thickness;
+    t.life_time = modified;
+  }
+  let start_proj = vec3_dot(camera_forward, vec3_sub(start, camera_pos));
+  let end_proj = vec3_dot(camera_forward, vec3_sub(end, camera_pos));
+  let sound_id = 0;
+  if start_proj * end_proj < 0.0 {
+    let f_start = abs_f(start_proj) / (abs_f(start_proj) + abs_f(end_proj));
+    let start_up = vec3_dot(camera_up, vec3_sub(start, camera_pos));
+    let end_up = vec3_dot(camera_up, vec3_sub(end, camera_pos));
+    let dist_up = (end_up - start_up) * f_start + start_up;
+    let start_right = vec3_dot(camera_right, vec3_sub(start, camera_pos));
+    let end_right = vec3_dot(camera_right, vec3_sub(end, camera_pos));
+    let dist_right = (end_right - start_right) * f_start + start_right;
+    let dist = (dist_up * dist_up + dist_right * dist_right).sqrt();
+    if dist < 2.0 {
+      sound_id = if dist_right < 0.0 { 2 } else { 1 };
+    }
+  }
+  (next_slot, sound_id)
+}
+
+/// CBulletTraces::Update.
+pub fn bullet_traces_update(&s: &SpecialFx, timer_ms: N32) {
+  let i = 0;
+  while i < NUMBULLETTRACES {
+    let &t = s.traces.at(i).assume();
+    if t.in_use {
+      if timer_ms - t.creation_time >= t.life_time {
+        t.in_use = false;
+      }
+    }
+    i += 1;
+  }
+}
+
+fn abs_f(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+/// C3dMarker::AddMarker state.
+pub fn marker3d_add(
+  &s: &SpecialFx,
+  &m: &Marker3d,
+  identifier: N32,
+  marker_type: N32,
+  size: F32,
+  r: N32, g: N32, b: N32, a: N32,
+  pulse_period: N32,
+  pulse_fraction: F32,
+  rotate_rate: I32,
+  timer_ms: N32,
+) -> Bool {
+  if marker_type >= NUMMARKERTYPES { return false; }
+  let _ = s;
+  m.identifier = identifier;
+  m.pos = vec3(0.0, 0.0, 0.0);
+  m.heading = 0.0;
+  m.has_atomic = true;
+  m.size = size;
+  m.std_size = size;
+  m.color_r = r; m.color_g = g; m.color_b = b; m.color_a = a;
+  m.pulse_period = pulse_period;
+  m.pulse_fraction = pulse_fraction;
+  m.rotate_rate = rotate_rate;
+  m.start_time = timer_ms;
+  m.marker_type = marker_type;
+  true
+}
+
+/// C3dMarker::DeleteMarkerObject state.
+pub fn marker3d_delete_object(&m: &Marker3d) {
+  m.identifier = 0;
+  m.start_time = 0;
+  m.is_used = false;
+  m.find_z_on_next_placement = false;
+  m.marker_type = MARKERTYPE_INVALID;
+  m.has_atomic = false;
+}
+
+/// C3dMarkers::PlaceMarker.  `player_pos` is FindPlayerCentreOfWorld(0),
+/// `ground_z` is the optional CWorld::FindGroundZFor3DCoord result (used only
+/// when collision is loaded for the coordinate).  Returns marker slot or -1.
+pub fn marker3d_place(
+  &s: &SpecialFx,
+  identifier: N32,
+  marker_type: N32,
+  pos_in: Vec3,
+  size: F32,
+  r: N32, g: N32, b: N32, a: N32,
+  pulse_period: N32,
+  pulse_fraction: F32,
+  rotate_rate: I32,
+  player_pos: Vec3,
+  timer_ms: N32,
+  time_step: F32,
+  ground_available: Bool,
+  ground_z: F32,
+) -> I32 {
+  if marker_type != MARKERTYPE_ARROW and marker_type != MARKERTYPE_CYLINDER { return -1; }
+  let pos = pos_in;
+  let dist = vec3_length_2d(vec3_sub(pos, player_pos));
+  let mut_slot: I32 = -1;
+  let i = 0;
+  while i < NUM3DMARKERS and mut_slot < +0 {
+    let &m = s.markers.at(i).assume();
+    if !m.is_used and m.identifier == identifier { mut_slot = i as I32; }
+    i += 1;
+  }
+  if mut_slot < +0 {
+    i = 0;
+    while i < NUM3DMARKERS and mut_slot < +0 {
+      if s.markers.get(i).assume().marker_type == MARKERTYPE_INVALID {
+        mut_slot = i as I32;
+      }
+      i += 1;
+    }
+  }
+  if mut_slot < +0 and marker_type == MARKERTYPE_ARROW {
+    i = 0;
+    let best_range = -1.0;
+    while i < NUM3DMARKERS {
+      let m = s.markers.get(i).assume();
+      if dist < m.camera_range and m.marker_type == MARKERTYPE_ARROW
+        and (mut_slot < +0 or m.camera_range > best_range) {
+        mut_slot = i as I32;
+      }
+      i += 1;
+    }
+    if mut_slot >= +0 {
+      let &mm = s.markers.at(mut_slot as N32).assume();
+      mm.marker_type = MARKERTYPE_INVALID;
+    }
+  }
+  if mut_slot < +0 { return -1; }
+  let &m = s.markers.at(mut_slot as N32).assume();
+  m.camera_range = dist;
+  if m.identifier == identifier and m.marker_type == marker_type {
+    if marker_type == MARKERTYPE_ARROW {
+      if dist < 25.0 {
+        if dist > 5.0 {
+          m.std_size = size - (25.0 - dist) * (0.3 * size) / 20.0;
+        } else {
+          m.std_size = size - 0.3 * size;
+        }
+      } else {
+        m.std_size = size;
+      }
+    } else {
+      if marker_type == MARKERTYPE_CYLINDER {
+        if dist < size + 12.0 {
+          if dist > size + 1.0 {
+            m.color_a = ((1.0 - (size + 12.0 - dist) * 0.7 / 11.0) * (a as F32)) as N32;
+          } else {
+            m.color_a = ((a as F32) * 0.3) as N32;
+          }
+        } else {
+          m.color_a = a;
+        }
+      }
+    }
+    let some_sin = sin_f32(
+      TWO_PI * (((m.pulse_period - 1) & (timer_ms - m.start_time)) as F32)
+        / (m.pulse_period as F32),
+    );
+    m.size = m.std_size - pulse_fraction * m.std_size * some_sin;
+    if marker_type == MARKERTYPE_ARROW {
+      m.pos = vec3(pos.x, pos.y, pos.z + 0.25 * m.std_size * some_sin);
+    } else {
+      if marker_type == MARKERTYPE_0 {
+        if some_sin > 0.0 {
+          m.color_a = (((a as F32) * 0.7 * some_sin) + (a as F32)) as N32;
+        } else {
+          m.color_a = (((a as F32) * 0.4 * some_sin) + (a as F32)) as N32;
+        }
+      }
+      m.pos = pos;
+    }
+    if m.rotate_rate != +0 {
+      m.heading += ((m.rotate_rate as F32) * time_step) * PI / 180.0;
+    }
+    if m.find_z_on_next_placement {
+      if vec3_length_sq_2d(vec3_sub(player_pos, pos)) < 100.0 * 100.0 and ground_available {
+        if ground_z != 0.0 {
+          m.pos = vec3(m.pos.x, m.pos.y, ground_z - 0.05 * size);
+        }
+        m.find_z_on_next_placement = false;
+      }
+    }
+    m.is_used = true;
+    return mut_slot;
+  }
+  if m.identifier != 0 { marker3d_delete_object(&m); }
+  let _ = marker3d_add(
+    &s, &m, identifier, marker_type, size, r, g, b, a,
+    pulse_period, pulse_fraction, rotate_rate, timer_ms,
+  );
+  if marker_type == MARKERTYPE_CYLINDER or marker_type == MARKERTYPE_0 or marker_type == MARKERTYPE_2 {
+    if vec3_length_sq_2d(vec3_sub(player_pos, pos)) < 100.0 * 100.0 and ground_available {
+      if ground_z != 0.0 {
+        m.pos = vec3(pos.x, pos.y, ground_z - 0.05 * size);
+      }
+      m.find_z_on_next_placement = false;
+    } else {
+      m.find_z_on_next_placement = true;
+    }
+  } else {
+    m.pos = pos;
+  }
+  if marker_type == MARKERTYPE_ARROW {
+    if dist < 25.0 {
+      if dist > 5.0 {
+        m.std_size = size - (25.0 - dist) * (0.3 * size) / 20.0;
+      } else {
+        m.std_size = size - 0.3 * size;
+      }
+    } else {
+      m.std_size = size;
+    }
+  } else {
+    if marker_type == MARKERTYPE_CYLINDER {
+      if dist < size + 12.0 {
+        if dist > size + 1.0 {
+          m.color_a = ((1.0 - (size + 12.0 - dist) * 0.7 / 11.0) * (a as F32)) as N32;
+        } else {
+          m.color_a = ((a as F32) * 0.3) as N32;
+        }
+      } else {
+        m.color_a = a;
+      }
+    }
+  }
+  m.is_used = true;
+  mut_slot
+}
+
+/// C3dMarkers::PlaceMarkerSet.
+pub fn marker3d_place_set(
+  &s: &SpecialFx,
+  id: N32,
+  marker_type: N32,
+  pos: Vec3,
+  size: F32,
+  r: N32, g: N32, b: N32, a: N32,
+  pulse_period: N32,
+  pulse_fraction: F32,
+  rotate_rate: I32,
+  player_pos: Vec3,
+  timer_ms: N32,
+  time_step: F32,
+  ground_available: Bool,
+  ground_z: F32,
+) {
+  let _ = marker3d_place(&s, id, marker_type, pos, size, r, g, b, a,
+    pulse_period, pulse_fraction, rotate_rate, player_pos, timer_ms, time_step,
+    ground_available, ground_z);
+  let _ = marker3d_place(&s, id, marker_type, pos, size * 0.93, r, g, b, a,
+    pulse_period, pulse_fraction, +1, player_pos, timer_ms, time_step,
+    ground_available, ground_z);
+  let _ = marker3d_place(&s, id, marker_type, pos, size * 0.86, r, g, b, a,
+    pulse_period, pulse_fraction, +2, player_pos, timer_ms, time_step,
+    ground_available, ground_z);
+  let _ = marker3d_place(&s, id, marker_type, pos, size * 0.86, r, g, b, a,
+    pulse_period, pulse_fraction, -1, player_pos, timer_ms, time_step,
+    ground_available, ground_z);
+}
+
+/// C3dMarkers::Render: resets used markers, updates active count, deletes
+/// unused atomics.  Mesh draw is caller-side (clump meshes deferred).
+pub fn marker3d_render_update(&s: &SpecialFx) -> N32 {
+  s.num_active_markers = 0;
+  let i = 0;
+  while i < NUM3DMARKERS {
+    let &m = s.markers.at(i).assume();
+    if m.is_used {
+      if m.camera_range < 150.0 {
+        // RpAtomicRender hook is caller-side (no clump mesh here).
+      }
+      s.num_active_markers += 1;
+      m.is_used = false;
+    } else {
+      if m.has_atomic { marker3d_delete_object(&m); }
+    }
+    i += 1;
+  }
+  s.num_active_markers
+}
+
+/// CBrightLights::RegisterOne.
+pub fn bright_lights_register(
+  &s: &SpecialFx,
+  pos: Vec3, up: Vec3, side: Vec3, front: Vec3,
+  light_type: N32,
+  r: N32, g: N32, b: N32,
+  camera_pos: Vec3,
+) {
+  if s.num_bright_lights >= NUMBRIGHTLIGHTS { return; }
+  let cam_dist = vec3_length(vec3_sub(pos, camera_pos));
+  if cam_dist > BRIGHTLIGHTS_MAX_DIST { return; }
+  let idx = s.num_bright_lights;
+  let &l = s.bright_lights.at(idx).assume();
+  l.cam_dist = cam_dist;
+  l.pos = pos; l.up = up; l.side = side; l.front = front;
+  l.light_type = light_type;
+  l.red = r; l.green = g; l.blue = b;
+  s.num_bright_lights = idx + 1;
+}
+
+/// CBrightLights::Render geometry generation into im3d triangle list.
+/// `camera_right`/`camera_up` are used for siren lights.
+pub fn bright_lights_render[B; RenderBackend[B]](
+  &s: &SpecialFx,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  camera_right: Vec3,
+  camera_up: Vec3,
+) -> N32 {
+  if s.num_bright_lights == 0 { return 0; }
+  dev.backend_bind_texture(None());
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let lights = render::LightSet::empty();
+  let i = 0;
+  while i < s.num_bright_lights {
+    let l = s.bright_lights.get(i).assume();
+    let flicker = ((fx_rand(&s) & 0xFF) as F32) * 0.2;
+    let mut_r = 0.0;
+    let mut_g = 0.0;
+    let mut_b = 0.0;
+    when {
+      l.light_type == BRIGHTLIGHT_TRAFFIC_GREEN { mut_r = flicker; mut_g = 255.0; mut_b = flicker; }
+      l.light_type == BRIGHTLIGHT_TRAFFIC_YELLOW { mut_r = 255.0; mut_g = 128.0; mut_b = flicker; }
+      l.light_type == BRIGHTLIGHT_TRAFFIC_RED { mut_r = 255.0; mut_g = flicker; mut_b = flicker; }
+      l.light_type == BRIGHTLIGHT_FRONT_LONG or l.light_type == BRIGHTLIGHT_FRONT_SMALL
+        or l.light_type == BRIGHTLIGHT_FRONT_BIG or l.light_type == BRIGHTLIGHT_FRONT_TALL {
+        mut_r = 255.0; mut_g = 255.0; mut_b = 255.0;
+      }
+      l.light_type == BRIGHTLIGHT_REAR_LONG or l.light_type == BRIGHTLIGHT_REAR_SMALL
+        or l.light_type == BRIGHTLIGHT_REAR_BIG or l.light_type == BRIGHTLIGHT_REAR_TALL {
+        mut_r = 255.0; mut_g = flicker; mut_b = flicker;
+      }
+      l.light_type == BRIGHTLIGHT_SIREN {
+        mut_r = l.red as F32; mut_g = l.green as F32; mut_b = l.blue as F32;
+      }
+      _ { }
+    }
+    let mut_a = if l.cam_dist < BRIGHTLIGHTS_FADE_DIST { 255.0 }
+      else { 255.0 * (1.0 - (l.cam_dist - BRIGHTLIGHTS_FADE_DIST) / (BRIGHTLIGHTS_MAX_DIST - BRIGHTLIGHTS_FADE_DIST)) };
+    if l.light_type >= BRIGHTLIGHT_FRONT_LONG and l.light_type <= BRIGHTLIGHT_REAR_TALL {
+      if l.cam_dist < CARLIGHTS_FADE_DIST {
+        mut_a = 31.0;
+      } else {
+        if l.cam_dist < CARLIGHTS_MAX_DIST {
+          mut_a = 31.0 + (255.0 - 31.0) * ((l.cam_dist - CARLIGHTS_FADE_DIST) / (CARLIGHTS_MAX_DIST - CARLIGHTS_FADE_DIST));
+        }
+      }
+    }
+    let col = render::rgba(mut_r as N32, mut_g as N32, mut_b as N32, mut_a as N32);
+    let base = verts.len();
+    if l.light_type == BRIGHTLIGHT_TRAFFIC_GREEN or l.light_type == BRIGHTLIGHT_TRAFFIC_YELLOW
+      or l.light_type == BRIGHTLIGHT_TRAFFIC_RED {
+      let sside = traffic_side();
+      let sup = traffic_up();
+      let j = 0;
+      while j < 6 {
+        let p = vec3_add(vec3_add(vec3_scale(l.side, sside.get(j).assume()),
+          vec3_scale(l.up, sup.get(j).assume())), l.pos);
+        verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 0.0));
+        j += 1;
+      }
+      push_traffic_indices(&idx, base);
+    } else {
+      if l.light_type == BRIGHTLIGHT_SIREN {
+        let sside = siren_side();
+        let sup = siren_up();
+        let j = 0;
+        while j < 6 {
+          let p = vec3_add(vec3_add(vec3_scale(camera_right, sside.get(j).assume()),
+            vec3_scale(camera_up, sup.get(j).assume())), l.pos);
+          verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 0.0));
+          j += 1;
+        }
+        push_traffic_indices(&idx, base);
+      } else {
+        let cube = cube_corners(l.light_type);
+        let j = 0;
+        while j < 8 {
+          let c = cube.get(j).assume();
+          let p = vec3_add(vec3_add(vec3_add(
+            vec3_scale(l.side, c.x), vec3_scale(l.up, c.y)),
+            vec3_scale(l.front, c.z)), l.pos);
+          verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 0.0));
+          j += 1;
+        }
+        push_cube_indices(&idx, base);
+      }
+    }
+    i += 1;
+  }
+  if verts.len() > 0 {
+    let attrib = im3d::transform(&dev, &verts, render::M4::identity(), 0);
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+    im3d::end(&attrib);
+  }
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  s.num_bright_lights = 0;
+  i
+}
+
+fn traffic_side() -> Array[F32] {
+  let a: Array[F32] = Array::empty;
+  a.push_back(-0.09); a.push_back(0.09); a.push_back(0.162);
+  a.push_back(0.09); a.push_back(-0.09); a.push_back(-0.162);
+  a
+}
+fn traffic_up() -> Array[F32] {
+  let a: Array[F32] = Array::empty;
+  a.push_back(0.162); a.push_back(0.162); a.push_back(0.0);
+  a.push_back(-0.162); a.push_back(-0.162); a.push_back(0.0);
+  a
+}
+fn siren_side() -> Array[F32] {
+  let a: Array[F32] = Array::empty;
+  a.push_back(-0.04); a.push_back(0.04); a.push_back(0.06);
+  a.push_back(0.04); a.push_back(-0.04); a.push_back(-0.06);
+  a
+}
+fn siren_up() -> Array[F32] {
+  let a: Array[F32] = Array::empty;
+  a.push_back(0.06); a.push_back(0.06); a.push_back(0.0);
+  a.push_back(-0.06); a.push_back(-0.06); a.push_back(0.0);
+  a
+}
+fn push_traffic_indices(&idx: &Array[N32], base: N32) {
+  let v: Array[N32] = Array::empty;
+  v.push_back(0); v.push_back(1); v.push_back(5);
+  v.push_back(1); v.push_back(2); v.push_back(3);
+  v.push_back(1); v.push_back(3); v.push_back(4);
+  v.push_back(1); v.push_back(4); v.push_back(5);
+  let i = 0;
+  while i < v.len() {
+    idx.push_back(v.get(i).assume() + base);
+    i += 1;
+  }
+}
+fn push_cube_indices(&idx: &Array[N32], base: N32) {
+  let v: Array[N32] = Array::empty;
+  v.push_back(0); v.push_back(2); v.push_back(1);
+  v.push_back(1); v.push_back(2); v.push_back(3);
+  v.push_back(3); v.push_back(5); v.push_back(1);
+  v.push_back(3); v.push_back(7); v.push_back(5);
+  v.push_back(2); v.push_back(7); v.push_back(3);
+  v.push_back(2); v.push_back(6); v.push_back(7);
+  v.push_back(4); v.push_back(0); v.push_back(1);
+  v.push_back(4); v.push_back(1); v.push_back(5);
+  v.push_back(6); v.push_back(0); v.push_back(4);
+  v.push_back(6); v.push_back(2); v.push_back(0);
+  v.push_back(6); v.push_back(5); v.push_back(7);
+  v.push_back(6); v.push_back(4); v.push_back(5);
+  let i = 0;
+  while i < v.len() {
+    idx.push_back(v.get(i).assume() + base);
+    i += 1;
+  }
+}
+
+fn cube_corners(light_type: N32) -> Array[Vec3] {
+  let side = 0.0; let front = 0.0; let up = 0.0;
+  when {
+    light_type == BRIGHTLIGHT_FRONT_LONG or light_type == BRIGHTLIGHT_REAR_LONG {
+      side = 0.2; front = 0.1; up = 0.1;
+    }
+    light_type == BRIGHTLIGHT_FRONT_SMALL or light_type == BRIGHTLIGHT_REAR_SMALL {
+      side = 0.08; front = 0.08; up = 0.08;
+    }
+    light_type == BRIGHTLIGHT_FRONT_BIG or light_type == BRIGHTLIGHT_REAR_BIG {
+      side = 0.15; front = 0.15; up = 0.15;
+    }
+    light_type == BRIGHTLIGHT_FRONT_TALL or light_type == BRIGHTLIGHT_REAR_TALL {
+      side = 0.08; front = 0.08; up = 0.2;
+    }
+    _ { }
+  }
+  let out: Array[Vec3] = Array::empty;
+  out.push_back(vec3(-side, up, front));
+  out.push_back(vec3(side, up, front));
+  out.push_back(vec3(-side, -up, front));
+  out.push_back(vec3(side, -up, front));
+  out.push_back(vec3(-side, up, -front));
+  out.push_back(vec3(side, up, -front));
+  out.push_back(vec3(-side, -up, -front));
+  out.push_back(vec3(side, -up, -front));
+  out
+}
+
+/// CShinyTexts::RegisterOne.
+pub fn shiny_texts_register(
+  &s: &SpecialFx,
+  p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3,
+  u0: F32, v0: F32, u1: F32, v1: F32,
+  u2: F32, v2: F32, u3: F32, v3: F32,
+  shiny_type: N32,
+  r: N32, g: N32, b: N32,
+  max_dist: F32,
+  camera_pos: Vec3,
+) {
+  if s.num_shiny_texts >= NUMSHINYTEXTS { return; }
+  let cam_dist = vec3_length(vec3_sub(p0, camera_pos));
+  if cam_dist > max_dist { return; }
+  let idx = s.num_shiny_texts;
+  let &st = s.shiny_texts.at(idx).assume();
+  st.cam_dist = cam_dist;
+  st.verts.at(0).assume().* = p0;
+  st.verts.at(1).assume().* = p1;
+  st.verts.at(2).assume().* = p2;
+  st.verts.at(3).assume().* = p3;
+  st.tex_coords.at(0).assume().* = u0; st.tex_coords.at(1).assume().* = v0;
+  st.tex_coords.at(2).assume().* = u1; st.tex_coords.at(3).assume().* = v1;
+  st.tex_coords.at(4).assume().* = u2; st.tex_coords.at(5).assume().* = v2;
+  st.tex_coords.at(6).assume().* = u3; st.tex_coords.at(7).assume().* = v3;
+  st.shiny_type = shiny_type;
+  let half_dist = max_dist * 0.5;
+  if cam_dist > half_dist {
+    let f = 1.0 - (cam_dist - half_dist) / half_dist;
+    st.red = ((r as F32) * f) as N32;
+    st.green = ((g as F32) * f) as N32;
+    st.blue = ((b as F32) * f) as N32;
+  } else {
+    st.red = r; st.green = g; st.blue = b;
+  }
+  s.num_shiny_texts = idx + 1;
+}
+
+/// CShinyTexts::Render geometry pass (untextured quads for flat type; walk
+/// type uses the caller-bound walk texture).
+pub fn shiny_texts_render[B; RenderBackend[B]](
+  &s: &SpecialFx,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  bind_walk_texture: Bool,
+) -> N32 {
+  if s.num_shiny_texts == 0 { return 0; }
+  if bind_walk_texture { dev.backend_bind_texture(Some(tex)); }
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let i = 0;
+  while i < s.num_shiny_texts {
+    let st = s.shiny_texts.get(i).assume();
+    let base = verts.len();
+    let j = 0;
+    while j < 4 {
+      let p = st.verts.get(j).assume();
+      verts.push_back(Im3DVertex::new(
+        render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0),
+        render::rgba(st.red, st.green, st.blue, 255),
+        st.tex_coords.get(j * 2).assume(), st.tex_coords.get(j * 2 + 1).assume(),
+      ));
+      j += 1;
+    }
+    idx.push_back(base); idx.push_back(base + 1); idx.push_back(base + 2);
+    idx.push_back(base + 2); idx.push_back(base + 1); idx.push_back(base + 3);
+    i += 1;
+  }
+  let attrib = im3d::transform(&dev, &verts, render::M4::identity(), IM3D_VERTEXUV);
+  let lights = render::LightSet::empty();
+  let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+  im3d::end(&attrib);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  s.num_shiny_texts = 0;
+  i
+}
+
+/// CMoneyMessages::RegisterOne.
+pub fn money_messages_register(
+  &s: &SpecialFx,
+  pos: Vec3,
+  text: String,
+  r: N32, g: N32, b: N32,
+  size: F32,
+  opacity: F32,
+  timer_ms: N32,
+) -> I32 {
+  let i = 0;
+  while i < NUMMONEYMESSAGES and s.money_messages.get(i).assume().time_registered != 0 {
+    i += 1;
+  }
+  if i < NUMMONEYMESSAGES {
+    let &m = s.money_messages.at(i).assume();
+    m.text = text;
+    m.time_registered = timer_ms;
+    m.position = pos;
+    m.red = r; m.green = g; m.blue = b;
+    m.size = size;
+    m.opacity = opacity;
+    i as I32
+  } else {
+    -1
+  }
+}
+
+/// CMoneyMessages::Update lifetime expiry (2000ms).
+pub fn money_messages_update(&s: &SpecialFx, timer_ms: N32) {
+  let i = 0;
+  while i < NUMMONEYMESSAGES {
+    let &m = s.money_messages.at(i).assume();
+    if m.time_registered != 0 and timer_ms - m.time_registered >= MONEY_MESSAGE_LIFETIME_MS {
+      m.time_registered = 0;
+    }
+    i += 1;
+  }
+}
+
+/// CMoneyMessage::Render fade alpha computation for font draw integration.
+pub fn money_message_alpha(&m: &MoneyMessage, timer_ms: N32) -> F32 {
+  if m.time_registered == 0 { return 0.0; }
+  let life = timer_ms - m.time_registered;
+  if life >= MONEY_MESSAGE_LIFETIME_MS { return 0.0; }
+  let f_life = (life as F32) / (MONEY_MESSAGE_LIFETIME_MS as F32);
+  (255.0 - 255.0 * f_life) * m.opacity
+}
+
+/// CMotionBlurStreaks::Render: emits triangle quads through im3d.
+pub fn motion_blur_streaks_render[B; RenderBackend[B]](
+  &s: &SpecialFx,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+) -> N32 {
+  let any = false;
+  let i = 0;
+  while i < NUMMBLURSTREAKS {
+    if s.streaks.get(i).assume().id != 0 { any = true; }
+    i += 1;
+  }
+  if !any { return 0; }
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_bind_texture(None());
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let lights = render::LightSet::empty();
+  i = 0;
+  while i < NUMMBLURSTREAKS {
+    let st = s.streaks.get(i).assume();
+    if st.id != 0 {
+      let k = 0;
+      while k < 2 {
+        if st.is_valid.get(k).assume() and st.is_valid.get(k + 1).assume() {
+          let a1 = (((255 / 3) as I32) * (+3 - (k as I32))) / +3;
+          let a2 = (((255 / 3) as I32) * (+3 - ((k as I32) + +1))) / +3;
+          let base = verts.len();
+          let p10 = st.pos1.get(k).assume();
+          let p20 = st.pos2.get(k).assume();
+          let p11 = st.pos1.get(k + 1).assume();
+          let p21 = st.pos2.get(k + 1).assume();
+          verts.push_back(Im3DVertex::new(render::V3::new(p10.x, p10.y, p10.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(st.red, st.green, st.blue, a1 as N32), 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(p20.x, p20.y, p20.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(st.red, st.green, st.blue, a1 as N32), 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(p11.x, p11.y, p11.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(st.red, st.green, st.blue, a2 as N32), 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(p21.x, p21.y, p21.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(st.red, st.green, st.blue, a2 as N32), 0.0, 0.0));
+          idx.push_back(base); idx.push_back(base + 1); idx.push_back(base + 2);
+          idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+        }
+        k += 1;
+      }
+    }
+    i += 1;
+  }
+  if verts.len() > 0 {
+    let attrib = im3d::transform(&dev, &verts, render::M4::identity(), 0);
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+    im3d::end(&attrib);
+  }
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  i
+}
+
+/// CBulletTraces::Render geometry pass: three ribbon segments per active
+/// trace, drawn as im3d triangles with caller-bound smoke trail texture.
+pub fn bullet_traces_render[B; RenderBackend[B]](
+  &s: &SpecialFx,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  timer_ms: N32,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+) -> N32 {
+  let active = 0;
+  let i = 0;
+  while i < NUMBULLETTRACES {
+    if s.traces.get(i).assume().in_use { active += 1; }
+    i += 1;
+  }
+  if active == 0 { return 0; }
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let lights = render::LightSet::empty();
+  i = 0;
+  while i < NUMBULLETTRACES {
+    let t = s.traces.get(i).assume();
+    if t.in_use and t.life_time > 0 {
+      let time_alive = (timer_ms - t.creation_time) as F32;
+      if time_alive < (t.life_time as F32) {
+        let thickness = t.thickness * time_alive / (t.life_time as F32);
+        let mut_offset = vec3_sub(t.end_pos, t.start_pos);
+        mut_offset = vec3_normalize(mut_offset);
+        mut_offset = vec3_scale(mut_offset, thickness);
+        let alpha = ((t.visibility as F32) * ((t.life_time as F32) - time_alive) / (t.life_time as F32)) as N32;
+        let start_proj = vec3_dot(vec3_sub(t.start_pos, camera_pos), camera_forward) - 0.7;
+        let end_proj = vec3_dot(vec3_sub(t.end_pos, camera_pos), camera_forward) - 0.7;
+        if start_proj >= 0.0 or end_proj >= 0.0 {
+          let mut_start = t.start_pos;
+          let mut_end = t.end_pos;
+          if start_proj < 0.0 {
+            let a = abs_f(start_proj);
+            let b = abs_f(end_proj);
+            mut_start = vec3_scale(vec3_add(vec3_scale(mut_start, b), vec3_scale(mut_end, a)), 1.0 / (a + b));
+          } else {
+            if end_proj < 0.0 {
+              let a = abs_f(start_proj);
+              let b = abs_f(end_proj);
+              mut_end = vec3_scale(vec3_add(vec3_scale(mut_start, b), vec3_scale(mut_end, a)), 1.0 / (a + b));
+            }
+          }
+          let start2 = vec3_scale(vec3_add(vec3_scale(mut_start, 7.0), mut_end), 1.0 / 8.0);
+          let end2 = vec3_scale(vec3_add(vec3_scale(mut_end, 7.0), mut_start), 1.0 / 8.0);
+          let col = render::rgba(255, 255, 255, alpha);
+          // Vertical ribbon quad (start2/end2 with +/- thickness in Z).
+          let base = verts.len();
+          verts.push_back(Im3DVertex::new(render::V3::new(start2.x, start2.y, start2.z + thickness), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(start2.x, start2.y, start2.z - thickness), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 1.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(end2.x, end2.y, end2.z + thickness), render::V3::new(0.0, 0.0, 1.0), col, 1.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(end2.x, end2.y, end2.z - thickness), render::V3::new(0.0, 0.0, 1.0), col, 1.0, 1.0));
+          idx.push_back(base); idx.push_back(base + 1); idx.push_back(base + 2);
+          idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+          // Horizontal ribbon quad.
+          let base2 = verts.len();
+          verts.push_back(Im3DVertex::new(render::V3::new(start2.x + mut_offset.y, start2.y - mut_offset.x, start2.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(start2.x - mut_offset.y, start2.y + mut_offset.x, start2.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, 1.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(end2.x + mut_offset.y, end2.y - mut_offset.x, end2.z), render::V3::new(0.0, 0.0, 1.0), col, 1.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(end2.x - mut_offset.y, end2.y + mut_offset.x, end2.z), render::V3::new(0.0, 0.0, 1.0), col, 1.0, 1.0));
+          idx.push_back(base2); idx.push_back(base2 + 1); idx.push_back(base2 + 2);
+          idx.push_back(base2 + 1); idx.push_back(base2 + 3); idx.push_back(base2 + 2);
+        }
+      }
+    }
+    i += 1;
+  }
+  if verts.len() > 0 {
+    let attrib = im3d::transform(&dev, &verts, render::M4::identity(), IM3D_VERTEXUV);
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+    im3d::end(&attrib);
+  }
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  i
+}
+
+/// CSpecialFX::Update.
+pub fn special_fx_update(&s: &SpecialFx, timer_ms: N32) {
+  motion_blur_streaks_update(&s);
+  bullet_traces_update(&s, timer_ms);
+}

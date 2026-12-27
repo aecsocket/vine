@@ -1,0 +1,421 @@
+/// reVC `renderer/Glass.cpp` / `Glass.h` port.
+///
+/// Explicit `Glass` owns the 45 falling glass panes, 32 glass-entity handles,
+/// 5 triangle template centers and random state.  Pane physics (`Update`),
+/// `GeneratePanesForWindow` (grid/shatter/explosion/stepmul), free-pane
+/// lookup, alpha-with-normal and a textured highlight/shattered triangle
+/// render pass are ported.  Entity/window collision response helpers need
+/// CEntity/CObject glass flags and are exposed as pane-generation hooks
+/// (`glass_window_generate`) for the object integration layer.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im3d, Im3DVertex, IM3D_VERTEXUV};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_dot,
+  vec3_normalize, vec3_length, vec3_length_sq_2d, sin_f32, cos_f32,
+};
+
+pub const NUM_GLASSPANES: N32 = 45;
+pub const NUM_GLASSENTITIES: N32 = 32;
+pub const NUM_GLASSTRIANGLES: N32 = 5;
+
+pub struct* GlassPane(pub {
+  pos: Vec3,
+  right: Vec3,
+  up: Vec3,
+  forward: Vec3,
+  move_speed: Vec3,
+  turn: Vec3,
+  timer: N32,
+  ground_z: F32,
+  step: F32,
+  tri_index: N32,
+  active: Bool,
+  shattered: Bool,
+  car_glass: Bool,
+  hit_ground: Bool,
+});
+
+pub struct* Glass(pub {
+  panes: Array[GlassPane],
+  entities_to_be_rendered: Array[I32],
+  num_glass_entities: N32,
+  centers: Array[Vec3],
+  coors: Array[Vec3],
+  rng_state: N32,
+  // Per-buffer stored counts (HiLight/Shattered/Reflection offsets in reVC).
+  temp_indices_hilight: N32,
+  temp_vertices_hilight: N32,
+  temp_indices_shattered: N32,
+  temp_vertices_shattered: N32,
+  temp_indices_reflection: N32,
+  temp_vertices_reflection: N32,
+  last_rendered_tris: N32,
+});
+
+fn empty_pane() -> GlassPane {
+  GlassPane({
+    pos: vec3(0.0, 0.0, 0.0),
+    right: vec3(1.0, 0.0, 0.0),
+    up: vec3(0.0, 1.0, 0.0),
+    forward: vec3(0.0, 0.0, 1.0),
+    move_speed: vec3(0.0, 0.0, 0.0),
+    turn: vec3(0.0, 0.0, 0.0),
+    timer: 0, ground_z: 0.0, step: 0.0, tri_index: 0,
+    active: false, shattered: false, car_glass: false, hit_ground: false,
+  })
+}
+
+pub fn glass_new() -> Glass {
+  let panes: Array[GlassPane] = Array::new(NUM_GLASSPANES, empty_pane());
+  let entities: Array[I32] = Array::new(NUM_GLASSENTITIES, -1);
+  let centers: Array[Vec3] = Array::new(NUM_GLASSTRIANGLES, vec3(0.0, 0.0, 0.0));
+  let coors: Array[Vec3] = Array::new(NUM_GLASSTRIANGLES * 3, vec3(0.0, 0.0, 0.0));
+  let g = Glass({
+    panes,
+    entities_to_be_rendered: entities,
+    num_glass_entities: 0,
+    centers,
+    coors,
+    rng_state: 0x51A551A5,
+    temp_indices_hilight: 0,
+    temp_vertices_hilight: 0,
+    temp_indices_shattered: 0,
+    temp_vertices_shattered: 0,
+    temp_indices_reflection: 0,
+    temp_vertices_reflection: 0,
+    last_rendered_tris: 0,
+  });
+  glass_init(&g);
+  g
+}
+
+/// CGlass::Init.
+pub fn glass_init(&g: &Glass) {
+  let i = 0;
+  while i < NUM_GLASSPANES {
+    let &pane = g.panes.at(i).assume();
+    pane.active = false;
+    i += 1;
+  }
+  // CoorsWithTriangle table (5 triangles x 3 points).
+  set_tri_coors(&g, 0, 0.0, 0.0, 0.0, 1.0, 0.4, 0.5);
+  set_tri_coors(&g, 1, 0.0, 1.0, 1.0, 1.0, 0.4, 0.5);
+  set_tri_coors(&g, 2, 0.0, 0.0, 0.4, 0.5, 0.7, 0.0);
+  set_tri_coors(&g, 3, 0.7, 0.0, 0.4, 0.5, 1.0, 1.0);
+  set_tri_coors(&g, 4, 0.7, 0.0, 1.0, 1.0, 1.0, 0.0);
+  i = 0;
+  while i < NUM_GLASSTRIANGLES {
+    let p0 = g.coors.get(i * 3).assume();
+    let p1 = g.coors.get(i * 3 + 1).assume();
+    let p2 = g.coors.get(i * 3 + 2).assume();
+    g.centers.at(i).assume().* = vec3(
+      (p0.x + p1.x + p2.x) / 3.0,
+      (p0.y + p1.y + p2.y) / 3.0,
+      0.0,
+    );
+    i += 1;
+  }
+  g.num_glass_entities = 0;
+  g.temp_indices_hilight = 0;
+  g.temp_vertices_hilight = 0;
+  g.temp_indices_shattered = 0;
+  g.temp_vertices_shattered = 0;
+  g.temp_indices_reflection = 0;
+  g.temp_vertices_reflection = 0;
+}
+
+fn set_tri_coors(&g: &Glass, tri: N32, x0: F32, y0: F32, x1: F32, y1: F32, x2: F32, y2: F32) {
+  g.coors.at(tri * 3).assume().* = vec3(x0, y0, 0.0);
+  g.coors.at(tri * 3 + 1).assume().* = vec3(x1, y1, 0.0);
+  g.coors.at(tri * 3 + 2).assume().* = vec3(x2, y2, 0.0);
+}
+
+fn glass_rand(&g: &Glass) -> N32 {
+  g.rng_state = g.rng_state * 1664525 + 1013904223;
+  (g.rng_state >> 16) & 0x7FFF
+}
+
+/// CFallingGlassPane::Update.
+pub fn glass_pane_update(&p: &GlassPane, timer_ms: N32, time_step: F32) {
+  if timer_ms >= p.timer {
+    if p.car_glass {
+      p.pos = vec3_add(p.pos, vec3_scale(p.move_speed, time_step * 0.35));
+      p.move_speed.z -= 0.01 * time_step;
+    } else {
+      p.pos = vec3_add(p.pos, vec3_scale(p.move_speed, time_step));
+      p.move_speed.z -= 0.02 * time_step;
+    }
+    p.right = vec3_add(p.right, vec3_cross(p.turn, p.right));
+    p.forward = vec3_add(p.forward, vec3_cross(p.turn, p.forward));
+    p.up = vec3_add(p.up, vec3_cross(p.turn, p.up));
+    if p.pos.z < p.ground_z {
+      p.active = false;
+      p.hit_ground = true;
+      // Particle debris spawn hook is caller-side (PARTICLE_CAR_DEBRIS).
+    }
+  }
+}
+
+/// CGlass::Update.
+pub fn glass_update(&g: &Glass, timer_ms: N32, time_step: F32) {
+  let i = 0;
+  while i < NUM_GLASSPANES {
+    let &p = g.panes.at(i).assume();
+    if p.active {
+      glass_pane_update(&p, timer_ms, time_step);
+    }
+    i += 1;
+  }
+}
+
+/// CGlass::FindFreePane.
+pub fn glass_find_free_pane(&g: &Glass) -> I32 {
+  let i = 0;
+  while i < NUM_GLASSPANES {
+    if !g.panes.get(i).assume().active { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+/// CGlass::GeneratePanesForWindow.  Ground Z is passed explicitly.
+pub fn glass_generate_panes_for_window(
+  &g: &Glass,
+  window_type: N32,
+  pos: Vec3,
+  up: Vec3,
+  right: Vec3,
+  speed: Vec3,
+  center: Vec3,
+  move_speed: F32,
+  cracked: Bool,
+  explosion: Bool,
+  stepmul: I32,
+  car_glass: Bool,
+  ground_found: Bool,
+  ground_z_in: F32,
+  timer_ms: N32,
+) -> N32 {
+  let up_len = vec3_length(up);
+  let right_len = vec3_length(right);
+  let up_steps0 = up_len + 0.75;
+  let up_steps = if up_steps0 < 1.0 { 1.0 } else { up_steps0 };
+  let right_steps0 = right_len + 0.75;
+  let right_steps = if right_steps0 < 1.0 { 1.0 } else { right_steps0 };
+  let ysteps0 = (stepmul * (up_steps as I32)) as N32;
+  let mut_ysteps = if ysteps0 > 3 { 3 } else { ysteps0 };
+  let xsteps0 = (stepmul * (right_steps as I32)) as N32;
+  let mut_xsteps = if xsteps0 > 3 { 3 } else { xsteps0 };
+  if explosion {
+    if mut_ysteps > 1 { mut_ysteps = 1; }
+    if mut_xsteps > 1 { mut_xsteps = 1; }
+  }
+  let up_scl = up_len / (mut_ysteps as F32);
+  let right_scl = right_len / (mut_xsteps as F32);
+  let ground_z = if ground_found { ground_z_in } else { pos.z - 2.0 };
+  let up_norm = if up_len > 0.0 { vec3_scale(up, 1.0 / up_len) } else { vec3(0.0, 0.0, 1.0) };
+  let right_norm = if right_len > 0.0 { vec3_scale(right, 1.0 / right_len) } else { vec3(1.0, 0.0, 0.0) };
+  let spawned = 0;
+  let y = 0;
+  while y < mut_ysteps {
+    let x = 0;
+    while x < mut_xsteps {
+      let stepy = (y as F32) * up_len / (mut_ysteps as F32);
+      let stepx = (x as F32) * right_len / (mut_xsteps as F32);
+      let tri = 0;
+      while tri < NUM_GLASSTRIANGLES {
+        let slot = glass_find_free_pane(&g);
+        if slot >= +0 {
+          let &p = g.panes.at(slot as N32).assume();
+          p.tri_index = tri;
+          p.right = vec3_scale(vec3_scale(right, right_scl), 1.0 / right_len);
+          p.up = vec3_scale(vec3_scale(up, up_scl), 1.0 / up_len);
+          p.forward = vec3_normalize(vec3_cross(p.right, p.up));
+          let c = g.centers.get(tri).assume();
+          p.pos = vec3_add(
+            vec3_add(
+              vec3_scale(right_norm, right_scl * c.x + stepx),
+              vec3_scale(up_norm, up_scl * c.y + stepy),
+            ),
+            pos,
+          );
+          let rx = (((glass_rand(&g) & 127) as I32) - +64) as F32;
+          let ry = (((glass_rand(&g) & 127) as I32) - +64) as F32;
+          p.move_speed = vec3(rx * 0.0015 + speed.x, ry * 0.0015 + speed.y, speed.z);
+          if move_speed != 0.0 {
+            let dist = vec3_normalize(vec3_sub(p.pos, center));
+            p.move_speed = vec3_add(p.move_speed, vec3_scale(dist, move_speed));
+          }
+          let tx = (((glass_rand(&g) & 127) as I32) - +64) as F32;
+          let ty = (((glass_rand(&g) & 127) as I32) - +64) as F32;
+          let tz = (((glass_rand(&g) & 127) as I32) - +64) as F32;
+          p.turn = vec3(tx * 0.002, ty * 0.002, tz * 0.002);
+          if window_type == 0 or window_type == 2 {
+            p.timer = timer_ms;
+          } else {
+            if window_type == 1 {
+              let dist = vec3_length(vec3_sub(p.pos, center));
+              p.timer = (dist * 100.0) as N32 + timer_ms;
+            }
+          }
+          p.ground_z = ground_z;
+          p.shattered = cracked;
+          p.step = up_len / (mut_ysteps as F32);
+          p.car_glass = car_glass;
+          p.active = true;
+          p.hit_ground = false;
+          spawned += 1;
+        }
+        tri += 1;
+      }
+      x += 1;
+    }
+    y += 1;
+  }
+  spawned
+}
+
+/// CGlass::AskForObjectToBeRenderedInGlass (FIX_BUGS bound check).
+pub fn glass_ask_for_object(&g: &Glass, entity_handle: I32) -> Bool {
+  if g.num_glass_entities < NUM_GLASSENTITIES {
+    g.entities_to_be_rendered.at(g.num_glass_entities).assume().* = entity_handle;
+    g.num_glass_entities += 1;
+    true
+  } else {
+    false
+  }
+}
+
+/// CGlass::CalcAlphaWithNormal.
+pub fn glass_calc_alpha_with_normal(normal: Vec3, camera_forward: Vec3) -> N32 {
+  let fwd_dir = 2.0 * vec3_dot(normal, camera_forward);
+  let fwd_dot = vec3_dot(
+    vec3_sub(camera_forward, vec3_scale(normal, fwd_dir)),
+    vec3(0.57, 0.57, -0.57),
+  );
+  let f6 = fwd_dot * fwd_dot * fwd_dot * fwd_dot * fwd_dot * fwd_dot;
+  let lerped = 20.0 + (255.0 - 20.0) * f6;
+  lerped as N32
+}
+
+/// CGlass::HasGlassBeenShatteredAtCoors-like query: checks active shattered
+/// panes within radius.
+pub fn glass_has_shattered_at(&g: &Glass, pos: Vec3, radius: F32) -> Bool {
+  let i = 0;
+  while i < NUM_GLASSPANES {
+    let p = g.panes.get(i).assume();
+    if p.active and p.shattered {
+      if vec3_length_sq_2d(vec3_sub(p.pos, pos)) <= radius * radius { return true; }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// Glass render pass: highlight triangles (additive) and shattered triangles
+/// (alpha) for active panes, using caller-supplied textures.
+pub fn glass_render[B; RenderBackend[B]](
+  &g: &Glass,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &hilight_tex: &render::Texture,
+  &shattered_tex: &render::Texture,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+  timer_ms: N32,
+) -> N32 {
+  let any = false;
+  let i = 0;
+  while i < NUM_GLASSPANES {
+    if g.panes.get(i).assume().active { any = true; }
+    i += 1;
+  }
+  if !any { return 0; }
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  let lights = render::LightSet::empty();
+  let drawn = 0;
+  let hilight_verts: Array[Im3DVertex] = Array::empty;
+  let hilight_idx: Array[N32] = Array::empty;
+  let shatter_verts: Array[Im3DVertex] = Array::empty;
+  let shatter_idx: Array[N32] = Array::empty;
+  i = 0;
+  while i < NUM_GLASSPANES {
+    let p = g.panes.get(i).assume();
+    if p.active {
+      let mut_fwd = vec3_normalize(p.forward);
+      let alpha = glass_calc_alpha_with_normal(mut_fwd, camera_forward);
+      let time = if timer_ms > p.timer {
+        let d = timer_ms - p.timer;
+        if d > 500 { 500 } else { d }
+      } else { 0 };
+      let mut_col = ((alpha as F32) * ((time as F32) / 500.0)) as N32;
+      if p.car_glass and mut_col < 64 { mut_col = 64; }
+      let tri = p.tri_index;
+      let c0 = g.coors.get(tri * 3).assume();
+      let c1 = g.coors.get(tri * 3 + 1).assume();
+      let c2 = g.coors.get(tri * 3 + 2).assume();
+      let cen = g.centers.get(tri).assume();
+      let p0 = vec3(c0.x - cen.x, 0.0, c0.y - cen.y);
+      let p1 = vec3(c1.x - cen.x, 0.0, c1.y - cen.y);
+      let p2 = vec3(c2.x - cen.x, 0.0, c2.y - cen.y);
+      let v0 = vec3_add(vec3_add(vec3_scale(p.right, p0.x), vec3_scale(p.up, p0.z)), p.pos);
+      let v1 = vec3_add(vec3_add(vec3_scale(p.right, p1.x), vec3_scale(p.up, p1.z)), p.pos);
+      let v2 = vec3_add(vec3_add(vec3_scale(p.right, p2.x), vec3_scale(p.up, p2.z)), p.pos);
+      let base = hilight_verts.len();
+      let hc = render::rgba(mut_col, mut_col, mut_col, mut_col);
+      hilight_verts.push_back(Im3DVertex::new(render::V3::new(v0.x, v0.y, v0.z), render::V3::new(0.0, 0.0, 1.0), hc, 0.5, 0.5));
+      hilight_verts.push_back(Im3DVertex::new(render::V3::new(v1.x, v1.y, v1.z), render::V3::new(0.0, 0.0, 1.0), hc, 0.5, 0.6));
+      hilight_verts.push_back(Im3DVertex::new(render::V3::new(v2.x, v2.y, v2.z), render::V3::new(0.0, 0.0, 1.0), hc, 0.6, 0.6));
+      hilight_idx.push_back(base); hilight_idx.push_back(base + 1); hilight_idx.push_back(base + 2);
+      hilight_idx.push_back(base); hilight_idx.push_back(base + 2); hilight_idx.push_back(base + 1);
+      if p.shattered {
+        let dist = vec3_length(vec3_sub(camera_pos, p.pos));
+        let mut_sc: N32 = 140;
+        if dist > 30.0 {
+          let sc_i = ((1.0 - (dist - 30.0) * 4.0 / 40.0) * 140.0) as I32;
+          mut_sc = if sc_i < +0 { 0 } else { sc_i as N32 };
+        }
+        let sbase = shatter_verts.len();
+        let sc_col = render::rgba(mut_sc, mut_sc, mut_sc, mut_sc);
+        shatter_verts.push_back(Im3DVertex::new(render::V3::new(v0.x, v0.y, v0.z), render::V3::new(0.0, 0.0, 1.0), sc_col, 4.0 * c0.x * p.step, 4.0 * c0.y * p.step));
+        shatter_verts.push_back(Im3DVertex::new(render::V3::new(v1.x, v1.y, v1.z), render::V3::new(0.0, 0.0, 1.0), sc_col, 4.0 * c1.x * p.step, 4.0 * c1.y * p.step));
+        shatter_verts.push_back(Im3DVertex::new(render::V3::new(v2.x, v2.y, v2.z), render::V3::new(0.0, 0.0, 1.0), sc_col, 4.0 * c2.x * p.step, 4.0 * c2.y * p.step));
+        shatter_idx.push_back(sbase); shatter_idx.push_back(sbase + 1); shatter_idx.push_back(sbase + 2);
+        shatter_idx.push_back(sbase); shatter_idx.push_back(sbase + 2); shatter_idx.push_back(sbase + 1);
+      }
+    }
+    i += 1;
+  }
+  if hilight_verts.len() > 0 {
+    dev.backend_bind_texture(Some(hilight_tex));
+    dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+    dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+    let attrib = im3d::transform(&dev, &hilight_verts, render::M4::identity(), IM3D_VERTEXUV);
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &hilight_idx, &lights);
+    im3d::end(&attrib);
+  }
+  if shatter_verts.len() > 0 {
+    dev.backend_bind_texture(Some(shattered_tex));
+    dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+    dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+    let attrib = im3d::transform(&dev, &shatter_verts, render::M4::identity(), IM3D_VERTEXUV);
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &shatter_idx, &lights);
+    im3d::end(&attrib);
+  }
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  g.last_rendered_tris = hilight_verts.len() / 3;
+  drawn + hilight_verts.len() / 3 + shatter_verts.len() / 3
+}

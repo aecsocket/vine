@@ -1,0 +1,394 @@
+/// reVC `renderer/PointLights.cpp` / `PointLights.h` port.
+///
+/// Explicit `PointLights` owns the per-frame registered light array, the
+/// 32-entry ground-read cache and emitted extra directional lights.  Camera
+/// and world ground queries are explicit inputs; fog sprite generation returns
+/// real `FogSprite` records for the sprite renderer pass.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_length, vec3_scale, sin_f32, cos_f32, atan2_f32,
+  mat4_transform_point, Mat4,
+};
+use #revc::renderer::weather::{Weather, WEATHER_FOGGY};
+
+pub const NUMPOINTLIGHTS: N32 = 32;
+pub const POINT_LIGHT_CACHE_SIZE: N32 = 32;
+pub const MAX_LIGHT_DIST: F32 = 22.0;
+pub const FOG_AREA_LENGTH: F32 = 12.0;
+pub const FOG_AREA_WIDTH: F32 = 5.0;
+pub const FOG_AREA_RADIUS: F32 = 9.0;
+
+pub const LIGHT_POINT: N32 = 0;
+pub const LIGHT_DIRECTIONAL: N32 = 1;
+pub const LIGHT_DARKEN: N32 = 2;
+pub const LIGHT_FOGONLY_ALWAYS: N32 = 3;
+pub const LIGHT_FOGONLY: N32 = 4;
+
+pub const FOG_NONE: N32 = 0;
+pub const FOG_NORMAL: N32 = 1;
+pub const FOG_ALWAYS: N32 = 2;
+
+pub fn point_light_fog_size(index: N32) -> F32 {
+  when {
+    index == 0 { 1.3 } index == 1 { 2.0 } index == 2 { 1.7 } index == 3 { 2.0 }
+    index == 4 { 1.4 } index == 5 { 2.1 } index == 6 { 1.5 } index == 7 { 2.3 }
+    _ { 1.3 }
+  }
+}
+
+pub struct* RegisteredPointLight(pub {
+  coors: Vec3,
+  dir: Vec3,
+  radius: F32,
+  red: F32,
+  green: F32,
+  blue: F32,
+  light_type: N32,
+  fog_type: N32,
+  cast_extra_shadows: Bool,
+});
+
+pub struct* ExtraDirectionalLight(pub {
+  dir: Vec3,
+  red: F32,
+  green: F32,
+  blue: F32,
+});
+
+pub struct* FogSprite(pub {
+  pos: Vec3,
+  screen: Vec3,
+  world_w: F32,
+  world_h: F32,
+  rotation: F32,
+  red: F32,
+  green: F32,
+  blue: F32,
+  intensity: F32,
+  size_index: N32,
+});
+
+pub struct* PointLights(pub {
+  num_lights: N32,
+  lights: Array[RegisteredPointLight],
+  cached_map_reads: Array[Vec3],
+  cached_map_read_results: Array[F32],
+  next_cached_value: N32,
+  emitted: Array[ExtraDirectionalLight],
+});
+
+fn empty_light() -> RegisteredPointLight {
+  RegisteredPointLight({
+    coors: vec3(0.0, 0.0, 0.0), dir: vec3(0.0, 0.0, 0.0), radius: 0.0,
+    red: 0.0, green: 0.0, blue: 0.0, light_type: LIGHT_POINT, fog_type: FOG_NONE,
+    cast_extra_shadows: false,
+  })
+}
+
+pub fn point_lights_new() -> PointLights {
+  let lights: Array[RegisteredPointLight] = Array::new(NUMPOINTLIGHTS, empty_light());
+  let reads: Array[Vec3] = Array::new(POINT_LIGHT_CACHE_SIZE, vec3(0.0, 0.0, 0.0));
+  let results: Array[F32] = Array::new(POINT_LIGHT_CACHE_SIZE, 0.0);
+  let emitted: Array[ExtraDirectionalLight] = Array::empty;
+  PointLights({
+    num_lights: 0,
+    lights,
+    cached_map_reads: reads,
+    cached_map_read_results: results,
+    next_cached_value: 0,
+    emitted,
+  })
+}
+
+/// CPointLights::Init.
+pub fn point_lights_init(&pl: &PointLights) {
+  let i = 0;
+  while i < POINT_LIGHT_CACHE_SIZE {
+    pl.cached_map_reads.at(i).assume().* = vec3(0.0, 0.0, 0.0);
+    pl.cached_map_read_results.at(i).assume().* = 0.0;
+    i += 1;
+  }
+  pl.next_cached_value = 0;
+}
+
+/// CPointLights::InitPerFrame.
+pub fn point_lights_init_per_frame(&pl: &PointLights) {
+  pl.num_lights = 0;
+  pl.emitted = Array::empty;
+}
+
+fn abs_f(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+/// CPointLights::AddLight with explicit camera position.
+pub fn point_lights_add(
+  &pl: &PointLights,
+  light_type: N32,
+  coors: Vec3,
+  dir: Vec3,
+  radius: F32,
+  red: F32,
+  green: F32,
+  blue: F32,
+  fog_type: N32,
+  cast_extra_shadows: Bool,
+  camera_pos: Vec3,
+) {
+  if pl.num_lights >= NUMPOINTLIGHTS { return; }
+  let dist = vec3_sub(coors, camera_pos);
+  if abs_f(dist.x) < MAX_LIGHT_DIST and abs_f(dist.y) < MAX_LIGHT_DIST {
+    let distance = vec3_length(dist);
+    if distance < MAX_LIGHT_DIST {
+      let i = pl.num_lights;
+      let &l = pl.lights.at(i).assume();
+      l.light_type = light_type;
+      l.fog_type = fog_type;
+      l.coors = coors;
+      l.dir = dir;
+      l.radius = radius;
+      l.cast_extra_shadows = cast_extra_shadows;
+      if distance < MAX_LIGHT_DIST * 0.75 {
+        l.red = red;
+        l.green = green;
+        l.blue = blue;
+      } else {
+        let fade = 1.0 - (distance / MAX_LIGHT_DIST - 0.75) * 4.0;
+        l.red = red * fade;
+        l.green = green * fade;
+        l.blue = blue * fade;
+      }
+      pl.num_lights = i + 1;
+    }
+  }
+}
+
+/// CPointLights::GenerateLightsAffectingObject: returns the darken multiplier
+/// and appends emitted directional lights into `pl.emitted`.
+pub fn point_lights_generate_affecting_object(&pl: &PointLights, obj_coors: Vec3) -> F32 {
+  let ret = 1.0;
+  let i = 0;
+  while i < pl.num_lights {
+    let l = pl.lights.get(i).assume();
+    if l.light_type != LIGHT_FOGONLY and l.light_type != LIGHT_FOGONLY_ALWAYS {
+      let dist = vec3_sub(l.coors, obj_coors);
+      let radius = l.radius;
+      if abs_f(dist.x) < radius and abs_f(dist.y) < radius and abs_f(dist.z) < radius {
+        let distance = vec3_length(dist);
+        if distance < radius {
+          let dist_norm = distance / radius;
+          if l.light_type == LIGHT_DARKEN {
+            ret *= dist_norm;
+          } else {
+            let intensity_base = if dist_norm < 0.5 { 1.0 }
+              else { 1.0 - (dist_norm - 0.5) / (1.0 - 0.5) };
+            let mut_intensity = intensity_base;
+            if distance != 0.0 {
+              let dir = vec3_scale(dist, 1.0 / distance);
+              if l.light_type == LIGHT_DIRECTIONAL {
+                let dot = -(dir.x * l.dir.x + dir.y * l.dir.y + dir.z * l.dir.z);
+                let f = (dot - 0.5) * 2.0;
+                mut_intensity *= if f > 0.0 { f } else { 0.0 };
+              }
+              if mut_intensity > 0.0 {
+                pl.emitted.push_back(ExtraDirectionalLight({
+                  dir,
+                  red: l.red * mut_intensity,
+                  green: l.green * mut_intensity,
+                  blue: l.blue * mut_intensity,
+                }));
+              }
+            }
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+  ret
+}
+
+/// CPointLights::RemoveLightsAffectingObject.
+pub fn point_lights_remove_affecting_object(&pl: &PointLights) {
+  pl.emitted = Array::empty;
+}
+
+/// CPointLights::ProcessVerticalLineUsingCache with the world ground query
+/// result passed explicitly (`found`, `ground_z`).  Returns cached/ground Z.
+pub fn point_lights_process_vertical_line_using_cache(
+  &pl: &PointLights,
+  coors: Vec3,
+  found: Bool,
+  ground_z: F32,
+) -> Option[F32] {
+  let i = 0;
+  while i < POINT_LIGHT_CACHE_SIZE {
+    let c = pl.cached_map_reads.get(i).assume();
+    if c.x == coors.x and c.y == coors.y and c.z == coors.z {
+      return Some(pl.cached_map_read_results.get(i).assume());
+    }
+    i += 1;
+  }
+  if found {
+    let slot = pl.next_cached_value;
+    pl.cached_map_reads.at(slot).assume().* = coors;
+    pl.cached_map_read_results.at(slot).assume().* = ground_z;
+    pl.next_cached_value = (slot + 1) % POINT_LIGHT_CACHE_SIZE;
+    return Some(ground_z);
+  }
+  None()
+}
+
+fn calc_screen_coors(view: Mat4, in_pos: Vec3, screen_w: F32, screen_h: F32, fov: F32, default_fov: F32) -> (Bool, Vec3, F32, F32) {
+  let v = mat4_transform_point(&view, in_pos);
+  if v.z <= 1.0 { return (false, v, 0.0, 0.0); }
+  let recip = 1.0 / v.z;
+  let sx = v.x * recip * screen_w;
+  let sy = v.y * recip * screen_h;
+  let fov_scale = default_fov / fov;
+  (true, vec3(sx, sy, v.z), fov_scale * recip * screen_w, fov_scale * recip * screen_h)
+}
+
+/// CPointLights::RenderFogEffect sprite generation.  Produces real fog sprite
+/// records using the explicit camera view/FOV and a caller-provided ground
+/// lookup result (`ground_found`, `ground_z`) for point lights.  Directional
+/// fog does not need ground queries.  Drawing is performed by the sprite pass.
+pub fn point_lights_generate_fog_sprites(
+  &pl: &PointLights,
+  &w: &Weather,
+  timer_ms: N32,
+  camera_pos: Vec3,
+  camera_orientation: F32,
+  view: Mat4,
+  screen_w: F32,
+  screen_h: F32,
+  fov: F32,
+  default_fov: F32,
+  ground_found: Bool,
+  ground_z: F32,
+) -> Array[FogSprite] {
+  let out: Array[FogSprite] = Array::empty;
+  let i = 0;
+  while i < pl.num_lights {
+    let l = pl.lights.get(i).assume();
+    if l.fog_type != FOG_NORMAL and l.fog_type != FOG_ALWAYS {
+      i += 1;
+    } else {
+      let fogginess = if l.fog_type == FOG_NORMAL { w.foggyness } else { 1.0 };
+      if fogginess == 0.0 {
+        i += 1;
+      } else {
+        if l.light_type == LIGHT_DIRECTIONAL {
+          let coors2_x = l.coors.x + FOG_AREA_LENGTH * l.dir.x;
+          let coors2_y = l.coors.y + FOG_AREA_LENGTH * l.dir.y;
+          let xmin0 = if coors2_x < l.coors.x { coors2_x } else { l.coors.x } - 5.0;
+          let xmax0 = if coors2_x < l.coors.x { l.coors.x } else { coors2_x } + 5.0;
+          let ymin0 = if coors2_y < l.coors.y { coors2_y } else { l.coors.y } - 5.0;
+          let ymax0 = if coors2_y < l.coors.y { l.coors.y } else { coors2_y } + 5.0;
+          let xi0 = ((xmin0 as I32) - ((xmin0 as I32) % +4)) as I32;
+          let xmax_i = (xmax0 as I32) + +4;
+          let yi0 = ((ymin0 as I32) - ((ymin0 as I32) % +4)) as I32;
+          let ymax_i = (ymax0 as I32) + +4;
+          let xi = xi0;
+          while xi <= xmax_i {
+            let yi = yi0;
+            while yi <= ymax_i {
+              let r = (((xi ^ yi) as N32) >> 2) & 0xF;
+              if (r & 1) == 0 {
+                // skip even
+              } else {
+                let dx = (xi as F32) - l.coors.x;
+                let dy = (yi as F32) - l.coors.y;
+                let dot = dx * l.dir.x + dy * l.dir.y;
+                let distsq = dx * dx + dy * dy;
+                let linedistsq = distsq - dot * dot;
+                if dot > 0.0 and dot < FOG_AREA_LENGTH and linedistsq < FOG_AREA_WIDTH * FOG_AREA_WIDTH {
+                  let fogz = if ground_found { ground_z + 1.3 } else { l.coors.z + 10.0 };
+                  let fogcoors = vec3(xi as F32, yi as F32, fogz);
+                  let dz = fogz - l.coors.z;
+                  let dot3 = dx * l.dir.x + dy * l.dir.y + dz * l.dir.z;
+                  let dist3 = dx * dx + dy * dy + dz * dz;
+                  let linedist3 = dist3 - dot3 * dot3;
+                  if dot3 > 0.0 and dot3 < FOG_AREA_LENGTH and linedist3 < FOG_AREA_WIDTH * FOG_AREA_WIDTH {
+                    let mut_intensity = 158.0 * fogginess;
+                    mut_intensity *= dot3 / dist3.sqrt();
+                    mut_intensity *= 1.0 - (dot3 / FOG_AREA_LENGTH) * (dot3 / FOG_AREA_LENGTH);
+                    let ldist = if linedist3 > 0.0 { linedist3.sqrt() } else { 0.0 };
+                    mut_intensity *= 1.0 - (ldist / FOG_AREA_WIDTH) * (ldist / FOG_AREA_WIDTH);
+                    let (ok, sc, sw, sh) = calc_screen_coors(view, fogcoors, screen_w, screen_h, fov, default_fov);
+                    if ok {
+                      let rotation = ((timer_ms & 0x1FFF) as F32) * 2.0 * 3.14 / 8192.0;
+                      let size_idx = (r >> 1) as N32;
+                      let size = point_light_fog_size(size_idx);
+                      out.push_back(FogSprite({
+                        pos: fogcoors, screen: sc,
+                        world_w: sw * size, world_h: sh * size,
+                        rotation, red: l.red * mut_intensity,
+                        green: l.green * mut_intensity, blue: l.blue * mut_intensity,
+                        intensity: mut_intensity, size_index: size_idx,
+                      }));
+                    }
+                  }
+                }
+              }
+              yi += +4;
+            }
+            xi += +4;
+          }
+        } else {
+          if l.light_type == LIGHT_POINT or l.light_type == LIGHT_FOGONLY or l.light_type == LIGHT_FOGONLY_ALWAYS {
+            if ground_found {
+              let xmin = l.coors.x - FOG_AREA_RADIUS;
+              let ymin = l.coors.y - FOG_AREA_RADIUS;
+              let xmax = l.coors.x + FOG_AREA_RADIUS;
+              let ymax = l.coors.y + FOG_AREA_RADIUS;
+              let xi0 = ((xmin as I32) - ((xmin as I32) % +2)) as I32;
+              let xmax_i = (xmax as I32) + +2;
+              let yi0 = ((ymin as I32) - ((ymin as I32) % +2)) as I32;
+              let ymax_i = (ymax as I32) + +2;
+              let xi = xi0;
+              while xi <= xmax_i {
+                let yi = yi0;
+                while yi <= ymax_i {
+                  let r = (((xi ^ yi) as N32) >> 1) & 0xF;
+                  if (r & 1) != 0 {
+                    let dx = (xi as F32) - l.coors.x;
+                    let dy = (yi as F32) - l.coors.y;
+                    let lightdist = (dx * dx + dy * dy).sqrt();
+                    if lightdist < FOG_AREA_RADIUS {
+                      let cdx = (xi as F32) - camera_pos.x;
+                      let cdy = (yi as F32) - camera_pos.y;
+                      let camdist = (cdx * cdx + cdy * cdy).sqrt();
+                      if camdist < MAX_LIGHT_DIST {
+                        let mut_intensity = if camdist < MAX_LIGHT_DIST / 2.0 { 1.0 }
+                          else { 1.0 - (camdist - MAX_LIGHT_DIST / 2.0) / (MAX_LIGHT_DIST / 2.0) };
+                        mut_intensity *= 132.0 * fogginess;
+                        mut_intensity *= 1.0 - (lightdist / FOG_AREA_RADIUS) * (lightdist / FOG_AREA_RADIUS);
+                        let fogcoors = vec3(xi as F32, yi as F32, ground_z + 1.6);
+                        let (ok, sc, sw, sh) = calc_screen_coors(view, fogcoors, screen_w, screen_h, fov, default_fov);
+                        if ok {
+                          let rotation = ((timer_ms & 0x3FFF) as F32) * 2.0 * 3.14 / 16384.0;
+                          let size_idx = (r >> 1) as N32;
+                          let size = point_light_fog_size(size_idx);
+                          out.push_back(FogSprite({
+                            pos: fogcoors, screen: sc,
+                            world_w: sw * size, world_h: sh * size,
+                            rotation, red: l.red * mut_intensity,
+                            green: l.green * mut_intensity, blue: l.blue * mut_intensity,
+                            intensity: mut_intensity, size_index: size_idx,
+                          }));
+                        }
+                      }
+                    }
+                  }
+                  yi += +2;
+                }
+                xi += +2;
+              }
+            }
+          }
+        }
+        i += 1;
+      }
+    }
+  }
+  out
+}

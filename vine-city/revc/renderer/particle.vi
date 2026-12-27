@@ -1,0 +1,1141 @@
+/// reVC `renderer/Particle.cpp` / `Particle.h` port.
+///
+/// Explicit `ParticleState` owns the 750-slot particle pool (free list +
+/// per-system linked heads), sin/cos and random tables, deterministic owned
+/// LCG, water-drop/clear counters and ground-cache scratch.  `ParticleWorld`
+/// is the explicit callback contract replacing CWorld/TheCamera globals
+/// (camera state, vertical-line ground query, screen projection).  AddParticle,
+/// AddParticlesAlongLine, Update (physics, wind, friction, gravity, ground
+/// collision, colour/alpha fades, rotation/Z-radius/animation), RemovePSystem,
+/// RemoveParticle, AddJetExplosion, CalWindDir and a sprite render pass are
+/// ported.  Replay/audio/script-object hooks are caller-side.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_sq,
+  vec3_length_sq_2d, vec3_dot, sin_f32, cos_f32, TWO_PI, PI,
+};
+use #revc::renderer::particle_mgr::{
+  ParticleSystemMgr, ParticleSystemData,
+  MAX_PARTICLES, PARTICLE_FIRST, PARTICLE_LAST,
+  PARTICLE_SPARK, PARTICLE_SPARK_SMALL, PARTICLE_WATER_SPARK, PARTICLE_WHEEL_DIRT,
+  PARTICLE_SAND, PARTICLE_WHEEL_WATER, PARTICLE_BLOOD, PARTICLE_BLOOD_SMALL,
+  PARTICLE_DEBRIS, PARTICLE_DEBRIS2, PARTICLE_FLYERS, PARTICLE_WATER,
+  PARTICLE_FLAME, PARTICLE_FIREBALL, PARTICLE_GUNFLASH, PARTICLE_GUNSMOKE,
+  PARTICLE_GUNSMOKE2, PARTICLE_SMOKE, PARTICLE_SMOKE_SLOWMOTION, PARTICLE_DRY_ICE,
+  PARTICLE_TEARGAS, PARTICLE_GARAGEPAINT_SPRAY, PARTICLE_SHARD, PARTICLE_SPLASH,
+  PARTICLE_CARFLAME, PARTICLE_STEAM, PARTICLE_STEAM2, PARTICLE_STEAM_NY,
+  PARTICLE_STEAM_NY_SLOWMOTION, PARTICLE_GROUND_STEAM, PARTICLE_ENGINE_STEAM,
+  PARTICLE_RAINDROP, PARTICLE_RAINDROP_SMALL, PARTICLE_RAIN_SPLASH,
+  PARTICLE_RAIN_SPLASH_BIGGROW, PARTICLE_RAIN_SPLASHUP, PARTICLE_WATERSPRAY,
+  PARTICLE_WATERDROP, PARTICLE_BLOODDROP, PARTICLE_EXPLOSION_MEDIUM,
+  PARTICLE_EXPLOSION_LARGE, PARTICLE_EXPLOSION_MFAST, PARTICLE_EXPLOSION_LFAST,
+  PARTICLE_CAR_SPLASH, PARTICLE_BOAT_SPLASH, PARTICLE_BOAT_THRUSTJET,
+  PARTICLE_WATER_HYDRANT, PARTICLE_WATER_CANNON, PARTICLE_EXTINGUISH_STEAM,
+  PARTICLE_PED_SPLASH, PARTICLE_PEDFOOT_DUST, PARTICLE_CAR_DUST, PARTICLE_HELI_DUST,
+  PARTICLE_HELI_ATTACK, PARTICLE_ENGINE_SMOKE, PARTICLE_ENGINE_SMOKE2,
+  PARTICLE_CARFLAME_SMOKE, PARTICLE_FIREBALL_SMOKE, PARTICLE_PAINT_SMOKE,
+  PARTICLE_TREE_LEAVES, PARTICLE_CARCOLLISION_DUST, PARTICLE_CAR_DEBRIS,
+  PARTICLE_BIRD_DEBRIS, PARTICLE_HELI_DEBRIS, PARTICLE_EXHAUST_FUMES,
+  PARTICLE_RUBBER_SMOKE, PARTICLE_BURNINGRUBBER_SMOKE, PARTICLE_BULLETHIT_SMOKE,
+  PARTICLE_GUNSHELL_FIRST, PARTICLE_GUNSHELL, PARTICLE_GUNSHELL_BUMP1,
+  PARTICLE_GUNSHELL_BUMP2, PARTICLE_ROCKET_SMOKE, PARTICLE_TEST, PARTICLE_BIRD_FRONT,
+  PARTICLE_SHIP_SIDE, PARTICLE_BEASTIE, PARTICLE_RAINDROP_2D, PARTICLE_HEATHAZE,
+  PARTICLE_HEATHAZE_IN_DIST,
+  ZCHECK_FIRST, ZCHECK_STEP, SCREEN_TRAIL, RAND_VERT_V, CYCLE_ANIM,
+  CLIPOUT2D, ZCHECK_BUMP, ZCHECK_BUMP_FIRST,
+};
+use #revc::renderer::sprite::{
+  SpriteState, sprite_render_one_xlu, sprite_flush_sprite_buffer,
+};
+
+pub const MAX_PARTICLES_ON_SCREEN: N32 = 750;
+pub const RAND_TABLE_SIZE: N32 = 20;
+pub const SIN_COS_TABLE_SIZE: N32 = 1024;
+pub const MYRAND_MAX: F32 = 32767.0;
+pub const PARTICLE_WIND_TEST_SCALE: F32 = 0.002;
+pub const PARTICLE_SCALE_LIMIT: F32 = 0.5;
+
+/// Explicit callback contract replacing CWorld/TheCamera/CSprite globals.
+pub trait[W] ParticleWorld {
+  fn .particle_camera_pos(&self: &W) -> Vec3;
+  fn .particle_camera_forward(&self: &W) -> Vec3;
+  fn .particle_camera_average_speed(&self: &W) -> F32;
+  fn .particle_camera_look_direction(&self: &W) -> N32;
+  fn .particle_is_in_interior(&self: &W) -> Bool;
+  fn .particle_process_vertical_line(&self: &W, start: Vec3, end_z: F32) -> Option[F32];
+  fn .particle_find_ground_z(&self: &W, pos: Vec3) -> Option[F32];
+  fn .particle_project_screen(&self: &W, pos: Vec3) -> Option[(Vec3, F32, F32)];
+}
+
+pub const CAM_LOOKING_LEFT: N32 = 0;
+pub const CAM_LOOKING_RIGHT: N32 = 1;
+pub const CAM_LOOKING_FORWARD: N32 = 2;
+pub const CAM_LOOKING_BEHIND: N32 = 3;
+
+pub struct* Particle(pub {
+  vec_position: Vec3,
+  vec_velocity: Vec3,
+  time_when_will_be_destroyed: N32,
+  time_when_color_will_be_changed: N32,
+  f_z_ground: F32,
+  vec_particle_movement_offset: Vec3,
+  n_current_z_rotation: I32,
+  n_z_rotation_timer: N32,
+  f_current_z_radius: F32,
+  n_z_radius_timer: N32,
+  n_color_intensity: N32,
+  n_alpha: N32,
+  f_size: F32,
+  f_expansion_rate: F32,
+  n_fade_to_black_timer: I32,
+  n_fade_alpha_timer: I32,
+  n_animation_speed_timer: I32,
+  n_rotation_step: I32,
+  n_rotation: I32,
+  n_current_frame: N32,
+  color_r: N32,
+  color_g: N32,
+  color_b: N32,
+  color_a: N32,
+  next: I32,
+});
+
+pub struct* PendingParticleSpawn(pub {
+  particle_type: N32,
+  pos: Vec3,
+  dir: Vec3,
+  size: F32,
+  color: N32,
+  rotation_speed: I32,
+  rotation: I32,
+  cur_frame: N32,
+  life_span: N32,
+});
+
+pub struct* ParticleState(pub {
+  particles: Array[Particle],
+  unused_head: I32,
+  system_heads: Array[I32],
+  rand_table: Array[F32],
+  sin_table: Array[F32],
+  cos_table: Array[F32],
+  rng_state: N32,
+  randomizer: N32,
+  n_particle_creation_interval: N32,
+  clear_water_drop: Bool,
+  num_water_drop_on_screen: N32,
+  water_drop_count: N32,
+  // ZCHECK_FIRST ground cache (file statics in reVC).
+  valid_ground_found: Bool,
+  last_test_coors: Vec3,
+  last_test_ground_z: F32,
+  // ZCHECK_BUMP shared ground.
+  z_ground: F32,
+  // Tunables from debug menu.
+  particle_scale_limit: F32,
+  last_added: I32,
+  total_added: N32,
+  total_removed: N32,
+  pending: Array[PendingParticleSpawn],
+});
+
+fn empty_particle() -> Particle {
+  Particle({
+    vec_position: vec3(0.0, 0.0, 0.0),
+    vec_velocity: vec3(0.0, 0.0, 0.0),
+    time_when_will_be_destroyed: 0,
+    time_when_color_will_be_changed: 0,
+    f_z_ground: 0.0,
+    vec_particle_movement_offset: vec3(0.0, 0.0, 0.0),
+    n_current_z_rotation: +0,
+    n_z_rotation_timer: 0,
+    f_current_z_radius: 0.0,
+    n_z_radius_timer: 0,
+    n_color_intensity: 255,
+    n_alpha: 255,
+    f_size: 0.2,
+    f_expansion_rate: 0.0,
+    n_fade_to_black_timer: +0,
+    n_fade_alpha_timer: +0,
+    n_animation_speed_timer: +0,
+    n_rotation_step: +0,
+    n_rotation: +0,
+    n_current_frame: 0,
+    color_r: 0, color_g: 0, color_b: 0, color_a: 0,
+    next: -1,
+  })
+}
+
+/// CParticle::Initialise / ReloadConfig state setup.
+pub fn particle_state_new(rng_seed: N32) -> ParticleState {
+  let particles: Array[Particle] = Array::new(MAX_PARTICLES_ON_SCREEN, empty_particle());
+  let i = 0;
+  while i < MAX_PARTICLES_ON_SCREEN {
+    let &p = particles.at(i).assume();
+    p.next = if i == MAX_PARTICLES_ON_SCREEN - 1 { -1 } else { (i + 1) as I32 };
+    i += 1;
+  }
+  let heads: Array[I32] = Array::new(MAX_PARTICLES, -1);
+  let rand_table: Array[F32] = Array::new(RAND_TABLE_SIZE, 0.0);
+  let mut_rand = -1.0;
+  i = 0;
+  while i < RAND_TABLE_SIZE {
+    rand_table.at(i).assume().* = mut_rand;
+    mut_rand += 0.1;
+    i += 1;
+  }
+  let sin_table: Array[F32] = Array::new(SIN_COS_TABLE_SIZE, 0.0);
+  let cos_table: Array[F32] = Array::new(SIN_COS_TABLE_SIZE, 0.0);
+  i = 0;
+  while i < SIN_COS_TABLE_SIZE {
+    let angle = ((i as F32) * 360.0 / (SIN_COS_TABLE_SIZE as F32)) * PI / 180.0;
+    sin_table.at(i).assume().* = sin_f32(angle);
+    cos_table.at(i).assume().* = cos_f32(angle);
+    i += 1;
+  }
+  ParticleState({
+    particles,
+    unused_head: +0,
+    system_heads: heads,
+    rand_table,
+    sin_table,
+    cos_table,
+    rng_state: if rng_seed == 0 { 0x9E3779B9 } else { rng_seed },
+    randomizer: 0,
+    n_particle_creation_interval: 1,
+    clear_water_drop: false,
+    num_water_drop_on_screen: 0,
+    water_drop_count: 0,
+    valid_ground_found: false,
+    last_test_coors: vec3(0.0, 0.0, 0.0),
+    last_test_ground_z: 0.0,
+    z_ground: 0.0,
+    particle_scale_limit: PARTICLE_SCALE_LIMIT,
+    last_added: -1,
+    total_added: 0,
+    total_removed: 0,
+    pending: Array::empty,
+  })
+}
+
+fn queue_spawn(
+  &st: &ParticleState,
+  particle_type: N32,
+  pos: Vec3,
+  dir: Vec3,
+  size: F32,
+  color: N32,
+  rotation_speed: I32,
+  rotation: I32,
+  cur_frame: N32,
+  life_span: N32,
+) {
+  st.pending.push_back(PendingParticleSpawn({
+    particle_type, pos, dir, size, color,
+    rotation_speed, rotation, cur_frame, life_span,
+  }));
+}
+
+fn particle_rand(&st: &ParticleState) -> N32 {
+  st.rng_state = st.rng_state * 1664525 + 1013904223;
+  (st.rng_state >> 16) & 0x7FFF
+}
+
+fn rand_range_f(&st: &ParticleState, low: F32, high: F32) -> F32 {
+  let r = particle_rand(&st) as F32;
+  low + (high - low) * (r / (MYRAND_MAX + 1.0))
+}
+
+fn rand_range_i(&st: &ParticleState, low: I32, high: I32) -> I32 {
+  let r = particle_rand(&st) as F32;
+  low + (((high - low) as F32) * (r / (MYRAND_MAX + 1.0))) as I32
+}
+
+fn sin_tbl(&st: &ParticleState, idx: I32) -> F32 {
+  let i = ((idx % (SIN_COS_TABLE_SIZE as I32)) + (SIN_COS_TABLE_SIZE as I32)) % (SIN_COS_TABLE_SIZE as I32);
+  st.sin_table.get(i as N32).assume()
+}
+fn cos_tbl(&st: &ParticleState, idx: I32) -> F32 {
+  let i = ((idx % (SIN_COS_TABLE_SIZE as I32)) + (SIN_COS_TABLE_SIZE as I32)) % (SIN_COS_TABLE_SIZE as I32);
+  st.cos_table.get(i as N32).assume()
+}
+
+fn clamp_n32(v: I32, lo: I32, hi: I32) -> N32 {
+  let x = if v < lo { lo } else { if v > hi { hi } else { v } };
+  x as N32
+}
+
+fn clamp_i32(v: I32, lo: I32, hi: I32) -> I32 {
+  if v < lo { lo } else { if v > hi { hi } else { v } }
+}
+
+fn limit_angle_deg(angle: F32) -> F32 {
+  let r = angle;
+  while r >= 180.0 { r -= 360.0; }
+  while r < -180.0 { r += 360.0; }
+  r
+}
+
+fn pow_f32(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+
+/// CParticle::AddParticle.  Returns particle slot index or -1 when rejected.
+pub fn particle_add[W; ParticleWorld[W]](
+  &st: &ParticleState,
+  &mgr: &ParticleSystemMgr,
+  &world: &W,
+  particle_type: N32,
+  vec_pos: Vec3,
+  vec_dir: Vec3,
+  f_size_in: F32,
+  color_word: N32,
+  n_rotation_speed: I32,
+  n_rotation: I32,
+  n_cur_frame: N32,
+  n_life_span: N32,
+  timer_ms: N32,
+  frame_counter: N32,
+  is_paused: Bool,
+) -> I32 {
+  if is_paused { return -1; }
+  if (particle_type == PARTICLE_ENGINE_SMOKE or particle_type == PARTICLE_ENGINE_SMOKE2
+    or particle_type == PARTICLE_ENGINE_STEAM or particle_type == PARTICLE_CARFLAME_SMOKE
+    or particle_type == PARTICLE_RUBBER_SMOKE or particle_type == PARTICLE_BURNINGRUBBER_SMOKE
+    or particle_type == PARTICLE_EXHAUST_FUMES or particle_type == PARTICLE_CARCOLLISION_DUST)
+    and (st.n_particle_creation_interval & frame_counter) != 0 {
+    return -1;
+  }
+  if st.unused_head < +0 { return -1; }
+  let ptype = particle_type % MAX_PARTICLES;
+  let &psystem = mgr.systems.at(ptype).assume();
+  let camera_pos = world.particle_camera_pos();
+  let diff = vec3_sub(camera_pos, vec_pos);
+  if psystem.create_range != 0.0 and psystem.create_range < vec3_length_sq(diff) {
+    return -1;
+  }
+
+  let slot = st.unused_head;
+  let &p = st.particles.at(slot as N32).assume();
+  p.f_size = psystem.default_initial_radius;
+  p.f_expansion_rate = psystem.expansion_rate;
+  if n_life_span != 0 {
+    p.time_when_will_be_destroyed = timer_ms + n_life_span;
+  } else {
+    p.time_when_will_be_destroyed = timer_ms + (psystem.life_span as N32);
+  }
+  p.n_color_intensity = psystem.fade_to_black_initial_intensity;
+  p.n_fade_to_black_timer = psystem.fade_to_black_amount;
+  if psystem.fade_to_black_time != +0 {
+    p.n_fade_to_black_timer = p.n_fade_to_black_timer / psystem.fade_to_black_time;
+  }
+  p.n_alpha = psystem.fade_alpha_initial_intensity;
+  p.n_fade_alpha_timer = psystem.fade_alpha_amount;
+  if psystem.fade_alpha_time != +0 {
+    p.n_fade_alpha_timer = p.n_fade_alpha_timer / psystem.fade_alpha_time;
+  }
+  p.n_current_z_rotation = psystem.z_rotation_initial_angle as I32;
+  p.f_current_z_radius = psystem.initial_z_radius;
+  if n_cur_frame != 0 { p.n_current_frame = n_cur_frame; }
+  else { p.n_current_frame = psystem.start_animation_frame; }
+  p.n_z_rotation_timer = 0;
+  p.n_z_radius_timer = 0;
+  p.n_animation_speed_timer = +0;
+  p.f_z_ground = 0.0;
+
+  if ptype != PARTICLE_HEATHAZE {
+    p.vec_position = vec_pos;
+  } else {
+    match world.particle_project_screen(vec_pos) {
+      Some(scr) {
+        let (sp, w, h) = scr;
+        p.vec_position = sp;
+        psystem.texture_stretch_x = w;
+        psystem.texture_stretch_y = h;
+      }
+      None() { return -1; }
+    }
+  }
+  p.vec_velocity = vec_dir;
+  p.vec_particle_movement_offset = vec3(0.0, 0.0, 0.0);
+  p.time_when_color_will_be_changed = 0;
+
+  let ca = (color_word >> 24) & 0xFF;
+  if ca != 0 {
+    p.color_r = color_word & 0xFF;
+    p.color_g = (color_word >> 8) & 0xFF;
+    p.color_b = (color_word >> 16) & 0xFF;
+    p.color_a = ca;
+  } else {
+    p.color_r = psystem.render_colouring_r;
+    p.color_g = psystem.render_colouring_g;
+    p.color_b = psystem.render_colouring_b;
+    p.color_a = psystem.render_colouring_a;
+    if psystem.color_fade_time != 0 {
+      p.time_when_color_will_be_changed = timer_ms + psystem.color_fade_time;
+    }
+    if psystem.initial_color_variation != 0 {
+      let var = psystem.initial_color_variation as I32;
+      let cv = rand_range_i(&st, -var, var);
+      let pr = clamp_n32((p.color_r as I32) + (((p.color_r as I32) * cv) / +100), +0, +255);
+      let pg = clamp_n32((p.color_g as I32) + (((p.color_g as I32) * cv) / +100), +0, +255);
+      let pb = clamp_n32((p.color_b as I32) + (((p.color_b as I32) * cv) / +100), +0, +255);
+      p.color_r = pr;
+      p.color_g = pg;
+      p.color_b = pb;
+    }
+  }
+
+  p.n_rotation = n_rotation;
+  if n_rotation_speed != +0 {
+    p.n_rotation_step = n_rotation_speed;
+  } else {
+    p.n_rotation_step = psystem.rotation_speed as I32;
+  }
+  if (particle_rand(&st) & 1) != 0 {
+    p.n_rotation_step = -p.n_rotation_step;
+  }
+
+  if psystem.position_random_error != 0.0 {
+    let r1 = particle_rand(&st) % RAND_TABLE_SIZE;
+    let r2 = particle_rand(&st) % RAND_TABLE_SIZE;
+    p.vec_position.x += psystem.position_random_error * st.rand_table.get(r1).assume();
+    p.vec_position.y += psystem.position_random_error * st.rand_table.get(r2).assume();
+    if (psystem.flags & RAND_VERT_V) != 0 {
+      let r3 = particle_rand(&st) % RAND_TABLE_SIZE;
+      p.vec_position.z += psystem.position_random_error * st.rand_table.get(r3).assume();
+    }
+  }
+  if psystem.velocity_random_error != 0.0 {
+    let r1 = particle_rand(&st) % RAND_TABLE_SIZE;
+    let r2 = particle_rand(&st) % RAND_TABLE_SIZE;
+    p.vec_velocity.x += psystem.velocity_random_error * st.rand_table.get(r1).assume();
+    p.vec_velocity.y += psystem.velocity_random_error * st.rand_table.get(r2).assume();
+    if (psystem.flags & RAND_VERT_V) != 0 {
+      let r3 = particle_rand(&st) % RAND_TABLE_SIZE;
+      p.vec_velocity.z += psystem.velocity_random_error * st.rand_table.get(r3).assume();
+    }
+  }
+  if psystem.expansion_rate_error != 0.0 and (psystem.flags & SCREEN_TRAIL) == 0 {
+    let r1 = particle_rand(&st) % RAND_TABLE_SIZE;
+    p.f_expansion_rate += psystem.expansion_rate_error * st.rand_table.get(r1).assume()
+      + psystem.expansion_rate_error;
+  }
+  if psystem.rotation_rate_error != +0 {
+    p.n_rotation_step += rand_range_i(&st, -psystem.rotation_rate_error, psystem.rotation_rate_error);
+  }
+  if psystem.life_span_error_shape != 0 {
+    let rv = st.rand_table.get(particle_rand(&st) % RAND_TABLE_SIZE).assume();
+    if rv > 0.0 {
+      p.time_when_will_be_destroyed += ((psystem.life_span as F32) * rv
+        * (psystem.life_span_error_shape as F32)) as N32;
+    } else {
+      p.time_when_will_be_destroyed += ((psystem.life_span as F32) * rv
+        / (psystem.life_span_error_shape as F32)) as N32;
+    }
+  }
+
+  if (psystem.flags & ZCHECK_FIRST) != 0 {
+    if st.valid_ground_found and vec_pos.x == st.last_test_coors.x
+      and vec_pos.y == st.last_test_coors.y and vec_pos.z == st.last_test_coors.z {
+      p.f_z_ground = st.last_test_ground_z;
+    } else {
+      st.valid_ground_found = false;
+      let test = vec3(p.vec_position.x, p.vec_position.y, p.vec_position.z + 0.5);
+      match world.particle_process_vertical_line(test, -100.0) {
+        Some(gz) {
+          if gz >= p.vec_position.z { return -1; }
+          p.f_z_ground = gz;
+          st.valid_ground_found = true;
+          st.last_test_coors = vec_pos;
+          st.last_test_ground_z = gz;
+        }
+        None() { return -1; }
+      }
+    }
+  }
+  if (psystem.flags & ZCHECK_BUMP) != 0 {
+    if (psystem.flags & ZCHECK_BUMP_FIRST) != 0 {
+      match world.particle_find_ground_z(vec_pos) {
+        Some(gz) {
+          st.z_ground = gz;
+          p.f_z_ground = gz;
+        }
+        None() { return -1; }
+      }
+    }
+    p.f_z_ground = st.z_ground;
+  }
+
+  when {
+    ptype == PARTICLE_DEBRIS {
+      p.vec_velocity.z *= rand_range_f(&st, 0.5, 3.0);
+    }
+    ptype == PARTICLE_EXPLOSION_MEDIUM {
+      p.n_color_intensity = (p.n_color_intensity as I32 - +30 * ((particle_rand(&st) & 1) as I32)) as N32;
+      p.n_animation_speed_timer = (particle_rand(&st) & 7) as I32;
+      p.f_size = rand_range_f(&st, 0.3, 0.8);
+      p.vec_position.z -= rand_range_f(&st, -0.1, 0.1);
+    }
+    ptype == PARTICLE_EXPLOSION_LARGE {
+      p.n_color_intensity = (p.n_color_intensity as I32 - +30 * ((particle_rand(&st) & 1) as I32)) as N32;
+      p.n_animation_speed_timer = (particle_rand(&st) & 7) as I32;
+      p.f_size = rand_range_f(&st, 0.8, 1.4);
+      p.vec_position.z -= rand_range_f(&st, -0.3, 0.3);
+    }
+    ptype == PARTICLE_WATER_HYDRANT {
+      let r = particle_rand(&st) % RAND_TABLE_SIZE;
+      p.vec_position.z += 20.0 * psystem.position_random_error * st.rand_table.get(r).assume();
+    }
+    _ { }
+  }
+  if f_size_in != 0.0 { p.f_size = f_size_in; }
+
+  st.unused_head = p.next;
+  p.next = st.system_heads.get(ptype).assume();
+  st.system_heads.at(ptype).assume().* = slot;
+  st.last_added = slot;
+  st.total_added += 1;
+  slot
+}
+
+/// CParticle::AddParticlesAlongLine (colour overload).
+pub fn particle_add_along_line[W; ParticleWorld[W]](
+  &st: &ParticleState,
+  &mgr: &ParticleSystemMgr,
+  &world: &W,
+  particle_type: N32,
+  vec_start: Vec3,
+  vec_end: Vec3,
+  vec_dir: Vec3,
+  f_power: F32,
+  f_size: F32,
+  color_word: N32,
+  n_rotation_speed: I32,
+  n_rotation: I32,
+  n_cur_frame: N32,
+  n_life_span: N32,
+  timer_ms: N32,
+  frame_counter: N32,
+  is_paused: Bool,
+) -> N32 {
+  let vec_dist = vec3_sub(vec_end, vec_start);
+  let f_dist = vec3_length(vec_dist);
+  let f_steps0 = f_dist / f_power;
+  let f_steps = if f_steps0 > 1.0 { f_steps0 } else { 1.0 };
+  let n_steps = f_steps as I32;
+  if n_steps <= +0 { return 0; }
+  let vec_step = vec3_scale(vec_dist, 1.0 / (n_steps as F32));
+  let added = 0;
+  let i = +0;
+  while i < n_steps {
+    let pos = vec3_add(vec3_scale(vec_step, i as F32), vec_start);
+    let r = particle_add(
+      &st, &mgr, &world, particle_type, pos, vec_dir, f_size, color_word,
+      n_rotation_speed, n_rotation, n_cur_frame, n_life_span, timer_ms, frame_counter, is_paused,
+    );
+    if r >= +0 { added += 1; }
+    i += +1;
+  }
+  added
+}
+
+/// CParticle::RemoveParticle: unlink from system list and push to unused head.
+pub fn particle_remove_one(&st: &ParticleState, slot: I32, prev: I32, particle_type: N32) {
+  if slot < +0 { return; }
+  if particle_type == PARTICLE_WATERDROP and st.num_water_drop_on_screen > 0 {
+    st.num_water_drop_on_screen -= 1;
+  }
+  let &p = st.particles.at(slot as N32).assume();
+  let next_idx = p.next;
+  if prev >= +0 {
+    let &pp = st.particles.at(prev as N32).assume();
+    pp.next = next_idx;
+  } else {
+    st.system_heads.at(particle_type % MAX_PARTICLES).assume().* = next_idx;
+  }
+  p.next = st.unused_head;
+  st.unused_head = slot;
+  st.total_removed += 1;
+}
+
+/// CParticle::RemovePSystem: remove every particle of `particle_type`.
+pub fn particle_remove_psystem(&st: &ParticleState, particle_type: N32) {
+  let ptype = particle_type % MAX_PARTICLES;
+  let mut_guard = 0;
+  while st.system_heads.get(ptype).assume() >= +0 and mut_guard < 1000 {
+    let slot = st.system_heads.get(ptype).assume();
+    particle_remove_one(&st, slot, -1, ptype);
+    mut_guard += 1;
+  }
+}
+
+/// CParticle::Update.  Ports the per-system linked-list update loop with
+/// explicit world callbacks and timer/wind inputs.
+pub fn particle_update[W; ParticleWorld[W]](
+  &st: &ParticleState,
+  &mgr: &ParticleSystemMgr,
+  &world: &W,
+  timer_ms: N32,
+  frame_counter: N32,
+  time_step: F32,
+  wind: F32,
+  is_paused: Bool,
+) {
+  if is_paused { return; }
+  let f50 = pow_f32(0.50, time_step);
+  let f80 = pow_f32(0.80, time_step);
+  let f90 = pow_f32(0.90, time_step);
+  let f95 = pow_f32(0.95, time_step);
+  let f96 = pow_f32(0.96, time_step);
+  let f99 = pow_f32(0.99, time_step);
+  let camera_pos = world.particle_camera_pos();
+  let camera_speed = world.particle_camera_average_speed();
+  let in_interior = world.particle_is_in_interior();
+  let look_dir = world.particle_camera_look_direction();
+
+  let sys_i = 0;
+  while sys_i < MAX_PARTICLES {
+    let psystem = mgr.systems.at(sys_i).assume().*;
+    let ptype = sys_i;
+    let cur_head = st.system_heads.get(sys_i).assume();
+    if cur_head >= +0 {
+      let cur = cur_head;
+      let prev: I32 = -1;
+      let guard = 0;
+      while cur >= +0 and guard < 1000 {
+        let idx = cur as N32;
+        let particle = st.particles.at(idx).assume().*;
+        let next_idx = particle.next;
+        let mut_remove = false;
+
+        let mut_move = vec3_scale(particle.vec_velocity, time_step);
+        let mut_pos = particle.vec_position;
+
+        if ptype == PARTICLE_WATERDROP {
+          if in_interior or st.clear_water_drop {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+          if st.water_drop_count == 5 {
+            mut_move = vec3(0.0, 0.0, 0.0);
+            particle.time_when_will_be_destroyed += 1250;
+            st.water_drop_count = 0;
+          } else {
+            if camera_speed > 0.35 {
+              let mm = vec3_length(mut_move);
+              if mm > 0.5 {
+                if mm > 0.4 and mm < 0.8 {
+                  mut_move.x += camera_speed * 1.5;
+                  mut_move.y += camera_speed * 1.5;
+                } else {
+                  if mm != 0.0 {
+                    mut_move.x += rand_range_f(&st, 0.01, 0.05);
+                    mut_move.y += rand_range_f(&st, 0.01, 0.05);
+                  }
+                }
+              }
+            }
+            st.water_drop_count += 1;
+          }
+          if mut_pos.z <= 1.5 { mut_move.z = 0.0; }
+        }
+
+        if ptype == PARTICLE_HEATHAZE or ptype == PARTICLE_HEATHAZE_IN_DIST {
+          let deg = (particle.n_rotation as F32) * PI / 180.0;
+          let sci = ((deg * (SIN_COS_TABLE_SIZE as F32) / TWO_PI) as I32
+            + (SIN_COS_TABLE_SIZE as I32)) % (SIN_COS_TABLE_SIZE as I32);
+          mut_move.x = sin_tbl(&st, sci);
+          mut_move.y = sin_tbl(&st, sci);
+          if ptype == PARTICLE_HEATHAZE_IN_DIST {
+            particle.n_rotation = ((particle.n_rotation as F32) + 0.75) as I32;
+          } else {
+            particle.n_rotation = ((particle.n_rotation as F32) + 1.0) as I32;
+          }
+        }
+
+        if ptype == PARTICLE_BEASTIE {
+          let deg = (particle.n_rotation as F32) * PI / 180.0;
+          let sci = ((deg * (SIN_COS_TABLE_SIZE as F32) / TWO_PI) as I32
+            + (SIN_COS_TABLE_SIZE as I32)) % (SIN_COS_TABLE_SIZE as I32);
+          particle.vec_velocity.x = 0.50 * cos_tbl(&st, sci);
+          particle.vec_velocity.y = cos_tbl(&st, sci);
+          particle.vec_velocity.z = 0.25 * sin_tbl(&st, sci);
+          let cam_d = vec3_length(vec3_sub(camera_pos, mut_pos));
+          if vec3_length(particle.vec_velocity) > 2.0 or mut_pos.z > 40.0 or cam_d < 60.0 {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+        }
+
+        mut_pos = vec3_add(mut_pos, mut_move);
+
+        if ptype == PARTICLE_FIREBALL {
+          queue_spawn(&st, PARTICLE_HEATHAZE, particle.vec_position,
+            vec3(0.0, 0.0, 0.0), particle.f_size * 5.0, 0, +0, +0, 0, 0);
+        }
+
+        let mut_wind = vec3(0.0, 0.0, 0.0);
+        if wind > 0.0 {
+          if vec3_length(mut_move) != 0.0 {
+            mut_wind.x = rand_range_f(&st, 0.75, 1.25) * -wind;
+            mut_wind.y = rand_range_f(&st, 0.75, 1.25) * -wind;
+            mut_wind = vec3_scale(mut_wind, PARTICLE_WIND_TEST_SCALE * psystem.wind_factor * time_step);
+            particle.vec_velocity = vec3_add(particle.vec_velocity, mut_wind);
+          }
+        }
+
+        // Rain drop -> waterdrop splash spawning (camera-facing check).
+        if ptype == PARTICLE_RAINDROP or ptype == PARTICLE_RAINDROP_SMALL
+          or ptype == PARTICLE_RAIN_SPLASH or ptype == PARTICLE_RAIN_SPLASH_BIGGROW
+          or ptype == PARTICLE_CAR_SPLASH or ptype == PARTICLE_BOAT_SPLASH
+          or ptype == PARTICLE_RAINDROP_2D {
+          let mut_max_drops = (6.0 * camera_speed + 1.0) as I32;
+          let mut_f_dist = 0.0;
+          let mut_skip = false;
+          if ptype == PARTICLE_BOAT_SPLASH or ptype == PARTICLE_CAR_SPLASH {
+            if mut_pos.z + particle.f_size < 5.0 {
+              mut_remove = true;
+              mut_skip = true;
+            } else {
+              if look_dir == CAM_LOOKING_LEFT or look_dir == CAM_LOOKING_RIGHT
+                or look_dir == CAM_LOOKING_FORWARD {
+                mut_max_drops = mut_max_drops / +2;
+              } else {
+                mut_max_drops = +0;
+              }
+              mut_f_dist = vec3_length(vec3_sub(camera_pos, mut_pos));
+            }
+          }
+          if !mut_skip and (st.num_water_drop_on_screen as I32) < mut_max_drops
+            and st.num_water_drop_on_screen < 63 and mut_f_dist < 10.0
+            and !st.clear_water_drop and !in_interior {
+            let target = vec3(
+              rand_range_f(&st, -0.25, 0.25),
+              rand_range_f(&st, 0.1, 0.75),
+              -0.01,
+            );
+            let mut_wd_pos = vec3(
+              rand_range_f(&st, 50.0, 270.0),
+              rand_range_f(&st, 0.0, 180.0),
+              2.0,
+            );
+            queue_spawn(&st, PARTICLE_WATERDROP, mut_wd_pos, target,
+              rand_range_f(&st, 0.1, 0.15), 0, +0, +0, particle_rand(&st) & 1, 0);
+            st.num_water_drop_on_screen += 1;
+          }
+          if mut_skip {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+        }
+
+        if timer_ms > particle.time_when_will_be_destroyed or particle.n_alpha == 0 {
+          particle_remove_one(&st, cur, prev, ptype);
+          cur = next_idx;
+          continue;
+        }
+
+        if particle.time_when_color_will_be_changed != 0 {
+          if particle.time_when_color_will_be_changed > timer_ms {
+            let color_mul = 1.0
+              - ((particle.time_when_color_will_be_changed - timer_ms) as F32)
+                / (psystem.color_fade_time as F32);
+            let nr = clamp_n32((psystem.render_colouring_r as I32)
+              + (((psystem.fade_destination_r as I32 - psystem.render_colouring_r as I32) as F32)
+                * color_mul) as I32, +0, +255);
+            let ng = clamp_n32((psystem.render_colouring_g as I32)
+              + (((psystem.fade_destination_g as I32 - psystem.render_colouring_g as I32) as F32)
+                * color_mul) as I32, +0, +255);
+            let nb = clamp_n32((psystem.render_colouring_b as I32)
+              + (((psystem.fade_destination_b as I32 - psystem.render_colouring_b as I32) as F32)
+                * color_mul) as I32, +0, +255);
+            particle.color_r = nr;
+            particle.color_g = ng;
+            particle.color_b = nb;
+          } else {
+            particle.color_r = psystem.fade_destination_r;
+            particle.color_g = psystem.fade_destination_g;
+            particle.color_b = psystem.fade_destination_b;
+          }
+        }
+
+        if (psystem.flags & CLIPOUT2D) != 0 {
+          if particle.vec_position.x < -10.0 or particle.vec_position.x > 650.0
+            or particle.vec_position.y < -10.0 or particle.vec_position.y > 490.0 {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+        }
+
+        if (psystem.flags & SCREEN_TRAIL) == 0 {
+          let size0 = if particle.f_expansion_rate > 0.0 {
+            let mut_speed = vec3_length(mut_wind);
+            let move_mag = vec3_length(mut_move);
+            if move_mag > mut_speed { mut_speed = move_mag; }
+            if ptype == PARTICLE_EXHAUST_FUMES or ptype == PARTICLE_ENGINE_STEAM {
+              mut_speed *= 2.0;
+            }
+            if (ptype == PARTICLE_BOAT_SPLASH or ptype == PARTICLE_CAR_SPLASH)
+              and particle.f_size > 1.2 {
+              particle.vec_velocity.z -= 0.15;
+              particle.f_size - (1.0 + mut_speed) * particle.f_expansion_rate
+            } else {
+              particle.f_size + (1.0 + mut_speed) * particle.f_expansion_rate
+            }
+          } else {
+            particle.f_size + particle.f_expansion_rate
+          };
+          let mut_size = size0;
+          if ptype == PARTICLE_WATERDROP {
+            let ax = if mut_move.x < 0.0 { -mut_move.x } else { mut_move.x };
+            let az = if mut_move.z < 0.0 { -mut_move.z } else { mut_move.z };
+            mut_size = (mut_size - ax * 0.000150000007) + az * 0.0500000007;
+          }
+          if mut_size < 0.0 {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+          particle.f_size = mut_size;
+        }
+
+        when {
+          psystem.friction_deceleration == +50 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f50); }
+          psystem.friction_deceleration == +80 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f80); }
+          psystem.friction_deceleration == +90 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f90); }
+          psystem.friction_deceleration == +95 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f95); }
+          psystem.friction_deceleration == +96 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f96); }
+          psystem.friction_deceleration == +99 { particle.vec_velocity = vec3_scale(particle.vec_velocity, f99); }
+          _ { }
+        }
+
+        if psystem.gravitational_acceleration > 0.0 {
+          if -50.0 * psystem.gravitational_acceleration < particle.vec_velocity.z {
+            particle.vec_velocity.z -= psystem.gravitational_acceleration * time_step;
+          }
+          if (psystem.flags & ZCHECK_FIRST) != 0 {
+            if particle.vec_position.z < particle.f_z_ground {
+              if ptype == PARTICLE_RAINDROP or ptype == PARTICLE_RAINDROP_SMALL {
+                queue_spawn(&st,
+                  if (particle_rand(&st) & 1) != 0 { PARTICLE_RAIN_SPLASH } else { PARTICLE_RAIN_SPLASHUP },
+                  vec3(particle.vec_position.x, particle.vec_position.y, 0.05 + particle.f_z_ground),
+                  vec3(0.0, 0.0, 0.0), 0.0, 0, +0, +0, 0, 0);
+                particle_remove_one(&st, cur, prev, ptype);
+                cur = next_idx;
+                continue;
+              }
+              if ptype == PARTICLE_WHEEL_WATER {
+                particle_remove_one(&st, cur, prev, ptype);
+                cur = next_idx;
+                continue;
+              }
+              if ptype == PARTICLE_BLOOD or ptype == PARTICLE_BLOOD_SMALL {
+                st.randomizer += 1;
+                let rv = (st.randomizer & 7) as I32;
+                if rv == +5 or rv == +2 {
+                  // CShadows::AddPermanentShadow(bloodpool) hook is caller-side.
+                }
+                particle_remove_one(&st, cur, prev, ptype);
+                cur = next_idx;
+                continue;
+              }
+            }
+          } else {
+            if (psystem.flags & ZCHECK_STEP) != 0 {
+              match world.particle_process_vertical_line(particle.vec_position, mut_pos.z) {
+                Some(gz) {
+                  if mut_pos.z <= gz {
+                    mut_pos.z = gz;
+                    if ptype == PARTICLE_DEBRIS2 {
+                      particle.vec_velocity.x *= 0.8;
+                      particle.vec_velocity.y *= 0.8;
+                      particle.vec_velocity.z *= -0.4;
+                      if particle.vec_velocity.z < 0.005 {
+                        particle.vec_velocity.z = 0.0;
+                      }
+                    }
+                  }
+                }
+                None() { }
+              }
+            } else {
+              if (psystem.flags & ZCHECK_BUMP) != 0 {
+                if particle.vec_position.z < particle.f_z_ground {
+                  if ptype == PARTICLE_GUNSHELL_FIRST or ptype == PARTICLE_GUNSHELL {
+                    queue_spawn(&st, PARTICLE_GUNSHELL_BUMP1,
+                      vec3(particle.vec_position.x, particle.vec_position.y, 0.05 + particle.f_z_ground),
+                      vec3(rand_range_f(&st, -0.02, 0.02), rand_range_f(&st, -0.02, 0.02),
+                        rand_range_f(&st, 0.05, 0.1)),
+                      particle.f_size, 0, particle.n_rotation_step, +0, 0, 0);
+                    particle_remove_one(&st, cur, prev, ptype);
+                    cur = next_idx;
+                    continue;
+                  }
+                  if ptype == PARTICLE_GUNSHELL_BUMP1 {
+                    queue_spawn(&st, PARTICLE_GUNSHELL_BUMP2,
+                      vec3(particle.vec_position.x, particle.vec_position.y, 0.05 + particle.f_z_ground),
+                      vec3(0.0, 0.0, rand_range_f(&st, 0.03, 0.06)),
+                      particle.f_size, 0, +0, +0, 0, 0);
+                    particle_remove_one(&st, cur, prev, ptype);
+                    cur = next_idx;
+                    continue;
+                  }
+                  if ptype == PARTICLE_GUNSHELL_BUMP2 {
+                    particle_remove_one(&st, cur, prev, ptype);
+                    cur = next_idx;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          if psystem.gravitational_acceleration < 0.0 {
+            if -5.0 * psystem.gravitational_acceleration > particle.vec_velocity.z {
+              particle.vec_velocity.z -= psystem.gravitational_acceleration * time_step;
+            }
+          } else {
+            if (psystem.flags & ZCHECK_STEP) != 0 {
+              match world.particle_process_vertical_line(particle.vec_position, mut_pos.z) {
+                Some(gz) {
+                  if mut_pos.z <= gz {
+                    mut_pos.z = gz;
+                    if ptype == PARTICLE_HELI_ATTACK {
+                      queue_spawn(&st, PARTICLE_STEAM, mut_pos,
+                        vec3(0.0, 0.0, 0.05), 0.2, 0, +0, +0, 0, 0);
+                      particle_remove_one(&st, cur, prev, ptype);
+                      cur = next_idx;
+                      continue;
+                    }
+                  }
+                }
+                None() { }
+              }
+            }
+          }
+        }
+
+        if particle.n_fade_to_black_timer != +0 {
+          particle.n_color_intensity = clamp_n32(
+            (particle.n_color_intensity as I32) - particle.n_fade_to_black_timer, +0, +255,
+          );
+        }
+        if particle.n_fade_alpha_timer != +0 {
+          particle.n_alpha = clamp_n32(
+            (particle.n_alpha as I32) - particle.n_fade_alpha_timer, +0, +255,
+          );
+          if particle.n_alpha == 0 {
+            particle_remove_one(&st, cur, prev, ptype);
+            cur = next_idx;
+            continue;
+          }
+        }
+        if psystem.z_rotation_angle_change_amount != +0 {
+          if particle.n_z_rotation_timer >= psystem.z_rotation_change_time {
+            particle.n_z_rotation_timer = 0;
+            particle.n_current_z_rotation += psystem.z_rotation_angle_change_amount;
+          } else {
+            particle.n_z_rotation_timer += 1;
+          }
+        }
+        if psystem.z_radius_change_amount != 0.0 {
+          if particle.n_z_radius_timer >= psystem.z_radius_change_time {
+            particle.n_z_radius_timer = 0;
+            particle.f_current_z_radius += psystem.z_radius_change_amount;
+          } else {
+            particle.n_z_radius_timer += 1;
+          }
+        }
+        if psystem.animation_speed != 0 {
+          if particle.n_animation_speed_timer > (psystem.animation_speed as I32) {
+            particle.n_animation_speed_timer = +0;
+            particle.n_current_frame += 1;
+            if particle.n_current_frame > psystem.final_animation_frame {
+              if (psystem.flags & CYCLE_ANIM) != 0 {
+                particle.n_current_frame = psystem.start_animation_frame;
+              } else {
+                particle.n_current_frame -= 1;
+              }
+            }
+          } else {
+            particle.n_animation_speed_timer += +1;
+          }
+        }
+        if particle.n_rotation_step != +0 {
+          let ang = limit_angle_deg((particle.n_rotation + particle.n_rotation_step) as F32);
+          particle.n_rotation = ang as I32;
+        }
+        if particle.f_current_z_radius != 0.0 {
+          let sci = particle.n_current_z_rotation % (SIN_COS_TABLE_SIZE as I32);
+          let fx = (cos_tbl(&st, sci) - sin_tbl(&st, sci)) * particle.f_current_z_radius;
+          let fy = (sin_tbl(&st, sci) + cos_tbl(&st, sci)) * particle.f_current_z_radius;
+          mut_pos = vec3_sub(mut_pos, particle.vec_particle_movement_offset);
+          mut_pos = vec3_add(mut_pos, vec3(fx, fy, 0.0));
+          particle.vec_particle_movement_offset = vec3(fx, fy, 0.0);
+        }
+        particle.vec_position = mut_pos;
+
+        st.particles.at(idx).assume().* = particle;
+        prev = cur;
+        cur = next_idx;
+        let _ = mut_remove;
+      }
+    }
+    sys_i += 1;
+  }
+  // Apply queued spawns after iterating systems to avoid nested mutation of
+  // the particle pool during system list traversal.
+  let pi = 0;
+  while pi < st.pending.len() {
+    let sp = st.pending.get(pi).assume();
+    let _ = particle_add(
+      &st, &mgr, &world, sp.particle_type, sp.pos, sp.dir, sp.size, sp.color,
+      sp.rotation_speed, sp.rotation, sp.cur_frame, sp.life_span,
+      timer_ms, frame_counter, is_paused,
+    );
+    pi += 1;
+  }
+  st.pending = Array::empty;
+}
+
+/// CParticle::AddJetExplosion helper.
+pub fn particle_add_jet_explosion[W; ParticleWorld[W]](
+  &st: &ParticleState,
+  &mgr: &ParticleSystemMgr,
+  &world: &W,
+  vec_pos: Vec3,
+  f_power_in: F32,
+  f_size: F32,
+  timer_ms: N32,
+  frame_counter: N32,
+  is_paused: Bool,
+) -> N32 {
+  let f_power = if f_power_in < 1.0 { 1.0 } else { f_power_in };
+  let off = vec3(
+    rand_range_f(&st, -0.4, 0.4),
+    rand_range_f(&st, -0.4, 0.4),
+    rand_range_f(&st, 0.1, 0.3),
+  );
+  let rand_offset = vec3_scale(off, 2.0);
+  let mut_pos = vec_pos;
+  let color = render::rgba(240, 240, 240, 255);
+  let added = 0;
+  let count = (f_power * 4.0) as I32;
+  let i = +0;
+  while i < count {
+    let _ = particle_add(&st, &mgr, &world, PARTICLE_EXPLOSION_MFAST, mut_pos,
+      vec3(rand_range_f(&st, -0.02, 0.02), rand_range_f(&st, -0.02, 0.02), rand_range_f(&st, -0.02, 0.0)),
+      f_size, color, +0, +0, 0, 0, timer_ms, frame_counter, is_paused);
+    let _ = particle_add(&st, &mgr, &world, PARTICLE_EXPLOSION_MFAST, mut_pos,
+      vec3(rand_range_f(&st, -0.04, 0.04), rand_range_f(&st, -0.04, 0.04), rand_range_f(&st, 0.0, 0.07)),
+      f_size, color, +0, +0, 0, 0, timer_ms, frame_counter, is_paused);
+    let _ = particle_add(&st, &mgr, &world, PARTICLE_EXPLOSION_MFAST, mut_pos,
+      vec3(rand_range_f(&st, -0.04, 0.04), rand_range_f(&st, -0.04, 0.04), rand_range_f(&st, 0.0, 0.07)),
+      f_size, color, +0, +0, 0, 0, timer_ms, frame_counter, is_paused);
+    mut_pos = vec3_add(mut_pos, rand_offset);
+    added += 3;
+    i += +1;
+  }
+  added
+}
+
+/// CParticle::CalWindDir (preserves reference's duplicate first assignment).
+pub fn particle_cal_wind_dir(vec_dir_in: Vec3, wind: F32) -> Vec3 {
+  let c = cos_tbl_simple(+128);
+  let s = sin_tbl_simple(+128);
+  let x = (c * vec_dir_in.x) + (s * vec_dir_in.y) * wind;
+  let y = (s * vec_dir_in.x) - (c * vec_dir_in.y) * wind;
+  vec3(x, y, 0.0)
+}
+
+fn cos_tbl_simple(idx: I32) -> F32 {
+  let angle = ((idx as F32) * 360.0 / (SIN_COS_TABLE_SIZE as F32)) * PI / 180.0;
+  cos_f32(angle)
+}
+fn sin_tbl_simple(idx: I32) -> F32 {
+  let angle = ((idx as F32) * 360.0 / (SIN_COS_TABLE_SIZE as F32)) * PI / 180.0;
+  sin_f32(angle)
+}
+
+/// CParticle::Render pass.  Draws 2D particles directly and 3D particles via
+/// the world's screen projection callback using the sprite pass.  Texture
+/// lookup per type is deferred; caller supplies the active particle texture.
+pub fn particle_render[W, B; ParticleWorld[W], RenderBackend[B]](
+  &st: &ParticleState,
+  &world: &W,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &sp: &SpriteState,
+  &tex: &render::Texture,
+  weather_foggyness: F32,
+) -> N32 {
+  let _ = weather_foggyness;
+  dev.backend_bind_texture(Some(tex));
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+
+  let drawn = 0;
+  let i = 0;
+  while i < MAX_PARTICLES {
+    let mut_cur = st.system_heads.get(i).assume();
+    let guard = 0;
+    while mut_cur >= +0 and guard < 1000 {
+      let p = st.particles.get(mut_cur as N32).assume();
+      let is_2d = i == PARTICLE_RAINDROP_2D or i == PARTICLE_HEATHAZE
+        or i == PARTICLE_HEATHAZE_IN_DIST;
+      if is_2d {
+        let recipz = 1.0;
+        sprite_render_one_xlu(
+          &sp, &dev, &color, &depth, &stencil,
+          p.vec_position.x, p.vec_position.y, 0.0,
+          p.f_size, p.f_size,
+          p.color_r, p.color_g, p.color_b,
+          p.n_color_intensity as I32, recipz, p.n_alpha,
+        );
+        drawn += 1;
+      } else {
+        match world.particle_project_screen(p.vec_position) {
+          Some(scr) {
+            let (sc, sw, sh) = scr;
+            if sc.z > 0.1 {
+              let recipz = 1.0 / sc.z;
+              sprite_render_one_xlu(
+                &sp, &dev, &color, &depth, &stencil,
+                sc.x, sc.y, sc.z,
+                sw * p.f_size, sh * p.f_size,
+                p.color_r, p.color_g, p.color_b,
+                p.n_color_intensity as I32, recipz, p.n_alpha,
+              );
+              drawn += 1;
+            }
+          }
+          None() { }
+        }
+      }
+      mut_cur = p.next;
+    }
+    i += 1;
+  }
+  let _ = sprite_flush_sprite_buffer(&sp, &dev, &color, &depth, &stencil);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  drawn
+}
