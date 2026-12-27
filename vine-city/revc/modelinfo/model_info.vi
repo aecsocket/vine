@@ -1,74 +1,296 @@
-/// reVC `modelinfo/ModelInfo.cpp` subset: model-info registry.
+/// reVC `modelinfo/ModelInfo.cpp` / `ModelInfo.h`: model-info registry.
 ///
-/// Replaces the global `CModelInfo::ms_modelInfoPtrs[MODELINFOSIZE]` array
-/// with explicit owned `ModelInfoStore` state (sparse map by model id).
+/// Replaces the global `CModelInfo::ms_modelInfoPtrs[MODELINFOSIZE]` array and
+/// type-specific `CStore<T,N>` arrays with explicit owned `ModelInfoStore`
+/// state (sparse maps by model id + a bounded 2d-effect &store).  The original
+/// `models` BaseModelInfo map is retained for compatibility with Phase-0
+/// callers; typed records (`Simple/Time/Weapon/Clump/Ped/Vehicle/Mlo`) live in
+/// their own maps and `*_put_*` helpers keep both copies synchronized.
 /// `GetModelInfo*` lookups preserve reVC's ascending-id first-match and
-/// case-insensitive `faststricmp` name comparison.  Type-specific model info
-/// stores (Simple/Clump/Vehicle/Ped/Weapon/2dEffect) are deferred.
+/// case-insensitive `faststricmp` name comparison.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
 use #root::data::Map;
 use #revc::modelinfo::base_model_info::{
   BaseModelInfo, base_model_info_new, base_model_info_shutdown,
-  MITYPE_NA, MITYPE_SIMPLE, MITYPE_TIME, MITYPE_WEAPON,
+  base_model_info_add_ref, base_model_info_remove_ref,
+  base_model_info_init_2d_effects, base_model_info_get_col_model,
+  base_model_info_get_num_refs,
+  MITYPE_NA, MITYPE_SIMPLE, MITYPE_MLO, MITYPE_TIME, MITYPE_WEAPON,
   MITYPE_CLUMP, MITYPE_VEHICLE, MITYPE_PED,
   MAX_MODEL_NAME,
+};
+use #revc::modelinfo::simple_model_info::{
+  SimpleModelInfo, simple_model_info_new, simple_model_info_init,
+  simple_model_info_get_largest_lod_distance, simple_model_info_get_lod_distance_raw,
+  simple_model_info_set_related_model,
+};
+use #revc::modelinfo::time_model_info::{
+  TimeModelInfo, time_model_info_new,
+};
+use #revc::modelinfo::weapon_model_info::{
+  WeaponModelInfo, weapon_model_info_new,
+};
+use #revc::modelinfo::clump_model_info::{
+  ClumpModelInfo, clump_model_info_new,
+};
+use #revc::modelinfo::ped_model_info::{
+  PedModelInfo, ped_model_info_new,
+};
+use #revc::modelinfo::vehicle_model_info::{
+  VehicleModelInfo, vehicle_model_info_new,
+  VEHICLE_TYPE_CAR, VEHICLE_TYPE_BOAT, VEHICLE_TYPE_HELI, VEHICLE_TYPE_PLANE,
+  VEHICLE_TYPE_BIKE,
+};
+use #revc::modelinfo::mlo_model_info::{
+  MloModelInfo, mlo_model_info_new,
+};
+use #revc::modelinfo::model_indices::{
+  ModelIndices, model_indices_is_glass,
+  MI_CAR_DOOR, MI_CAR_BUMPER, MI_CAR_PANEL, MI_CAR_BONNET, MI_CAR_BOOT,
+  MI_CAR_WHEEL, MI_BODYPARTA, MI_BODYPARTB,
+};
+use #revc::modelinfo::two_d_effect::{
+  TwoDEffect, TwoDEffectStore, two_d_effect_store_new, two_d_effect_store_alloc,
+  two_d_effect_store_get, two_d_effect_store_count, two_d_effect_store_clear,
+  two_d_effect_store_shutdown,
 };
 
 // core/config.h MODELINFOSIZE (4900 on PS2, 6500 on PC baseline).
 pub const MODELINFOSIZE: N32 = 6500;
+// core/config.h CStore capacities.
+pub const SIMPLEMODELSIZE: N32 = 3885;
+pub const TIMEMODELSIZE: N32 = 50;
+pub const WEAPONMODELSIZE: N32 = 50;
+pub const CLUMPMODELSIZE: N32 = 2000;
+pub const PEDMODELSIZE: N32 = 150;
+pub const VEHICLEMODELSIZE: N32 = 110;
 
 pub struct* ModelInfoStore(pub {
   models: Map[N32, BaseModelInfo],
+  simple_models: Map[N32, SimpleModelInfo],
+  time_models: Map[N32, TimeModelInfo],
+  weapon_models: Map[N32, WeaponModelInfo],
+  clump_models: Map[N32, ClumpModelInfo],
+  ped_models: Map[N32, PedModelInfo],
+  vehicle_models: Map[N32, VehicleModelInfo],
+  mlo_models: Map[N32, MloModelInfo],
+  two_d_effects: TwoDEffectStore,
 });
 
 pub fn model_info_store_new() -> ModelInfoStore {
-  ModelInfoStore({ models: Map::empty })
+  ModelInfoStore({
+    models: Map::empty,
+    simple_models: Map::empty,
+    time_models: Map::empty,
+    weapon_models: Map::empty,
+    clump_models: Map::empty,
+    ped_models: Map::empty,
+    vehicle_models: Map::empty,
+    mlo_models: Map::empty,
+    two_d_effects: two_d_effect_store_new(),
+  })
 }
 
-/// CModelInfo::Initialise (clears all model pointer slots).
+fn clear_typed(&store: &ModelInfoStore) {
+  store.simple_models.clear();
+  store.time_models.clear();
+  store.weapon_models.clear();
+  store.clump_models.clear();
+  store.ped_models.clear();
+  store.vehicle_models.clear();
+  store.mlo_models.clear();
+}
+
+fn remove_typed_at(&store: &ModelInfoStore, id: N32) {
+  let _ = store.simple_models.remove(&id);
+  let _ = store.time_models.remove(&id);
+  let _ = store.weapon_models.remove(&id);
+  let _ = store.clump_models.remove(&id);
+  let _ = store.ped_models.remove(&id);
+  let _ = store.vehicle_models.remove(&id);
+  let _ = store.mlo_models.remove(&id);
+}
+
+/// CModelInfo::Initialise compatibility: clears all model pointer slots and
+/// stores.  (Reference Initialise also adds the 8 temp-col default simple
+/// models; use `model_info_add_initial_models` explicitly for that subset so
+/// Phase-0 clearing behavior/tests stay intact.)
 pub fn model_info_initialise(&store: &ModelInfoStore) {
   store.models.clear();
+  clear_typed(&store);
+  two_d_effect_store_clear(&store.two_d_effects);
 }
 
-/// CModelInfo::ShutDown: Shutdown() every stored model then clear.
+/// CModelInfo::Initialise default 8 simple models (MI_CAR_DOOR..MI_BODYPARTB):
+/// AddSimpleModel, col model = CTempColModels handle, SetTexDictionary
+/// ("generic") slot, SetNumAtomics(1), m_lodDistances[0]=80.0.  The caller
+/// supplies the external temp-col handles and generic TXD slot.
+pub fn model_info_add_initial_models(
+  &store: &ModelInfoStore,
+  col_door: I32, col_bumper: I32, col_panel: I32, col_bonnet: I32,
+  col_boot: I32, col_wheel: I32, col_bodypart1: I32, col_bodypart2: I32,
+  generic_txd_slot: I32,
+) {
+  let cols: Array[I32] = Array::empty;
+  cols.push_back(col_door);
+  cols.push_back(col_bumper);
+  cols.push_back(col_panel);
+  cols.push_back(col_bonnet);
+  cols.push_back(col_boot);
+  cols.push_back(col_wheel);
+  cols.push_back(col_bodypart1);
+  cols.push_back(col_bodypart2);
+  let model_ids: Array[I32] = Array::empty;
+  model_ids.push_back(MI_CAR_DOOR);
+  model_ids.push_back(MI_CAR_BUMPER);
+  model_ids.push_back(MI_CAR_PANEL);
+  model_ids.push_back(MI_CAR_BONNET);
+  model_ids.push_back(MI_CAR_BOOT);
+  model_ids.push_back(MI_CAR_WHEEL);
+  model_ids.push_back(MI_BODYPARTA);
+  model_ids.push_back(MI_BODYPARTB);
+  let i = 0;
+  while i < model_ids.len() {
+    let id = model_ids.get(i).assume() as N32;
+    let s = simple_model_info_new();
+    s.base.col_model = cols.get(i).assume();
+    s.base.txd_slot = generic_txd_slot;
+    s.num_atomics = 1;
+    s.lod_distances.at(0).assume().* = 80.0;
+    let _ = model_info_put_simple(&store, id, s);
+    i += 1;
+  }
+}
+
+/// CModelInfo::ShutDown: Shutdown() every stored model, 2d effect store
+/// Shutdown+Clear then clear model/typed stores.
 pub fn model_info_shutdown(&store: &ModelInfoStore) {
   for &(id, info) in &store.models {
     let _ = id;
     base_model_info_shutdown(&info);
   }
+  two_d_effect_store_shutdown(&store.two_d_effects);
   store.models.clear();
+  clear_typed(&store);
 }
 
-/// Insert/replace a record at `id` (allocating an Add*Model slot in C++).
+/// Insert/replace a BaseModelInfo record at `id` (raw generic path).
 /// Out-of-range ids are rejected (reVC asserts id >= 0 && id < MODELINFOSIZE).
+/// Any typed record previously at `id` is removed to keep stores consistent.
 pub fn model_info_insert(&store: &ModelInfoStore, id: N32, info: BaseModelInfo) -> Bool {
   if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
   let _ = store.models.insert(id, info);
   true
 }
 
-/// Convenience matching `CModelInfo::AddSimpleModel/AddTimeModel/...`:
-/// inserts a freshly default-constructed record of `model_type`.
-pub fn model_info_add_model(&store: &ModelInfoStore, id: N32, model_type: N32) -> Bool {
-  model_info_insert(&store, id, base_model_info_new(model_type))
+/// Insert a typed SimpleModelInfo (syncs base copy into `models`).
+pub fn model_info_put_simple(&store: &ModelInfoStore, id: N32, info: SimpleModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.base;
+  let _ = store.simple_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
 }
 
+pub fn model_info_put_time(&store: &ModelInfoStore, id: N32, info: TimeModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.simple.base;
+  let _ = store.time_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+pub fn model_info_put_weapon(&store: &ModelInfoStore, id: N32, info: WeaponModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.simple.base;
+  let _ = store.weapon_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+pub fn model_info_put_clump(&store: &ModelInfoStore, id: N32, info: ClumpModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.base;
+  let _ = store.clump_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+pub fn model_info_put_ped(&store: &ModelInfoStore, id: N32, info: PedModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.clump.base;
+  let _ = store.ped_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+pub fn model_info_put_vehicle(&store: &ModelInfoStore, id: N32, info: VehicleModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.clump.base;
+  let _ = store.vehicle_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+pub fn model_info_put_mlo(&store: &ModelInfoStore, id: N32, info: MloModelInfo) -> Bool {
+  if id >= MODELINFOSIZE { return false; }
+  remove_typed_at(&store, id);
+  let base = info.clump.base;
+  let _ = store.mlo_models.insert(id, info);
+  let _ = store.models.insert(id, base);
+  true
+}
+
+/// Convenience matching `CModelInfo::AddSimpleModel(id)`.
 pub fn model_info_add_simple_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_SIMPLE)
+  let mut_s = simple_model_info_new();
+  simple_model_info_init(&mut_s);
+  model_info_put_simple(&store, id, mut_s)
 }
+
+/// `AddTimeModel(id)`: constructor other id -1 + Init.
 pub fn model_info_add_time_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_TIME)
+  let t = time_model_info_new();
+  model_info_put_time(&store, id, t)
 }
+
+/// `AddWeaponModel(id)`: Simple Init + SetWeaponInfo(0).
 pub fn model_info_add_weapon_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_WEAPON)
+  let w = weapon_model_info_new();
+  model_info_put_weapon(&store, id, w)
 }
+
+/// `AddClumpModel(id)`: m_clump = nil.
 pub fn model_info_add_clump_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_CLUMP)
+  let c = clump_model_info_new();
+  model_info_put_clump(&store, id, c)
 }
+
+/// `AddPedModel(id)`.
 pub fn model_info_add_ped_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_PED)
+  let p = ped_model_info_new();
+  model_info_put_ped(&store, id, p)
 }
+
+/// `AddVehicleModel(id)`.
 pub fn model_info_add_vehicle_model(&store: &ModelInfoStore, id: N32) -> Bool {
-  model_info_add_model(&store, id, MITYPE_VEHICLE)
+  let v = vehicle_model_info_new();
+  model_info_put_vehicle(&store, id, v)
+}
+
+/// Generic AddModel convenience matching Phase-0 tests; typed records are only
+/// populated for known type-specific adders above.
+pub fn model_info_add_model(&store: &ModelInfoStore, id: N32, model_type: N32) -> Bool {
+  model_info_insert(&store, id, base_model_info_new(model_type))
 }
 
 pub fn model_info_get(&store: &ModelInfoStore, id: N32) -> Option[BaseModelInfo] {
@@ -76,8 +298,67 @@ pub fn model_info_get(&store: &ModelInfoStore, id: N32) -> Option[BaseModelInfo]
   store.models.get(&id)
 }
 
+pub fn model_info_get_simple(&store: &ModelInfoStore, id: N32) -> Option[SimpleModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.simple_models.get(&id)
+}
+pub fn model_info_get_time(&store: &ModelInfoStore, id: N32) -> Option[TimeModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.time_models.get(&id)
+}
+pub fn model_info_get_weapon(&store: &ModelInfoStore, id: N32) -> Option[WeaponModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.weapon_models.get(&id)
+}
+pub fn model_info_get_clump(&store: &ModelInfoStore, id: N32) -> Option[ClumpModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.clump_models.get(&id)
+}
+pub fn model_info_get_ped(&store: &ModelInfoStore, id: N32) -> Option[PedModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.ped_models.get(&id)
+}
+pub fn model_info_get_vehicle(&store: &ModelInfoStore, id: N32) -> Option[VehicleModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.vehicle_models.get(&id)
+}
+pub fn model_info_get_mlo(&store: &ModelInfoStore, id: N32) -> Option[MloModelInfo] {
+  if id >= MODELINFOSIZE { return None(); }
+  store.mlo_models.get(&id)
+}
+
 pub fn model_info_count(&store: &ModelInfoStore) -> N32 {
   store.models.len()
+}
+
+/// CModelInfo::GetModelInfo(id) -> GetColModel(); returns handle or -1.
+pub fn model_info_get_col_model(&store: &ModelInfoStore, id: N32) -> I32 {
+  match model_info_get(&store, id) {
+    Some(m) { base_model_info_get_col_model(&m) }
+    None() { -1 }
+  }
+}
+
+/// CModelInfo::GetModelInfo(id)->GetNumRefs().
+pub fn model_info_get_num_refs(&store: &ModelInfoStore, id: N32) -> N32 {
+  match model_info_get(&store, id) {
+    Some(m) { base_model_info_get_num_refs(&m) }
+    None() { 0 }
+  }
+}
+
+/// CModelInfo::AddRef/RemoveRef on stored BaseModelInfo.
+pub fn model_info_add_ref(&store: &ModelInfoStore, id: N32) -> Bool {
+  match store.models.get(&id) {
+    Some(m) { base_model_info_add_ref(&m); let _ = store.models.insert(id, m); true }
+    None() { false }
+  }
+}
+pub fn model_info_remove_ref(&store: &ModelInfoStore, id: N32) -> Bool {
+  match store.models.get(&id) {
+    Some(m) { base_model_info_remove_ref(&m); let _ = store.models.insert(id, m); true }
+    None() { false }
+  }
 }
 
 /// ASCII case-insensitive equality matching `CGeneral::faststricmp`.
@@ -100,7 +381,7 @@ fn fast_stricmp(a: String, b: String) -> Bool {
 
 /// CModelInfo::GetModelInfo(const char* name, int* id): first model in
 /// ascending id order whose name matches case-insensitively; returns its id
-/// or -1 (and the matched record via Option).
+/// or -1.
 pub fn model_info_find_by_name(&store: &ModelInfoStore, name: String) -> I32 {
   let i = 0;
   let found: I32 = -1;
@@ -145,4 +426,224 @@ pub fn model_info_name_matches_prefix(a: String, b: String) -> Bool {
   let (ap, _) = a.split_at(cap);
   let (bp, _) = b.split_at(cap);
   fast_stricmp(ap, bp)
+}
+
+// ---------------------------------------------------------------------------
+// Type predicates (ModelInfo.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn model_info_is_glass(&store: &ModelInfoStore, id: N32) -> Bool {
+  match model_info_get_simple(&store, id) {
+    Some(s) { model_indices_is_glass(&s) }
+    None() { false }
+  }
+}
+
+fn model_info_vehicle_type_eq(&store: &ModelInfoStore, id: N32, vehicle_type: I32) -> Bool {
+  match model_info_get(&store, id) {
+    Some(base) {
+      if base.model_type != MITYPE_VEHICLE { return false; }
+      match model_info_get_vehicle(&store, id) {
+        Some(v) { v.vehicle_type == vehicle_type }
+        None() { false }
+      }
+    }
+    None() { false }
+  }
+}
+
+pub fn model_info_is_boat_model(&store: &ModelInfoStore, id: N32) -> Bool {
+  model_info_vehicle_type_eq(&store, id, VEHICLE_TYPE_BOAT)
+}
+pub fn model_info_is_bike_model(&store: &ModelInfoStore, id: N32) -> Bool {
+  model_info_vehicle_type_eq(&store, id, VEHICLE_TYPE_BIKE)
+}
+pub fn model_info_is_car_model(&store: &ModelInfoStore, id: N32) -> Bool {
+  model_info_vehicle_type_eq(&store, id, VEHICLE_TYPE_CAR)
+}
+pub fn model_info_is_heli_model(&store: &ModelInfoStore, id: N32) -> Bool {
+  model_info_vehicle_type_eq(&store, id, VEHICLE_TYPE_HELI)
+}
+pub fn model_info_is_plane_model(&store: &ModelInfoStore, id: N32) -> Bool {
+  model_info_vehicle_type_eq(&store, id, VEHICLE_TYPE_PLANE)
+}
+
+// ---------------------------------------------------------------------------
+// 2d effect store access (CModelInfo::Get2dEffectStore)
+// ---------------------------------------------------------------------------
+
+pub fn model_info_alloc_2d_effect(&store: &ModelInfoStore, fx: TwoDEffect) -> I32 {
+  two_d_effect_store_alloc(&store.two_d_effects, fx)
+}
+pub fn model_info_get_2d_effect(&store: &ModelInfoStore, index: I32) -> Option[TwoDEffect] {
+  two_d_effect_store_get(&store.two_d_effects, index)
+}
+pub fn model_info_count_2d_effects(&store: &ModelInfoStore) -> N32 {
+  two_d_effect_store_count(&store.two_d_effects)
+}
+
+/// CModelInfo::ReInit2dEffects: clear 2d effect store and Init2dEffects on
+/// every model.  Updates the base info map (typed copies retain their fields).
+pub fn model_info_reinit_2d_effects(&store: &ModelInfoStore) {
+  two_d_effect_store_clear(&store.two_d_effects);
+  let i: N32 = 0;
+  while i < MODELINFOSIZE {
+    match store.models.get(&i) {
+      Some(m) {
+        base_model_info_init_2d_effects(&m);
+        let _ = store.models.insert(i, m);
+      }
+      None() { }
+    }
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Time model / simple related / big building helpers (need ModelInfoStore)
+// ---------------------------------------------------------------------------
+
+/// CTimeModelInfo::FindOtherTimeModel: replace first `_nt`<->`_dy` in name,
+/// then scan all models for MITYPE_TIME with the exact modified name; set
+/// other_time_model_id and return its id (or -1 nil).
+pub fn model_info_time_find_other(&store: &ModelInfoStore, id: N32) -> I32 {
+  let tm = match model_info_get_time(&store, id) {
+    Some(t) { t }
+    None() { return -1; }
+  };
+  let name = tm.simple.base.name;
+  let chars = name as List[Char];
+  let n = chars.len();
+  let chars2: List[Char] = List::empty;
+  let i = 0;
+  while i < n {
+    chars2.push_back(chars.get(i).assume());
+    i += 1;
+  }
+  let mutated = false;
+  let found_at = 0;
+  let i = 0;
+  while i + 2 < n and !mutated {
+    let c0 = chars2.get(i).assume();
+    let c1 = chars2.get(i + 1).assume();
+    let c2 = chars2.get(i + 2).assume();
+    if c0 == '_' and c1 == 'n' and c2 == 't' {
+      chars2.at(i + 1).assume().* = 'd';
+      chars2.at(i + 2).assume().* = 'y';
+      mutated = true;
+      found_at = i;
+    } else {
+      if c0 == '_' and c1 == 'd' and c2 == 'y' {
+        chars2.at(i + 1).assume().* = 'n';
+        chars2.at(i + 2).assume().* = 't';
+        mutated = true;
+        found_at = i;
+      }
+    }
+    i += 1;
+  }
+  let _ = found_at;
+  if !mutated { return -1; }
+  let new_name = chars2 as String;
+  let scan: N32 = 0;
+  let result: I32 = -1;
+  while scan < MODELINFOSIZE and result < +0 {
+    match store.models.get(&scan) {
+      Some(mi) {
+        if mi.model_type == MITYPE_TIME and mi.name == new_name {
+          result = scan as I32;
+        }
+      }
+      None() { }
+    }
+    scan += 1;
+  }
+  if result >= +0 {
+    // Persist other id on the stored time record.
+    let tm2 = match store.time_models.get(&id) {
+      Some(t) { t }
+      None() { return result; }
+    };
+    tm2.other_time_model_id = result;
+    let _ = store.time_models.insert(id, tm2);
+  }
+  result
+}
+
+fn suffix_from3(name: String) -> String {
+  if name.len() <= 3 { return ""; }
+  let (_, suffix) = name.split_at(3);
+  suffix
+}
+
+/// CSimpleModelInfo::FindRelatedModel(minID, maxID): scan ascending ids for a
+/// different simple model whose name+3 suffix matches exactly (`faststrcmp`).
+pub fn model_info_find_related_model(
+  &store: &ModelInfoStore,
+  id: I32,
+  min_id: I32,
+  max_id: I32,
+) -> I32 {
+  let me = match model_info_get_simple(&store, id as N32) {
+    Some(s) { s }
+    None() { return -1; }
+  };
+  let my_suffix = suffix_from3(me.base.name);
+  let i = min_id;
+  let max_i = if max_id < (MODELINFOSIZE as I32) - +1 { max_id } else { (MODELINFOSIZE as I32) - +1 };
+  let found: I32 = -1;
+  while i <= max_i and found < +0 {
+    if i >= +0 and i != id {
+      match store.simple_models.get(&(i as N32)) {
+        Some(mi) {
+          if suffix_from3(mi.base.name) == my_suffix {
+            found = i;
+          }
+        }
+        None() { }
+      }
+    }
+    i += +1;
+  }
+  found
+}
+
+/// CSimpleModelInfo::SetupBigBuilding(minID, maxID):
+/// if lod[0] > LOD_DISTANCE (300*multiplier) and no related model, set
+/// isBigBuilding and find related; if found copy related largest lod raw into
+/// lod[2] and clear drawLast; else lod[2] = NEAR_DRAW_DIST (0.0).
+pub fn model_info_setup_big_building(
+  &store: &ModelInfoStore,
+  id: N32,
+  min_id: I32,
+  max_id: I32,
+  lod_multiplier: F32,
+) -> Bool {
+  let s = match model_info_get_simple(&store, id) {
+    Some(v) { v }
+    None() { return false; }
+  };
+  let lod_distance = 300.0 * lod_multiplier;
+  if simple_model_info_get_lod_distance_raw(&s, 0) > lod_distance and s.related_model < +0 {
+    s.is_big_building = true;
+    let related_id = model_info_find_related_model(&store, id as I32, min_id, max_id);
+    if related_id >= +0 {
+      simple_model_info_set_related_model(&s, related_id);
+      match model_info_get_simple(&store, related_id as N32) {
+        Some(r) {
+          if lod_multiplier != 0.0 {
+            let largest = simple_model_info_get_largest_lod_distance(&r, lod_multiplier);
+            s.lod_distances.at(2).assume().* = largest / lod_multiplier;
+          }
+        }
+        None() { }
+      }
+      if s.draw_last { s.draw_last = false; }
+    } else {
+      s.lod_distances.at(2).assume().* = 0.0;
+    }
+    let _ = model_info_put_simple(&store, id, s);
+    return true;
+  }
+  false
 }
