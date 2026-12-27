@@ -1,0 +1,377 @@
+/// reVC `core/FileLoader.cpp` / `core/FileLoader.h` portable subset.
+///
+/// Ported: `GetFilename`, `LoadLine` normalization, `LoadLevel` directive
+/// sequencing (explicit `FileLoaderRequest` records in exact order including
+/// the first-IPL object/collision pre-pass and post-pass bounding box growth /
+/// dynamic object reposition / remove collision), and `Load2dEffect` text
+/// parser into an explicit `Parsed2dEffect` value.
+///
+/// Deferred: binary TXD/DFF/COL readers and `LoadObjectTypes`/`LoadScene`
+/// body implementations are handled by the experiment asset/librw layers
+/// (this module emits explicit load requests instead of calling `&IO`).
+use #root::data::Array;
+use #revc::modelinfo::two_d_effect::{
+  EFFECT_LIGHT, EFFECT_PARTICLE, EFFECT_ATTRACTOR, EFFECT_PED_ATTRACTOR, EFFECT_SUNGLARE,
+  LIGHTFLAG_FOG_NORMAL, LIGHTFLAG_FOG_ALWAYS, LIGHTFLAG_FOG,
+};
+
+pub const FILE_REQ_IMAGEPATH: N32 = 0;
+pub const FILE_REQ_TEXDICTION: N32 = 1;
+pub const FILE_REQ_COLFILE: N32 = 2;
+pub const FILE_REQ_MODELFILE: N32 = 3;
+pub const FILE_REQ_HIERFILE: N32 = 4;
+pub const FILE_REQ_IDE: N32 = 5;
+pub const FILE_REQ_IPL: N32 = 6;
+pub const FILE_REQ_SPLASH: N32 = 7;
+pub const FILE_REQ_CDIMAGE: N32 = 8;
+pub const FILE_REQ_OBJECT_DATA_INIT: N32 = 9;
+pub const FILE_REQ_STREAMING_INIT: N32 = 10;
+pub const FILE_REQ_COLSTORE_LOAD_ALL: N32 = 11;
+pub const FILE_REQ_MODEL_CONVERT_ANIM: N32 = 12;
+pub const FILE_REQ_LOADING_FILE: N32 = 13;
+pub const FILE_REQ_COLSTORE_GROW_BBOX: N32 = 14;
+pub const FILE_REQ_WORLD_REPOSITION_DYNAMIC: N32 = 15;
+pub const FILE_REQ_COLSTORE_REMOVE_ALL: N32 = 16;
+pub const FILE_REQ_LOAD_SPLASH: N32 = 17;
+
+pub struct* FileLoaderRequest(pub {
+  kind: N32,
+  detail: String,
+});
+
+fn freq(kind: N32, detail: String) -> FileLoaderRequest {
+  FileLoaderRequest({ kind, detail })
+}
+
+/// `GetFilename`: substring after the last '\\' (or whole string if none).
+pub fn file_loader_get_filename(path: String) -> String {
+  let chars = path as List[Char];
+  let last: I32 = -1;
+  let i: N32 = 0;
+  while i < chars.len() {
+    if chars.get(i).assume() == '\\' or chars.get(i).assume() == '/' { last = i as I32; }
+    i += 1;
+  }
+  let out: List[Char] = [];
+  let start = last + +1;
+  i = if start < +0 { 1 } else { start as N32 };
+  while i < chars.len() { out.push_back(chars.get(i).assume()); i += 1; }
+  out as String
+}
+
+/// `LoadingScreenLoadingFile`: returns `"Loading <filename>"` detail.
+pub fn file_loader_loading_screen_text(path: String) -> String {
+  "Loading {file_loader_get_filename(path)}"
+}
+
+/// `LoadLine` normalization: every char `< ' '` or `,` becomes space; leading
+/// spaces skipped.  Returns the normalized line (empty if all skipped).
+pub fn file_loader_normalize_line(raw: String) -> String {
+  let chars = raw as List[Char];
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  // strip newline first (CFileMgr::ReadLine does not return newline)
+  let n = chars.len();
+  while i < n {
+    let c = chars.get(i).assume();
+    if c == '\r' or c == '\n' { n = i; i = chars.len(); }
+    else { i += 1; }
+  }
+  let start: N32 = 0;
+  while start < n {
+    let c = chars.get(start).assume() as N32;
+    if c <= 32 { start += 1; } else { break; }
+  }
+  let end = n;
+  while end > start {
+    let c = chars.get(end - 1).assume() as N32;
+    if c <= 32 { end -= 1; } else { break; }
+  }
+  i = start;
+  while i < end {
+    let c = chars.get(i).assume() as N32;
+    if c < 32 or c == 44 { out.push_back(' '); }
+    else { out.push_back(chars.get(i).assume()); }
+    i += 1;
+  }
+  out as String
+}
+
+fn str_prefix(line: String, prefix: String) -> Bool {
+  let lc = line as List[Char];
+  let pc = prefix as List[Char];
+  if lc.len() < pc.len() { return false; }
+  let i: N32 = 0;
+  while i < pc.len() {
+    if lc.get(i).assume() != pc.get(i).assume() { return false; }
+    i += 1;
+  }
+  true
+}
+
+fn substring_from(line: String, start: N32) -> String {
+  let lc = line as List[Char];
+  let out: List[Char] = [];
+  let i = start;
+  while i < lc.len() { out.push_back(lc.get(i).assume()); i += 1; }
+  out as String
+}
+
+/// `CFileLoader::LoadLevel` directive interpreter over decoded text.
+/// Splits lines on '\n'; returns ordered requests including pre/post pass.
+pub fn file_loader_load_level(text: String) -> Array[FileLoaderRequest] {
+  let out: Array[FileLoaderRequest] = Array::empty;
+  let objects_loaded = false;
+  let chars = text as List[Char];
+  let n = chars.len();
+  let line: List[Char] = [];
+  let i: N32 = 0;
+  let done = false;
+  while i <= n and !done {
+    let at_end = i == n;
+    let c: Char = if at_end { '\n' } else { chars.get(i).assume() };
+    if c == '\n' or at_end {
+      if line.len() > 0 {
+        let raw = line as String;
+        line = [];
+        let norm = file_loader_normalize_line(raw);
+        if norm.len() > 0 {
+          let lc = norm as List[Char];
+          if lc.get(0).assume() == '#' {
+            // comment
+          } else { if str_prefix(norm, "EXIT") {
+            done = true;
+          } else { if str_prefix(norm, "IMAGEPATH") {
+            out.push_back(freq(FILE_REQ_IMAGEPATH, substring_from(norm, 10)));
+          } else { if str_prefix(norm, "TEXDICTION") {
+            let txd = substring_from(norm, 11);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(txd)));
+            out.push_back(freq(FILE_REQ_TEXDICTION, txd));
+          } else { if str_prefix(norm, "COLFILE") {
+            let cf = substring_from(norm, 10);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(cf)));
+            out.push_back(freq(FILE_REQ_COLFILE, cf));
+          } else { if str_prefix(norm, "MODELFILE") {
+            let mf = substring_from(norm, 10);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(mf)));
+            out.push_back(freq(FILE_REQ_MODELFILE, mf));
+          } else { if str_prefix(norm, "HIERFILE") {
+            let hf = substring_from(norm, 9);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(hf)));
+            out.push_back(freq(FILE_REQ_HIERFILE, hf));
+          } else { if str_prefix(norm, "IDE") {
+            let idf = substring_from(norm, 4);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(idf)));
+            out.push_back(freq(FILE_REQ_IDE, idf));
+          } else { if str_prefix(norm, "IPL") {
+            if !objects_loaded {
+              out.push_back(freq(FILE_REQ_LOADING_FILE, "Loading Collision"));
+              out.push_back(freq(FILE_REQ_OBJECT_DATA_INIT, "DATA\\OBJECT.DAT"));
+              out.push_back(freq(FILE_REQ_STREAMING_INIT, ""));
+              out.push_back(freq(FILE_REQ_COLSTORE_LOAD_ALL, ""));
+              out.push_back(freq(FILE_REQ_MODEL_CONVERT_ANIM, ""));
+              objects_loaded = true;
+            }
+            let ipf = substring_from(norm, 4);
+            out.push_back(freq(FILE_REQ_LOADING_FILE, file_loader_loading_screen_text(ipf)));
+            out.push_back(freq(FILE_REQ_IPL, ipf));
+          } else { if str_prefix(norm, "SPLASH") {
+            out.push_back(freq(FILE_REQ_LOAD_SPLASH, "random"));
+            out.push_back(freq(FILE_REQ_SPLASH, ""));
+          } else { if str_prefix(norm, "CDIMAGE") {
+            out.push_back(freq(FILE_REQ_CDIMAGE, substring_from(norm, 8)));
+          } } } } } } } } } } }
+        }
+      }
+      if at_end { done = true; }
+    } else {
+      line.push_back(c);
+    }
+    i += 1;
+  }
+  out.push_back(freq(FILE_REQ_COLSTORE_GROW_BBOX, "120.0"));
+  out.push_back(freq(FILE_REQ_WORLD_REPOSITION_DYNAMIC, ""));
+  out.push_back(freq(FILE_REQ_COLSTORE_REMOVE_ALL, ""));
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Load2dEffect parser
+// ---------------------------------------------------------------------------
+pub struct* Parsed2dEffect(pub {
+  id: I32,
+  x: F32, y: F32, z: F32,
+  r: N32, g: N32, b: N32, a: N32,
+  effect_type: N32,
+  // light
+  corona: String,
+  shadow: String,
+  dist: F32, range: F32, size: F32, shadow_size: F32,
+  shadow_intensity: N32,
+  light_type: N32,
+  road_reflection: N32,
+  flare_type: N32,
+  flags: N32,
+  // particle
+  particle_type: N32,
+  dir_x: F32, dir_y: F32, dir_z: F32,
+  scale: F32,
+  // attractor
+  probability: N32,
+  // ped attractor
+  ped_type: N32,
+  queue_dir_x: F32, queue_dir_y: F32, queue_dir_z: F32,
+  use_dir_x: F32, use_dir_y: F32, use_dir_z: F32,
+});
+
+pub fn parsed_2d_effect_default() -> Parsed2dEffect {
+  Parsed2dEffect({
+    id: -1, x: 0.0, y: 0.0, z: 0.0, r: 255, g: 255, b: 255, a: 255,
+    effect_type: 0, corona: "", shadow: "", dist: 0.0, range: 0.0, size: 0.0,
+    shadow_size: 0.0, shadow_intensity: 0, light_type: 0, road_reflection: 0,
+    flare_type: 0, flags: 0, particle_type: 0, dir_x: 0.0, dir_y: 0.0, dir_z: 0.0,
+    scale: 0.0, probability: 0, ped_type: 0,
+    queue_dir_x: 0.0, queue_dir_y: 0.0, queue_dir_z: 0.0,
+    use_dir_x: 0.0, use_dir_y: 0.0, use_dir_z: 0.0,
+  })
+}
+
+fn fld_parse_f32(s: String) -> F32 {
+  let chars = s as List[Char];
+  let i: N32 = 0;
+  let n = chars.len();
+  let neg = false;
+  if i < n and chars.get(i).assume() == '-' { neg = true; i += 1; }
+  let v: F32 = 0.0;
+  let frac: F32 = 1.0;
+  let in_frac = false;
+  while i < n {
+    let c = chars.get(i).assume() as N32;
+    if c >= 48 and c <= 57 {
+      let d = (c - 48) as F32;
+      if !in_frac { v = v * 10.0 + d; }
+      else { frac = frac * 10.0; v = v + d / frac; }
+      i += 1;
+    } else { if c == 46 and !in_frac {
+      in_frac = true; frac = 1.0; i += 1;
+    } else { i = n; } }
+  }
+  if neg { -v } else { v }
+}
+
+fn fld_parse_i32(s: String) -> N32 {
+  let f = fld_parse_f32(s);
+  f as N32
+}
+
+/// Tokenizer supporting quoted texture names and whitespace separation.
+fn tokenize_line(line: String) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let chars = line as List[Char];
+  let n = chars.len();
+  let i: N32 = 0;
+  while i < n {
+    while i < n {
+      let c = chars.get(i).assume();
+      if c == ' ' or c == '\t' or c == ',' or c == '\r' { i += 1; } else { break; }
+    }
+    if i < n {
+      let tok: List[Char] = [];
+      if chars.get(i).assume() == '"' {
+        i += 1;
+        while i < n and chars.get(i).assume() != '"' {
+          tok.push_back(chars.get(i).assume());
+          i += 1;
+        }
+        if i < n { i += 1; }
+      } else {
+        while i < n {
+          let c = chars.get(i).assume();
+          if c == ' ' or c == '\t' or c == ',' or c == '\r' { break; }
+          tok.push_back(c);
+          i += 1;
+        }
+      }
+      out.push_back(tok as String);
+    }
+  }
+  out
+}
+
+fn tok_f(&tokens: &Array[String], idx: N32) -> F32 {
+  if idx >= tokens.len() { 0.0 } else { fld_parse_f32(tokens.get(idx).assume()) }
+}
+fn tok_i(&tokens: &Array[String], idx: N32) -> N32 {
+  if idx >= tokens.len() { 0 } else { fld_parse_i32(tokens.get(idx).assume()) }
+}
+fn tok_s(&tokens: &Array[String], idx: N32) -> String {
+  if idx >= tokens.len() { "" } else { tokens.get(idx).assume() }
+}
+
+/// `CFileLoader::Load2dEffect` text parsing.  Returns parsed record
+/// (has_effect false when fewer than 9 leading fields).
+pub fn file_loader_load_2d_effect(line: String) -> (Bool, Parsed2dEffect) {
+  let e = parsed_2d_effect_default();
+  let tokens = tokenize_line(file_loader_normalize_line(line));
+  if tokens.len() < 9 { return (false, e); }
+  e.id = tok_i(&tokens, 0) as I32;
+  e.x = tok_f(&tokens, 1);
+  e.y = tok_f(&tokens, 2);
+  e.z = tok_f(&tokens, 3);
+  e.r = tok_i(&tokens, 4);
+  e.g = tok_i(&tokens, 5);
+  e.b = tok_i(&tokens, 6);
+  e.a = tok_i(&tokens, 7);
+  e.effect_type = tok_i(&tokens, 8);
+  if e.effect_type == EFFECT_LIGHT {
+    if tokens.len() >= 20 {
+      e.corona = tok_s(&tokens, 9);
+      e.shadow = tok_s(&tokens, 10);
+      e.dist = tok_f(&tokens, 11);
+      e.range = tok_f(&tokens, 12);
+      e.size = tok_f(&tokens, 13);
+      e.shadow_size = tok_f(&tokens, 14);
+      e.shadow_intensity = tok_i(&tokens, 15);
+      e.light_type = tok_i(&tokens, 16);
+      e.road_reflection = tok_i(&tokens, 17);
+      e.flare_type = tok_i(&tokens, 18);
+      let mut_flags = tok_i(&tokens, 19);
+      if (mut_flags & LIGHTFLAG_FOG_ALWAYS) != 0 {
+        mut_flags = mut_flags & (255 ^ LIGHTFLAG_FOG_NORMAL);
+      }
+      e.flags = mut_flags;
+    }
+  } else { if e.effect_type == EFFECT_PARTICLE {
+    if tokens.len() >= 14 {
+      e.particle_type = tok_i(&tokens, 9);
+      e.dir_x = tok_f(&tokens, 10);
+      e.dir_y = tok_f(&tokens, 11);
+      e.dir_z = tok_f(&tokens, 12);
+      e.scale = tok_f(&tokens, 13);
+    }
+  } else { if e.effect_type == EFFECT_ATTRACTOR {
+    if tokens.len() >= 14 {
+      // reference sscanf re-reads id..type fields then flags at index 9
+      let mut_prob = tok_i(&tokens, 13);
+      if mut_prob < 0 { mut_prob = 0; }
+      if mut_prob > 255 { mut_prob = 255; }
+      e.probability = mut_prob;
+      e.dir_x = tok_f(&tokens, 10);
+      e.dir_y = tok_f(&tokens, 11);
+      e.dir_z = tok_f(&tokens, 12);
+    }
+  } else { if e.effect_type == EFFECT_PED_ATTRACTOR {
+    if tokens.len() >= 15 {
+      e.ped_type = tok_i(&tokens, 9);
+      e.queue_dir_x = tok_f(&tokens, 10);
+      e.queue_dir_y = tok_f(&tokens, 11);
+      e.queue_dir_z = tok_f(&tokens, 12);
+      e.use_dir_x = tok_f(&tokens, 13);
+      e.use_dir_y = tok_f(&tokens, 14);
+      e.use_dir_z = tok_f(&tokens, 15);
+    }
+  } } } }
+  let _ = EFFECT_SUNGLARE;
+  let _ = LIGHTFLAG_FOG;
+  (true, e)
+}

@@ -1,0 +1,459 @@
+/// reVC `core/main.cpp` / `core/main.h` portable boot/event/loading-screen
+/// logic and platform boundary requests.
+///
+/// Host window creation, RW device init, texture loading, audio service and
+/// the blocking main loop are replaced by explicit ordered platform request
+/// records (`MainPlatformRequest`) consumed by the host/experiment layer.
+/// Guest-exposed state (`MainState`) mirrors `gameAlreadyInitialised`,
+/// `frameCount`, `NumberOfChunksLoaded`, `g_SlowMode`, `gbNoMovies`, etc.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::core::game::{
+  GameState, game_initialise, game_process, game_shutdown, game_final_shutdown,
+  game_initialise_once_before_rw, game_initialise_renderware,
+  game_initialise_once_after_rw, game_shut_down_for_restart,
+  game_initialise_when_restarting, game_reinit_game_object_variables,
+  GAME_HOOK_FILEMGR_INITIALISE,
+};
+
+pub const TOTALNUMCHUNKS: F32 = 95.0;
+
+// AppEventHandler RsEvent ids (subset of skel events).
+pub const RS_EVENT_INITIALIZE: N32 = 0;
+pub const RS_EVENT_CAMERASIZE: N32 = 1;
+pub const RS_EVENT_RW_INITIALIZE: N32 = 2;
+pub const RS_EVENT_RW_TERMINATE: N32 = 3;
+pub const RS_EVENT_TERMINATE: N32 = 4;
+pub const RS_EVENT_PLUGIN_ATTACH: N32 = 5;
+pub const RS_EVENT_INPUTDEVICE_ATTACH: N32 = 6;
+pub const RS_EVENT_IDLE: N32 = 7;
+pub const RS_EVENT_FRONTEND_IDLE: N32 = 8;
+pub const RS_EVENT_ACTIVATE: N32 = 9;
+pub const RS_EVENT_NOT_PROCESSED: N32 = 10;
+pub const RS_EVENT_ERROR: N32 = 11;
+
+// Main loop/boot phases.
+pub const MAIN_PHASE_SYSTEM_INIT: N32 = 0;
+pub const MAIN_PHASE_EVENTS_READY: N32 = 1;
+pub const MAIN_PHASE_GAME_INIT: N32 = 2;
+pub const MAIN_PHASE_THE_GAME: N32 = 3;
+pub const MAIN_PHASE_TERMINATED: N32 = 4;
+
+// Platform request kinds.
+pub const PLATFORM_REQ_INIT_SYSTEM: N32 = 0;
+pub const PLATFORM_REQ_OPEN_APP_WINDOW: N32 = 1;
+pub const PLATFORM_REQ_TERMINATE_3D: N32 = 2;
+pub const PLATFORM_REQ_ATTACH_PLUGINS: N32 = 3;
+pub const PLATFORM_REQ_ATTACH_INPUT: N32 = 4;
+pub const PLATFORM_REQ_LOADING_SCREEN_DRAW: N32 = 5;
+pub const PLATFORM_REQ_LOAD_SPLASH: N32 = 6;
+pub const PLATFORM_REQ_INITIALISE_3D: N32 = 7;
+pub const PLATFORM_REQ_REGISTER_PS2_FILES: N32 = 8;
+pub const PLATFORM_REQ_ADD_VBLANK_HANDLER: N32 = 9;
+pub const PLATFORM_REQ_SEED_FROM_RTC: N32 = 10;
+pub const PLATFORM_REQ_PAD_INITIALISE: N32 = 11;
+pub const PLATFORM_REQ_PAD_SET_MODE: N32 = 12;
+pub const PLATFORM_REQ_GAME_INITIALISE: N32 = 13;
+pub const PLATFORM_REQ_GAME_PROCESS: N32 = 14;
+pub const PLATFORM_REQ_GAME_RENDER: N32 = 15;
+pub const PLATFORM_REQ_RENDER_MENUS: N32 = 16;
+pub const PLATFORM_REQ_RENDER_FADE: N32 = 17;
+pub const PLATFORM_REQ_FRAME_END: N32 = 18;
+pub const PLATFORM_REQ_WAIT_VBLANK: N32 = 19;
+pub const PLATFORM_REQ_TIMER_UPDATE: N32 = 20;
+pub const PLATFORM_REQ_CAMERA_SIZE: N32 = 21;
+pub const PLATFORM_REQ_AUDIO_SERVICE: N32 = 22;
+pub const PLATFORM_REQ_AUDIO_CHANGE_MUSIC: N32 = 23;
+pub const PLATFORM_REQ_FRONTEND_PROCESS: N32 = 24;
+pub const PLATFORM_REQ_FRONTEND_LOAD_TEXTURES: N32 = 25;
+pub const PLATFORM_REQ_GAME_SHUTDOWN_FOR_RESTART: N32 = 26;
+pub const PLATFORM_REQ_GAME_RESTART: N32 = 27;
+pub const PLATFORM_REQ_AUDIO_TERMINATE: N32 = 28;
+pub const PLATFORM_REQ_AUDIO_ACQUIRE: N32 = 29;
+pub const PLATFORM_REQ_AUDIO_RELEASE: N32 = 30;
+
+pub struct* MainPlatformRequest(pub {
+  kind: N32,
+  detail: String,
+  ok: Bool,
+});
+
+fn req(kind: N32, detail: String) -> MainPlatformRequest {
+  MainPlatformRequest({ kind, detail, ok: true })
+}
+
+pub struct* MainState(pub {
+  phase: N32,
+  game_already_initialised: Bool,
+  rs_quit: Bool,
+  frame_count: N32,
+  chunks_loaded: F32,
+  slow_mode: Bool,
+  display_num_atomics: Bool,
+  display_posn: Bool,
+  new_renderer: Bool,
+  frontend_want_to_restart: Bool,
+  want_to_load: Bool,
+  found_recent_save: Bool,
+  loading_screen_enabled: Bool, // !DISABLE_LOADING_SCREEN
+  random_splash_index: N32,
+  random_splash_counter: N32,
+  splash_index_table: List[N32],
+  version_name: String,
+  version_valid: Bool,
+  rng_seed: N32,
+  rng_state: N32,
+  last_event_status: N32,
+  ticking_load_loop: Bool,
+});
+
+pub fn main_state_new() -> MainState {
+  MainState({
+    phase: MAIN_PHASE_SYSTEM_INIT,
+    game_already_initialised: false,
+    rs_quit: false,
+    frame_count: 0,
+    chunks_loaded: 0.0,
+    slow_mode: false,
+    display_num_atomics: false,
+    display_posn: false,
+    new_renderer: false,
+    frontend_want_to_restart: false,
+    want_to_load: false,
+    found_recent_save: false,
+    loading_screen_enabled: true,
+    random_splash_index: 0,
+    random_splash_counter: 0,
+    splash_index_table: [1, 2, 3, 4, 5, 11, 6, 8, 9, 10, 7, 12],
+    version_name: "",
+    version_valid: false,
+    rng_seed: 1,
+    rng_state: 1,
+    last_event_status: RS_EVENT_NOT_PROCESSED,
+    ticking_load_loop: false,
+  })
+}
+
+/// `SystemInit` portable portion: initial pad state/mode, nasty/language
+/// defaults and platform requests.  OS language = American baseline.
+pub fn main_system_init(&st: &GameState) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  out.push_back(req(PLATFORM_REQ_INIT_SYSTEM, "host system init"));
+  out.push_back(req(PLATFORM_REQ_PAD_INITIALISE, "pads"));
+  out.push_back(req(PLATFORM_REQ_PAD_SET_MODE, "pad0 mode=0"));
+  st.french_game = false;
+  st.german_game = false;
+  st.nasty_game = true;
+  out
+}
+
+/// `ResetLoadingScreenBar`.
+pub fn main_reset_loading_screen(&st: &MainState) {
+  st.chunks_loaded = 0.0;
+}
+
+/// `GetRandomSplashScreen` static sequence: cycles 6 pairs selecting one of
+/// each pair with 0..1 inclusive random sample (CGeneral::GetRandomNumberInRange(0,2)).
+pub fn main_get_random_splash_screen(&st: &MainState, random_pick_0_or_1: N32) -> String {
+  let pair = st.random_splash_counter % 6;
+  let pick = if random_pick_0_or_1 <= 0 { 0 } else { 1 };
+  let index = st.splash_index_table.get(2 * pair + pick).assume();
+  st.random_splash_counter += 1;
+  if st.random_splash_counter == 6 { st.random_splash_counter = 0; }
+  "loadsc{index}"
+}
+
+/// `GetLevelSplashScreen`.
+pub fn main_get_level_splash_screen(level: N32) -> String {
+  when {
+    level == 1 { "splash1" }
+    level == 2 { "splash2" }
+    level == 3 { "splash3" }
+    _ { "" }
+  }
+}
+
+/// `LoadingScreen` portable effect: returns true if caller should draw the
+/// loading frame; increments chunk progress when str1 is non-nil (non-empty).
+/// With DISABLE_LOADING_SCREEN, str1 && str2 returns early (no draw, no chunk).
+pub fn main_loading_screen(
+  &st: &MainState,
+  has_str1: Bool,
+  has_str2: Bool,
+  splash: String,
+) -> Bool {
+  if !st.loading_screen_enabled and has_str1 and has_str2 {
+    return false;
+  }
+  if st.rs_quit { return false; }
+  if has_str1 {
+    st.chunks_loaded += 1.0;
+  }
+  let _ = splash;
+  true
+}
+
+/// Progress fraction `chunks_loaded / TOTALNUMCHUNKS`.
+pub fn main_loading_progress(&st: &MainState) -> F32 {
+  st.chunks_loaded / TOTALNUMCHUNKS
+}
+
+/// `ValidateVersion`: reads peds.col-like buffer at offset 100 with 100-byte
+/// stride up to 128 chars, subtracting 23 (XOR-like decode), stops at 0;
+/// accepts only when the decoded text begins with "grandtheftauto3".
+/// Returns (valid, version).
+pub fn main_validate_version_buffer(&st: &MainState, &b: &Buffer, len: N32) -> Bool {
+  let decoded: List[Char] = [];
+  let i: N32 = 0;
+  let stop = false;
+  while i < 128 and !stop {
+    let off = 100 + i * 100;
+    if off >= len { stop = true; }
+    else {
+      let raw = match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } };
+      let c = (raw - 23) & 0xFF;
+      if c == 0 { stop = true; }
+      else { decoded.push_back(c as Char); i += 1; }
+    }
+  }
+  let s = decoded as String;
+  let sc = s as List[Char];
+  let sig = "grandtheftauto3";
+  let sigc = sig as List[Char];
+  let ok = sc.len() >= 15;
+  let j: N32 = 0;
+  while ok and j < 15 {
+    if sc.get(j).assume() != sigc.get(j).assume() { return false; }
+    j += 1;
+  }
+  if !ok { return false; }
+  let v: List[Char] = [];
+  let k: N32 = 15;
+  while k < sc.len() and k < 15 + 64 {
+    v.push_back(sc.get(k).assume());
+    k += 1;
+  }
+  st.version_name = v as String;
+  st.version_valid = true;
+  true
+}
+
+pub fn main_version_name(&st: &MainState) -> String { st.version_name }
+
+/// `GameInit(onlyRW)`: explicit platform/game setup requests.
+pub fn main_game_init(&st: &MainState, only_rw: Bool) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  if only_rw {
+    out.push_back(req(PLATFORM_REQ_INITIALISE_3D, "only_rw"));
+    st.game_already_initialised = true;
+  } else {
+    if !st.game_already_initialised {
+      out.push_back(req(PLATFORM_REQ_INITIALISE_3D, "game_init"));
+    }
+    out.push_back(req(PLATFORM_REQ_SEED_FROM_RTC, "seed=rtc minute+day"));
+  }
+  out
+}
+
+/// `InitialiseGame`: load loadsc0 and call CGame::Initialise(dat).
+pub fn main_initialise_game(
+  &st: &MainState,
+  &g: &GameState,
+  dat_file: String,
+) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  out.push_back(req(PLATFORM_REQ_LOAD_SPLASH, "loadsc0"));
+  out.push_back(req(PLATFORM_REQ_LOADING_SCREEN_DRAW, ""));
+  out.push_back(req(PLATFORM_REQ_GAME_INITIALISE, dat_file));
+  out
+}
+
+/// `AppEventHandler`: returns rsEVENTPROCESSED (0) or rsEVENTERROR (1) /
+/// rsEVENTNOTPROCESSED (2) internal codes; requests appended to `out`.
+/// `activate_param` is param bool for RS_EVENT_ACTIVATE.
+pub fn main_app_event(
+  &st: &MainState,
+  &g: &GameState,
+  event: N32,
+  activate_param: Bool,
+  &out: &Array[MainPlatformRequest],
+) -> N32 {
+  when {
+    event == RS_EVENT_INITIALIZE {
+      game_initialise_once_before_rw(&g);
+      out.push_back(req(PLATFORM_REQ_OPEN_APP_WINDOW, "rsInitialize"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_CAMERASIZE {
+      out.push_back(req(PLATFORM_REQ_CAMERA_SIZE, "camera_size"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_RW_INITIALIZE {
+      out.push_back(req(PLATFORM_REQ_INITIALISE_3D, "rwinitialize"));
+      out.push_back(req(PLATFORM_REQ_ATTACH_PLUGINS, "plugin_attach"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_RW_TERMINATE {
+      out.push_back(req(PLATFORM_REQ_TERMINATE_3D, "rwterminate"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_TERMINATE {
+      game_final_shutdown(&g);
+      out.push_back(req(PLATFORM_REQ_TERMINATE_3D, "terminate"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_PLUGIN_ATTACH {
+      out.push_back(req(PLATFORM_REQ_ATTACH_PLUGINS, "plugin_attach"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_INPUTDEVICE_ATTACH {
+      out.push_back(req(PLATFORM_REQ_ATTACH_INPUT, "input_attach"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_IDLE {
+      out.push_back(req(PLATFORM_REQ_GAME_PROCESS, "idle"));
+      main_append_idle_render_requests(&st, &g, &out);
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_FRONTEND_IDLE {
+      out.push_back(req(PLATFORM_REQ_FRONTEND_PROCESS, "frontend_idle"));
+      out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "frontend_idle"));
+      out.push_back(req(PLATFORM_REQ_CAMERA_SIZE, "frontend_idle"));
+      out.push_back(req(PLATFORM_REQ_RENDER_MENUS, "frontend_idle"));
+      out.push_back(req(PLATFORM_REQ_RENDER_FADE, "frontend_idle"));
+      out.push_back(req(PLATFORM_REQ_FRAME_END, "frontend_idle"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    event == RS_EVENT_ACTIVATE {
+      out.push_back(req(if activate_param { PLATFORM_REQ_AUDIO_ACQUIRE } else { PLATFORM_REQ_AUDIO_RELEASE }, "activate"));
+      st.last_event_status = RS_EVENT_PROCESSED_OK;
+    }
+    _ {
+      st.last_event_status = RS_EVENT_NOT_PROCESSED;
+    }
+  }
+  st.last_event_status
+}
+
+pub const RS_EVENT_PROCESSED_OK: N32 = 0;
+
+fn main_append_idle_render_requests(&st: &MainState, &g: &GameState, &out: &Array[MainPlatformRequest]) {
+  if st.frontend_want_to_restart or st.found_recent_save { return; }
+  out.push_back(req(PLATFORM_REQ_GAME_PROCESS, "idle_game_process"));
+  out.push_back(req(PLATFORM_REQ_FRONTEND_PROCESS, "idle_frontend"));
+  if !st.frontend_want_to_restart and !st.found_recent_save {
+    out.push_back(req(PLATFORM_REQ_GAME_RENDER, "idle_render"));
+    out.push_back(req(PLATFORM_REQ_RENDER_MENUS, "idle_menus"));
+    out.push_back(req(PLATFORM_REQ_RENDER_FADE, "idle_fade"));
+    out.push_back(req(PLATFORM_REQ_FRAME_END, "idle_frame_end"));
+    out.push_back(req(PLATFORM_REQ_WAIT_VBLANK, "frameCount<2"));
+    out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "idle_timer"));
+  }
+}
+
+/// TheGame outer loop model: returns platform/game requests for one game
+/// lifetime iteration and updates restart/load state.  Mirrors:
+/// `timer_init; game_initialise(dat); loading_screen; while(true) { ... }`.
+/// `demo_timeout` is 3*60+30 seconds (210s) as in main.cpp.
+pub fn main_the_game_iteration(
+  &st: &MainState,
+  &g: &GameState,
+  dat_file: String,
+  demo_time_ms: N32,
+  demo_mode: Bool,
+  cutscene_processing: Bool,
+  frame_present_failed: Bool,
+) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  st.phase = MAIN_PHASE_THE_GAME;
+  out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "the_game_initial"));
+  out.push_back(req(PLATFORM_REQ_LOADING_SCREEN_DRAW, "Starting Game"));
+  out.push_back(req(PLATFORM_REQ_GAME_INITIALISE, dat_file));
+  game_initialise(&g, dat_file);
+
+  let mut_restart = false;
+  let iter_guard = 0;
+  while !mut_restart and iter_guard < 1 {
+    if demo_mode and demo_time_ms > (3 * 60 + 30) * 1000 and !cutscene_processing {
+      st.want_to_load = false;
+      st.frontend_want_to_restart = true;
+      mut_restart = true;
+    } else {
+      out.push_back(req(PLATFORM_REQ_GAME_PROCESS, "the_game"));
+      out.push_back(req(PLATFORM_REQ_AUDIO_SERVICE, "the_game"));
+      out.push_back(req(PLATFORM_REQ_GAME_RENDER, "the_game"));
+      if frame_present_failed {
+        st.phase = MAIN_PHASE_THE_GAME;
+        return out;
+      }
+      out.push_back(req(PLATFORM_REQ_RENDER_MENUS, "the_game"));
+      out.push_back(req(PLATFORM_REQ_RENDER_FADE, "the_game"));
+      out.push_back(req(PLATFORM_REQ_FRAME_END, "the_game"));
+      out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "the_game"));
+      if !st.frontend_want_to_restart and !st.found_recent_save {
+        mut_restart = true; // single outer iteration for deterministic stepping
+      } else {
+        mut_restart = true;
+      }
+    }
+  }
+  // After breaking out of inner loop: shutdown-for-restart path.
+  out.push_back(req(PLATFORM_REQ_AUDIO_CHANGE_MUSIC, "disable"));
+  game_shut_down_for_restart(&g);
+  out.push_back(req(PLATFORM_REQ_GAME_SHUTDOWN_FOR_RESTART, "the_game"));
+  out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "stop"));
+  if st.frontend_want_to_restart or st.found_recent_save {
+    if st.found_recent_save {
+      st.frontend_want_to_restart = true;
+      st.want_to_load = true;
+    }
+    out.push_back(req(PLATFORM_REQ_GAME_RESTART, "initialise_when_restarting"));
+    out.push_back(req(PLATFORM_REQ_AUDIO_CHANGE_MUSIC, "game"));
+    st.frontend_want_to_restart = false;
+  } else {
+    out.push_back(req(PLATFORM_REQ_AUDIO_TERMINATE, "the_game"));
+    st.phase = MAIN_PHASE_TERMINATED;
+  }
+  out
+}
+
+/// Restart continuation `CGame::InitialiseWhenRestarting` request bundle.
+pub fn main_restart_continue(
+  &st: &MainState,
+  &g: &GameState,
+  load_result: Bool,
+) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  game_initialise_when_restarting(&g, st.found_recent_save, load_result);
+  out.push_back(req(PLATFORM_REQ_GAME_RESTART, "timer_update"));
+  out.push_back(req(PLATFORM_REQ_AUDIO_CHANGE_MUSIC, "game"));
+  st.phase = MAIN_PHASE_THE_GAME;
+  out
+}
+
+/// FrontendIdle request list.
+pub fn main_frontend_idle(&st: &MainState) -> Array[MainPlatformRequest] {
+  let out: Array[MainPlatformRequest] = Array::empty;
+  out.push_back(req(PLATFORM_REQ_CAMERA_SIZE, "frontend_idle"));
+  out.push_back(req(PLATFORM_REQ_TIMER_UPDATE, "frontend_idle"));
+  out.push_back(req(PLATFORM_REQ_FRONTEND_PROCESS, "frontend_idle"));
+  if st.rs_quit { return out; }
+  out.push_back(req(PLATFORM_REQ_RENDER_MENUS, "frontend_idle"));
+  out.push_back(req(PLATFORM_REQ_RENDER_FADE, "frontend_idle"));
+  out.push_back(req(PLATFORM_REQ_FRAME_END, "frontend_idle"));
+  out
+}
+
+/// ProcessSlowMode pads/read-state effect: mirrors the timer time-scale and
+/// camera step behavior with explicit held buttons.
+pub struct* SlowModeResult(pub { time_scale: F32, enabled: Bool });
+
+pub fn main_process_slow_mode(
+  enabled: Bool, hold_circle: Bool, hold_cross: Bool, hold_square: Bool,
+  current_scale: F32,
+) -> SlowModeResult {
+  let scale = current_scale;
+  if hold_circle { scale = 1.0; }
+  else { if hold_cross { scale = 0.25; } }
+  SlowModeResult({ time_scale: scale, enabled })
+}
