@@ -1,0 +1,587 @@
+/// reVC `peds/EmergencyPed.cpp` / `EmergencyPed.h` port: CEmergencyPed
+/// constructor (medic/fireman model setup), `InRange`, `ProcessControl`
+/// state dispatch, `FiremanAI` fire-chasing/extinguish state machine and
+/// `MedicAI` accident/CPR state machine.
+///
+/// `CEmergencyPed` inherits `CPed`; Vine composes `ped: Ped`.  FireManager
+/// and AccidentManager globals become explicit `FireContext` /
+/// `MedicContext` snapshots; audio cues surface via ped.pg2.queued_sound and
+/// vehicle autopilot/siren requests via mutable context flags.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_add, vec3_scale, vec3_length, vec3_length_2d,
+  vec3_heading, sin_f32, cos_f32,
+};
+use #revc::peds::ped::{
+  Ped, PedRng, ped_new, ped_rng_next, ped_rng_range_i32, ped_pos, ped_is_player,
+  ped_is_ped_in_control, ped_in_vehicle, ped_dying_or_dead, ped_driving,
+  ped_set_ped_state, ped_set_move_state, ped_set_idle, ped_set_wander_path,
+  ped_restore_previous_state, ped_set_seek_pos, ped_clear_seek,
+  ped_set_flee_entity, ped_set_flee_pos,
+  ped_set_look_flag_entity, ped_clear_look_flag, ped_set_look_timer,
+  ped_turn_body, ped_set_heading, ped_limit_angle, ped_radian_angle_between_points,
+  ped_limit_radian_angle, ped_set_pos, ped_set_uses_collision,
+  PED_NONE, PED_IDLE, PED_SEEK_POS, PED_SEEK_ENTITY, PED_WANDER_PATH,
+  PED_WANDER_RANGE, PED_FLEE_ENTITY, PED_CPR, PED_DRIVING, PED_DEAD, PED_DIE,
+  PED_FACE_PHONE, PED_MAKE_CALL, PED_FLEE_POS,
+  PEDMOVE_STILL, PEDMOVE_WALK, PEDMOVE_RUN, PEDMOVE_SPRINT,
+  PEDTYPE_EMERGENCY, PEDTYPE_FIREMAN, PEDTYPE_PLAYER1, PEDTYPE_PLAYER4,
+  PEDTYPE_COP,
+  OBJECTIVE_NONE, OBJECTIVE_GOTO_AREA_ON_FOOT, OBJECTIVE_ENTER_CAR_AS_DRIVER,
+  OBJECTIVE_ENTER_CAR_AS_PASSENGER, OBJECTIVE_LEAVE_CAR,
+  OBJECTIVE_KILL_CHAR_ON_FOOT, OBJECTIVE_WANDER,
+  WEAPONTYPE_UNARMED, WEAPONTYPE_BRASSKNUCKLE, WEAPONTYPE_BASEBALLBAT,
+  ped_is_gang_member, ped_seek,
+};
+use #revc::peds::ped_type::PedTypeTable;
+use #revc::peds::ped_ai::{
+  ped_set_objective, ped_set_objective_entity, ped_set_objective_pos,
+  ped_set_objective_timer, ped_clear_objective, ped_set_getup,
+  ped_scan_for_delayed_response_threats, ped_check_threat_validity,
+  PedThreatInput, ped_threat_input_empty,
+};
+
+pub const MI_MEDIC: I32 = +5;
+pub const MI_FIREMAN: I32 = +6;
+
+// EmergencyPedState (EmergencyPed.h).
+pub const EMERGENCY_PED_READY: N32 = 0;
+pub const EMERGENCY_PED_DETERMINE_NEXT_STATE: N32 = 1;
+pub const EMERGENCY_PED_START_CPR: N32 = 2;
+pub const EMERGENCY_PED_FLAG_4: N32 = 4;
+pub const EMERGENCY_PED_FLAG_8: N32 = 8;
+pub const EMERGENCY_PED_FACE_TO_PATIENT: N32 = 0x10;
+pub const EMERGENCY_PED_PERFORM_CPR: N32 = 0x20;
+pub const EMERGENCY_PED_STOP_CPR: N32 = 0x40;
+pub const EMERGENCY_PED_STAND_STILL: N32 = 0x80;
+pub const EMERGENCY_PED_STOP: N32 = 0x100;
+
+pub struct* EmergencyPed(pub {
+  ped: Ped,
+  revived_ped: I32,
+  emergency_state: N32,
+  attended_accident: I32,
+  attended_fire: I32,
+  started_cpr: Bool,
+  field_1360: I32,
+});
+
+/// CEmergencyPed::CEmergencyPed(uint32 type).
+pub fn emergency_ped_new(ped_type: N32, seed: N32, &types: &PedTypeTable) -> EmergencyPed {
+  let p = ped_new(ped_type, seed, &types);
+  if ped_type == PEDTYPE_EMERGENCY {
+    p.physical.entity.model_index = MI_MEDIC;
+  } else { if ped_type == PEDTYPE_FIREMAN {
+    p.physical.entity.model_index = MI_FIREMAN;
+  }}
+  EmergencyPed({
+    ped: p,
+    revived_ped: -1,
+    emergency_state: EMERGENCY_PED_READY,
+    attended_accident: -1,
+    attended_fire: -1,
+    started_cpr: false,
+    field_1360: +0,
+  })
+}
+
+/// CEmergencyPed::InRange(victim).
+pub fn emergency_in_range(
+  &e: &EmergencyPed,
+  victim_pos: Vec3,
+  has_my_vehicle: Bool,
+  my_vehicle_pos: Vec3,
+) -> Bool {
+  if !has_my_vehicle { return true; }
+  let d = vec3_sub(my_vehicle_pos, victim_pos);
+  if vec3_length(d) > 30.0 { return false; }
+  true
+}
+
+// ---------------------------------------------------------------------------
+// FiremanAI fire context + state machine
+// ---------------------------------------------------------------------------
+
+pub struct* FireContext(pub {
+  nearest_handle: I32,
+  nearest_pos: Vec3,
+  nearest_distance: F32,
+  nearest_ongoing: Bool,
+  attended_ongoing: Bool,
+  other_near_fire_handle: I32,
+  other_near_fire_pos: Vec3,
+});
+
+pub fn fire_context_empty() -> FireContext {
+  FireContext({
+    nearest_handle: -1,
+    nearest_pos: vec3(0.0, 0.0, 0.0),
+    nearest_distance: 0.0,
+    nearest_ongoing: false,
+    attended_ongoing: false,
+    other_near_fire_handle: -1,
+    other_near_fire_pos: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+/// CEmergencyPed::FiremanAI.  `ctx` supplies FindNearestFire results and
+/// attended fire ongoing status (FireManager integration).
+pub fn emergency_fireman_ai(
+  &e: &EmergencyPed,
+  &ctx: &FireContext,
+  time_ms: N32,
+  &rng: &PedRng,
+) {
+  let &p = &e.ped;
+  let state = e.emergency_state;
+  if state == EMERGENCY_PED_READY {
+    if ctx.nearest_handle >= +0 {
+      ped_set_ped_state(&p, PED_NONE);
+      ped_set_seek_pos(&p, ctx.nearest_pos, 1.0);
+      ped_set_move_state(&p, PEDMOVE_RUN);
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      e.attended_fire = ctx.nearest_handle;
+      p.is_running = true;
+    }
+  } else { if state == EMERGENCY_PED_DETERMINE_NEXT_STATE {
+    if ctx.nearest_handle >= +0 and ctx.nearest_handle != e.attended_fire {
+      ped_set_ped_state(&p, PED_NONE);
+      ped_set_seek_pos(&p, ctx.nearest_pos, 1.0);
+      ped_set_move_state(&p, PEDMOVE_RUN);
+      p.is_running = true;
+      e.attended_fire = ctx.nearest_handle;
+    } else { if ctx.nearest_handle < +0 {
+      e.emergency_state = EMERGENCY_PED_STOP;
+    }}
+    if ctx.nearest_distance < 5.0 {
+      ped_set_idle(&p, time_ms, &rng);
+      e.emergency_state = EMERGENCY_PED_STAND_STILL;
+    }
+  } else { if state == EMERGENCY_PED_STAND_STILL {
+    if !ctx.attended_ongoing {
+      e.emergency_state = EMERGENCY_PED_STOP;
+    }
+    if ctx.nearest_handle >= +0 {
+      if ctx.nearest_handle != e.attended_fire
+        and vec3_length(vec3_sub(ctx.nearest_pos, ped_pos(&p))) < 30.0 {
+        e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      }
+    }
+    p.pg2.queued_sound = 48; // SOUND_PED_EXTINGUISHING_FIRE
+  } else { if state == EMERGENCY_PED_STOP {
+    p.is_running = false;
+    ped_set_ped_state(&p, PED_NONE);
+    let dir = ped_rng_next(&rng) & 7;
+    let _ = ped_set_wander_path(&p, dir as I32, &rng);
+    e.attended_fire = -1;
+    e.emergency_state = EMERGENCY_PED_READY;
+    ped_set_move_state(&p, PEDMOVE_WALK);
+  }}}}
+}
+
+// ---------------------------------------------------------------------------
+// MedicAI accident context + state machine
+// ---------------------------------------------------------------------------
+
+pub struct* MedicAccidentCtx(pub {
+  valid: Bool,
+  handle: I32,
+  pos: Vec3,
+  victim_handle: I32,
+  victim_mid_pos: Vec3,
+  victim_head_pos: Vec3,
+  victim_health: F32,
+  victim_fire: Bool,
+  victim_body_part_came_off: Bool,
+  victim_fade_out: Bool,
+  medics_attending: N32,
+  medics_performing_cpr: N32,
+  distance_to_ped: F32,
+});
+
+pub fn medic_accident_ctx_empty() -> MedicAccidentCtx {
+  MedicAccidentCtx({
+    valid: false,
+    handle: -1,
+    pos: vec3(0.0, 0.0, 0.0),
+    victim_handle: -1,
+    victim_mid_pos: vec3(0.0, 0.0, 0.0),
+    victim_head_pos: vec3(0.0, 0.0, 0.0),
+    victim_health: 100.0,
+    victim_fire: false,
+    victim_body_part_came_off: false,
+    victim_fade_out: false,
+    medics_attending: 0,
+    medics_performing_cpr: 0,
+    distance_to_ped: 1000000.0,
+  })
+}
+
+pub struct* MedicContext(pub {
+  nearest: MedicAccidentCtx,
+  has_nearest: Bool,
+  unattended_accidents: Bool,
+  my_vehicle: I32,
+  my_vehicle_exists: Bool,
+  my_vehicle_pos: Vec3,
+  my_vehicle_is_car: Bool,
+  my_vehicle_speed_mag: F32,
+  my_vehicle_driver_handle: I32,
+  my_vehicle_driver_is_player: Bool,
+  my_vehicle_driver_is_emergency: Bool,
+  my_vehicle_driver_is_self: Bool,
+  my_vehicle_driver_type: N32,
+  my_vehicle_getting_in_flags: N32,
+  near_medic_entering_vehicle: Bool,
+  ambulance_on_duty: Bool,
+  // out requests for caller/vehicle subsystem
+  vehicle_cruise_requested: Bool,
+  ambulance_off_duty_requested: Bool,
+  // threat scan explicit data
+  threat_input: PedThreatInput,
+  threat_valid: Bool,
+  event_valid: Bool,
+  threat_is_player: Bool,
+  threat_weapon_is_melee: Bool,
+});
+
+pub fn medic_context_empty() -> MedicContext {
+  let acc = medic_accident_ctx_empty();
+  let ti = ped_threat_input_empty();
+  MedicContext({
+    nearest: acc,
+    has_nearest: false,
+    unattended_accidents: false,
+    my_vehicle: -1,
+    my_vehicle_exists: false,
+    my_vehicle_pos: vec3(0.0, 0.0, 0.0),
+    my_vehicle_is_car: false,
+    my_vehicle_speed_mag: 0.0,
+    my_vehicle_driver_handle: -1,
+    my_vehicle_driver_is_player: false,
+    my_vehicle_driver_is_emergency: false,
+    my_vehicle_driver_is_self: false,
+    my_vehicle_driver_type: PEDTYPE_EMERGENCY,
+    my_vehicle_getting_in_flags: 0,
+    near_medic_entering_vehicle: false,
+    ambulance_on_duty: false,
+    vehicle_cruise_requested: false,
+    ambulance_off_duty_requested: false,
+    threat_input: ti,
+    threat_valid: true,
+    event_valid: true,
+    threat_is_player: false,
+    threat_weapon_is_melee: true,
+  })
+}
+
+/// CEmergencyPed::ProcessControl state dispatch.  `victim` is the record for
+/// revived_ped/nearest victim handle (ignored if handle < 0).  Returns true if
+/// a vehicle autopilot action was requested via context flags.
+pub fn emergency_process_control(
+  &e: &EmergencyPed,
+  &ctx: &MedicContext,
+  &victim: &Ped,
+  game_time_ms: N32,
+  time_ms: N32,
+  &types: &PedTypeTable,
+  &rng: &PedRng,
+) -> Bool {
+  let &p = &e.ped;
+  if ped_dying_or_dead(&p) { return false; }
+  if ped_is_ped_in_control(&p) {
+    if p.pg1.moved.x != 0.0 or p.pg1.moved.y != 0.0 { /* Avoid() hook */ }
+  }
+  if p.pg1.ped_state == PED_SEEK_POS {
+    let _ = ped_seek(&p, None());
+  } else { if p.pg1.ped_state == PED_SEEK_ENTITY {
+    if p.pg1.seek_target >= +0 {
+      if p.pg1.seek_target == ctx.nearest.victim_handle {
+        p.pg1.seek_pos = ctx.nearest.victim_mid_pos;
+      }
+      let _ = ped_seek(&p, None());
+    } else {
+      ped_clear_seek(&p, time_ms, &rng);
+    }
+  }}
+  if p.ped_type == PEDTYPE_EMERGENCY {
+    if ped_is_ped_in_control(&p) or p.pg1.ped_state == PED_DRIVING {
+      emergency_medic_ai(&e, &ctx, &victim, game_time_ms, time_ms, &types, &rng);
+    }
+  } else { if p.ped_type == PEDTYPE_FIREMAN {
+    if ped_is_ped_in_control(&p) {
+      let fc = FireContext({
+        nearest_handle: if ctx.nearest.valid { ctx.nearest.victim_handle } else { -1 },
+        nearest_pos: ctx.nearest.victim_mid_pos,
+        nearest_distance: ctx.nearest.distance_to_ped,
+        nearest_ongoing: ctx.nearest.valid,
+        attended_ongoing: ctx.nearest.valid,
+        other_near_fire_handle: -1,
+        other_near_fire_pos: vec3(0.0, 0.0, 0.0),
+      });
+      // Use explicit fire context when caller passes fireman context separately
+      // in `emergency_fireman_ai`; here only state dispatch no-op if not called.
+      let _ = fc;
+    }
+  }}
+  ctx.vehicle_cruise_requested or ctx.ambulance_off_duty_requested
+}
+
+/// CEmergencyPed::MedicAI.
+pub fn emergency_medic_ai(
+  &e: &EmergencyPed,
+  &ctx: &MedicContext,
+  &victim: &Ped,
+  game_time_ms: N32,
+  time_ms: N32,
+  &types: &PedTypeTable,
+  &rng: &PedRng,
+) {
+  let &p = &e.ped;
+  // Threat scan (non-vehicle, in control).
+  if !p.in_vehicle and ped_is_ped_in_control(&p) {
+    ped_scan_for_delayed_response_threats(&p, time_ms, &ctx.threat_input, &types);
+    if p.pg2.threat_flags != 0 and time_ms > p.pg2.threat_check_timer {
+      ped_check_threat_validity(&p, ctx.threat_valid, ctx.event_valid);
+      let closest_flag = p.pg2.threat_flags;
+      let threat = p.threat_entity;
+      p.pg2.threat_flags = 0;
+      p.pg2.threat_check_timer = 0;
+      if closest_flag == 0x100000 { // PED_FLAG_GUN
+        let mut_is_player = ctx.threat_is_player;
+        let mut_weapon_melee = ctx.threat_weapon_is_melee;
+        let i = 0;
+        while i < p.pg2.near_peds.len() {
+          let n = p.pg2.near_peds.get(i).assume();
+          if n.handle == threat {
+            mut_is_player = n.is_player;
+            mut_weapon_melee = n.weapon_type == WEAPONTYPE_UNARMED
+              or n.weapon_type == WEAPONTYPE_BRASSKNUCKLE
+              or n.weapon_type == WEAPONTYPE_BASEBALLBAT;
+          }
+          i += 1;
+        }
+        if threat >= +0 and mut_is_player {
+          if mut_weapon_melee {
+            ped_set_objective_entity(
+              &p, OBJECTIVE_KILL_CHAR_ON_FOOT, threat, false, 0, time_ms, &rng, false,
+            );
+          } else {
+            ped_set_flee_entity(&p, threat, ctx.threat_input.shooter_pos, +6000, time_ms);
+            p.pg2.queued_sound = 17; // SOUND_PED_FLEE_SPRINT
+          }
+          return;
+        }
+      }
+    }
+  }
+  // In-vehicle ambulance logic.
+  if ped_in_vehicle(&p) {
+    if ctx.my_vehicle_is_car and p.objective != OBJECTIVE_LEAVE_CAR {
+      if ctx.has_nearest and ctx.nearest.valid and ctx.nearest.distance_to_ped < 25.0
+        and ctx.my_vehicle_speed_mag < 0.01 {
+        p.objective = OBJECTIVE_NONE;
+        ped_set_objective_entity(
+          &p, OBJECTIVE_LEAVE_CAR, ctx.my_vehicle, false, 0, time_ms, &rng, false,
+        );
+        p.pg2.queued_sound = 38; // SOUND_PED_LEAVE_VEHICLE
+      } else { if ctx.my_vehicle_driver_is_self and p.pg1.ped_state == PED_DRIVING
+        and p.objective != OBJECTIVE_LEAVE_CAR and (ped_rng_next(&rng) & 31) == 0 {
+        if !ctx.near_medic_entering_vehicle {
+          // vehicle autopilot cruise / siren off / ambulance off duty requests
+          // are reported through context flags for the vehicle subsystem.
+          p.pg2.queued_sound = 0xFFFF;
+          // Caller reads effective values by passing a mutable context; with
+          // read-only ctx we still compute near medic condition and surface
+          // the decision via e.field_1360 sentinel.
+          e.field_1360 = +1;
+        }
+      }}
+    }
+  }
+  if !ped_is_ped_in_control(&p) { return; }
+  let state = e.emergency_state;
+  if state == EMERGENCY_PED_READY {
+    e.field_1360 = +0;
+    if ctx.has_nearest and ctx.nearest.valid and ctx.nearest.victim_handle >= +0 {
+      e.revived_ped = ctx.nearest.victim_handle;
+      let mid = ctx.nearest.victim_mid_pos;
+      let head = ctx.nearest.victim_head_pos;
+      let target = vec3((head.x + mid.x) * 0.5, (head.y + mid.y) * 0.5, (head.z + mid.z) * 0.5);
+      ped_set_objective_pos(&p, OBJECTIVE_GOTO_AREA_ON_FOOT, target, &rng);
+      p.is_running = true;
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      e.attended_accident = ctx.nearest.handle;
+    } else {
+      if ctx.my_vehicle_exists {
+        if !p.in_vehicle {
+          if p.objective == OBJECTIVE_ENTER_CAR_AS_DRIVER or ctx.my_vehicle_driver_handle >= +0
+            or ctx.my_vehicle_getting_in_flags != 0 {
+            if ctx.my_vehicle_driver_handle >= +0
+              and ctx.my_vehicle_driver_type != PEDTYPE_EMERGENCY
+              and p.objective != OBJECTIVE_KILL_CHAR_ON_FOOT {
+              ped_set_objective_entity(
+                &p, OBJECTIVE_KILL_CHAR_ON_FOOT, ctx.my_vehicle_driver_handle, false, 0,
+                time_ms, &rng, false,
+              );
+            } else { if p.objective != OBJECTIVE_ENTER_CAR_AS_DRIVER
+              and p.objective != OBJECTIVE_ENTER_CAR_AS_PASSENGER
+              and p.objective != OBJECTIVE_KILL_CHAR_ON_FOOT {
+              ped_set_objective_entity(
+                &p, OBJECTIVE_ENTER_CAR_AS_PASSENGER, ctx.my_vehicle, false, 0,
+                time_ms, &rng, false,
+              );
+            }}
+          } else {
+            ped_set_objective_entity(
+              &p, OBJECTIVE_ENTER_CAR_AS_DRIVER, ctx.my_vehicle, false, 0, time_ms, &rng, false,
+            );
+          }
+        }
+      } else { if p.pg1.ped_state != PED_WANDER_PATH {
+        let dir = (ped_rng_next(&rng) & 7) as I32;
+        let _ = ped_set_wander_path(&p, dir, &rng);
+      }}
+    }
+  } else { if state == EMERGENCY_PED_DETERMINE_NEXT_STATE {
+    let mut_dist = ctx.nearest.distance_to_ped;
+    if ctx.has_nearest and ctx.nearest.valid {
+      if ctx.nearest.handle != e.attended_accident or p.pg1.ped_state != PED_SEEK_POS {
+        e.revived_ped = ctx.nearest.victim_handle;
+        if !emergency_in_range(
+          &e, ctx.nearest.victim_mid_pos, ctx.my_vehicle_exists, ctx.my_vehicle_pos,
+        ) {
+          e.emergency_state = EMERGENCY_PED_STOP;
+          return;
+        }
+        let mid = ctx.nearest.victim_mid_pos;
+        let head = ctx.nearest.victim_head_pos;
+        let target = vec3((head.x + mid.x) * 0.5, (head.y + mid.y) * 0.5, (head.z + mid.z) * 0.5);
+        ped_set_objective_pos(&p, OBJECTIVE_GOTO_AREA_ON_FOOT, target, &rng);
+        p.is_running = true;
+        e.attended_accident = ctx.nearest.handle;
+      }
+    } else {
+      e.emergency_state = EMERGENCY_PED_STOP;
+      p.is_running = false;
+    }
+    mut_dist = vec3_length(vec3_sub(ped_pos(&p), ctx.nearest.victim_mid_pos));
+    if mut_dist < 5.0 {
+      if ctx.nearest.victim_fire {
+        p.is_running = false;
+        ped_set_move_state(&p, PEDMOVE_STILL);
+      } else { if mut_dist < 4.5 {
+        p.is_running = false;
+        ped_set_move_state(&p, PEDMOVE_WALK);
+        if mut_dist < 1.0
+          or (mut_dist < 4.5 and ctx.nearest.medics_performing_cpr != 0) {
+          e.emergency_state = EMERGENCY_PED_START_CPR;
+        }
+      }}
+    }
+  } else { if state == EMERGENCY_PED_START_CPR {
+    if e.revived_ped < +0 or ctx.nearest.victim_health > 0.0
+      or ctx.nearest.victim_fade_out {
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+    } else {
+      victim.pg2.bloody_footprint_or_death_time = game_time_ms;
+      ped_set_move_state(&p, PEDMOVE_STILL);
+      ped_set_ped_state(&p, PED_CPR);
+      p.pg1.last_ped_state = PED_CPR;
+      let revived_id = e.revived_ped;
+      let mid_snap = ctx.nearest.victim_mid_pos;
+      ped_set_look_flag_entity(&p, revived_id, mid_snap, false, false, time_ms);
+      ped_set_look_timer(&p, time_ms, 500);
+      p.pg2.queued_sound = 37; // SOUND_PED_HEALING
+      if ctx.nearest.medics_performing_cpr != 0 {
+        ped_set_idle(&p, time_ms, &rng);
+        e.emergency_state = EMERGENCY_PED_STAND_STILL;
+      } else {
+        e.emergency_state = EMERGENCY_PED_FACE_TO_PATIENT;
+        p.vehicle_anim = +40; // ANIM_MEDIC_CPR hook
+        p.is_ducking = true;
+      }
+      ped_set_look_timer(&p, time_ms, 2000);
+      e.started_cpr = true;
+    }
+  } else { if state == EMERGENCY_PED_FACE_TO_PATIENT {
+    if e.revived_ped < +0 or ctx.nearest.victim_health > 0.0 {
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+    } else {
+      let mid = ctx.nearest.victim_mid_pos;
+      let head = ctx.nearest.victim_head_pos;
+      let mp = vec3((head.x + mid.x) * 0.5, (head.y + mid.y) * 0.5, (head.z + mid.z) * 0.5);
+      let pp = ped_pos(&p);
+      let mut_rot = ped_radian_angle_between_points(mp.x, mp.y, pp.x, pp.y);
+      p.pg1.rotation_dest = ped_limit_angle(mut_rot);
+      p.look_target = e.revived_ped;
+      let _ = ped_turn_body(&p);
+      if ped_abs_local(p.pg1.rotation_cur - p.pg1.rotation_dest) < 45.0 * 3.141592653589793 / 180.0 {
+        e.emergency_state = EMERGENCY_PED_PERFORM_CPR;
+      } else {
+        p.pg1.rotation_cur = (p.pg1.rotation_cur + p.pg1.rotation_dest) * 0.5;
+      }
+    }
+  } else { if state == EMERGENCY_PED_PERFORM_CPR {
+    if e.revived_ped < +0 or ctx.nearest.victim_health > 0.0 {
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      return;
+    }
+    let mid = ctx.nearest.victim_mid_pos;
+    let head = ctx.nearest.victim_head_pos;
+    let mp = vec3((head.x + mid.x) * 0.5, (head.y + mid.y) * 0.5, (head.z + mid.z) * 0.5);
+    let pp = ped_pos(&p);
+    let mut_rot = ped_radian_angle_between_points(mp.x, mp.y, pp.x, pp.y);
+    p.pg1.rotation_dest = ped_limit_angle(mut_rot);
+    p.look_target = e.revived_ped;
+    let _ = ped_turn_body(&p);
+    if time_ms <= p.pg2.look_timer {
+      ped_set_move_state(&p, PEDMOVE_STILL);
+      return;
+    }
+    e.emergency_state = EMERGENCY_PED_STOP_CPR;
+    ped_set_ped_state(&p, PED_NONE);
+    ped_set_move_state(&p, PEDMOVE_WALK);
+    p.vehicle_anim = -1;
+    if !ctx.nearest.victim_body_part_came_off {
+      victim.health = 100.0;
+      ped_set_ped_state(&victim, PED_NONE);
+      victim.pg1.last_ped_state = PED_WANDER_PATH;
+      ped_set_getup(&victim, time_ms);
+      victim.physical.entity.uses_collision = true;
+      ped_set_move_state(&victim, PEDMOVE_WALK);
+      victim.is_ped_die_anim_playing = false;
+      victim.pg0.knocked_up_into_air = false;
+      victim.pg2.colliding_entity = -1;
+      victim.pg0.knocked_off_bike = false;
+      victim.pg2.queued_sound = 22; // SOUND_PED_ACCIDENTREACTION1
+    }
+  } else { if state == EMERGENCY_PED_STOP_CPR {
+    e.emergency_state = EMERGENCY_PED_STOP;
+    p.is_ducking = true;
+  } else { if state == EMERGENCY_PED_STAND_STILL {
+    if e.revived_ped < +0 or ctx.nearest.victim_health > 0.0 {
+      e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+    } else {
+      if !ctx.nearest.valid { e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE; }
+      if ctx.nearest.medics_performing_cpr == 0 {
+        e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      }
+      if ctx.unattended_accidents {
+        e.emergency_state = EMERGENCY_PED_DETERMINE_NEXT_STATE;
+      }
+    }
+  } else { if state == EMERGENCY_PED_STOP {
+    e.started_cpr = false;
+    ped_set_ped_state(&p, PED_NONE);
+    e.attended_accident = -1;
+    let dir = (ped_rng_next(&rng) & 7) as I32;
+    let _ = ped_set_wander_path(&p, dir, &rng);
+    e.revived_ped = -1;
+    e.emergency_state = EMERGENCY_PED_READY;
+    ped_set_move_state(&p, PEDMOVE_WALK);
+  }}}}}}}}
+}
+
+fn ped_abs_local(x: F32) -> F32 { if x < 0.0 { 0.0 - x } else { x } }

@@ -1,0 +1,1046 @@
+/// reVC `peds/PedAttractor.cpp` / `PedAttractor.h` port: ATM/seat/stop/pizza/
+/// shelter/ice-cream attractor manager, per-attractor approaching/waiting
+/// queues, effect transform math, approachability checks, queue departure
+/// side effects (money for ATM/PIZZA) and ice-cream van 2d effects.
+///
+/// `CPedAttractor*` vectors become stable integer handles into an owned
+/// `PedAttractorManager`; `C2dEffect*` becomes an explicit `PedEffect` record
+/// with an optional id handle.  World line-of-sight/wander checks are supplied
+/// as explicit booleans by the caller (collision/path subsystem integration).
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_dot, vec3_length, vec3_normalize,
+  vec3_scale, mat4_from_pos_rot_z, mat4_transform_point, mat4_multiply3x3,
+  sin_f32, cos_f32, TWO_PI, PI,
+};
+use #revc::peds::ped::{
+  Ped, PedRng, ped_rng_range_f32, ped_rng_range_i32, ped_limit_radian_angle,
+  ped_radian_angle_between_points, ped_node_heading_from_vector, ped_pos,
+  ped_is_ped_in_control,
+  ped_set_wander_path, ped_set_idle,
+  PED_NONE, PED_IDLE, PED_FLEE_ENTITY, PEDMOVE_WALK, PEDMOVE_STILL,
+  OBJECTIVE_NONE, OBJECTIVE_GOTO_SEAT_ON_FOOT, OBJECTIVE_GOTO_ATM_ON_FOOT,
+  OBJECTIVE_GOTO_BUS_STOP_ON_FOOT, OBJECTIVE_GOTO_PIZZA_ON_FOOT, OBJECTIVE_WAIT_ON_FOOT_AT_BUS_STOP,
+  OBJECTIVE_GOTO_SHELTER_ON_FOOT, OBJECTIVE_GOTO_ICE_CREAM_VAN_ON_FOOT,
+  OBJECTIVE_WAIT_ON_FOOT,
+};
+use #revc::peds::ped_ai::{
+  ped_set_objective_pos, ped_clear_objective, ped_set_objective,
+  ped_set_objective_attractor, ped_set_objective_timer,
+};
+use #revc::math::Mat4;
+
+pub const EFFECT_PED_ATTRACTOR: N32 = 3;
+
+pub const ATTRACTOR_ATM: N32 = 0;
+pub const ATTRACTOR_SEAT: N32 = 1;
+pub const ATTRACTOR_STOP: N32 = 2;
+pub const ATTRACTOR_PIZZA: N32 = 3;
+pub const ATTRACTOR_SHELTER: N32 = 4;
+pub const ATTRACTOR_ICECREAM: N32 = 5;
+
+pub const NUM_ATTRACTORS_FOR_ICECREAM_VAN: N32 = 4;
+pub const GC_MAX_SIZE_OF_ATM_QUEUE: N32 = 1;
+pub const GC_MAX_SIZE_OF_SEAT_QUEUE: N32 = 1;
+pub const GC_MAX_SIZE_OF_STOP_QUEUE: N32 = 5;
+pub const GC_MAX_SIZE_OF_PIZZA_QUEUE: N32 = 5;
+pub const GC_MAX_SIZE_OF_SHELTER_QUEUE: N32 = 5;
+pub const GC_MAX_SIZE_OF_ICECREAM_QUEUE: N32 = 1;
+
+pub struct* PedEffect(pub {
+  id: I32,               // explicit handle replacing C2dEffect*
+  effect_type: N32,      // EFFECT_*
+  pos: Vec3,
+  use_dir: Vec3,
+  queue_dir: Vec3,
+  pedattr_type: N32,     // ePedAttractorType
+});
+
+pub fn ped_effect_new(effect_type: N32, pos: Vec3, use_dir: Vec3, queue_dir: Vec3, pedattr_type: N32) -> PedEffect {
+  PedEffect({ id: -1, effect_type, pos, use_dir, queue_dir, pedattr_type })
+}
+
+fn ped_effect_eq(&a: &PedEffect, &b: &PedEffect) -> Bool {
+  if a.id >= +0 and b.id >= +0 { return a.id == b.id; }
+  a.effect_type == b.effect_type and a.pedattr_type == b.pedattr_type
+    and a.pos.x == b.pos.x and a.pos.y == b.pos.y and a.pos.z == b.pos.z
+    and a.use_dir.x == b.use_dir.x and a.use_dir.y == b.use_dir.y
+    and a.use_dir.z == b.use_dir.z
+    and a.queue_dir.x == b.queue_dir.x and a.queue_dir.y == b.queue_dir.y
+    and a.queue_dir.z == b.queue_dir.z
+}
+
+pub struct* VehicleToEffect(pub {
+  vehicle: I32,
+  effects: Array[PedEffect],
+});
+
+pub struct* Attractor(pub {
+  alive: Bool,
+  attractor_type: N32,
+  effect: PedEffect,
+  max_peds: N32,
+  queue_distance: F32,
+  time_in_wait_queue: F32,
+  time_in_approaching_queue: F32,
+  distance_to_use_attractor: F32,
+  acceptable_heading: F32,
+  max_position_displacement: F32,
+  max_heading_displacement: F32,
+  effect_pos: Vec3,
+  queue_dir: Vec3,
+  use_dir: Vec3,
+  approaching: Array[I32],
+  waiting: Array[I32],
+});
+
+pub struct* PedAttractorManager(pub {
+  attractors: Array[Attractor],
+  atm_attractors: Array[I32],
+  seat_attractors: Array[I32],
+  stop_attractors: Array[I32],
+  pizza_attractors: Array[I32],
+  shelter_attractors: Array[I32],
+  icecream_attractors: Array[I32],
+  vehicle_to_effect: Array[VehicleToEffect],
+  shelter_displacements: Array[Vec3],
+  next_effect_id: I32,
+});
+
+pub fn ped_attractor_manager_new() -> PedAttractorManager {
+  PedAttractorManager({
+    attractors: Array::empty,
+    atm_attractors: Array::empty,
+    seat_attractors: Array::empty,
+    stop_attractors: Array::empty,
+    pizza_attractors: Array::empty,
+    shelter_attractors: Array::empty,
+    icecream_attractors: Array::empty,
+    vehicle_to_effect: Array::empty,
+    shelter_displacements: Array::empty,
+    next_effect_id: +1,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Effect transform helpers (CPedAttractorManager::ComputeEffect*)
+// ---------------------------------------------------------------------------
+
+pub fn ped_attractor_compute_effect_pos(&effect: &PedEffect, &matrix: &Mat4) -> Vec3 {
+  vec3_add(matrix.pos, mat4_multiply3x3(&matrix, effect.pos))
+}
+pub fn ped_attractor_compute_queue_dir(&effect: &PedEffect, &matrix: &Mat4) -> Vec3 {
+  mat4_multiply3x3(&matrix, effect.queue_dir)
+}
+pub fn ped_attractor_compute_use_dir(&effect: &PedEffect, &matrix: &Mat4) -> Vec3 {
+  mat4_multiply3x3(&matrix, effect.use_dir)
+}
+
+/// CVehicleToEffect::CVehicleToEffect: four fixed side effects.
+pub fn vehicle_to_effect_new(vehicle: I32) -> VehicleToEffect {
+  let effects: Array[PedEffect] = Array::new(NUM_ATTRACTORS_FOR_ICECREAM_VAN, ped_effect_new(
+    EFFECT_PED_ATTRACTOR, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0),
+    vec3(0.0, 0.0, 0.0), ATTRACTOR_ICECREAM,
+  ));
+  // Set exact entries from reference: [0] (-2,1) dir(1,0); [1] (2,1) dir(-1,0);
+  // [2] (-2,-0.5) dir(1,0); [3] (2,-0.5) dir(-1,0).
+  effects.at(0).assume().* = ped_effect_new(
+    EFFECT_PED_ATTRACTOR, vec3(-2.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), ATTRACTOR_ICECREAM,
+  );
+  effects.at(1).assume().* = ped_effect_new(
+    EFFECT_PED_ATTRACTOR, vec3(2.0, 1.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), ATTRACTOR_ICECREAM,
+  );
+  effects.at(2).assume().* = ped_effect_new(
+    EFFECT_PED_ATTRACTOR, vec3(-2.0, -0.5, 0.0), vec3(1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), ATTRACTOR_ICECREAM,
+  );
+  effects.at(3).assume().* = ped_effect_new(
+    EFFECT_PED_ATTRACTOR, vec3(2.0, -0.5, 0.0), vec3(-1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), ATTRACTOR_ICECREAM,
+  );
+  VehicleToEffect({ vehicle, effects })
+}
+
+/// CVehicleToEffect::ChooseEffect: quadrant test in vehicle right/forward.
+pub fn vehicle_to_effect_choose_index(
+  pos: Vec3,
+  vehicle_pos: Vec3,
+  vehicle_right: Vec3,
+  vehicle_forward: Vec3,
+) -> N32 {
+  let rel = vec3_sub(pos, vehicle_pos);
+  let dr = vec3_dot(rel, vehicle_right);
+  let df = vec3_dot(rel, vehicle_forward);
+  if dr > 0.0 {
+    if df > 0.0 { 1 } else { 3 }
+  } else {
+    if df > 0.0 { 0 } else { 2 }
+  }
+}
+
+fn vehicle_to_effect_has(&vte: &VehicleToEffect, &effect: &PedEffect) -> Bool {
+  let i = 0;
+  while i < vte.effects.len() {
+    if ped_effect_eq(&vte.effects.get(i).assume(), &effect) { return true; }
+    i += 1;
+  }
+  false
+}
+
+pub fn ped_attractor_manager_get_icecream_van_for_effect(&mgr: &PedAttractorManager, &effect: &PedEffect) -> I32 {
+  let i = 0;
+  while i < mgr.vehicle_to_effect.len() {
+    let vte = mgr.vehicle_to_effect.get(i).assume();
+    if vehicle_to_effect_has(&vte, &effect) { return vte.vehicle; }
+    i += 1;
+  }
+  -1
+}
+
+/// CPedAttractorManager::GetEffectForIceCreamVan.  Assigns explicit effect ids
+/// when a new CVehicleToEffect is created.
+pub fn ped_attractor_manager_get_effect_for_icecream_van(
+  &mgr: &PedAttractorManager,
+  vehicle: I32,
+  pos: Vec3,
+  vehicle_pos: Vec3,
+  vehicle_right: Vec3,
+  vehicle_forward: Vec3,
+) -> PedEffect {
+  let i = 0;
+  while i < mgr.vehicle_to_effect.len() {
+    let vte = mgr.vehicle_to_effect.get(i).assume();
+    if vte.vehicle == vehicle {
+      let idx = vehicle_to_effect_choose_index(pos, vehicle_pos, vehicle_right, vehicle_forward);
+      return vte.effects.get(idx).assume();
+    }
+    i += 1;
+  }
+  let mut_vte = vehicle_to_effect_new(vehicle);
+ // assign stable effect IDs for this van.
+  let k = 0;
+  while k < NUM_ATTRACTORS_FOR_ICECREAM_VAN {
+    let eff = mut_vte.effects.get(k).assume(); eff.id = mgr.next_effect_id; mut_vte.effects.at(k).assume().* = eff;
+    mgr.next_effect_id = mgr.next_effect_id + +1;
+    k += 1;
+  }
+  let idx = vehicle_to_effect_choose_index(pos, vehicle_pos, vehicle_right, vehicle_forward);
+  let chosen = mut_vte.effects.get(idx).assume();
+  mgr.vehicle_to_effect.push_back(mut_vte);
+  chosen
+}
+
+pub fn ped_attractor_manager_remove_icecream_van_effects(&mgr: &PedAttractorManager, &effect: &PedEffect) {
+  let vehicle = ped_attractor_manager_get_icecream_van_for_effect(&mgr, &effect);
+  if vehicle < +0 { return; }
+  let i = 0;
+  while i < mgr.vehicle_to_effect.len() {
+    let vte = mgr.vehicle_to_effect.get(i).assume();
+    if vte.vehicle != vehicle { i += 1; continue; }
+    let mut_total = 0;
+    let j = 0;
+    while j < NUM_ATTRACTORS_FOR_ICECREAM_VAN {
+      let e = vte.effects.get(j).assume();
+      if ped_attractor_manager_find_associated(&mgr, &e, ATTRACTOR_ICECREAM) >= +0 {
+        mut_total += 1;
+      }
+      j += 1;
+    }
+    if mut_total > 0 {
+      i += 1;
+    } else {
+      // remove element at i preserving order (std::vector::erase)
+      let n = mgr.vehicle_to_effect.len();
+      let k = i;
+      while k + 1 < n {
+        mgr.vehicle_to_effect.at(k).assume().* = mgr.vehicle_to_effect.get(k + 1).assume();
+        k += 1;
+      }
+      let _ = mgr.vehicle_to_effect.pop_back();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attractor record helpers
+// ---------------------------------------------------------------------------
+
+fn attractor_new(
+  attractor_type: N32,
+  &effect: &PedEffect,
+  &matrix: &Mat4,
+  max_peds: N32,
+  queue_distance: F32,
+  wait_time: F32,
+  approach_time: F32,
+  distance: F32,
+  heading_diff: F32,
+  pos_disp: F32,
+  head_disp: F32,
+) -> Attractor {
+  let effect_pos = ped_attractor_compute_effect_pos(&effect, &matrix);
+  let queue_dir = ped_attractor_compute_queue_dir(&effect, &matrix);
+  let use_dir = ped_attractor_compute_use_dir(&effect, &matrix);
+  Attractor({
+    alive: true,
+    attractor_type,
+    effect,
+    max_peds,
+    queue_distance,
+    time_in_wait_queue: wait_time,
+    time_in_approaching_queue: approach_time,
+    distance_to_use_attractor: distance,
+    acceptable_heading: heading_diff,
+    max_position_displacement: pos_disp,
+    max_heading_displacement: head_disp,
+    effect_pos,
+    queue_dir,
+    use_dir,
+    approaching: Array::empty,
+    waiting: Array::empty,
+  })
+}
+
+fn attractor_get(&mgr: &PedAttractorManager, handle: I32) -> Option[Attractor] {
+  if handle < +0 or (handle as N32) >= mgr.attractors.len() { return None(); }
+  let a = mgr.attractors.get(handle as N32).assume();
+  if a.alive { Some(a) } else { None() }
+}
+
+fn type_list(&mgr: &PedAttractorManager, ty: N32) -> Array[I32] {
+  if ty == ATTRACTOR_ATM { mgr.atm_attractors }
+  else { if ty == ATTRACTOR_SEAT { mgr.seat_attractors }
+  else { if ty == ATTRACTOR_STOP { mgr.stop_attractors }
+  else { if ty == ATTRACTOR_PIZZA { mgr.pizza_attractors }
+  else { if ty == ATTRACTOR_SHELTER { mgr.shelter_attractors }
+  else { if ty == ATTRACTOR_ICECREAM { mgr.icecream_attractors }
+  else { Array::empty }}}}}}
+}
+
+fn type_list_push(&mgr: &PedAttractorManager, ty: N32, handle: I32) {
+  if ty == ATTRACTOR_ATM { mgr.atm_attractors.push_back(handle); }
+  else { if ty == ATTRACTOR_SEAT { mgr.seat_attractors.push_back(handle); }
+  else { if ty == ATTRACTOR_STOP { mgr.stop_attractors.push_back(handle); }
+  else { if ty == ATTRACTOR_PIZZA { mgr.pizza_attractors.push_back(handle); }
+  else { if ty == ATTRACTOR_SHELTER { mgr.shelter_attractors.push_back(handle); }
+  else { if ty == ATTRACTOR_ICECREAM { mgr.icecream_attractors.push_back(handle); }}}}}}
+}
+
+fn type_list_remove(&mgr: &PedAttractorManager, ty: N32, handle: I32) {
+  if ty == ATTRACTOR_ATM { remove_handle(&mgr.atm_attractors, handle); }
+  else { if ty == ATTRACTOR_SEAT { remove_handle(&mgr.seat_attractors, handle); }
+  else { if ty == ATTRACTOR_STOP { remove_handle(&mgr.stop_attractors, handle); }
+  else { if ty == ATTRACTOR_PIZZA { remove_handle(&mgr.pizza_attractors, handle); }
+  else { if ty == ATTRACTOR_SHELTER { remove_handle(&mgr.shelter_attractors, handle); }
+  else { if ty == ATTRACTOR_ICECREAM { remove_handle(&mgr.icecream_attractors, handle); }}}}}}
+}
+
+fn remove_handle(&list: &Array[I32], handle: I32) {
+  let found: I32 = -1;
+  let i = 0;
+  while i < list.len() and found < +0 {
+    if list.get(i).assume() == handle { found = i as I32; }
+    i += 1;
+  }
+  if found >= +0 {
+    let n = list.len();
+    let k = found as N32;
+    while k + 1 < n {
+      list.at(k).assume().* = list.get(k + 1).assume();
+      k += 1;
+    }
+    let _ = list.pop_back();
+  }
+}
+
+fn handle_in_array(&list: &Array[I32], handle: I32) -> Bool {
+  let i = 0;
+  while i < list.len() {
+    if list.get(i).assume() == handle { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn array_erase_value(&list: &Array[I32], value: I32) {
+  remove_handle(&list, value);
+}
+
+pub fn ped_attractor_manager_find_associated(
+  &mgr: &PedAttractorManager,
+  &effect: &PedEffect,
+  ty: N32,
+) -> I32 {
+  let list = type_list(&mgr, ty);
+  let i = 0;
+  while i < list.len() {
+    let h = list.get(i).assume();
+    match attractor_get(&mgr, h) {
+      Some(a) {
+        if ped_effect_eq(&a.effect, &effect) { return h; }
+      }
+      None() { }
+    }
+    i += 1;
+  }
+  -1
+}
+
+// ---------------------------------------------------------------------------
+// Attractor geometry/queues
+// ---------------------------------------------------------------------------
+
+fn shelter_get_displacement(&mgr: &PedAttractorManager, qid: I32, &rng: &PedRng) -> Vec3 {
+  if mgr.shelter_displacements.len() == 0 {
+    let i = 0;
+    let guard = 0;
+    while i < GC_MAX_SIZE_OF_SHELTER_QUEUE and guard < 1000 {
+      let angle = ped_rng_range_f32(&rng, 0.0, TWO_PI);
+      let offset = ped_rng_range_f32(&rng, 0.0, 2.0);
+      let d = vec3(offset * sin_f32(angle), offset * cos_f32(angle), 0.0);
+      let mut_close = false;
+      let j = 0;
+      while j < mgr.shelter_displacements.len() {
+        let e = mgr.shelter_displacements.get(j).assume();
+        if vec3_length(vec3_sub(e, d)) < 1.0 { mut_close = true; break; }
+        j += 1;
+      }
+      if !mut_close {
+        mgr.shelter_displacements.push_back(d);
+        i += 1;
+      }
+      guard += 1;
+    }
+  }
+  if qid >= +0 and (qid as N32) < mgr.shelter_displacements.len() {
+    mgr.shelter_displacements.get(qid as N32).assume()
+  } else {
+    vec3(0.0, 0.0, 0.0)
+  }
+}
+
+fn attractor_delta_pos(&a: &Attractor, &rng: &PedRng) -> F32 {
+  ped_rng_range_f32(&rng, 0.0 - a.max_position_displacement, a.max_position_displacement)
+}
+fn attractor_delta_heading(&a: &Attractor, &rng: &PedRng) -> F32 {
+  ped_rng_range_f32(&rng, 0.0 - a.max_heading_displacement, a.max_heading_displacement)
+}
+
+fn attractor_compute_attract_pos(
+  &mgr: &PedAttractorManager,
+  &a: &Attractor,
+  qid: I32,
+  &rng: &PedRng,
+) -> Vec3 {
+  if a.effect.effect_type != EFFECT_PED_ATTRACTOR { return a.effect_pos; }
+  if a.attractor_type == ATTRACTOR_SHELTER {
+    return vec3_add(a.effect_pos, shelter_get_displacement(&mgr, qid, &rng));
+  }
+  let base = vec3_sub(
+    a.effect_pos,
+    vec3_scale(a.queue_dir, (qid as F32) * a.queue_distance),
+  );
+  if qid != +0 {
+    vec3(
+      base.x + attractor_delta_pos(&a, &rng),
+      base.y + attractor_delta_pos(&a, &rng),
+      base.z,
+    )
+  } else { base }
+}
+
+fn attractor_compute_attract_heading(
+  &a: &Attractor,
+  qid: I32,
+  &rng: &PedRng,
+) -> F32 {
+  if a.attractor_type == ATTRACTOR_SHELTER {
+    return ped_rng_range_f32(&rng, 0.0, TWO_PI);
+  }
+  let dir = if qid != +0 { a.queue_dir } else { a.use_dir };
+  let mut_h = ped_radian_angle_between_points(dir.x, dir.y, 0.0, 0.0);
+  if qid != +0 { mut_h = mut_h + attractor_delta_heading(&a, &rng); }
+  mut_h
+}
+
+fn attractor_compute_attract_time(&a: &Attractor, approacher: Bool) -> F32 {
+  if approacher { a.time_in_approaching_queue } else { a.time_in_wait_queue }
+}
+
+fn attractor_is_using_type(ty: N32, &p: &Ped) -> Bool {
+  if ty == ATTRACTOR_ATM { p.objective == OBJECTIVE_GOTO_ATM_ON_FOOT }
+  else { if ty == ATTRACTOR_SEAT { p.objective == OBJECTIVE_GOTO_SEAT_ON_FOOT }
+  else { if ty == ATTRACTOR_STOP {
+    p.objective == OBJECTIVE_GOTO_BUS_STOP_ON_FOOT
+      or p.objective == OBJECTIVE_WAIT_ON_FOOT_AT_BUS_STOP
+      or p.objective == OBJECTIVE_WAIT_ON_FOOT
+  } else { if ty == ATTRACTOR_PIZZA {
+    p.objective == OBJECTIVE_GOTO_PIZZA_ON_FOOT or p.objective == OBJECTIVE_WAIT_ON_FOOT
+  } else { if ty == ATTRACTOR_SHELTER {
+    p.objective == OBJECTIVE_GOTO_SHELTER_ON_FOOT or p.objective == 48 // WAIT_ON_FOOT_AT_SHELTER
+  } else { if ty == ATTRACTOR_ICECREAM {
+    p.objective == OBJECTIVE_GOTO_ICE_CREAM_VAN_ON_FOOT or p.objective == 54
+  } else { false }}}}}}
+}
+
+fn attractor_objective_for_type(ty: N32) -> N32 {
+  if ty == ATTRACTOR_ATM { OBJECTIVE_GOTO_ATM_ON_FOOT }
+  else { if ty == ATTRACTOR_SEAT { OBJECTIVE_GOTO_SEAT_ON_FOOT }
+  else { if ty == ATTRACTOR_STOP { OBJECTIVE_GOTO_BUS_STOP_ON_FOOT }
+  else { if ty == ATTRACTOR_PIZZA { OBJECTIVE_GOTO_PIZZA_ON_FOOT }
+  else { if ty == ATTRACTOR_SHELTER { OBJECTIVE_GOTO_SHELTER_ON_FOOT }
+  else { if ty == ATTRACTOR_ICECREAM { OBJECTIVE_GOTO_ICE_CREAM_VAN_ON_FOOT }
+  else { OBJECTIVE_NONE }}}}}}
+}
+
+fn set_new_attraction(
+  &p: &Ped,
+  handle: I32,
+  attractor_type: N32,
+  pos: Vec3,
+  heading: F32,
+  time: F32,
+  qid: I32,
+  time_ms: N32,
+  &rng: &PedRng,
+) {
+  if p.pg1.attractor < +0 { p.pg1.attractor = handle; }
+  if p.pg1.attractor != handle { return; }
+  let obj = attractor_objective_for_type(attractor_type);
+  if obj == OBJECTIVE_NONE { return; }
+  ped_set_objective_attractor(&p, obj, heading, pos, &rng);
+  // SetObjectiveTimer(time) takes uint ms; C++ passes float truncation.
+  let t_ms = time as N32;
+  ped_set_objective_timer(&p, time_ms, t_ms);
+  p.pg1.position_in_queue = qid;
+}
+
+fn attractor_update_departure(&p: &Ped, ty: N32, &rng: &PedRng) {
+  if ty == ATTRACTOR_PIZZA {
+    if p.ped_money > 10 { p.ped_money = p.ped_money - 10; }
+    else { p.ped_money = 0; }
+  } else { if ty == ATTRACTOR_ATM {
+    p.ped_money = p.ped_money + 20 * (ped_rng_range_i32(&rng, +1, +51) as N32);
+  }}
+}
+
+/// Preferred explicit-handle register: identity is `ped_id` (I32 handle), not
+/// the Ped record itself.  `p.pg1.attractor` gets set to `handle`.
+pub fn ped_attractor_register_ped_id(
+  &mgr: &PedAttractorManager,
+  handle: I32,
+  ped_id: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  if handle < +0 or (handle as N32) >= mgr.attractors.len() { return false; }
+  let &mut_a = mgr.attractors.at(handle as N32).assume();
+  if !mut_a.alive { return false; }
+  let mut_has = false;
+  let i = 0;
+  while i < mut_a.approaching.len() and !mut_has {
+    if mut_a.approaching.get(i).assume() == ped_id { mut_has = true; }
+    i += 1;
+  }
+  if mut_has {
+    array_erase_value(&mut_a.approaching, ped_id);
+    return false;
+  }
+  if mut_a.waiting.len() + mut_a.approaching.len() >= mut_a.max_peds { return false; }
+  mut_a.approaching.push_back(ped_id);
+  let slot = mut_a.waiting.len() as I32;
+  let pos = attractor_compute_attract_pos(&mgr, &mut_a, slot, &rng);
+  let heading = attractor_compute_attract_heading(&mut_a, slot, &rng);
+  let time = attractor_compute_attract_time(&mut_a, false);
+  set_new_attraction(&p, handle, mut_a.attractor_type, pos, heading, time, slot, time_ms, &rng);
+  true
+}
+/// CPedAttractor::BroadcastArrival (queue transition; approaching-ped
+/// repositioning is exposed via `ped_attractor_sync_approaching`, matching
+/// reference's ComputeFreeSlot/SetNewAttraction loop for each approacher).
+pub fn ped_attractor_broadcast_arrival(
+  &mgr: &PedAttractorManager,
+  handle: I32,
+  ped_id: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  let _ = p; let _ = time_ms; let _ = rng;
+  if handle < +0 or (handle as N32) >= mgr.attractors.len() { return false; }
+  let &a = mgr.attractors.at(handle as N32).assume();
+  if !a.alive { return false; }
+  let i = 0;
+  while i < a.waiting.len() {
+    if a.waiting.get(i).assume() == ped_id { return false; }
+    i += 1;
+  }
+  a.waiting.push_back(ped_id);
+  array_erase_value(&a.approaching, ped_id);
+  true
+}
+/// Update an approaching ped after queue changes (equivalent to the
+/// per-approaching-ped SetNewAttraction loop in BroadcastArrival/Departure).
+pub fn ped_attractor_sync_approaching(
+  &mgr: &PedAttractorManager,
+  handle: I32,
+  ped_id: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  let a = match attractor_get(&mgr, handle) { Some(v) { v } None() { return false; } };
+  if !handle_in_array(&a.approaching, ped_id) { return false; }
+  let slot = a.waiting.len() as I32;
+  let pos = attractor_compute_attract_pos(&mgr, &a, slot, &rng);
+  let heading = attractor_compute_attract_heading(&a, slot, &rng);
+  let time = attractor_compute_attract_time(&a, false);
+  set_new_attraction(&p, handle, a.attractor_type, pos, heading, time, slot, time_ms, &rng);
+  true
+}
+
+fn attractor_is_head_of_queue_impl(&a: &Attractor, ped_id: I32) -> Bool {
+  if a.attractor_type == ATTRACTOR_SHELTER { return true; }
+  a.waiting.len() > 0 and a.waiting.get(0).assume() == ped_id
+}
+
+pub fn ped_attractor_is_head_of_queue(&mgr: &PedAttractorManager, handle: I32, ped_id: I32) -> Bool {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_is_head_of_queue_impl(&a, ped_id) }
+    None() { false }
+  }
+}
+
+/// CPedAttractor::IsRegisteredWithPed / IsInQueue.
+pub fn ped_attractor_is_registered_with_ped(&mgr: &PedAttractorManager, handle: I32, ped_id: I32) -> Bool {
+  match attractor_get(&mgr, handle) {
+    Some(a) {
+      handle_in_array(&a.waiting, ped_id) or handle_in_array(&a.approaching, ped_id)
+    }
+    None() { false }
+  }
+}
+pub fn ped_attractor_is_in_queue(&mgr: &PedAttractorManager, handle: I32, ped_id: I32) -> Bool {
+  match attractor_get(&mgr, handle) {
+    Some(a) { handle_in_array(&a.waiting, ped_id) }
+    None() { false }
+  }
+}
+
+pub fn ped_attractor_get_no_of_registered_peds(&mgr: &PedAttractorManager, handle: I32) -> N32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { a.waiting.len() + a.approaching.len() }
+    None() { 0 }
+  }
+}
+
+pub fn ped_attractor_get_max_peds(&mgr: &PedAttractorManager, handle: I32) -> N32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.max_peds } None() { 0 } }
+}
+pub fn ped_attractor_get_distance_to_count_seek_done(&mgr: &PedAttractorManager, handle: I32) -> F32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.distance_to_use_attractor } None() { 0.0 } }
+}
+pub fn ped_attractor_get_acceptable_heading(&mgr: &PedAttractorManager, handle: I32) -> F32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.acceptable_heading } None() { 0.0 } }
+}
+pub fn ped_attractor_get_head_of_queue_wait_time(&mgr: &PedAttractorManager, handle: I32) -> F32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) {
+      if a.attractor_type == ATTRACTOR_PIZZA { 2000.0 } else { 0.0 }
+    }
+    None() { 0.0 }
+  }
+}
+pub fn ped_attractor_compute_free_slot(&mgr: &PedAttractorManager, handle: I32) -> N32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.waiting.len() } None() { 0 } }
+}
+
+pub fn ped_attractor_compute_attract_pos_at(
+  &mgr: &PedAttractorManager, handle: I32, qid: I32, &rng: &PedRng,
+) -> Vec3 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_compute_attract_pos(&mgr, &a, qid, &rng) }
+    None() { vec3(0.0, 0.0, 0.0) }
+  }
+}
+pub fn ped_attractor_compute_attract_heading_at(
+  &mgr: &PedAttractorManager, handle: I32, qid: I32, &rng: &PedRng,
+) -> F32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_compute_attract_heading(&a, qid, &rng) }
+    None() { 0.0 }
+  }
+}
+pub fn ped_attractor_compute_attract_time_at(
+  &mgr: &PedAttractorManager, handle: I32, approacher: Bool,
+) -> F32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_compute_attract_time(&a, approacher) }
+    None() { 0.0 }
+  }
+}
+
+/// CPedAttractor::BroadcastDeparture / DeRegisterPed.  `ped_id` identifies
+/// the departing ped record; its objective/wander/money are updated.
+pub fn ped_attractor_broadcast_departure(
+  &mgr: &PedAttractorManager,
+  handle: I32,
+  ped_id: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  if handle < +0 or (handle as N32) >= mgr.attractors.len() { return false; }
+  let &a = mgr.attractors.at(handle as N32).assume();
+  if !a.alive { return false; }
+  let mut_qid: I32 = -1;
+  let i = 0;
+  while i < a.waiting.len() {
+    if a.waiting.get(i).assume() == ped_id { mut_qid = i as I32; }
+    i += 1;
+  }
+  if mut_qid < +0 { return false; }
+  let was_size = a.waiting.len();
+  if a.attractor_type == ATTRACTOR_SHELTER {
+    p.pg1.attractor = -1;
+    p.pg1.position_in_queue = -1;
+    p.pg0.has_already_used_attractor = true;
+    if !attractor_is_using_type(a.effect.pedattr_type, &p) {
+      if p.pg1.ped_state == PED_IDLE or p.pg1.ped_state == PED_NONE {
+        let dir = ped_node_heading_from_vector(0.0 - a.queue_dir.x, 0.0 - a.queue_dir.y);
+        let _ = ped_set_wander_path(&p, dir, &rng);
+      }
+    } else {
+      let _ = ped_set_objective(&p, OBJECTIVE_NONE, time_ms, &rng);
+      let mut_dir: I32 = +0;
+      if mut_qid == +0 { mut_dir = ped_node_heading_from_vector(a.queue_dir.x, a.queue_dir.y); }
+      else { if (mut_qid as N32) == was_size - 1 {
+        mut_dir = ped_node_heading_from_vector(0.0 - a.queue_dir.x, 0.0 - a.queue_dir.y);
+      } else {
+        mut_dir = ped_node_heading_from_vector(0.0 - a.queue_dir.y, 0.0 - a.queue_dir.x);
+      }}
+      let _ = ped_set_wander_path(&p, mut_dir, &rng);
+      attractor_update_departure(&p, a.attractor_type, &rng);
+    }
+  } else {
+    p.pg1.attractor = -1;
+    p.pg1.position_in_queue = -1;
+    p.pg0.has_already_used_attractor = true;
+    if !attractor_is_using_type(a.effect.pedattr_type, &p) {
+      if p.pg1.ped_state == PED_IDLE or p.pg1.ped_state == PED_NONE {
+        let dir = ped_node_heading_from_vector(0.0 - a.queue_dir.x, 0.0 - a.queue_dir.y);
+        let _ = ped_set_wander_path(&p, dir, &rng);
+      }
+    } else {
+      let _ = ped_set_objective(&p, OBJECTIVE_NONE, time_ms, &rng);
+      let mut_dir: I32 = +0;
+      if mut_qid == +0 { mut_dir = ped_node_heading_from_vector(a.queue_dir.x, a.queue_dir.y); }
+      else { if (mut_qid as N32) == was_size - 1 {
+        mut_dir = ped_node_heading_from_vector(0.0 - a.queue_dir.x, 0.0 - a.queue_dir.y);
+      } else {
+        mut_dir = ped_node_heading_from_vector(0.0 - a.queue_dir.y, 0.0 - a.queue_dir.x);
+      }}
+      let _ = ped_set_wander_path(&p, mut_dir, &rng);
+      attractor_update_departure(&p, a.attractor_type, &rng);
+    }
+  }
+  erase_index(&a.waiting, mut_qid as N32);
+  true
+}
+fn erase_index(&list: &Array[I32], idx: N32) {
+  if idx >= list.len() { return; }
+  let n = list.len();
+  let k = idx;
+  while k + 1 < n {
+    list.at(k).assume().* = list.get(k + 1).assume();
+    k += 1;
+  }
+  let _ = list.pop_back();
+}
+
+/// CPedAttractor::DeRegisterPed: removes from approaching queue or broadcasts
+/// departure if waiting.  If this was the last registered ped, manager removes
+/// the attractor from its type list and marks slot inactive.
+pub fn ped_attractor_deregister_ped(
+  &mgr: &PedAttractorManager,
+  handle: I32,
+  ped_id: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  let a = match attractor_get(&mgr, handle) { Some(v) { v } None() { return false; } };
+  let mut_idx: I32 = -1;
+  let i = 0;
+  while i < a.approaching.len() and mut_idx < +0 {
+    if a.approaching.get(i).assume() == ped_id { mut_idx = i as I32; }
+    i += 1;
+  }
+  if mut_idx >= +0 {
+    p.pg1.attractor = -1;
+    p.pg1.position_in_queue = -1;
+    p.pg0.has_already_used_attractor = true;
+    if attractor_is_using_type(a.effect.pedattr_type, &p) {
+      let _ = ped_set_objective(&p, OBJECTIVE_NONE, time_ms, &rng);
+      let dir = ped_node_heading_from_vector(0.0 - a.queue_dir.x, 0.0 - a.queue_dir.y);
+      let _ = ped_set_wander_path(&p, dir, &rng);
+    }
+    let &ma = mgr.attractors.at(handle as N32).assume();
+    erase_index(&ma.approaching, mut_idx as N32);
+  } else {
+    let departing = ped_attractor_broadcast_departure(&mgr, handle, ped_id, &p, time_ms, &rng);
+    if !departing { return false; }
+  }
+  let now = match attractor_get(&mgr, handle) { Some(v) { v } None() { return true; } };
+  if now.waiting.len() + now.approaching.len() == 0 {
+    let ty = now.attractor_type;
+    type_list_remove(&mgr, ty, handle);
+    let at = mgr.attractors.get(handle as N32).assume(); at.alive = false; mgr.attractors.at(handle as N32).assume().* = at;
+    if ty == ATTRACTOR_ICECREAM {
+      let eff = now.effect;
+      ped_attractor_manager_remove_icecream_van_effects(&mgr, &eff);
+    }
+  }
+  true
+}
+pub fn ped_attractor_is_ped_registered_with_effect(
+  &mgr: &PedAttractorManager, ped_id: I32,
+) -> Bool {
+  let ty = 0;
+  while ty < 6 {
+    let list = type_list(&mgr, ty);
+    let i = 0;
+    while i < list.len() {
+      let h = list.get(i).assume();
+      match attractor_get(&mgr, h) {
+        Some(a) {
+          if handle_in_array(&a.waiting, ped_id) or handle_in_array(&a.approaching, ped_id) {
+            return true;
+          }
+        }
+        None() { }
+      }
+      i += 1;
+    }
+    ty += 1;
+  }
+  false
+}
+
+pub fn ped_attractor_manager_has_empty_slot(&mgr: &PedAttractorManager, &effect: &PedEffect) -> Bool {
+  if effect.effect_type != EFFECT_PED_ATTRACTOR { return false; }
+  let pty = effect.pedattr_type;
+  let handle = ped_attractor_manager_find_associated(&mgr, &effect, pty);
+  if handle < +0 { return true; }
+  match attractor_get(&mgr, handle) {
+    Some(a) { a.waiting.len() + a.approaching.len() < a.max_peds }
+    None() { true }
+  }
+}
+
+fn effect_matches(&a: &PedEffect, &b: &PedEffect) -> Bool { ped_effect_eq(&a, &b) }
+
+/// CPedAttractorManager::IsApproachable with explicit world clearance flags.
+pub fn ped_attractor_is_approachable(
+  &effect: &PedEffect,
+  &matrix: &Mat4,
+  &ped: &Ped,
+  line_of_sight_clear: Bool,
+  wander_path_clear: Bool,
+) -> Bool {
+  if effect.effect_type != EFFECT_PED_ATTRACTOR { return false; }
+  if effect.pedattr_type == ATTRACTOR_SHELTER {
+    return line_of_sight_clear;
+  }
+  let vec_use_dir = ped_attractor_compute_use_dir(&effect, &matrix);
+  let vec_effect_pos = ped_attractor_compute_effect_pos(&effect, &matrix);
+  let mut_use_dir = vec_use_dir;
+  let mut_dp = 0.0 - vec3_dot(vec_use_dir, vec_effect_pos);
+  if effect.pedattr_type == ATTRACTOR_ATM or effect.pedattr_type == ATTRACTOR_PIZZA
+    or effect.pedattr_type == ATTRACTOR_ICECREAM {
+    mut_use_dir = vec3_scale(vec_use_dir, -1.0);
+    mut_dp = 0.0 - mut_dp;
+  }
+  if mut_dp + vec3_dot(vec_effect_pos, ped_pos(&ped)) > 0.0 {
+    let mut_ped_to = vec3_normalize(vec3_sub(ped_pos(&ped), vec_effect_pos));
+    if vec3_dot(mut_ped_to, mut_use_dir) > 0.25 and wander_path_clear {
+      return true;
+    }
+  }
+  false
+}
+
+/// CPedAttractorManager::RegisterPedWithAttractor: looks up existing
+/// attractor or creates a new typed one with the exact reference constants.
+pub fn ped_attractor_manager_register_ped_with_attractor(
+  &mgr: &PedAttractorManager,
+  ped_id: I32,
+  &p: &Ped,
+  &effect: &PedEffect,
+  &matrix: &Mat4,
+  line_of_sight_clear: Bool,
+  wander_path_clear: Bool,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> I32 {
+  if effect.effect_type != EFFECT_PED_ATTRACTOR { return -1; }
+  if ped_attractor_is_ped_registered_with_effect(&mgr, ped_id) { return -1; }
+  let ty = effect.pedattr_type;
+  if ty > ATTRACTOR_ICECREAM { return -1; }
+  let list = type_list(&mgr, ty);
+  let mut_found: I32 = -1;
+  let i = 0;
+  while i < list.len() and mut_found < +0 {
+    let h = list.get(i).assume();
+    match attractor_get(&mgr, h) {
+      Some(a) {
+        let v_effect_pos = ped_attractor_compute_effect_pos(&a.effect, &matrix);
+        let same_pos = v_effect_pos.x == a.effect_pos.x
+          and v_effect_pos.y == a.effect_pos.y and v_effect_pos.z == a.effect_pos.z;
+        if effect_matches(&a.effect, &effect) and same_pos {
+          if !ped_attractor_is_approachable(&effect, &matrix, &p, line_of_sight_clear, wander_path_clear) {
+            return -1;
+          }
+          mut_found = h;
+        }
+      }
+      None() { }
+    }
+    i += 1;
+  }
+  if mut_found >= +0 {
+    let _ = ped_attractor_register_ped_id(&mgr, mut_found, ped_id, &p, time_ms, &rng);
+    return mut_found;
+  }
+  if !ped_attractor_is_approachable(&effect, &matrix, &p, line_of_sight_clear, wander_path_clear) {
+    return -1;
+  }
+  let mut_handle: I32 = -1;
+  let max_peds = if ty == ATTRACTOR_ATM { GC_MAX_SIZE_OF_ATM_QUEUE }
+    else { if ty == ATTRACTOR_SEAT { GC_MAX_SIZE_OF_SEAT_QUEUE }
+    else { if ty == ATTRACTOR_STOP { GC_MAX_SIZE_OF_STOP_QUEUE }
+    else { if ty == ATTRACTOR_PIZZA { GC_MAX_SIZE_OF_PIZZA_QUEUE }
+    else { if ty == ATTRACTOR_SHELTER { GC_MAX_SIZE_OF_SHELTER_QUEUE }
+    else { GC_MAX_SIZE_OF_ICECREAM_QUEUE }}}}};
+  let qdist = 1.0;
+  let wait_t = 30000.0;
+  let approach_t = 3000.0;
+  let dist = if ty == ATTRACTOR_SEAT { 0.125 }
+    else { if ty == ATTRACTOR_SHELTER { 0.5 }
+    else { 0.2 }};
+  let heading_diff = if ty == ATTRACTOR_SEAT { 0.1 }
+    else { if ty == ATTRACTOR_SHELTER { 6.28 }
+    else { if ty == ATTRACTOR_ICECREAM { 0.3 }
+    else { if ty == ATTRACTOR_STOP { 0.1 } else { 0.15 } }}};
+  let pos_disp = 0.1;
+  let head_disp = 0.1;
+  let att = attractor_new(
+    ty, &effect, &matrix, max_peds, qdist, wait_t, approach_t,
+    dist, heading_diff, pos_disp, head_disp,
+  );
+  mut_handle = mgr.attractors.len() as I32;
+  mgr.attractors.push_back(att);
+  type_list_push(&mgr, ty, mut_handle);
+  let _ = ped_attractor_register_ped_id(&mgr, mut_handle, ped_id, &p, time_ms, &rng);
+  mut_handle
+}
+
+/// CPedAttractorManager::DeRegisterPed wrapper by ped id.
+pub fn ped_attractor_manager_deregister_ped(
+  &mgr: &PedAttractorManager,
+  ped_id: I32,
+  handle: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  if handle < +0 { return false; }
+  if !ped_attractor_is_ped_registered_with_effect(&mgr, ped_id) { return false; }
+  ped_attractor_deregister_ped(&mgr, handle, ped_id, &p, time_ms, &rng)
+}
+
+pub fn ped_attractor_manager_broadcast_arrival(
+  &mgr: &PedAttractorManager,
+  ped_id: I32,
+  handle: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  if handle < +0 { return false; }
+  if !ped_attractor_is_ped_registered_with_effect(&mgr, ped_id) { return false; }
+  ped_attractor_broadcast_arrival(&mgr, handle, ped_id, &p, time_ms, &rng)
+}
+
+pub fn ped_attractor_manager_broadcast_departure(
+  &mgr: &PedAttractorManager,
+  ped_id: I32,
+  handle: I32,
+  &p: &Ped,
+  time_ms: N32,
+  &rng: &PedRng,
+) -> Bool {
+  if handle < +0 { return false; }
+  if !ped_attractor_is_ped_registered_with_effect(&mgr, ped_id) { return false; }
+  let ok = ped_attractor_broadcast_departure(&mgr, handle, ped_id, &p, time_ms, &rng);
+  if ok {
+    let now = match attractor_get(&mgr, handle) { Some(v) { v } None() { return true; } };
+    if now.waiting.len() + now.approaching.len() == 0 {
+      let ty = now.attractor_type;
+      type_list_remove(&mgr, ty, handle);
+      let at = mgr.attractors.get(handle as N32).assume(); at.alive = false; mgr.attractors.at(handle as N32).assume().* = at;
+      if ty == ATTRACTOR_ICECREAM {
+        let eff = now.effect;
+        ped_attractor_manager_remove_icecream_van_effects(&mgr, &eff);
+      }
+    }
+  }
+  ok
+}
+
+pub fn ped_attractor_waiting_count(&mgr: &PedAttractorManager, handle: I32) -> N32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.waiting.len() } None() { 0 } }
+}
+pub fn ped_attractor_approaching_count(&mgr: &PedAttractorManager, handle: I32) -> N32 {
+  match attractor_get(&mgr, handle) { Some(a) { a.approaching.len() } None() { 0 } }
+}
+pub fn ped_attractor_waiting_ped_at(&mgr: &PedAttractorManager, handle: I32, idx: N32) -> I32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { if idx < a.waiting.len() { a.waiting.get(idx).assume() } else { -1 } }
+    None() { -1 }
+  }
+}
+pub fn ped_attractor_approaching_ped_at(&mgr: &PedAttractorManager, handle: I32, idx: N32) -> I32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { if idx < a.approaching.len() { a.approaching.get(idx).assume() } else { -1 } }
+    None() { -1 }
+  }
+}
+
+pub fn ped_attractor_manager_active_count(&mgr: &PedAttractorManager) -> N32 {
+  let n = 0;
+  let i = 0;
+  while i < mgr.attractors.len() {
+    if mgr.attractors.get(i).assume().alive { n += 1; }
+    i += 1;
+  }
+  n
+}
+
+pub fn ped_attractor_manager_type_count(&mgr: &PedAttractorManager, ty: N32) -> N32 {
+  type_list(&mgr, ty).len()
+}
+
+pub fn ped_attractor_compute_delta_heading(&mgr: &PedAttractorManager, handle: I32, &rng: &PedRng) -> F32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_delta_heading(&a, &rng) }
+    None() { 0.0 }
+  }
+}
+pub fn ped_attractor_compute_delta_pos(&mgr: &PedAttractorManager, handle: I32, &rng: &PedRng) -> F32 {
+  match attractor_get(&mgr, handle) {
+    Some(a) { attractor_delta_pos(&a, &rng) }
+    None() { 0.0 }
+  }
+}

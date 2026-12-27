@@ -15,6 +15,7 @@ without any performance commits.
 Reference snapshot: read-only `vine-city/references/reVC` (250 `.cpp`, 262
 `.h`, ~283,466 lines total) and `vine-city/references/gtavc` (assets/data).
 Cross-links: `slop/REVC_STRUCTURE.md`, `slop/REVC_PORT_INDEX.md`,
+`slop/REVC_PARITY_PEDS.md` (peds slice port status),
 `slop/REVC_FREEROAM.md`, `slop/REVC_FREEROAM_*.md`,
 `slop/REVC_INPUT_WINDOW.md`, `slop/REVC_LOADING_PROGRESS.md`.
 Screenshot evidence: `slop/screenshots/revc_parity_ocean_beach_first.png`
@@ -182,7 +183,7 @@ major methods deferred.
 | `collision/col_model.vi` | `collision/ColModel.cpp/.h` | foundation | `CollisionModel` wrapper (name/name_lower/CColModel from librw geoplg). |
 | `collision/col_store.vi` | `collision/ColStore.cpp`, `core/FileLoader.cpp` (COL subset) | subset-faithful | CollisionDB model store + case-insensitive name map; complete geoplg COL parsing with tolerant byte-scan fallback for damaged/version-stamped streams (peds.col). Deferred: streaming refcounts/buildings col slots. |
 | `collision/collision.vi` | `collision/Collision.cpp` + ColBox/Sphere/Triangle/Line/Point helpers | subset-faithful | CollisionWorld synthetic boxes + placed COL instances/AABB caches; local-space line tests (box/sphere/triangle), capsule sphere/box/triangle resolve; world ground_z/line/sphere queries matching reVC model-space transform/inverse-normal semantics. Deferred: `CColPoint` full fields/material/sphere tri exact reVC, TempColModels, VuCollision asm, collision cache, line-of-sight variant flags. |
-| `peds/ped.vi` | `peds/Ped.cpp/.h` constants + `core/Pad.cpp` mapping | subset-faithful | Ped constants/move/action/state ids, `PedInput`, Pad->PedInput edge/analog/crouch/aim/fire/cycle mapping. Deferred: CPed full state/AI/anim/ragdoll/physics. |
+| `peds/ped.vi` | `peds/Ped.cpp/.h` constants + `core/Pad.cpp` mapping | subset-faithful + peds slice | Ped constants/move/action/state ids, `PedInput`, Pad->PedInput edge/analog/crouch/aim/fire/cycle mapping; full CPed record/state/weapon/look/seek/flee/chat/die/physics API + peds subsystem port tracked in `slop/REVC_PARITY_PEDS.md`. Deferred: anim/ragdoll/remaining integration hooks listed there. |
 | `peds/player_ped.vi` | `peds/PlayerPed.cpp/.h` subset | simplified/faithful subset | On-foot locomotion walk/run/sprint/crouch/aim, turn/accel/air control/jump/gravity/ground snap/wall line+sphere resolve, shooting/melee/reload/cycle via Weapon, enter/exit vehicle hooks, damage/armor/stamina, PlayerEvents. Deferred: actual ped animations/IFP hook, swimming/climb/fall damage, headshots/ped hitboxes, drive-by, vehicle search UI. |
 | `weapons/weapon_info.vi` | `weapons/WeaponInfo.cpp/.h`, `WeaponType.h`, `weapon.dat` | subset-faithful | Exact enum/flag/assoc-group values, WeaponInfo/WeaponDB, weapon.dat parser (26 cols, shot-fire spread, firing-rate override), type/name/flag helpers. |
 | `weapons/weapon.vi` | `weapons/Weapon.cpp/.h` subset | subset-faithful | 10-slot inventory give/equip/select/cycle/reload/ammo/cooldown/RNG seed, hitscan/melee/shotgun pellet traces, deterministic spread, audio hooks omitted. Deferred: projectiles (`ProjectileInfo`, `BulletInfo`, `ShotInfo`), `Explosion`, `WeaponEffects`, flamethrower/rocket/area effects/camera, animation/audio hooks. |
