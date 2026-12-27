@@ -33,9 +33,35 @@ frame; the window stays responsive and queues input events during load.
 
 While startup runs, the host draws a responsive procedural loading screen
 directly into the window (title/subtitle, animated `LOADING...` spinner/dots,
-indeterminate progress bar, elapsed seconds, loading message and controls hint).
-It is rendered at ~15 fps animation cadence while OS input/close events keep
-polling at 60 fps, and disappears as soon as the first real game frame is
+determinate progress bar, current phase/counts/percentage line, loading message
+and controls hint). `play.vi` reports real startup progress through the generic
+`#hivm::loading` wrapper (host ext `hivm:loading:progress`) at phase boundaries
+and once per `gta_vc.dat` directive. Because IVM interactions have no implicit
+source order, startup code uses `loading::report_after(token ^ phase_value,
+stage, current, total)` to tie each report to prior work and chain ordering; the
+standalone `loading::report(stage, current, total)` convenience remains for
+single/independent reports. The host maps fixed stage codes to weighted overall
+progress:
+
+| Stage | Label | Weight | What is counted |
+| --- | --- | --- | --- |
+| 0 | `STARTUP` | 5% | `gta_vc.dat` manifest read/parse (`0/1` → `1/1`) |
+| 1 | `CITY FILES` | 30% | manifest IDE/IPL/COL directives processed (`0/71` → `71/71`) |
+| 2 | `BUILDING CITY` | 10% | placement DB build + sector grid build (`0/2` → `2/2`) |
+| 3 | `LOADING ASSETS` | 15% | handling/weapon/HUD/IMG index/player/IFP/car/wheels/generic TXD milestones |
+| 4 | `STREAMING CITY` | 20% | initial `streaming_update` (`0/1` → `1/1`) |
+| 5 | `UPLOADING FRAME` | 15% | first native frame upload/present (`0/1` → `1/1`) |
+| 6 | `READY` | 5% | startup complete (`1/1`, 100%) |
+
+The bar fills proportionally to the overall percentage (monotonic and clamped;
+e.g. `CITY FILES 18/71 LOADED - 53 LEFT  12%`). If no progress report has
+arrived (other scripts/window probes), the loading screen falls back to the
+animated spinner/dots and indeterminate ping-pong bar. Heavy phases such as
+initial streaming and the first frame upload are reported at stage granularity,
+so the bar holds at the stage boundary while those run.
+
+The screen is rendered at ~15 fps animation cadence while OS input/close events
+keep polling at 60 fps, and disappears as soon as the first real game frame is
 presented (the loading screen never overwrites game frames). It is host-only
 and independent of game assets/renderer, and is disabled automatically for
 `--headless` / not included in `--screenshot` output.
@@ -89,7 +115,8 @@ Covers key/mouse event decoding, one-shot action edges, mouse delta
 accumulation, cap ring overflow counters, and `pad_from_input` /
 `ped_from_input` mapping.
 
-Rust host tests (`InputFeed`, key map, window input pump):
+Rust host tests (`InputFeed`, key map, window input pump, loading progress
+state/bar/stage text):
 
 ```sh
 cargo test --release -p hivm --lib
@@ -105,8 +132,13 @@ cargo test --release -p hivm --lib
 - `run_play.py` — launcher wrapper (windowed or headless smoke).
 - Host plumbing lives in `hivm/src/input.rs` (window event pump),
   `hivm/src/caps.rs` (`InputFeed` -> linear device rings),
-  `hivm/src/loading.rs` (procedural 5x7-font loading screen/animation/bar),
-  `hivm/src/display.rs` (single-present polling per loop so input edges are
-  never skipped; `WindowUpdate` loading -> first-present state machine) and
-  `hivm/src/main.rs` (`--title`, `--windowed`, `--scale`, `--max-presents`,
-  `--no-loading-screen`, `--loading-message`).
+  `hivm/src/loading.rs` (procedural 5x7-font loading screen, progress state
+  `LoadingProgress`/`hivm:loading:progress`, weighted stages, determinate/
+  indeterminate bar),
+  `hivm/hivm/loading/loading.vi` (`loading::report(stage, current, total)`,
+  ordered `loading::report_after(dep, stage, current, total)`, stage
+  constants), `hivm/src/display.rs` (single-present polling per loop so
+  input edges are never skipped; `WindowUpdate` loading -> first-present state
+  machine) and `hivm/src/main.rs` (`--title`, `--windowed`, `--scale`,
+  `--max-presents`, `--no-loading-screen`, `--loading-message`; progress state
+  shared between window loop and IVM worker, also registered in headless).
