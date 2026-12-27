@@ -279,6 +279,37 @@ canonical median `151.056 ms`, fast median `144.582 ms`, **1.045×** median /
 1.051× mean; final PPM SHA `67cc20d3…`. Canonical default path and full
 freeroam/slice parity unchanged.
 
+## Drive demo video result (`exp/revc-integrated` @ `59b29a43`)
+
+Full-city driving demo rendered and published on the integrated branch:
+
+- `python3 vine-city/experiments/revc-render-backend/run_drive_demo.py --keep-frames`
+  completed with exit 0 in **`89.24 s`** render elapsed (down from
+  `755.155 s` on `exp/revc-render-backend`, **~8.46× faster**).
+- `drive_demo_report.json` (`ok: true`, all 17 checks true): `350` ticks,
+  `343` frames, route Littleha `(-1094.50024,-447.617828,10.08323)` ->
+  Little Haiti `(-1031.98181,-307.56427,10.0726385)` (`153.3739 m`,
+  waypoints `14/14`, boundary waypoint `12`, first Little Haiti frame `319`
+  at `tick=327`); streaming `24` sectors loaded / `10` unloaded, `10` initial
+  -> `14` active sectors, models `87` loaded / `81` reused / `0` evicted,
+  txds `37`, collision added `168` / removed `78` / active `90`, warnings
+  `0`; vehicle health `1000.0`, contacts `4`.
+- Media identical to the old demo (same SHA-256): MP4 H.264 yuv420p
+  `640x360`, 30 fps, 343 frames, `11.4333 s`, `3,992,806` bytes
+  (`8c4d2aeec436a7c0c15483a4de1829fef17237da7ca5fe7ee6319d4775c3900f`);
+  GIF `480x270`, 10 fps, 114 frames, `11.4 s`, `7,974,459` bytes
+  (`435fd3ee09326fdf9a62c97bfad5075834b26e2bfa40fef05a6768b26f61a38b`);
+  contact sheet PNG `1956x858`, `7,257,738` bytes.
+- Published link/artifacts:
+  `/var/home/boris/Projects/vine/slop/screenshots/revc-drive/drive_littleha_haiti.mp4`
+  (plus `.gif`, `_contact_sheet.png`, `drive_demo_report.json`), with
+  worktree copies in `vine-city/experiments/revc-render-backend/out/drive/`
+  and `out/drive/`; raw `frame_*.ppm` are not committed.
+- No code fix was needed for the integrated render; the tracked report was
+  refreshed with the new elapsed time and `collision_active` field. Loading
+  screen window capture on `DISPLAY=:1` did not show the minifb window, so no
+  loading PNG was published.
+
 ## Remaining caveats / next steps before/after video render
 
 1. Render command stream still costs ~44 MiB/transient heap vs direct Device
@@ -294,9 +325,10 @@ freeroam/slice parity unchanged.
    wired into free-roam. Raster-fast remains opt-in (`fast_raster = false`
    default) with canonical parity required.
 4. Full 343-frame `drive_demo` video render and `run_drive_demo.py` encoding
-   were not run in this pass (only 12-tick native-backend smoke), to be done
-   by the following video-render pass; `drive_demo.vi`, `run_drive_demo.py`,
-   selectors, loading/input APIs, and native backend are intact.
+   have now been completed on this integrated branch (`89.24 s`, `ok: true`,
+   media hashes identical to the old demo; see section above). `drive_demo.vi`,
+   `run_drive_demo.py`, selectors, loading/input APIs, and native backend are
+   intact.
 5. `read_into_calls`/`cursor_*` counters in final `buffer_stats` are
    slot-local and may be 0/lower-bound after buffers are freed/reused (as
    documented in `REVC_DATA_DMA.md`); data-dma direct reads are covered by
@@ -308,6 +340,8 @@ freeroam/slice parity unchanged.
 
 - `vine-city/experiments/revc-integrated/results/{summary.json,freeroam_bench_raw.json}`
 - `slop/REVC_INTEGRATED.md` (this note; copied to main workspace `slop/`)
+- `slop/REVC_DRIVE_DEMO.md` (updated with integrated rerun; copied to main workspace `slop/`)
+- `vine-city/experiments/revc-render-backend/out/drive/{drive_demo_report.json,drive_demo.log,drive_demo_stats.json}` and published media copies in `slop/screenshots/revc-drive/`
 - `vine-city/experiments/revc-slice/out/{timings.json,freeroam_timings.json,freeroam_verification.json,tests_buffer.log,tests_collision_blob.log}` + `freeroam_run.log` (current run results)
 - `vine-city/experiments/revc-render-backend/out/{bench_raw.json,benchmark.json}`
 - `vine-city/experiments/revc-perf-tiled/results/verification.json`

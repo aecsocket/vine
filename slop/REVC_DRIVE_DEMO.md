@@ -193,6 +193,48 @@ Full native-backend demo (`run_drive_demo.py --keep-frames`):
 - Frames: 343 distinct nonblank PPM frames; contact sheet labels show
   Littleha ... Little Haiti.
 
+## Integrated-branch rerun (`exp/revc-integrated` @ `59b29a43`)
+
+Re-ran the full unmodified demo on the integrated branch/worktree
+`/var/home/boris/Projects/worktrees/vine-city/exp-revc-integrated` (all
+positive perf/memory/raster/input/loading experiments combined + native
+render backend):
+
+```sh
+python3 vine-city/experiments/revc-render-backend/run_drive_demo.py --keep-frames
+```
+
+- Render elapsed: **`89.24 s`** (`render_elapsed_s=89.24` in
+  `drive_demo_report.json`), down from `755.155 s` on
+  `exp/revc-render-backend` (**~8.46× faster**), including full-city load,
+  normalize, 350 ticks and 343 captures. Full command exited 0.
+- Report: `out/drive/drive_demo_report.json` -> `"ok": true`, all 17 checks
+  true; route/streaming/vehicle/frame results are identical to the old run:
+  `ticks=350`, `frames=343`, `capture_every_ticks=1`, `source_fps=30.0`,
+  start `(-1094.50024,-447.617828,10.08323)` Littleha -> end
+  `(-1031.98181,-307.56427,10.0726385)` Little Haiti, `153.3739 m`,
+  waypoints `14/14`, boundary waypoint `12`, first Little Haiti frame `319`
+  at `tick=327`; streaming initial `10` / final `14` sectors, loaded `24`,
+  unloaded `10`, models `87` loaded / `81` reused / `0` evicted, txds `37`,
+  collision added `168` / removed `78` / active `90`, warnings `0`; vehicle
+  health `1000.0`, contacts `4`.
+- Media is byte-for-byte identical to the old run (same SHA-256): MP4 H.264
+  yuv420p `640x360`, 30 fps, 343 frames, `11.4333 s`, `3,992,806` bytes,
+  `2,793,800` bps (`8c4d2aeec436a7c0c15483a4de1829fef17237da7ca5fe7ee6319d4775c3900f`);
+  GIF `480x270`, 10 fps, 114 frames, `11.4 s`, `7,974,459` bytes
+  (`435fd3ee09326fdf9a62c97bfad5075834b26e2bfa40fef05a6768b26f61a38b`);
+  contact sheet PNG `1956x858`, `7,257,738` bytes.
+- Output artifacts (worktree copies in both
+  `vine-city/experiments/revc-render-backend/out/drive/` and `out/drive/`,
+  published copies in `/var/home/boris/Projects/vine/slop/screenshots/revc-drive/`):
+  `drive_littleha_haiti.mp4`, `drive_littleha_haiti.gif`,
+  `drive_littleha_haiti_contact_sheet.png`, `drive_demo_report.json`.
+- Caveat: the native backend renders the same frames with identical media
+  hashes, confirming parity, while the integrated runtime cuts render wall
+  time to ~1.5 min. A windowed loading-screen preview capture was attempted
+  on `DISPLAY=:1`, but the X11 root capture did not show the minifb window;
+  `slop/screenshots/revc-drive/loading_screen.png` was not added.
+
 ## How to reproduce
 
 ```sh
