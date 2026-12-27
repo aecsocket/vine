@@ -21,7 +21,10 @@ OUT = HERE / "out"
 GTVC = ROOT / "vine-city/references/gtavc"
 LIB = ROOT / "vine-city/revc"
 CLEAR_RGB = (0x9F, 0xC5, 0xE8)
-GOLDEN_FREEROAM_HASH = 249653925  # measured free-roam scenario state hash
+# Measured free-roam scenario state hash at branch base f8bdfd02 (before HUD
+# wiring; identical with authentic HUD tiles/icon rendering). The earlier
+# 249653925 value predated the merged car/ped/camera parity branches.
+GOLDEN_FREEROAM_HASH = 3887357173
 
 EXPECTED_LAYOUT = [
     "revc.vi",
@@ -189,6 +192,24 @@ def check_runtime_wiring(r: Results, s: dict):
             "player_anim_runtime loaded=true" in log
             and "freeroam_runtime anim_loaded=true" in log,
             "freeroam runtime diagnostics present")
+    r.check("runtime.hud_draw_ex_radar_tiles_icons_wired",
+            all(tok in play for tok in (
+                "hud_draw_ex", "radar_tiles_load_from_img",
+                "hud_runtime_load_weapon_icons"))
+            and all(tok in freeroam for tok in (
+                "hud_draw_ex", "radar_tiles_load_from_img",
+                "hud_runtime_load_weapon_icons"))
+            and "hud_draw(" not in play and "hud_draw(" not in freeroam
+            and all(tok in bridge for tok in (
+                "hud_runtime_load_weapon_icon", "hud_assets_set_weapon_icon",
+                "radar_range_for_speed")),
+            "play/freeroam draw through hud_draw_ex with real radar tiles/icons")
+    r.check("runtime.freeroam_hud_authentic_assets_log",
+            "freeroam_hud radar_tiles=64 count=64" in log
+            and "colt45_icon=true" in log
+            and "freeroam_hud_runtime tiles=64 tiles_count=64" in log
+            and "colt45=true" in log,
+            "freeroam HUD asset/runtime log markers present")
 
 def check_unit_logs(r: Results):
     for name, marker in UNIT_MARKERS:

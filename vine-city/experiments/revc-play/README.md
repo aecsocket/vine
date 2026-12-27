@@ -174,9 +174,12 @@ cargo test --release -p hivm --lib
 - `play_input.vi` — pure input decoder and reVC `Pad`/`PedInput` builders
   over `#hivm::caps::{Keyboard, Mouse}` rings.
 - `runtime_bridge.vi` — C-1 integration adapter: ported AnimManager/
-  AnimBlendClumpData animation runtime -> librw HAnimRig pose bridge, and
+  AnimBlendClumpData animation runtime -> librw HAnimRig pose bridge,
   ported CameraRig/CamTrack mode processors with explicit input/world-avoid
-  contexts for `play.vi` and `revc-slice/freeroam.vi`.
+  contexts, and the persistent `HudRuntime` (CHud extra/flash state, aim
+  camera snapshot, radar origin/range/heading, 64 real `gta3.img` radar tiles
+  and per-weapon model-TXD icon loading/registration) used by `play.vi` and
+  `revc-slice/freeroam.vi` with `hud_draw_ex`.
 - `tests_play_input.vi` — deterministic input mapping checks.
 - `run_play.py` — launcher wrapper (windowed or headless smoke).
 - Host plumbing lives in `hivm/src/input.rs` (window event pump),
