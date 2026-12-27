@@ -10,8 +10,9 @@ use #root::data::Array;
 use #hivm::buffer::Buffer;
 use #librw::gta::text::{buffer_lines, fields_of_line};
 use #revc::math::{
-  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_2d,
-  vec3_normalize, atan2_f32, sin_f32, cos_f32,
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_2d,
+  vec3_length_sq, vec3_dot, vec3_cross, vec3_normalize, mat4_identity,
+  atan2_f32, sin_f32, cos_f32, PI, TWO_PI,
 };
 use #revc::collision::{
   CollisionDB, CollisionWorld, CollisionHit, collision_hit_miss,
@@ -31,13 +32,86 @@ use #revc::weapons::weapon_info::{
   WEAPONTYPE_SPAS12_SHOTGUN,
   WEAPONTYPE_STUBBY_SHOTGUN,
   WEAPONTYPE_UNARMED,
+  WEAPONTYPE_GRENADE,
+  WEAPONTYPE_DETONATOR_GRENADE,
+  WEAPONTYPE_TEARGAS,
+  WEAPONTYPE_MOLOTOV,
+  WEAPONTYPE_ROCKET,
+  WEAPONTYPE_ROCKETLAUNCHER,
+  WEAPONTYPE_FLAMETHROWER,
+  WEAPONTYPE_DETONATOR,
+  WEAPONTYPE_CAMERA,
+  WEAPONTYPE_COLT45,
+  WEAPONTYPE_PYTHON,
+  WEAPONTYPE_SHOTGUN,
+  WEAPONTYPE_TEC9,
+  WEAPONTYPE_UZI,
+  WEAPONTYPE_SILENCED_INGRAM,
+  WEAPONTYPE_MP5,
+  WEAPONTYPE_M4,
+  WEAPONTYPE_RUGER,
+  WEAPONTYPE_SNIPERRIFLE,
+  WEAPONTYPE_LASERSCOPE,
+  WEAPONTYPE_M60,
+  WEAPONTYPE_MINIGUN,
+  WEAPONTYPE_HELICANNON,
   WEAPON_FIRE_INSTANT_HIT,
+  WEAPON_FIRE_PROJECTILE,
+  WEAPON_FIRE_AREA_EFFECT,
+  WEAPON_FIRE_CAMERA,
   WEAPON_FIRE_MELEE,
   WeaponDB,
   WeaponInfo,
   weapon_db_info,
   weapon_type_is_shotgun,
 };
+use #revc::weapons::weapon_effects::{
+  WeaponEffects, WeaponHooks, weapon_effects_new, weapon_effects_init,
+  weapon_effects_shutdown, weapon_effects_mark_target,
+  weapon_effects_clear_crosshair, weapon_effects_render,
+  weapon_hooks_audio, weapon_hooks_particle, weapon_hooks_damage,
+  weapon_hooks_world, weapon_hooks_event,
+  WKH_REGISTER_EVENT, WKH_POINT_LIGHT, WKH_START_FIRE, WKH_OBJECT_DAMAGE,
+  WKH_MOVING_LIST_ADD, WKH_BLOW_UP_EXPLOSIVE,
+};
+use #revc::weapons::shot_info::{
+  ShotInfoStore, ShotUpdateCtx, ShotNearPed, shot_info_store_new,
+  shot_info_add_shot, shot_info_update, shot_update_ctx_new,
+};
+use #revc::weapons::explosion::{
+  ExplosionManager, ExplosionContext, explosion_manager_new, explosion_initialise,
+  explosion_shutdown, explosion_add, explosion_update, explosion_clear_all,
+  explosion_get_active_counter, explosion_reset_active_counter,
+  explosion_get_type, explosion_does_make_sound, explosion_get_position,
+  explosion_test_in_area, explosion_remove_all_in_area,
+  explosion_ctx_new,
+  EXPLOSION_GRENADE, EXPLOSION_MOLOTOV, EXPLOSION_ROCKET, EXPLOSION_CAR,
+  EXPLOSION_CAR_QUICK, EXPLOSION_BOAT, EXPLOSION_HELI, EXPLOSION_HELI2,
+  EXPLOSION_MINE, EXPLOSION_BARREL, EXPLOSION_TANK_GRENADE, EXPLOSION_HELI_BOMB,
+};
+use #revc::weapons::bullet_info::{
+  BulletInfoStore, BulletUpdateCtx, BulletWorldProbe, bullet_info_new,
+  bullet_info_add_bullet, bullet_info_update, bullet_world_probe_miss,
+  bullet_test_for_sniper_bullet, bullet_update_ctx_new,
+  bullet_info_get, bullet_store_count,
+  ENTITY_TYPE_BUILDING, ENTITY_TYPE_VEHICLE, ENTITY_TYPE_PED,
+  ENTITY_TYPE_OBJECT, ENTITY_TYPE_DUMMY,
+};
+use #revc::weapons::projectile_info::{
+  ProjectileInfoStore, ProjectileAddCtx, ProjectileUpdateCtx,
+  projectile_info_store_new, projectile_info_add_projectile,
+  projectile_info_remove_projectile, projectile_info_remove_not_add,
+  projectile_info_update, projectile_info_is_in_range,
+  projectile_info_remove_detonator_projectiles, projectile_info_remove_all,
+  projectile_info_remove_if_projectile, projectile_info_get,
+  projectile_info_in_use_count, projectile_add_ctx_new,
+  projectile_update_ctx_new,
+};
+use #revc::objects::object::{
+  Object, is_explosive_thing_model, MI_EXPLODINGBARREL,
+  object_position, object_get_model_index, object_apply_move_force,
+};
+use #revc::entities::physical::physical_apply_move_force;
 
 // ---------------------------------------------------------------------------
 // WeaponState inventory + timers
@@ -738,4 +812,903 @@ pub fn weapon_state_current_info(&w: &WeaponState, &db: &WeaponDB) -> WeaponInfo
 
 pub fn weapon_state_is_type_melee(&w: &WeaponState, &db: &WeaponDB) -> Bool {
   weapon_db_info(&db, w.weapon_type).fire_type == WEAPON_FIRE_MELEE
+}
+
+// ---------------------------------------------------------------------------
+// Full weapon runtime integration (reVC Weapon.cpp Fire/Update breadth)
+// ---------------------------------------------------------------------------
+
+// CCam mode values (core/Camera.h) used by weapon fire checks.
+pub const CAMERA_MODE_NONE: N32 = 0;
+pub const CAMERA_MODE_GTACLASSIC: N32 = 2;
+pub const CAMERA_MODE_SNIPER: N32 = 7;
+pub const CAMERA_MODE_ROCKETLAUNCHER: N32 = 8;
+pub const CAMERA_MODE_1STPERSON: N32 = 16;
+pub const CAMERA_MODE_M16_1STPERSON: N32 = 34;
+pub const CAMERA_MODE_SNIPER_RUNABOUT: N32 = 39;
+pub const CAMERA_MODE_ROCKETLAUNCHER_RUNABOUT: N32 = 40;
+pub const CAMERA_MODE_M16_1STPERSON_RUNABOUT: N32 = 42;
+pub const CAMERA_MODE_HELICANNON_1STPERSON: N32 = 45;
+pub const CAMERA_MODE_CAMERA: N32 = 46;
+
+// Audio ids (weapons/Weapon.cpp / audio_enums.h subset).
+pub const SOUND_WEAPON_SHOT_FIRED: N32 = 100;
+pub const SOUND_WEAPON_FLAMETHROWER_FIRE: N32 = 101;
+pub const SOUND_WEAPON_RELOAD: N32 = 102;
+pub const SOUND_MELEE_ATTACK_START: N32 = 103;
+pub const SOUND_WEAPON_HIT_PED: N32 = 200;
+pub const SOUND_WEAPON_HIT_VEHICLE: N32 = 201;
+pub const SOUND_PED_BULLET_HIT: N32 = 202;
+
+// Particle ids used by Weapon.cpp fire/impact hooks.
+pub const PARTICLE_SPARK: N32 = 0;
+pub const PARTICLE_FIREBALL: N32 = 14;
+pub const PARTICLE_GUNFLASH: N32 = 15;
+pub const PARTICLE_GUNFLASH_NOANIM: N32 = 16;
+pub const PARTICLE_GUNSMOKE2: N32 = 18;
+pub const PARTICLE_HELI_ATTACK: N32 = 56;
+pub const PARTICLE_BULLETHIT_SMOKE: N32 = 70;
+pub const PARTICLE_GUNSHELL: N32 = 72;
+
+// Script/CWorld event ids recorded through hooks.
+pub const EVENT_GUNSHOT: N32 = 10;
+pub const EVENT_EXPLOSION: N32 = 11;
+
+pub struct* WeaponRuntime(pub {
+  projectiles: ProjectileInfoStore,
+  explosions: ExplosionManager,
+  shots: ShotInfoStore,
+  bullets: BulletInfoStore,
+  effects: WeaponEffects,
+});
+
+/// CWeapon::InitialiseWeapons: initialise projectile/shot/explosion/bullet
+/// stores + weapon effects crosshair.
+pub fn weapon_runtime_new() -> WeaponRuntime {
+  let rt = WeaponRuntime({
+    projectiles: projectile_info_store_new(),
+    explosions: explosion_manager_new(),
+    shots: shot_info_store_new(),
+    bullets: bullet_info_new(),
+    effects: weapon_effects_new(),
+  });
+  explosion_initialise(&rt.explosions);
+  weapon_effects_init(&rt.effects);
+  rt
+}
+
+pub fn weapon_runtime_initialise(&rt: &WeaponRuntime, &hooks: &WeaponHooks) {
+  explosion_clear_all(&rt.explosions);
+  rt.explosions.audio_handle = +1;
+  explosion_initialise(&rt.explosions);
+  weapon_effects_init(&rt.effects);
+  let _ = hooks;
+}
+
+/// CWeapon::ShutdownWeapons.
+pub fn weapon_runtime_shutdown(&rt: &WeaponRuntime, &hooks: &WeaponHooks) {
+  explosion_shutdown(&rt.explosions, &hooks);
+  weapon_effects_shutdown(&rt.effects);
+  projectile_info_remove_all(&rt.projectiles, &hooks);
+}
+
+pub struct* WeaponFireCtx(pub {
+  time_ms: N32,
+  shooter_handle: I32,
+  shooter_pos: Vec3,
+  shooter_forward: Vec3,
+  shooter_up: Vec3,
+  shooter_matrix: Mat4,
+  shooter_move_speed: Vec3,
+  shooter_is_player: Bool,
+  shooter_is_ped: Bool,
+  shooter_is_vehicle: Bool,
+  shooter_model: I32,
+  camera_mode: N32,
+  camera_source: Vec3,
+  camera_front: Vec3,
+  camera_up: Vec3,
+  camera_right: Vec3,
+  using_third_person_mouse: Bool,
+  chair_mult_x: F32,
+  chair_mult_y: F32,
+  camera_fov: F32,
+  aspect_ratio: F32,
+  attack_button_counter: F32,
+  has_seek_target: Bool,
+  seek_target_distance: F32,
+});
+
+pub fn weapon_fire_ctx_new() -> WeaponFireCtx {
+  WeaponFireCtx({
+    time_ms: 0,
+    shooter_handle: -1,
+    shooter_pos: vec3(0.0, 0.0, 0.0),
+    shooter_forward: vec3(0.0, 1.0, 0.0),
+    shooter_up: vec3(0.0, 0.0, 1.0),
+    shooter_matrix: mat4_identity(),
+    shooter_move_speed: vec3(0.0, 0.0, 0.0),
+    shooter_is_player: false,
+    shooter_is_ped: true,
+    shooter_is_vehicle: false,
+    shooter_model: -1,
+    camera_mode: CAMERA_MODE_NONE,
+    camera_source: vec3(0.0, 0.0, 0.0),
+    camera_front: vec3(0.0, 1.0, 0.0),
+    camera_up: vec3(0.0, 0.0, 1.0),
+    camera_right: vec3(1.0, 0.0, 0.0),
+    using_third_person_mouse: false,
+    chair_mult_x: 0.5,
+    chair_mult_y: 0.5,
+    camera_fov: 70.0,
+    aspect_ratio: 1.3333334,
+    attack_button_counter: 0.0,
+    has_seek_target: false,
+    seek_target_distance: 0.0,
+  })
+}
+
+pub struct* WeaponFireResult(pub {
+  fired: Bool,
+  shot: ShotResult,
+  projectile_created: Bool,
+  projectile_slot: I32,
+  shot_added: Bool,
+  bullet_created: Bool,
+  reload_started: Bool,
+});
+
+pub fn weapon_fire_result_empty() -> WeaponFireResult {
+  WeaponFireResult({
+    fired: false,
+    shot: shot_result_none(),
+    projectile_created: false,
+    projectile_slot: -1,
+    shot_added: false,
+    bullet_created: false,
+    reload_started: false,
+  })
+}
+
+pub struct* WeaponUpdateCtx(pub {
+  time_ms: N32,
+  time_step: F32,
+  frame_counter: N32,
+  shot: ShotUpdateCtx,
+  bullet: BulletUpdateCtx,
+  projectile: ProjectileUpdateCtx,
+  explosion: ExplosionContext,
+});
+
+pub fn weapon_update_ctx_new() -> WeaponUpdateCtx {
+  WeaponUpdateCtx({
+    time_ms: 0,
+    time_step: 1.0,
+    frame_counter: 0,
+    shot: shot_update_ctx_new(),
+    bullet: bullet_update_ctx_new(),
+    projectile: projectile_update_ctx_new(),
+    explosion: explosion_ctx_new(),
+  })
+}
+
+pub fn weapon_update_ctx_set_time(
+  &ctx: &WeaponUpdateCtx,
+  time_ms: N32,
+  time_step: F32,
+  frame_counter: N32,
+) {
+  ctx.time_ms = time_ms;
+  ctx.time_step = time_step;
+  ctx.frame_counter = frame_counter;
+  ctx.shot.time_ms = time_ms;
+  ctx.shot.time_step = time_step;
+  ctx.shot.frame_counter = frame_counter;
+  ctx.bullet.time_ms = time_ms;
+  ctx.bullet.time_step = time_step;
+  ctx.projectile.time_ms = time_ms;
+  ctx.projectile.time_step = time_step;
+  ctx.explosion.time_ms = time_ms;
+  ctx.explosion.time_step = time_step;
+  ctx.explosion.frame_counter = frame_counter;
+}
+
+fn camera_mode_allows_rocket_fire(mode: N32) -> Bool {
+  mode == CAMERA_MODE_M16_1STPERSON
+    or mode == CAMERA_MODE_SNIPER
+    or mode == CAMERA_MODE_ROCKETLAUNCHER
+    or mode == CAMERA_MODE_M16_1STPERSON_RUNABOUT
+    or mode == CAMERA_MODE_SNIPER_RUNABOUT
+    or mode == CAMERA_MODE_ROCKETLAUNCHER_RUNABOUT
+}
+
+fn camera_mode_allows_sniper_fire(mode: N32) -> Bool {
+  mode == CAMERA_MODE_M16_1STPERSON
+    or mode == CAMERA_MODE_SNIPER
+    or mode == CAMERA_MODE_CAMERA
+    or mode == CAMERA_MODE_ROCKETLAUNCHER
+    or mode == CAMERA_MODE_M16_1STPERSON_RUNABOUT
+    or mode == CAMERA_MODE_SNIPER_RUNABOUT
+    or mode == CAMERA_MODE_ROCKETLAUNCHER_RUNABOUT
+}
+
+fn camera_mode_allows_m16_fire(mode: N32) -> Bool {
+  camera_mode_allows_sniper_fire(mode) or mode == CAMERA_MODE_HELICANNON_1STPERSON
+}
+
+fn weapon_is_ballistic_stats_type(t: N32) -> Bool {
+  t == WEAPONTYPE_COLT45 or t == WEAPONTYPE_PYTHON or t == WEAPONTYPE_SHOTGUN
+    or t == WEAPONTYPE_SPAS12_SHOTGUN or t == WEAPONTYPE_STUBBY_SHOTGUN
+    or t == WEAPONTYPE_TEC9 or t == WEAPONTYPE_UZI
+    or t == WEAPONTYPE_SILENCED_INGRAM or t == WEAPONTYPE_MP5
+    or t == WEAPONTYPE_M4 or t == WEAPONTYPE_RUGER
+    or t == WEAPONTYPE_SNIPERRIFLE or t == WEAPONTYPE_LASERSCOPE
+    or t == WEAPONTYPE_M60 or t == WEAPONTYPE_MINIGUN
+}
+
+fn weapon_is_explosive_stats_type(t: N32) -> Bool {
+  t == WEAPONTYPE_GRENADE or t == WEAPONTYPE_DETONATOR_GRENADE
+    or t == WEAPONTYPE_MOLOTOV or t == WEAPONTYPE_ROCKET
+    or t == WEAPONTYPE_ROCKETLAUNCHER or t == WEAPONTYPE_DETONATOR
+    or t == WEAPONTYPE_HELICANNON
+}
+
+fn runtime_consume_round(
+  &w: &WeaponState,
+  &info: &WeaponInfo,
+) -> Bool {
+  w.clip_ammo -= +1;
+  w.shot_counter += 1;
+  w.aiming = false;
+  let rate = if info.firing_rate > 0 { info.firing_rate as F32 } else { 0.0 };
+  w.cooldown_ms = rate;
+  let mut_reload_started = false;
+  if w.clip_ammo <= +0 {
+    if w.reserve_ammo > +0 and info.reload > 0 {
+      w.reload_ms = info.reload as F32;
+      w.state = WEAPONSTATE_RELOADING;
+      mut_reload_started = true;
+    } else {
+      if w.reserve_ammo > +0 {
+        let cap = info.ammo as I32;
+        let space = cap - w.clip_ammo;
+        let moved = if space < w.reserve_ammo { space } else { w.reserve_ammo };
+        if moved > +0 {
+          w.clip_ammo += moved;
+          w.reserve_ammo -= moved;
+        }
+        w.state = WEAPONSTATE_READY;
+      } else {
+        w.state = WEAPONSTATE_OUT_OF_AMMO;
+      }
+    }
+  } else {
+    if rate > 0.0 { w.state = WEAPONSTATE_FIRING; }
+    else { w.state = WEAPONSTATE_READY; }
+  }
+  weapon_state_store_active(&w);
+  mut_reload_started
+}
+
+fn runtime_trigger_reload_if_empty(
+  &w: &WeaponState,
+  &db: &WeaponDB,
+) -> Bool {
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE { return false; }
+  if w.clip_ammo > +0 { return false; }
+  if w.reserve_ammo <= +0 {
+    w.state = WEAPONSTATE_OUT_OF_AMMO;
+    weapon_state_store_active(&w);
+    return false;
+  }
+  if weapon_state_reload(&w, &db) { true } else { false }
+}
+
+fn runtime_record_fire_effects(
+  &db: &WeaponDB,
+  weapon_type: N32,
+  &shot: &ShotResult,
+  &ctx: &WeaponFireCtx,
+  &hooks: &WeaponHooks,
+) {
+  let info = weapon_db_info(&db, weapon_type);
+  if !shot.fired { return; }
+  hooks.fired_shots += 1;
+  if info.fire_type == WEAPON_FIRE_MELEE {
+    weapon_hooks_audio(
+      &hooks, SOUND_MELEE_ATTACK_START, ctx.shooter_handle,
+      weapon_type, ctx.shooter_pos,
+    );
+    if shot.hit {
+      weapon_hooks_particle(
+        &hooks, PARTICLE_SPARK, shot.hit_point, shot.normal, 0.05, 0, 0.0, 0, 0,
+      );
+    }
+    return;
+  }
+  if info.fire_type == WEAPON_FIRE_CAMERA { return; }
+  if weapon_is_ballistic_stats_type(weapon_type) {
+    hooks.stats_rounds_fired += 1;
+  }
+  if weapon_is_explosive_stats_type(weapon_type) {
+    hooks.stats_kgs_explosives += 1;
+  }
+  weapon_hooks_audio(
+    &hooks, SOUND_WEAPON_SHOT_FIRED, ctx.shooter_handle, weapon_type,
+    ctx.shooter_pos,
+  );
+  let ahead = ctx.shooter_forward;
+  if weapon_type == WEAPONTYPE_M4 or weapon_type == WEAPONTYPE_RUGER
+    or weapon_type == WEAPONTYPE_M60 or weapon_type == WEAPONTYPE_MINIGUN
+    or weapon_type == WEAPONTYPE_HELICANNON
+  {
+    let gunflash_pos = ctx.shooter_pos;
+    weapon_hooks_particle(
+      &hooks, PARTICLE_GUNFLASH_NOANIM, gunflash_pos, vec3(0.0, 0.0, 0.0),
+      0.08, 0, 0.0, 0, 0,
+    );
+    weapon_hooks_particle(
+      &hooks, PARTICLE_GUNSMOKE2, gunflash_pos,
+      vec3(ahead.x * 0.15, ahead.y * 0.15, 0.0), 0.015, 0, 0.0, 0, 0,
+    );
+    weapon_hooks_particle(
+      &hooks, PARTICLE_GUNSHELL,
+      vec3_add(ctx.shooter_pos, vec3_scale(ahead, -0.65)),
+      vec3_scale(ahead, 0.05), 0.02, 0, 0.0, 0, 0,
+    );
+  } else {
+    if weapon_type == WEAPONTYPE_UZI or weapon_type == WEAPONTYPE_TEC9
+      or weapon_type == WEAPONTYPE_SILENCED_INGRAM or weapon_type == WEAPONTYPE_MP5
+    {
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNFLASH_NOANIM, ctx.shooter_pos,
+        vec3(0.0, 0.0, 0.0), 0.07, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNFLASH_NOANIM,
+        vec3_add(ctx.shooter_pos, vec3_scale(ahead, 0.06)),
+        vec3(0.0, 0.0, 0.0), 0.05, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNSMOKE2, ctx.shooter_pos,
+        vec3(ahead.x * 0.15, ahead.y * 0.15, 0.0), 0.015, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNSHELL,
+        vec3_add(ctx.shooter_pos, vec3_scale(ahead, -0.2)),
+        vec3_scale(ahead, 0.05), 0.015, 0, 0.0, 0, 0,
+      );
+    } else {
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNFLASH_NOANIM, ctx.shooter_pos,
+        vec3(0.0, 0.0, 0.0), 0.06, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNFLASH_NOANIM,
+        vec3_add(ctx.shooter_pos, vec3_scale(ahead, 0.06)),
+        vec3(0.0, 0.0, 0.0), 0.04, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNSMOKE2, ctx.shooter_pos,
+        vec3(ahead.x * 0.10, ahead.y * 0.10, 0.0), 0.005, 0, 0.0, 0, 0,
+      );
+      weapon_hooks_particle(
+        &hooks, PARTICLE_GUNSHELL,
+        vec3_add(ctx.shooter_pos, vec3_scale(ahead, -0.2)),
+        vec3_scale(ahead, 0.05), 0.015, 0, 0.0, 0, 0,
+      );
+    }
+  }
+  if shot.hit {
+    weapon_hooks_particle(
+      &hooks, PARTICLE_BULLETHIT_SMOKE, shot.hit_point, shot.normal,
+      0.1, 0, 0.0, 0, 0,
+    );
+    weapon_hooks_audio(&hooks, 40, -1, 0, shot.hit_point);
+  }
+}
+
+fn runtime_los_clear(
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  source: Vec3,
+  target: Vec3,
+) -> Bool {
+  let hit = collision_world_line(&cdb, &cw, source, target);
+  !hit.hit
+}
+
+fn runtime_fire_projectile_impl(
+  &rt: &WeaponRuntime,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  weapon_type: N32,
+  origin: Vec3,
+  power: F32,
+  &ctx: &WeaponFireCtx,
+  &hooks: &WeaponHooks,
+) -> Bool {
+  let mut_source = origin;
+  let mut_target = origin;
+  let mut_projectile_type = weapon_type;
+  if weapon_type == WEAPONTYPE_ROCKETLAUNCHER {
+    mut_projectile_type = WEAPONTYPE_ROCKET;
+    if ctx.shooter_is_ped and ctx.shooter_is_player {
+      if !camera_mode_allows_rocket_fire(ctx.camera_mode) {
+        return false;
+      }
+      mut_source = vec3_add(mut_source, ctx.camera_front);
+    } else {
+      mut_source = vec3_add(mut_source, ctx.shooter_forward);
+    }
+    mut_target = mut_source;
+  } else {
+    let dotv = vec3_dot(
+      vec3_sub(mut_source, ctx.shooter_pos), ctx.shooter_forward,
+    );
+    if dotv < 0.3 {
+      mut_source = vec3_add(
+        mut_source, vec3_scale(ctx.shooter_forward, 0.3 - dotv),
+      );
+    }
+    mut_target = mut_source;
+    if mut_target.z - ctx.shooter_pos.z > 0.0 {
+      mut_target = vec3_add(mut_target, vec3_scale(ctx.shooter_forward, 0.6));
+    }
+    let local = vec3_sub(mut_source, ctx.shooter_pos);
+    let proj = vec3_dot(local, ctx.shooter_forward);
+    mut_source = vec3_sub(mut_source, vec3_scale(ctx.shooter_forward, proj));
+  }
+  if !runtime_los_clear(&cdb, &cw, mut_source, mut_target) {
+    if weapon_type != WEAPONTYPE_GRENADE {
+      let ectx = explosion_ctx_new();
+      projectile_info_remove_not_add(
+        ctx.shooter_handle, mut_projectile_type, mut_source,
+        &rt.explosions, &ectx, &hooks,
+      );
+    } else {
+      if ctx.shooter_is_ped {
+        let fallback = vec3(
+          ctx.shooter_pos.x - ctx.shooter_forward.x,
+          ctx.shooter_pos.y - ctx.shooter_forward.y,
+          ctx.shooter_pos.z - 0.4,
+        );
+        let sh = collision_world_sphere(&cdb, &cw, fallback, 0.5, 0.0);
+        if !sh.hit {
+          let ac = projectile_add_ctx_new();
+          ac.time_ms = ctx.time_ms;
+          ac.source_handle = ctx.shooter_handle;
+          ac.source_pos = ctx.shooter_pos;
+          ac.forward = ctx.shooter_forward;
+          ac.up = ctx.shooter_up;
+          ac.matrix = ctx.shooter_matrix;
+          ac.move_speed = ctx.shooter_move_speed;
+          ac.is_ped = ctx.shooter_is_ped;
+          ac.is_player = ctx.shooter_is_player;
+          ac.is_vehicle = ctx.shooter_is_vehicle;
+          ac.source_model = ctx.shooter_model;
+          ac.camera_front = ctx.camera_front;
+          ac.camera_up = ctx.camera_up;
+          ac.camera_right = ctx.camera_right;
+          ac.has_seek_target = false;
+          let _ = projectile_info_add_projectile(
+            &rt.projectiles, mut_projectile_type, fallback, 0.0, &ac, &hooks,
+          );
+        } else {
+          let ectx = explosion_ctx_new();
+          projectile_info_remove_not_add(
+            ctx.shooter_handle, WEAPONTYPE_GRENADE, mut_source,
+            &rt.explosions, &ectx, &hooks,
+          );
+        }
+      }
+    }
+  } else {
+    let ac = projectile_add_ctx_new();
+    ac.time_ms = ctx.time_ms;
+    ac.source_handle = ctx.shooter_handle;
+    ac.source_pos = ctx.shooter_pos;
+    ac.forward = ctx.shooter_forward;
+    ac.up = ctx.shooter_up;
+    ac.matrix = ctx.shooter_matrix;
+    ac.move_speed = ctx.shooter_move_speed;
+    ac.is_ped = ctx.shooter_is_ped;
+    ac.is_player = ctx.shooter_is_player;
+    ac.is_vehicle = ctx.shooter_is_vehicle;
+    ac.source_model = ctx.shooter_model;
+    ac.camera_front = ctx.camera_front;
+    ac.camera_up = ctx.camera_up;
+    ac.camera_right = ctx.camera_right;
+    ac.has_seek_target = ctx.has_seek_target;
+    let _ = projectile_info_add_projectile(
+      &rt.projectiles, mut_projectile_type, mut_source, power, &ac, &hooks,
+    );
+  }
+  if ctx.shooter_is_ped {
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, ctx.shooter_handle, mut_source,
+      1000.0, 0.0, EVENT_GUNSHOT,
+    );
+  } else {
+    if ctx.shooter_is_vehicle {
+      weapon_hooks_world(
+        &hooks, WKH_REGISTER_EVENT, ctx.shooter_handle, mut_source,
+        1000.0, 0.0, EVENT_GUNSHOT,
+      );
+    }
+  }
+  true
+}
+
+fn find_third_person_target(
+  &ctx: &WeaponFireCtx,
+  dist: F32,
+  pos: Vec3,
+) -> (Vec3, Vec3, Vec3) {
+  let angle_x = ((ctx.chair_mult_x - 0.5) * 1.8 * 0.5 * ctx.camera_fov * ctx.aspect_ratio) * (PI / 180.0);
+  let angle_y = ((0.5 - ctx.chair_mult_y) * 1.8 * 0.5 * ctx.camera_fov) * (PI / 180.0);
+  let tan_x = sin_f32(angle_x) / cos_f32(angle_x);
+  let tan_y = sin_f32(angle_y) / cos_f32(angle_y);
+  let mut_dir = ctx.camera_front;
+  mut_dir = vec3_add(mut_dir, vec3_scale(ctx.camera_up, tan_y));
+  mut_dir = vec3_add(
+    mut_dir, vec3_scale(vec3_cross(ctx.camera_front, ctx.camera_up), tan_x),
+  );
+  mut_dir = vec3_normalize(mut_dir);
+  let mut_source = vec3_add(
+    ctx.camera_source,
+    vec3_scale(mut_dir, vec3_dot(vec3_sub(pos, ctx.camera_source), mut_dir)),
+  );
+  let mut_target = vec3_add(mut_source, vec3_scale(mut_dir, dist));
+  (mut_source, mut_target, mut_dir)
+}
+
+fn runtime_fire_area_effect(
+  &rt: &WeaponRuntime,
+  &db: &WeaponDB,
+  weapon_type: N32,
+  origin: Vec3,
+  &ctx: &WeaponFireCtx,
+  &hooks: &WeaponHooks,
+) -> Bool {
+  let info = weapon_db_info(&db, weapon_type);
+  let mut_dir = vec3(0.0, 0.0, 0.0);
+  let mut_target = origin;
+  if ctx.shooter_is_player and ctx.using_third_person_mouse {
+    let (s, t, d) = find_third_person_target(&ctx, info.range, origin);
+    let _ = s;
+    mut_target = t;
+    mut_dir = d;
+  } else {
+    let angle = atan2_f32(-ctx.shooter_forward.x, ctx.shooter_forward.y);
+    mut_dir = vec3(-sin_f32(angle) * 0.5, cos_f32(angle) * 0.5, 0.0);
+    mut_target = vec3_add(origin, mut_dir);
+  }
+  let added = shot_info_add_shot(
+    &rt.shots, ctx.shooter_handle, weapon_type, origin, mut_target,
+    &db, ctx.time_ms,
+  );
+  let mut_fdir = mut_dir;
+  let i: N32 = 0;
+  while i < 5 {
+    mut_fdir = vec3_scale(mut_fdir, 0.7);
+    weapon_hooks_particle(
+      &hooks, PARTICLE_FIREBALL, origin, mut_fdir, 0.0, 0, 0.0, 0, 0,
+    );
+    i += 1;
+  }
+  let _ = added;
+  true
+}
+
+/// Full integrated CWeapon::Fire for the extended runtime API.  Legacy
+/// instant-hit/melee behavior is delegated to the unchanged `weapon_fire`
+/// path so existing V0 APIs/tests stay bit-identical.  Projectile, sniper
+/// bullet, flamethrower area-effect, camera and detonator fire types create
+/// explicit runtime state and hook events.
+pub fn weapon_runtime_fire(
+  &w: &WeaponState,
+  &db: &WeaponDB,
+  &rt: &WeaponRuntime,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  origin: Vec3,
+  aim_dir: Vec3,
+  &ctx: &WeaponFireCtx,
+  &hooks: &WeaponHooks,
+) -> WeaponFireResult {
+  let res = weapon_fire_result_empty();
+  if w.reload_ms > 0.0 or w.cooldown_ms > 0.0 {
+    return res;
+  }
+  let info = weapon_db_info(&db, w.weapon_type);
+  if info.fire_type == WEAPON_FIRE_MELEE or info.fire_type == WEAPON_FIRE_INSTANT_HIT {
+    if info.fire_type == WEAPON_FIRE_INSTANT_HIT
+      and (w.weapon_type == WEAPONTYPE_SNIPERRIFLE
+        or w.weapon_type == WEAPONTYPE_LASERSCOPE)
+    {
+      if ctx.shooter_is_player and !camera_mode_allows_sniper_fire(ctx.camera_mode) {
+        return res;
+      }
+      if runtime_trigger_reload_if_empty(&w, &db) {
+        res.reload_started = true;
+        res.shot = shot_result_empty_for(&w);
+        res.shot.reload_started = true;
+        res.shot.fired_weapon = w.weapon_type;
+        return res;
+      }
+      if w.clip_ammo <= +0 {
+        return res;
+      }
+      let reload_started = runtime_consume_round(&w, &info);
+      let dir = normalize_dir(ctx.camera_front);
+      let speed = vec3_scale(dir, 16.0);
+      let created = bullet_info_add_bullet(
+        &rt.bullets, ctx.shooter_handle, w.weapon_type, ctx.camera_source,
+        speed, &db, ctx.time_ms,
+      );
+      res.fired = true;
+      res.bullet_created = created;
+      res.reload_started = reload_started;
+      res.shot.fired = true;
+      res.shot.hit = false;
+      res.shot.hit_point = ctx.camera_source;
+      res.shot.normal = vec3(0.0, 0.0, 0.0);
+      res.shot.distance = 0.0;
+      res.shot.surface = 0;
+      res.shot.model = -1;
+      res.shot.fired_weapon = w.weapon_type;
+      res.shot.ammo_after = w.clip_ammo;
+      res.shot.reserve_after = w.reserve_ammo;
+      res.shot.cooldown_ms = w.cooldown_ms;
+      res.shot.damage = info.damage;
+      res.shot.melee = false;
+      res.shot.reload_started = reload_started;
+      res.shot.hit_count = 0;
+      res.shot.pellet_count = 1;
+      runtime_record_fire_effects(&db, w.weapon_type, &res.shot, &ctx, &hooks);
+      return res;
+    }
+    let s = weapon_fire(&w, &db, &cdb, &cw, origin, aim_dir);
+    res.shot = s;
+    res.fired = s.fired;
+    res.reload_started = s.reload_started;
+    runtime_record_fire_effects(&db, w.weapon_type, &s, &ctx, &hooks);
+    return res;
+  }
+  if runtime_trigger_reload_if_empty(&w, &db) {
+    res.reload_started = true;
+    res.shot = shot_result_empty_for(&w);
+    res.shot.reload_started = true;
+    res.shot.fired_weapon = w.weapon_type;
+    return res;
+  }
+  if w.clip_ammo <= +0 {
+    return res;
+  }
+  if w.weapon_type == WEAPONTYPE_DETONATOR {
+    let ectx = explosion_ctx_new();
+    ectx.time_ms = ctx.time_ms;
+    projectile_info_remove_detonator_projectiles(
+      &rt.projectiles, &rt.explosions, &ectx, &hooks,
+    );
+    w.clip_ammo = +1;
+    w.reserve_ammo = +0;
+    w.state = WEAPONSTATE_READY;
+    weapon_state_store_active(&w);
+    res.fired = true;
+    res.shot.fired = true;
+    res.shot.fired_weapon = w.weapon_type;
+    res.shot.ammo_after = w.clip_ammo;
+    res.shot.reserve_after = w.reserve_ammo;
+    res.shot.cooldown_ms = w.cooldown_ms;
+    return res;
+  }
+  if info.fire_type == WEAPON_FIRE_PROJECTILE {
+    let mut_power = 0.0;
+    if w.weapon_type == WEAPONTYPE_MOLOTOV or w.weapon_type == WEAPONTYPE_GRENADE
+      or w.weapon_type == WEAPONTYPE_DETONATOR_GRENADE
+      or w.weapon_type == WEAPONTYPE_TEARGAS
+    {
+      if ctx.shooter_is_player {
+        mut_power = ctx.attack_button_counter * 0.0375;
+      } else {
+        if ctx.has_seek_target {
+          let mut_p = (ctx.seek_target_distance - 10.0) * 0.02;
+          if mut_p < 0.2 { mut_p = 0.2; }
+          if mut_p > 1.0 { mut_p = 1.0; }
+          mut_power = mut_p;
+        } else {
+          mut_power = 0.3;
+        }
+      }
+    }
+    let fired = runtime_fire_projectile_impl(
+      &rt, &cdb, &cw, w.weapon_type, origin, mut_power, &ctx, &hooks,
+    );
+    if !fired { return res; }
+    let reload_started = runtime_consume_round(&w, &info);
+    res.fired = true;
+    res.reload_started = reload_started;
+    res.projectile_created = projectile_info_in_use_count(&rt.projectiles) > 0;
+    res.shot.fired = true;
+    res.shot.hit = false;
+    res.shot.hit_point = origin;
+    res.shot.normal = vec3(0.0, 0.0, 0.0);
+    res.shot.distance = 0.0;
+    res.shot.surface = 0;
+    res.shot.model = -1;
+    res.shot.fired_weapon = w.weapon_type;
+    res.shot.ammo_after = w.clip_ammo;
+    res.shot.reserve_after = w.reserve_ammo;
+    res.shot.cooldown_ms = w.cooldown_ms;
+    res.shot.damage = info.damage;
+    res.shot.melee = false;
+    res.shot.reload_started = reload_started;
+    res.shot.hit_count = 0;
+    res.shot.pellet_count = 1;
+    runtime_record_fire_effects(&db, w.weapon_type, &res.shot, &ctx, &hooks);
+    return res;
+  }
+  if info.fire_type == WEAPON_FIRE_AREA_EFFECT {
+    let added = runtime_fire_area_effect(
+      &rt, &db, w.weapon_type, origin, &ctx, &hooks,
+    );
+    if !added { return res; }
+    let reload_started = runtime_consume_round(&w, &info);
+    if w.weapon_type == WEAPONTYPE_FLAMETHROWER {
+      weapon_hooks_audio(
+        &hooks, SOUND_WEAPON_FLAMETHROWER_FIRE, ctx.shooter_handle,
+        w.weapon_type, origin,
+      );
+    }
+    res.fired = true;
+    res.shot_added = true;
+    res.reload_started = reload_started;
+    res.shot.fired = true;
+    res.shot.hit = false;
+    res.shot.hit_point = origin;
+    res.shot.normal = vec3(0.0, 0.0, 0.0);
+    res.shot.distance = 0.0;
+    res.shot.surface = 0;
+    res.shot.model = -1;
+    res.shot.fired_weapon = w.weapon_type;
+    res.shot.ammo_after = w.clip_ammo;
+    res.shot.reserve_after = w.reserve_ammo;
+    res.shot.cooldown_ms = w.cooldown_ms;
+    res.shot.damage = 0;
+    res.shot.melee = false;
+    res.shot.reload_started = reload_started;
+    res.shot.hit_count = 0;
+    res.shot.pellet_count = 1;
+    runtime_record_fire_effects(&db, w.weapon_type, &res.shot, &ctx, &hooks);
+    return res;
+  }
+  if info.fire_type == WEAPON_FIRE_CAMERA {
+    if ctx.camera_mode != CAMERA_MODE_CAMERA {
+      return res;
+    }
+    let reload_started = runtime_consume_round(&w, &info);
+    hooks.photos_taken += 1;
+    weapon_hooks_event(&hooks, 2001);
+    res.fired = true;
+    res.reload_started = reload_started;
+    res.shot.fired = true;
+    res.shot.fired_weapon = w.weapon_type;
+    res.shot.ammo_after = w.clip_ammo;
+    res.shot.reserve_after = w.reserve_ammo;
+    res.shot.cooldown_ms = w.cooldown_ms;
+    res.shot.reload_started = reload_started;
+    return res;
+  }
+  res
+}
+
+/// CWeapon::UpdateWeapons / runtime update: shot info, explosions,
+/// projectiles and bullets in reVC order.
+pub fn weapon_runtime_update(
+  &rt: &WeaponRuntime,
+  &db: &WeaponDB,
+  &ctx: &WeaponUpdateCtx,
+  &hooks: &WeaponHooks,
+) {
+  shot_info_update(&rt.shots, &db, &ctx.shot, &hooks);
+  explosion_update(&rt.explosions, &ctx.explosion, &hooks);
+  projectile_info_update(
+    &rt.projectiles, &rt.explosions, &ctx.explosion, &ctx.projectile, &hooks,
+  );
+  bullet_info_update(&rt.bullets, &ctx.bullet, &hooks);
+}
+
+/// FireOneInstantHitRound(source, target, damage): standalone hitscan effect
+/// helper with hook-recorded muzzle flash/helip attack/impact audio.
+pub fn fire_one_instant_hit_round(
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  source: Vec3,
+  target: Vec3,
+  damage: N32,
+  &hooks: &WeaponHooks,
+) -> (Bool, Vec3, Vec3, F32, N32, I32) {
+  weapon_hooks_particle(
+    &hooks, PARTICLE_GUNFLASH, source, vec3(0.0, 0.0, 0.0), 0.0, 0, 0.0, 0, 0,
+  );
+  let hit = collision_world_line(&cdb, &cw, source, target);
+  let delta = vec3_sub(target, source);
+  weapon_hooks_particle(
+    &hooks, PARTICLE_HELI_ATTACK, source, vec3_scale(delta, 0.15),
+    0.0, 0, 0.0, 0, 0,
+  );
+  if hit.hit {
+    weapon_hooks_particle(
+      &hooks, PARTICLE_BULLETHIT_SMOKE, hit.point, hit.normal,
+      0.1, 0, 0.0, 0, 0,
+    );
+    weapon_hooks_audio(&hooks, 40, -1, 0, hit.point);
+    let _ = damage;
+    (true, hit.point, hit.normal, hit.distance, hit.surface, hit.model)
+  } else {
+    let _ = damage;
+    (false, target, vec3(0.0, 0.0, 0.0), vec3_length(delta), 0, -1)
+  }
+}
+
+/// CWeapon::BlowUpExplosiveThings(CEntity *thing): explicit CObject variant.
+pub fn weapon_blow_up_explosive_things(
+  &obj: &Object,
+  &exps: &ExplosionManager,
+  &ectx: &ExplosionContext,
+  &hooks: &WeaponHooks,
+) {
+  let mi = object_get_model_index(&obj);
+  if is_explosive_thing_model(mi) and !obj.b_has_been_damaged {
+    obj.b_has_been_damaged = true;
+    let pos = object_position(&obj);
+    let epos = vec3(pos.x, pos.y, pos.z + 0.5);
+    let _ = explosion_add(
+      &exps, -1, -1, EXPLOSION_BARREL, epos, 100, true, &ectx, &hooks,
+    );
+    if mi == MI_EXPLODINGBARREL {
+      obj.physical.move_speed.z = obj.physical.move_speed.z + 0.55;
+    } else {
+      obj.physical.move_speed.z = obj.physical.move_speed.z + 0.45;
+    }
+    let r1 = ((obj.rng_seed * 25173 + 13849) & 0xFFFF) as F32;
+    obj.rng_seed = (r1 as N32) & 0xFFFF;
+    let r2 = ((obj.rng_seed * 25173 + 13849) & 0xFFFF) as F32;
+    obj.rng_seed = (r2 as N32) & 0xFFFF;
+    obj.physical.move_speed.x =
+      obj.physical.move_speed.x + (r1 / 65535.0 - 0.5) * 0.1;
+    obj.physical.move_speed.y =
+      obj.physical.move_speed.y + (r2 / 65535.0 - 0.5) * 0.1;
+    if obj.physical.entity.is_static {
+      obj.physical.entity.is_static = false;
+      weapon_hooks_world(
+        &hooks, WKH_MOVING_LIST_ADD, -1, pos, 0.0, 0.0, 0,
+      );
+    }
+  }
+}
+
+/// Utility: trigger crosshair marker through the runtime's WeaponEffects.
+pub fn weapon_runtime_show_crosshair(
+  &rt: &WeaponRuntime,
+  pos: Vec3,
+  red: N32, green: N32, blue: N32, alpha: N32, size: F32,
+) {
+  weapon_effects_mark_target(&rt.effects, pos, red, green, blue, alpha, size);
+}
+
+pub fn weapon_runtime_clear_crosshair(&rt: &WeaponRuntime) {
+  weapon_effects_clear_crosshair(&rt.effects);
+}
+
+pub fn weapon_runtime_render_crosshair(
+  &rt: &WeaponRuntime,
+  weapon_type: N32,
+  screen_ok: Bool,
+  &hooks: &WeaponHooks,
+) {
+  weapon_effects_render(&rt.effects, weapon_type, screen_ok, &hooks);
 }

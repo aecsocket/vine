@@ -1,0 +1,220 @@
+/// reVC `weapons/ShotInfo.h` / `ShotInfo.cpp` port: CShotInfo (flamethrower
+/// area fire affected volume: spread/expand/slow + near-ped ignition/flee).
+///
+/// Global `gaShotInfo[NUMSHOTINFOS]`/`ms_afRandTable` become explicit owned
+/// state in `ShotInfoStore`; source/near-ped pointers are explicit handles or
+/// probe records and fire/flee world calls are recorded in `WeaponHooks`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_add, vec3_scale, vec3_length_sq, vec3_normalize,
+};
+use #revc::weapons::weapon_info::{
+  WeaponDB, weapon_db_info, WEAPONTYPE_COLT45,
+  WEAPONFLAG_SLOWS_DOWN, WEAPONFLAG_EXPANDS, WEAPONFLAG_RAND_SPEED,
+};
+use #revc::weapons::weapon_effects::{
+  WeaponHooks, weapon_hooks_world,
+  WKH_START_FIRE, WKH_SET_CARS_ON_FIRE, WKH_PED_FLEE, WKH_PED_SPRINT,
+};
+
+pub const NUMSHOTINFOS: N32 = 100;
+
+pub struct* ShotInfo(pub {
+  weapon_type: N32,
+  start_pos: Vec3,
+  area_affected: Vec3,
+  radius: F32,
+  source_handle: I32,
+  timeout: F32,
+  in_use: Bool,
+});
+
+pub struct* ShotInfoStore(pub {
+  shots: Array[ShotInfo],
+  rand_table: Array[F32],
+  rng_seed: N32,
+});
+
+fn shot_info_blank() -> ShotInfo {
+  ShotInfo({
+    weapon_type: WEAPONTYPE_COLT45,
+    start_pos: vec3(0.0, 0.0, 0.0),
+    area_affected: vec3(0.0, 0.0, 0.0),
+    radius: 1.0,
+    source_handle: -1,
+    timeout: 0.0,
+    in_use: false,
+  })
+}
+
+/// CShotInfo::Initialise: resets all slots and builds ms_afRandTable.
+pub fn shot_info_store_new() -> ShotInfoStore {
+  let shots = Array::new(NUMSHOTINFOS, shot_info_blank());
+  let table: Array[F32] = Array::empty;
+  let next_val = -0.05;
+  let i = 0;
+  while i < 20 {
+    table.push_back(next_val);
+    next_val = next_val + 0.005;
+    i += 1;
+  }
+  ShotInfoStore({ shots, rand_table: table, rng_seed: 1 })
+}
+
+/// CShotInfo::Shutdown (slot contents left as-is in reVC; no-op).
+pub fn shot_info_shutdown(&store: &ShotInfoStore) { let _ = store; }
+
+fn shot_rand_next(&store: &ShotInfoStore) -> N32 {
+  let next = ((store.rng_seed * 25173) + 13849) & 0xFFFF;
+  store.rng_seed = next;
+  next
+}
+
+fn shot_rand_index(&store: &ShotInfoStore) -> N32 {
+  shot_rand_next(&store) % 20
+}
+
+/// CShotInfo::AddShot(sourceEntity, weapon, startPos, endPos).
+pub fn shot_info_add_shot(
+  &store: &ShotInfoStore,
+  source_handle: I32,
+  weapon: N32,
+  start_pos: Vec3,
+  end_pos: Vec3,
+  &db: &WeaponDB,
+  time_ms: N32,
+) -> Bool {
+  let info = weapon_db_info(&db, weapon);
+  let mut_slot: N32 = 0;
+  let found = false;
+  while mut_slot < NUMSHOTINFOS and !found {
+    if !store.shots.get(mut_slot).assume().in_use { found = true; }
+    else { mut_slot += 1; }
+  }
+  if !found { return false; }
+  let s = store.shots.get(mut_slot).assume();
+  s.in_use = true;
+  s.weapon_type = weapon;
+  s.start_pos = start_pos;
+  s.area_affected = vec3_sub(end_pos, start_pos);
+  s.radius = info.radius;
+  if info.spread != 0.0 {
+    let rx = store.rand_table.get(shot_rand_index(&store)).assume();
+    let ry = store.rand_table.get(shot_rand_index(&store)).assume();
+    let rz = store.rand_table.get(shot_rand_index(&store)).assume();
+    s.area_affected.x = s.area_affected.x + rx * info.spread;
+    s.area_affected.y = s.area_affected.y + ry * info.spread;
+    s.area_affected.z = s.area_affected.z + rz;
+  }
+  let len = vec3_length_sq(s.area_affected);
+  if len > 0.0 {
+    s.area_affected = vec3_normalize(s.area_affected);
+  }
+  if (info.flags & WEAPONFLAG_RAND_SPEED) != 0 {
+    let mult = store.rand_table.get(shot_rand_index(&store)).assume() + info.speed;
+    s.area_affected = vec3_scale(s.area_affected, mult);
+  } else {
+    s.area_affected = vec3_scale(s.area_affected, info.speed);
+  }
+  s.source_handle = source_handle;
+  s.timeout = (time_ms as F32) + info.lifespan;
+  store.shots.at(mut_slot).assume().* = s;
+  true
+}
+
+pub struct* ShotNearPed(pub {
+  handle: I32,
+  pos: Vec3,
+  valid: Bool,
+  in_control: Bool,
+  fire_proof: Bool,
+  is_player: Bool,
+  random_char: Bool,
+  already_fleeing: Bool,
+});
+
+pub struct* ShotUpdateCtx(pub {
+  time_ms: N32,
+  time_step: F32,
+  frame_counter: N32,
+  source_valid: Bool,
+  near_peds: Array[ShotNearPed],
+});
+
+pub fn shot_update_ctx_new() -> ShotUpdateCtx {
+  ShotUpdateCtx({
+    time_ms: 0,
+    time_step: 1.0,
+    frame_counter: 0,
+    source_valid: true,
+    near_peds: Array::empty,
+  })
+}
+
+fn pow_f32(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+
+/// CShotInfo::Update.
+pub fn shot_info_update(
+  &store: &ShotInfoStore,
+  &db: &WeaponDB,
+  &ctx: &ShotUpdateCtx,
+  &hooks: &WeaponHooks,
+) {
+  let slot: N32 = 0;
+  while slot < NUMSHOTINFOS {
+    let s = store.shots.get(slot).assume();
+    if s.source_handle >= +0 and !ctx.source_valid {
+      s.source_handle = -1;
+    }
+    if !s.in_use {
+      slot += 1;
+    } else {
+      let info = weapon_db_info(&db, s.weapon_type);
+      if (ctx.time_ms as F32) > s.timeout {
+        s.in_use = false;
+      }
+      if (info.flags & WEAPONFLAG_SLOWS_DOWN) != 0 {
+        s.area_affected = vec3_scale(s.area_affected, pow_f32(0.96, ctx.time_step));
+      }
+      if (info.flags & WEAPONFLAG_EXPANDS) != 0 {
+        s.radius = s.radius + 0.075 * ctx.time_step;
+      }
+      s.start_pos = vec3_add(s.start_pos, vec3_scale(s.area_affected, ctx.time_step));
+      if s.source_handle >= +0 {
+        let radius = if s.radius > 1.0 { s.radius } else { 1.0 };
+        let i = 0;
+        while i < ctx.near_peds.len() {
+          let &ped = ctx.near_peds.at(i).assume();
+          if ped.valid {
+            let d = vec3_sub(s.start_pos, ped.pos);
+            if ped.in_control and vec3_length_sq(d) < radius and !ped.fire_proof {
+              if !ped.is_player {
+                weapon_hooks_world(
+                  &hooks, WKH_PED_FLEE, ped.handle, ped.pos, 10000.0, 0.0, s.source_handle as N32,
+                );
+                weapon_hooks_world(
+                  &hooks, WKH_PED_SPRINT, ped.handle, ped.pos, 0.0, 0.0, s.source_handle as N32,
+                );
+              }
+              weapon_hooks_world(
+                &hooks, WKH_START_FIRE, ped.handle, ped.pos, 0.8, 0.8, s.source_handle as N32,
+              );
+            }
+          }
+          i += 1;
+        }
+      }
+      if ((ctx.frame_counter + slot) & 3) == 0 {
+        weapon_hooks_world(
+          &hooks, WKH_SET_CARS_ON_FIRE, s.source_handle, s.start_pos, 4.0, 0.0, 0,
+        );
+      }
+      store.shots.at(slot).assume().* = s;
+      slot += 1;
+    }
+  }
+}
