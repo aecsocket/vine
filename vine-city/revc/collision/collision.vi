@@ -18,11 +18,48 @@
 /// Pure library code: no &IO, no file loading, no kernel/threads/globals.
 pub mod col_model;
 pub mod col_store;
+pub mod col_point;
+pub mod col_box;
+pub mod col_sphere;
+pub mod col_line;
+pub mod col_triangle;
+pub mod temp_col_models;
+pub mod vu_collision;
 
 pub use col_model::CollisionModel;
 pub use col_store::{
   CollisionDB, collision_db_new, collision_db_add_col_file,
   collision_db_find, collision_db_count,
+};
+pub use col_point::{
+  ColPoint, col_point_new, col_point_get_normal, col_point_get_depth,
+  col_point_set, col_point_set_surfaces, col_point_assign, col_point_copy,
+};
+pub use col_box::{
+  ColBox, col_box_new, col_box_get_size, col_box_set_min_max, col_box_set,
+  col_box_assign,
+};
+pub use col_sphere::{
+  ColSphere, col_sphere_new, col_sphere_set_radius_center, col_sphere_set,
+  col_sphere_intersect_ray,
+};
+pub use col_line::{ColLine, col_line_new, col_line_new_points, col_line_set};
+pub use col_triangle::{
+  ColTriangle, col_triangle_new, col_triangle_set,
+  ColTrianglePlane, col_triangle_plane_new, col_triangle_plane_set,
+  col_triangle_plane_get_normal, col_triangle_plane_get_normal_x,
+  col_triangle_plane_get_normal_y, col_triangle_plane_get_normal_z,
+  col_triangle_plane_calc_point, col_triangle_plane_set_tri,
+  DIR_X_POS, DIR_X_NEG, DIR_Y_POS, DIR_Y_NEG, DIR_Z_POS, DIR_Z_NEG,
+};
+pub use temp_col_models::{
+  TempColModels, temp_col_models_new, empty_col_model,
+};
+pub use vu_collision::{
+  VuResult, vu_result_new, SphereLineResult, distance_between_sphere_and_line,
+  sign_flags, line_to_triangle_collision,
+  line_to_triangle_collision_compressed, VuTriangle, vu_triangle_new,
+  sphere_to_triangle_collision, sphere_to_triangle_collision_compressed,
 };
 
 use #root::data::Array;
@@ -31,8 +68,14 @@ use #hivm::buffer::Buffer;
 use #revc::math::{
   Vec3, Mat4, vec3, vec3_sub, vec3_add, vec3_dot, vec3_cross, vec3_scale,
   vec3_length, vec3_length_sq, vec3_normalize, mat4_identity,
-  mat4_transform_point, mat4_transform_vector,
+  mat4_transform_point, mat4_transform_vector, mat4_multiply3x3,
+  mat4_invert, mat4_multiply_inverse, mat4_mul,
+  abs_f32 as math_abs_f32,
 };
+use #revc::core::surface_table::{
+  is_see_through, is_see_through_vertical, is_shoot_through,
+};
+use #librw::plugins::math::Vec3 as RwVec3;
 use #librw::gta::text::ascii_lower;
 use #librw::plugins::geoplg::{CColModel, parse_col_file, parse_col_model};
 use #librw::plugins::stream::{ld_u32, ld_u8};
@@ -1238,3 +1281,1361 @@ pub fn collision_world_sphere(
   mut_best
 }
 
+
+
+// ===========================================================================
+// Exact reVC CCollision parity port (Collision.cpp scalar non-VU branches)
+// ===========================================================================
+
+const MAX_COLLISION_POINTS: N32 = 64;
+pub const NUMCOL_CACHE_LINKS: N32 = 50;
+
+fn rw_to_vec3(&v: &RwVec3) -> Vec3 { vec3(v.x, v.y, v.z) }
+
+fn model_bbox(&model: &CColModel) -> ColBox {
+  let bb = model.bounding_box;
+  ColBox({
+    min: vec3(bb.inf.x, bb.inf.y, bb.inf.z),
+    max: vec3(bb.sup.x, bb.sup.y, bb.sup.z),
+    surface: 0,
+    piece: 0,
+  })
+}
+
+fn model_sphere_at(&model: &CColModel, i: N32) -> ColSphere {
+  let s = model.spheres.get(i).assume();
+  ColSphere({
+    center: rw_to_vec3(&s.center),
+    radius: s.radius,
+    surface: s.surface,
+    piece: s.piece,
+  })
+}
+
+fn model_box_at(&model: &CColModel, i: N32) -> ColBox {
+  let b = model.boxes.get(i).assume();
+  ColBox({
+    min: rw_to_vec3(&b.min),
+    max: rw_to_vec3(&b.max),
+    surface: b.surface,
+    piece: b.piece,
+  })
+}
+
+fn model_triangle_at(&model: &CColModel, i: N32) -> ColTriangle {
+  let t = model.triangles.get(i).assume();
+  ColTriangle({ a: t.a, b: t.b, c: t.c, surface: t.surface })
+}
+
+fn model_line_at(&model: &CColModel, i: N32) -> ColLine {
+  let l = model.lines.get(i).assume();
+  ColLine({ p0: rw_to_vec3(&l.p0), p1: rw_to_vec3(&l.p1) })
+}
+
+/// CalculateTrianglePlanes(model): builds the non-VU CColTrianglePlane array.
+pub fn collision_calculate_triangle_planes(&model: &CColModel) -> Array[ColTrianglePlane] {
+  let planes: Array[ColTrianglePlane] = Array::empty;
+  let i = 0;
+  while i < model.triangles.len() {
+    let p = col_triangle_plane_new();
+    let tri = model.triangles.get(i).assume();
+    if tri.a < model.vertices.len() and tri.b < model.vertices.len()
+      and tri.c < model.vertices.len() {
+      let va = model.vertices.get(tri.a).assume();
+      let vb = model.vertices.get(tri.b).assume();
+      let vc = model.vertices.get(tri.c).assume();
+      col_triangle_plane_set(&p, rw_to_vec3(&va), rw_to_vec3(&vb), rw_to_vec3(&vc));
+    }
+    planes.push_back(p);
+    i += 1;
+  }
+  planes
+}
+
+/// CExplicit triangle-plane LRU cache replacing global CCollision::ms_colModelCache.
+pub struct* PlaneCacheEntry(pub {
+  key: I32,
+  last_used: N32,
+  planes: Array[ColTrianglePlane],
+});
+
+pub struct* CollisionCache(pub {
+  capacity: N32,
+  clock: N32,
+  entries: Array[PlaneCacheEntry],
+});
+
+pub fn collision_cache_new(capacity: N32) -> CollisionCache {
+  let cap = if capacity == 0 { NUMCOL_CACHE_LINKS } else { capacity };
+  CollisionCache({ capacity: cap, clock: 0, entries: Array::empty })
+}
+
+pub fn collision_cache_len(&cache: &CollisionCache) -> N32 {
+  cache.entries.len()
+}
+
+pub fn collision_cache_clear(&cache: &CollisionCache) {
+  cache.entries = Array::empty;
+  cache.clock = 0;
+}
+
+pub fn collision_cache_remove(&cache: &CollisionCache, key: I32) -> Bool {
+  let found = -1;
+  let i: N32 = 0;
+  while i < cache.entries.len() {
+    let e = cache.entries.get(i).assume();
+    if e.key == key { found = i as I32; }
+    i += 1;
+  }
+  if found < +0 { return false; }
+  let idx = found as N32;
+  let last_idx = cache.entries.len() - 1;
+  if idx != last_idx {
+    let moved = cache.entries.get(last_idx).assume();
+    cache.entries.at(idx).assume().* = moved;
+  }
+  let _ = cache.entries.pop_back();
+  true
+}
+
+/// CalculateTrianglePlanes(model) with LRU touch/eviction on explicit cache.
+/// Returns the cached plane array for `key`, building/re-inserting it at the
+/// front on miss or evicting the least-recently-used entry when full.
+pub fn collision_cache_calculate_triangle_planes(
+  &cache: &CollisionCache,
+  key: I32,
+  &model: &CColModel,
+) -> Array[ColTrianglePlane] {
+  let found = -1;
+  let i: N32 = 0;
+  while i < cache.entries.len() {
+    let e = cache.entries.get(i).assume();
+    if e.key == key { found = i as I32; }
+    i += 1;
+  }
+  if found >= +0 {
+    cache.clock += 1;
+    let idx = found as N32;
+    cache.entries.at(idx).assume().*.last_used = cache.clock;
+    // re-insert at front
+    let e = cache.entries.get(idx).assume();
+    let j = idx;
+    while j > 0 {
+      let prev = cache.entries.get(j - 1).assume();
+      cache.entries.at(j).assume().* = prev;
+      j -= 1;
+    }
+    cache.entries.at(0).assume().* = e;
+    return cache.entries.get(0).assume().planes;
+  }
+  let planes = collision_calculate_triangle_planes(&model);
+  if cache.entries.len() >= cache.capacity and cache.capacity > 0 {
+    // evict last (LRU) entry
+    let last_idx = cache.entries.len() - 1;
+    let j = last_idx;
+    while j > 0 {
+      let prev = cache.entries.get(j - 1).assume();
+      cache.entries.at(j).assume().* = prev;
+      j -= 1;
+    }
+    cache.entries.at(0).assume().* = PlaneCacheEntry({
+      key, last_used: 0, planes,
+    });
+  } else {
+    // move existing entries right by one and insert at front
+    let old_len = cache.entries.len();
+    let empty_planes: Array[ColTrianglePlane] = Array::empty;
+    cache.entries.push_back(PlaneCacheEntry({ key: -1, last_used: 0, planes: empty_planes }));
+    let j = old_len;
+    while j > 0 {
+      let prev = cache.entries.get(j - 1).assume();
+      cache.entries.at(j).assume().* = prev;
+      j -= 1;
+    }
+    cache.entries.at(0).assume().* = PlaneCacheEntry({
+      key, last_used: 0, planes,
+    });
+  }
+  cache.clock += 1;
+  cache.entries.at(0).assume().*.last_used = cache.clock;
+  cache.entries.get(0).assume().planes
+}
+
+// ---------------------------------------------------------------------------
+// Test* primitives
+// ---------------------------------------------------------------------------
+
+/// CCollision::TestSphereSphere.
+pub fn collision_test_sphere_sphere(&s1: &ColSphere, &s2: &ColSphere) -> Bool {
+  let d = s1.radius + s2.radius;
+  vec3_length_sq(vec3_sub(s1.center, s2.center)) < d * d
+}
+
+/// CCollision::TestSphereBox.
+pub fn collision_test_sphere_box(&sph: &ColSphere, &box: &ColBox) -> Bool {
+  if sph.center.x + sph.radius < box.min.x { return false; }
+  if sph.center.x - sph.radius > box.max.x { return false; }
+  if sph.center.y + sph.radius < box.min.y { return false; }
+  if sph.center.y - sph.radius > box.max.y { return false; }
+  if sph.center.z + sph.radius < box.min.z { return false; }
+  if sph.center.z - sph.radius > box.max.z { return false; }
+  true
+}
+
+/// CCollision::TestLineBox (exact plane test sequence).
+pub fn collision_test_line_box(&line: &ColLine, &box: &ColBox) -> Bool {
+  if line.p0.x > box.min.x and line.p0.x < box.max.x
+    and line.p0.y > box.min.y and line.p0.y < box.max.y
+    and line.p0.z > box.min.z and line.p0.z < box.max.z {
+    return true;
+  }
+  if line.p1.x > box.min.x and line.p1.x < box.max.x
+    and line.p1.y > box.min.y and line.p1.y < box.max.y
+    and line.p1.z > box.min.z and line.p1.z < box.max.z {
+    return true;
+  }
+  let t: F32 = 0.0;
+  let x: F32 = 0.0;
+  let y: F32 = 0.0;
+  let z: F32 = 0.0;
+  // min x plane
+  if (box.min.x - line.p1.x) * (box.min.x - line.p0.x) < 0.0 {
+    t = (box.min.x - line.p0.x) / (line.p1.x - line.p0.x);
+    y = line.p0.y + (line.p1.y - line.p0.y) * t;
+    if y > box.min.y and y < box.max.y {
+      z = line.p0.z + (line.p1.z - line.p0.z) * t;
+      if z > box.min.z and z < box.max.z { return true; }
+    }
+  }
+  // max x plane
+  if (line.p1.x - box.max.x) * (line.p0.x - box.max.x) < 0.0 {
+    t = (line.p0.x - box.max.x) / (line.p0.x - line.p1.x);
+    y = line.p0.y + (line.p1.y - line.p0.y) * t;
+    if y > box.min.y and y < box.max.y {
+      z = line.p0.z + (line.p1.z - line.p0.z) * t;
+      if z > box.min.z and z < box.max.z { return true; }
+    }
+  }
+  // min y plane
+  if (box.min.y - line.p0.y) * (box.min.y - line.p1.y) < 0.0 {
+    t = (box.min.y - line.p0.y) / (line.p1.y - line.p0.y);
+    x = line.p0.x + (line.p1.x - line.p0.x) * t;
+    if x > box.min.x and x < box.max.x {
+      z = line.p0.z + (line.p1.z - line.p0.z) * t;
+      if z > box.min.z and z < box.max.z { return true; }
+    }
+  }
+  // max y plane
+  if (line.p0.y - box.max.y) * (line.p1.y - box.max.y) < 0.0 {
+    t = (line.p0.y - box.max.y) / (line.p0.y - line.p1.y);
+    x = line.p0.x + (line.p1.x - line.p0.x) * t;
+    if x > box.min.x and x < box.max.x {
+      z = line.p0.z + (line.p1.z - line.p0.z) * t;
+      if z > box.min.z and z < box.max.z { return true; }
+    }
+  }
+  // min z plane
+  if (box.min.z - line.p0.z) * (box.min.z - line.p1.z) < 0.0 {
+    t = (box.min.z - line.p0.z) / (line.p1.z - line.p0.z);
+    x = line.p0.x + (line.p1.x - line.p0.x) * t;
+    if x > box.min.x and x < box.max.x {
+      y = line.p0.y + (line.p1.y - line.p0.y) * t;
+      if y > box.min.y and y < box.max.y { return true; }
+    }
+  }
+  // max z plane
+  if (line.p0.z - box.max.z) * (line.p1.z - box.max.z) < 0.0 {
+    t = (line.p0.z - box.max.z) / (line.p0.z - line.p1.z);
+    x = line.p0.x + (line.p1.x - line.p0.x) * t;
+    if x > box.min.x and x < box.max.x {
+      y = line.p0.y + (line.p1.y - line.p0.y) * t;
+      if y > box.min.y and y < box.max.y { return true; }
+    }
+  }
+  false
+}
+
+/// CCollision::TestVerticalLineBox.
+pub fn collision_test_vertical_line_box(&line: &ColLine, &box: &ColBox) -> Bool {
+  if line.p0.x <= box.min.x { return false; }
+  if line.p0.y <= box.min.y { return false; }
+  if line.p0.x >= box.max.x { return false; }
+  if line.p0.y >= box.max.y { return false; }
+  if line.p0.z < line.p1.z {
+    if line.p0.z > box.max.z { return false; }
+    if line.p1.z < box.min.z { return false; }
+  } else {
+    if line.p1.z > box.max.z { return false; }
+    if line.p0.z < box.min.z { return false; }
+  }
+  true
+}
+
+fn cross2d(a: Vec3, b: Vec3) -> F32 { a.x * b.y - a.y * b.z }
+
+// helper for the 2D triangle projection used by Test/ProcessLineTriangle.
+// Returns (ok, vec1, vec2, vec3, vect) as Vec2-like pairs stored in Vec3 x/y.
+fn tri_project_2d(
+  &plane: &ColTrianglePlane,
+  va: Vec3, vb: Vec3, vc: Vec3, p: Vec3,
+) -> (F32, F32, F32, F32, F32, F32, F32, F32) {
+  let v1x = 0.0; let v1y = 0.0;
+  let v2x = 0.0; let v2y = 0.0;
+  let v3x = 0.0; let v3y = 0.0;
+  let vtx = 0.0; let vty = 0.0;
+  when {
+    plane.dir == DIR_X_POS {
+      v1x = va.y; v1y = va.z; v2x = vc.y; v2y = vc.z;
+      v3x = vb.y; v3y = vb.z; vtx = p.y; vty = p.z;
+    }
+    plane.dir == DIR_X_NEG {
+      v1x = va.y; v1y = va.z; v2x = vb.y; v2y = vb.z;
+      v3x = vc.y; v3y = vc.z; vtx = p.y; vty = p.z;
+    }
+    plane.dir == DIR_Y_POS {
+      v1x = va.z; v1y = va.x; v2x = vc.z; v2y = vc.x;
+      v3x = vb.z; v3y = vb.x; vtx = p.z; vty = p.x;
+    }
+    plane.dir == DIR_Y_NEG {
+      v1x = va.z; v1y = va.x; v2x = vb.z; v2y = vb.x;
+      v3x = vc.z; v3y = vc.x; vtx = p.z; vty = p.x;
+    }
+    plane.dir == DIR_Z_POS {
+      v1x = va.x; v1y = va.y; v2x = vc.x; v2y = vc.y;
+      v3x = vb.x; v3y = vb.y; vtx = p.x; vty = p.y;
+    }
+    plane.dir == DIR_Z_NEG {
+      v1x = va.x; v1y = va.y; v2x = vb.x; v2y = vb.y;
+      v3x = vc.x; v3y = vc.y; vtx = p.x; vty = p.y;
+    }
+    _ { }
+  }
+  (v1x, v1y, v2x, v2y, v3x, v3y, vtx, vty)
+}
+
+fn tri_inside_2d(
+  &plane: &ColTrianglePlane,
+  va: Vec3, vb: Vec3, vc: Vec3, p: Vec3,
+) -> Bool {
+  let (v1x, v1y, v2x, v2y, v3x, v3y, vtx, vty) = tri_project_2d(&plane, va, vb, vc, p);
+  // CrossProduct2D(vec2-vec1, vect-vec1)
+  let c1 = (v2x - v1x) * (vty - v1y) - (v2y - v1y) * (vtx - v1x);
+  if c1 < 0.0 { return false; }
+  let c2 = (v3x - v1x) * (vty - v1y) - (v3y - v1y) * (vtx - v1x);
+  if c2 > 0.0 { return false; }
+  let c3 = (v3x - v2x) * (vty - v2y) - (v3y - v2y) * (vtx - v2x);
+  if c3 < 0.0 { return false; }
+  true
+}
+
+/// CCollision::TestLineTriangle (scalar branch).
+pub fn collision_test_line_triangle(
+  &line: &ColLine,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+) -> Bool {
+  if tri.a >= verts.len() or tri.b >= verts.len() or tri.c >= verts.len() {
+    return false;
+  }
+  let normal = plane.normal;
+  if col_triangle_plane_calc_point(&plane, line.p0) * col_triangle_plane_calc_point(&plane, line.p1) > 0.0 {
+    return false;
+  }
+  let p0dist = vec3_dot(vec3_sub(line.p1, line.p0), normal);
+  // FIX_BUGS: line lies in plane -> assume no collision
+  if p0dist == 0.0 { return false; }
+  let t = -col_triangle_plane_calc_point(&plane, line.p0) / p0dist;
+  let p = vec3_add(line.p0, vec3_scale(vec3_sub(line.p1, line.p0), t));
+  let va = rw_to_vec3(&verts.get(tri.a).assume());
+  let vb = rw_to_vec3(&verts.get(tri.b).assume());
+  let vc = rw_to_vec3(&verts.get(tri.c).assume());
+  tri_inside_2d(&plane, va, vb, vc, p)
+}
+
+/// CCollision::TestLineSphere (reVC's original reversed test; p0 inside does
+/// not register).
+pub fn collision_test_line_sphere(&line: &ColLine, &sph: &ColSphere) -> Bool {
+  let v01 = vec3_sub(line.p1, line.p0);
+  let v0c = vec3_sub(sph.center, line.p0);
+  let linesq = vec3_length_sq(v01);
+  let projline = -2.0 * vec3_dot(v01, v0c);
+  let tan_term = vec3_length_sq(sph.center)
+    - 2.0 * vec3_dot(sph.center, line.p0)
+    + vec3_length_sq(line.p0)
+    - sph.radius * sph.radius;
+  let tansq = 4.0 * linesq * tan_term;
+  let diffsq = projline * projline - tansq;
+  if diffsq < 0.0 { return false; }
+  let f = (-projline - diffsq.sqrt()) / (2.0 * linesq);
+  f >= 0.0 and f <= 1.0
+}
+
+/// CCollision::DistToLine (without closest point).
+pub fn collision_dist_to_line(l0: Vec3, l1: Vec3, point: Vec3) -> F32 {
+  let d = vec3_sub(l1, l0);
+  let lensq = vec3_length_sq(d);
+  let dot = vec3_dot(vec3_sub(point, l0), d);
+  if dot <= 0.0 { return vec3_length(vec3_sub(point, l0)); }
+  if dot >= lensq { return vec3_length(vec3_sub(point, l1)); }
+  let dist_sqr = vec3_length_sq(vec3_sub(point, l0)) - dot * dot / lensq;
+  if dist_sqr <= 0.0 { return 0.0; }
+  dist_sqr.sqrt()
+}
+
+/// CCollision::DistToLine (with closest point).
+pub fn collision_dist_to_line_closest(l0: Vec3, l1: Vec3, point: Vec3) -> (F32, Vec3) {
+  let d = vec3_sub(l1, l0);
+  let lensq = vec3_length_sq(d);
+  let dot = vec3_dot(vec3_sub(point, l0), d);
+  let closest = if dot <= 0.0 {
+    l0
+  } else {
+    if dot >= lensq {
+      l1
+    } else {
+      vec3_add(l0, vec3_scale(d, dot / lensq))
+    }
+  };
+  (vec3_length(vec3_sub(point, closest)), closest)
+}
+
+/// CCollision::TestSphereTriangle (scalar branch).
+pub fn collision_test_sphere_triangle(
+  &sphere: &ColSphere,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+) -> Bool {
+  let planedist = col_triangle_plane_calc_point(&plane, sphere.center);
+  if abs_f32(planedist) > sphere.radius { return false; }
+  if tri.a >= verts.len() or tri.b >= verts.len() or tri.c >= verts.len() {
+    return false;
+  }
+  let va = rw_to_vec3(&verts.get(tri.a).assume());
+  let vb = rw_to_vec3(&verts.get(tri.b).assume());
+  let vc = rw_to_vec3(&verts.get(tri.c).assume());
+  let vec2_raw = vec3_sub(vb, va);
+  let len = vec3_length(vec2_raw);
+  let vec2 = vec3_scale(vec2_raw, 1.0 / len);
+  let normal = plane.normal;
+  let vec1 = vec3_cross(vec2, normal);
+  let vac = vec3_sub(vc, va);
+  let vas = vec3_sub(sphere.center, va);
+  // 2D coords: b=(0,len), c=(dot(vec1,vac),dot(vec2,vac)), s=(...)
+  let bx = 0.0; let by = len;
+  let cx = vec3_dot(vec1, vac); let cy = vec3_dot(vec2, vac);
+  let sx = vec3_dot(vec1, vas); let sy = vec3_dot(vec2, vas);
+  let insideAB = (sx * by - sy * bx) >= 0.0;
+  let insideAC = (cx * sy - cy * sx) >= 0.0;
+  let insideBC = ((sx - bx) * (cy - by) - (sy - by) * (cx - bx)) >= 0.0;
+  let testcase = (if insideAB { 1 } else { 0 })
+    + (if insideAC { 1 } else { 0 })
+    + (if insideBC { 1 } else { 0 });
+  let dist = 0.0;
+  when {
+    testcase == 0 { return false; }
+    testcase == 1 {
+      if insideAB { dist = vec3_length(vec3_sub(sphere.center, vc)); }
+      else { if insideAC { dist = vec3_length(vec3_sub(sphere.center, vb)); }
+      else { if insideBC { dist = vec3_length(vec3_sub(sphere.center, va)); } } }
+    }
+    testcase == 2 {
+      if !insideAB { dist = collision_dist_to_line(va, vb, sphere.center); }
+      else { if !insideAC { dist = collision_dist_to_line(va, vc, sphere.center); }
+      else { if !insideBC { dist = collision_dist_to_line(vb, vc, sphere.center); } } }
+    }
+    testcase == 3 { dist = abs_f32(planedist); }
+    _ { }
+  }
+  dist < sphere.radius
+}
+
+/// CCollision::TestLineOfSight with ignoreSeeThrough / ignoreShootThrough.
+pub fn collision_test_line_of_sight(
+  &line: &ColLine,
+  &matrix: &Mat4,
+  &model: &CColModel,
+  ignore_see_through: Bool,
+  ignore_shoot_through: Bool,
+) -> Bool {
+  let mat_transform = mat4_invert(&matrix);
+  let newline = ColLine({
+    p0: mat4_transform_point(&mat_transform, line.p0),
+    p1: mat4_transform_point(&mat_transform, line.p1),
+  });
+  let bbox = model_bbox(&model);
+  if !collision_test_line_box(&newline, &bbox) { return false; }
+  let i = 0;
+  while i < model.spheres.len() {
+    let s = model_sphere_at(&model, i);
+    let surf = s.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      if collision_test_line_sphere(&newline, &s) { return true; }
+    }
+    i += 1;
+  }
+  let bi = 0;
+  while bi < model.boxes.len() {
+    let b = model_box_at(&model, bi);
+    let surf = b.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      if collision_test_line_box(&newline, &b) { return true; }
+    }
+    bi += 1;
+  }
+  let planes = collision_calculate_triangle_planes(&model);
+  let ti = 0;
+  while ti < model.triangles.len() {
+    let t = model_triangle_at(&model, ti);
+    let surf = t.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      let p = planes.get(ti).assume();
+      if collision_test_line_triangle(&newline, &model.vertices, &t, &p) { return true; }
+    }
+    ti += 1;
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Process* primitives (out scalar returned as updated mindist)
+// ---------------------------------------------------------------------------
+
+/// CCollision::ProcessSphereSphere. Returns (hit, new_mindistsq).
+pub fn collision_process_sphere_sphere(
+  &s1: &ColSphere,
+  &s2: &ColSphere,
+  &point: &ColPoint,
+  mindistsq: F32,
+) -> (Bool, F32) {
+  let dist = vec3_sub(s1.center, s2.center);
+  let mut_d = vec3_length(dist) - s2.radius;
+  let depth = s1.radius - mut_d;
+  if mut_d < 0.0 { mut_d = 0.0; }
+  if mut_d * mut_d < mindistsq and mut_d < s1.radius {
+    let dir = vec3_normalize(dist);
+    point.point = vec3_sub(s1.center, vec3_scale(dir, mut_d));
+    point.normal = dir;
+    point.surface_a = s1.surface;
+    point.piece_a = s1.piece;
+    point.surface_b = s2.surface;
+    point.piece_b = s2.piece;
+    point.depth = depth;
+    return (true, mut_d * mut_d);
+  }
+  (false, mindistsq)
+}
+
+/// CCollision::ProcessSphereBox. Returns (hit, new_mindistsq).
+pub fn collision_process_sphere_box(
+  &sph: &ColSphere,
+  &box: &ColBox,
+  &point: &ColPoint,
+  mindistsq: F32,
+) -> (Bool, F32) {
+  if sph.center.x + sph.radius < box.min.x { return (false, mindistsq); }
+  if sph.center.x - sph.radius > box.max.x { return (false, mindistsq); }
+  if sph.center.y + sph.radius < box.min.y { return (false, mindistsq); }
+  if sph.center.y - sph.radius > box.max.y { return (false, mindistsq); }
+  if sph.center.z + sph.radius < box.min.z { return (false, mindistsq); }
+  if sph.center.z - sph.radius > box.max.z { return (false, mindistsq); }
+  let xpos = if sph.center.x < box.min.x { 1 } else {
+    if sph.center.x > box.max.x { 2 } else { 0 }
+  };
+  let ypos = if sph.center.y < box.min.y { 1 } else {
+    if sph.center.y > box.max.y { 2 } else { 0 }
+  };
+  let zpos = if sph.center.z < box.min.z { 1 } else {
+    if sph.center.z > box.max.z { 2 } else { 0 }
+  };
+  if xpos == 0 and ypos == 0 and zpos == 0 {
+    let p = vec3_scale(vec3_add(box.min, box.max), 0.5);
+    let dist = vec3_sub(sph.center, p);
+    let lensq = vec3_length_sq(dist);
+    if lensq < mindistsq {
+      let n = vec3_scale(dist, 1.0 / lensq.sqrt());
+      point.normal = n;
+      point.point = vec3_sub(sph.center, n);
+      point.surface_a = sph.surface;
+      point.piece_a = sph.piece;
+      point.surface_b = box.surface;
+      point.piece_b = box.piece;
+      let dx = if dist.x > 0.0 { box.max.x - sph.center.x } else { sph.center.x - box.min.x };
+      let dy = if dist.y > 0.0 { box.max.y - sph.center.y } else { sph.center.y - box.min.y };
+      let dz = if dist.z > 0.0 { box.max.z - sph.center.z } else { sph.center.z - box.min.z };
+      if dx > dy and dx > dz { point.depth = dx; }
+      else { if dy > dz { point.depth = dy; } else { point.depth = dz; } }
+      return (true, mindistsq);
+    }
+  } else {
+    let px = if xpos == 1 { box.min.x } else { if xpos == 2 { box.max.x } else { sph.center.x } };
+    let py = if ypos == 1 { box.min.y } else { if ypos == 2 { box.max.y } else { sph.center.y } };
+    let pz = if zpos == 1 { box.min.z } else { if zpos == 2 { box.max.z } else { sph.center.z } };
+    let p = vec3(px, py, pz);
+    let dist = vec3_sub(sph.center, p);
+    let lensq = vec3_length_sq(dist);
+    if lensq < mindistsq {
+      let len = lensq.sqrt();
+      point.point = p;
+      point.normal = vec3_scale(dist, 1.0 / len);
+      point.surface_a = sph.surface;
+      point.piece_a = sph.piece;
+      point.surface_b = box.surface;
+      point.piece_b = box.piece;
+      point.depth = sph.radius - len;
+      return (true, lensq);
+    }
+  }
+  (false, mindistsq)
+}
+
+/// CCollision::ProcessLineBox. Returns (hit, new_mindist).
+pub fn collision_process_line_box(
+  &line: &ColLine,
+  &box: &ColBox,
+  &point: &ColPoint,
+  mindist: F32,
+) -> (Bool, F32) {
+  let mut_mint: F32 = 1.0;
+  let t: F32 = 0.0;
+  let x: F32 = 0.0;
+  let y: F32 = 0.0;
+  let z: F32 = 0.0;
+  let normal = vec3(0.0, 0.0, 0.0);
+  let p = vec3(0.0, 0.0, 0.0);
+  if (box.min.x - line.p1.x) * (box.min.x - line.p0.x) < 0.0 {
+    let tt = (box.min.x - line.p0.x) / (line.p1.x - line.p0.x);
+    let yy = line.p0.y + (line.p1.y - line.p0.y) * tt;
+    if yy > box.min.y and yy < box.max.y {
+      let zz = line.p0.z + (line.p1.z - line.p0.z) * tt;
+      if zz > box.min.z and zz < box.max.z {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(box.min.x, yy, zz);
+          normal = vec3(-1.0, 0.0, 0.0);
+        }
+      }
+    }
+  }
+  if (line.p1.x - box.max.x) * (line.p0.x - box.max.x) < 0.0 {
+    let tt = (line.p0.x - box.max.x) / (line.p0.x - line.p1.x);
+    let yy = line.p0.y + (line.p1.y - line.p0.y) * tt;
+    if yy > box.min.y and yy < box.max.y {
+      let zz = line.p0.z + (line.p1.z - line.p0.z) * tt;
+      if zz > box.min.z and zz < box.max.z {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(box.max.x, yy, zz);
+          normal = vec3(1.0, 0.0, 0.0);
+        }
+      }
+    }
+  }
+  if (box.min.y - line.p0.y) * (box.min.y - line.p1.y) < 0.0 {
+    let tt = (box.min.y - line.p0.y) / (line.p1.y - line.p0.y);
+    let xx = line.p0.x + (line.p1.x - line.p0.x) * tt;
+    if xx > box.min.x and xx < box.max.x {
+      let zz = line.p0.z + (line.p1.z - line.p0.z) * tt;
+      if zz > box.min.z and zz < box.max.z {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(xx, box.min.y, zz);
+          normal = vec3(0.0, -1.0, 0.0);
+        }
+      }
+    }
+  }
+  if (line.p0.y - box.max.y) * (line.p1.y - box.max.y) < 0.0 {
+    let tt = (line.p0.y - box.max.y) / (line.p0.y - line.p1.y);
+    let xx = line.p0.x + (line.p1.x - line.p0.x) * tt;
+    if xx > box.min.x and xx < box.max.x {
+      let zz = line.p0.z + (line.p1.z - line.p0.z) * tt;
+      if zz > box.min.z and zz < box.max.z {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(xx, box.max.y, zz);
+          normal = vec3(0.0, 1.0, 0.0);
+        }
+      }
+    }
+  }
+  if (box.min.z - line.p0.z) * (box.min.z - line.p1.z) < 0.0 {
+    let tt = (box.min.z - line.p0.z) / (line.p1.z - line.p0.z);
+    let xx = line.p0.x + (line.p1.x - line.p0.x) * tt;
+    if xx > box.min.x and xx < box.max.x {
+      let yy = line.p0.y + (line.p1.y - line.p0.y) * tt;
+      if yy > box.min.y and yy < box.max.y {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(xx, yy, box.min.z);
+          normal = vec3(0.0, 0.0, -1.0);
+        }
+      }
+    }
+  }
+  if (line.p0.z - box.max.z) * (line.p1.z - box.max.z) < 0.0 {
+    let tt = (line.p0.z - box.max.z) / (line.p0.z - line.p1.z);
+    let xx = line.p0.x + (line.p1.x - line.p0.x) * tt;
+    if xx > box.min.x and xx < box.max.x {
+      let yy = line.p0.y + (line.p1.y - line.p0.y) * tt;
+      if yy > box.min.y and yy < box.max.y {
+        if tt < mut_mint {
+          mut_mint = tt;
+          p = vec3(xx, yy, box.max.z);
+          normal = vec3(0.0, 0.0, 1.0);
+        }
+      }
+    }
+  }
+  if mut_mint >= mindist { return (false, mindist); }
+  point.point = p;
+  point.normal = normal;
+  point.surface_a = 0;
+  point.piece_a = 0;
+  point.surface_b = box.surface;
+  point.piece_b = box.piece;
+  (true, mut_mint)
+}
+
+/// CCollision::ProcessLineSphere (p0 inside registers no collision).
+pub fn collision_process_line_sphere(
+  &line: &ColLine,
+  &sphere: &ColSphere,
+  &point: &ColPoint,
+  mindist: F32,
+) -> (Bool, F32) {
+  let v01 = vec3_sub(line.p1, line.p0);
+  let v0c = vec3_sub(sphere.center, line.p0);
+  let linesq = vec3_length_sq(v01);
+  let projline = vec3_dot(v01, v0c);
+  let tansq = (vec3_length_sq(v0c) - sphere.radius * sphere.radius) * linesq;
+  let diffsq = projline * projline - tansq;
+  if diffsq < 0.0 { return (false, mindist); }
+  let t = (projline - diffsq.sqrt()) / linesq;
+  if t < 0.0 or t > 1.0 or t >= mindist { return (false, mindist); }
+  point.point = vec3_add(line.p0, vec3_scale(v01, t));
+  point.normal = vec3_normalize(vec3_sub(point.point, sphere.center));
+  point.surface_a = 0;
+  point.piece_a = 0;
+  point.surface_b = sphere.surface;
+  point.piece_b = sphere.piece;
+  (true, t)
+}
+
+/// CStoredCollPoly: 3 triangle vertices + valid flag.
+pub struct* StoredCollPoly(pub {
+  verts: Array[Vec3],
+  valid: Bool,
+});
+
+pub fn stored_coll_poly_new() -> StoredCollPoly {
+  let v: Array[Vec3] = Array::empty;
+  v.push_back(vec3(0.0, 0.0, 0.0));
+  v.push_back(vec3(0.0, 0.0, 0.0));
+  v.push_back(vec3(0.0, 0.0, 0.0));
+  StoredCollPoly({ verts: v, valid: false })
+}
+
+fn stored_poly_set_verts(&poly: &StoredCollPoly, va: Vec3, vb: Vec3, vc: Vec3) {
+  poly.verts.at(0).assume().* = va;
+  poly.verts.at(1).assume().* = vb;
+  poly.verts.at(2).assume().* = vc;
+  poly.valid = true;
+}
+
+/// CCollision::ProcessLineTriangle (scalar branch) without stored poly.
+pub fn collision_process_line_triangle(
+  &line: &ColLine,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+  &point: &ColPoint,
+  mindist: F32,
+) -> (Bool, F32) {
+  let dummy = stored_coll_poly_new();
+  process_line_triangle_impl(&line, &verts, &tri, &plane, &point, mindist, &dummy, false)
+}
+
+/// CCollision::ProcessLineTriangle with CStoredCollPoly output.
+pub fn collision_process_line_triangle_poly(
+  &line: &ColLine,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+  &point: &ColPoint,
+  mindist: F32,
+  &poly: &StoredCollPoly,
+) -> (Bool, F32) {
+  process_line_triangle_impl(&line, &verts, &tri, &plane, &point, mindist, &poly, true)
+}
+
+fn process_line_triangle_impl(
+  &line: &ColLine,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+  &point: &ColPoint,
+  mindist: F32,
+  &poly: &StoredCollPoly,
+  store_poly: Bool,
+) -> (Bool, F32) {
+  if tri.a >= verts.len() or tri.b >= verts.len() or tri.c >= verts.len() {
+    return (false, mindist);
+  }
+  let normal = col_triangle_plane_get_normal(&plane);
+  if col_triangle_plane_calc_point(&plane, line.p0)
+    * col_triangle_plane_calc_point(&plane, line.p1) > 0.0 {
+    return (false, mindist);
+  }
+  let p0dist = vec3_dot(vec3_sub(line.p1, line.p0), normal);
+  if p0dist == 0.0 { return (false, mindist); }
+  let t = -col_triangle_plane_calc_point(&plane, line.p0) / p0dist;
+  if t >= mindist { return (false, mindist); }
+  let p = vec3_add(line.p0, vec3_scale(vec3_sub(line.p1, line.p0), t));
+  let va = rw_to_vec3(&verts.get(tri.a).assume());
+  let vb = rw_to_vec3(&verts.get(tri.b).assume());
+  let vc = rw_to_vec3(&verts.get(tri.c).assume());
+  if !tri_inside_2d(&plane, va, vb, vc, p) { return (false, mindist); }
+  if t >= mindist { return (false, mindist); }
+  point.point = p;
+  point.normal = normal;
+  point.surface_a = 0;
+  point.piece_a = 0;
+  point.surface_b = tri.surface;
+  point.piece_b = 0;
+  if store_poly {
+    stored_poly_set_verts(&poly, va, vb, vc);
+  }
+  (true, t)
+}
+
+/// CCollision::ProcessVerticalLineTriangle (scalar branch).
+pub fn collision_process_vertical_line_triangle(
+  &line: &ColLine,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+  &point: &ColPoint,
+  mindist: F32,
+  &poly: &StoredCollPoly,
+) -> (Bool, F32) {
+  if tri.a >= verts.len() or tri.b >= verts.len() or tri.c >= verts.len() {
+    return (false, mindist);
+  }
+  let p0 = line.p0;
+  let va = rw_to_vec3(&verts.get(tri.a).assume());
+  let vb = rw_to_vec3(&verts.get(tri.b).assume());
+  let vc = rw_to_vec3(&verts.get(tri.c).assume());
+  if p0.x < va.x and p0.x < vb.x and p0.x < vc.x { return (false, mindist); }
+  if p0.x > va.x and p0.x > vb.x and p0.x > vc.x { return (false, mindist); }
+  if p0.y < va.y and p0.y < vb.y and p0.y < vc.y { return (false, mindist); }
+  if p0.y > va.y and p0.y > vb.y and p0.y > vc.y { return (false, mindist); }
+  let normal = col_triangle_plane_get_normal(&plane);
+  if col_triangle_plane_calc_point(&plane, p0)
+    * col_triangle_plane_calc_point(&plane, line.p1) > 0.0 {
+    return (false, mindist);
+  }
+  let h = line.p1.z - p0.z;
+  let t = -col_triangle_plane_calc_point(&plane, p0) / (h * normal.z);
+  if t >= mindist { return (false, mindist); }
+  let p = vec3(p0.x, p0.y, p0.z + h * t);
+  if !tri_inside_2d(&plane, va, vb, vc, p) { return (false, mindist); }
+  if t >= mindist { return (false, mindist); }
+  point.point = p;
+  point.normal = normal;
+  point.surface_a = 0;
+  point.piece_a = 0;
+  point.surface_b = tri.surface;
+  point.piece_b = 0;
+  stored_poly_set_verts(&poly, va, vb, vc);
+  (true, t)
+}
+
+/// CCollision::IsStoredPolyStillValidVerticalLine.
+pub fn collision_is_stored_poly_still_valid_vertical_line(
+  pos: Vec3,
+  z: F32,
+  &point: &ColPoint,
+  &poly: &StoredCollPoly,
+) -> Bool {
+  if !poly.valid { return false; }
+  let va = poly.verts.get(0).assume();
+  let vb = poly.verts.get(1).assume();
+  let vc = poly.verts.get(2).assume();
+  let plane = col_triangle_plane_new();
+  col_triangle_plane_set(&plane, va, vb, vc);
+  let p0 = pos;
+  let p1 = vec3(pos.x, pos.y, z);
+  if col_triangle_plane_calc_point(&plane, p0)
+    * col_triangle_plane_calc_point(&plane, p1) > 0.0 {
+    poly.valid = false;
+    return false;
+  }
+  let normal = plane.normal;
+  let t = -col_triangle_plane_calc_point(&plane, p0)
+    / vec3_dot(vec3_sub(p1, p0), normal);
+  let p = vec3_add(p0, vec3_scale(vec3_sub(p1, p0), t));
+  if !tri_inside_2d(&plane, va, vb, vc, p) {
+    poly.valid = false;
+    return false;
+  }
+  point.point = p;
+  poly.valid = true;
+  true
+}
+
+/// CCollision::ProcessSphereTriangle (scalar branch). Returns (hit, mindistsq).
+pub fn collision_process_sphere_triangle(
+  &sphere: &ColSphere,
+  &verts: &Array[RwVec3],
+  &tri: &ColTriangle,
+  &plane: &ColTrianglePlane,
+  &point: &ColPoint,
+  mindistsq: F32,
+) -> (Bool, F32) {
+  let planedist = col_triangle_plane_calc_point(&plane, sphere.center);
+  let distsq = planedist * planedist;
+  if abs_f32(planedist) > sphere.radius or distsq > mindistsq {
+    return (false, mindistsq);
+  }
+  if tri.a >= verts.len() or tri.b >= verts.len() or tri.c >= verts.len() {
+    return (false, mindistsq);
+  }
+  let va = rw_to_vec3(&verts.get(tri.a).assume());
+  let vb = rw_to_vec3(&verts.get(tri.b).assume());
+  let vc = rw_to_vec3(&verts.get(tri.c).assume());
+  let normal = plane.normal;
+  let vec2_raw = vec3_sub(vb, va);
+  let len = vec3_length(vec2_raw);
+  let vec2 = vec3_scale(vec2_raw, 1.0 / len);
+  let vec1 = vec3_cross(vec2, normal);
+  let vac = vec3_sub(vc, va);
+  let vas = vec3_sub(sphere.center, va);
+  let bx = 0.0; let by = len;
+  let cx = vec3_dot(vec1, vac); let cy = vec3_dot(vec2, vac);
+  let sx = vec3_dot(vec1, vas); let sy = vec3_dot(vec2, vas);
+  let insideAB = (sx * by - sy * bx) >= 0.0;
+  let insideAC = (cx * sy - cy * sx) >= 0.0;
+  let insideBC = ((sx - bx) * (cy - by) - (sy - by) * (cx - bx)) >= 0.0;
+  let testcase = (if insideAB { 1 } else { 0 })
+    + (if insideAC { 1 } else { 0 })
+    + (if insideBC { 1 } else { 0 });
+  let dist = 0.0;
+  let p = vec3(0.0, 0.0, 0.0);
+  when {
+    testcase == 0 { return (false, mindistsq); }
+    testcase == 1 {
+      if insideAB { p = vc; }
+      else { if insideAC { p = vb; }
+      else { if insideBC { p = va; } } }
+      dist = vec3_length(vec3_sub(sphere.center, p));
+    }
+    testcase == 2 {
+      if !insideAB {
+        let (d, cp) = collision_dist_to_line_closest(va, vb, sphere.center);
+        dist = d; p = cp;
+      } else {
+        if !insideAC {
+          let (d, cp) = collision_dist_to_line_closest(va, vc, sphere.center);
+          dist = d; p = cp;
+        } else {
+          if !insideBC {
+            let (d, cp) = collision_dist_to_line_closest(vb, vc, sphere.center);
+            dist = d; p = cp;
+          }
+        }
+      }
+    }
+    testcase == 3 {
+      dist = abs_f32(planedist);
+      p = vec3_sub(sphere.center, vec3_scale(normal, planedist));
+    }
+    _ { }
+  }
+  if dist >= sphere.radius or dist * dist >= mindistsq { return (false, mindistsq); }
+  point.point = p;
+  point.normal = vec3_normalize(vec3_sub(sphere.center, p));
+  point.surface_a = sphere.surface;
+  point.piece_a = sphere.piece;
+  point.surface_b = tri.surface;
+  point.piece_b = 0;
+  point.depth = sphere.radius - dist;
+  (true, dist * dist)
+}
+
+/// CCollision::ProcessLineOfSight scalar branch with see/shoot flags.
+pub fn collision_process_line_of_sight(
+  &line: &ColLine,
+  &matrix: &Mat4,
+  &model: &CColModel,
+  &point: &ColPoint,
+  mindist: F32,
+  ignore_see_through: Bool,
+  ignore_shoot_through: Bool,
+) -> (Bool, F32) {
+  let mat_transform = mat4_invert(&matrix);
+  let newline = ColLine({
+    p0: mat4_transform_point(&mat_transform, line.p0),
+    p1: mat4_transform_point(&mat_transform, line.p1),
+  });
+  let bbox = model_bbox(&model);
+  if !collision_test_line_box(&newline, &bbox) { return (false, mindist); }
+  let mut_coldist = mindist;
+  let i = 0;
+  while i < model.spheres.len() {
+    let s = model_sphere_at(&model, i);
+    let surf = s.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      let (_, nd) = collision_process_line_sphere(&newline, &s, &point, mut_coldist);
+      mut_coldist = nd;
+    }
+    i += 1;
+  }
+  let bi = 0;
+  while bi < model.boxes.len() {
+    let b = model_box_at(&model, bi);
+    let surf = b.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      let (_, nd) = collision_process_line_box(&newline, &b, &point, mut_coldist);
+      mut_coldist = nd;
+    }
+    bi += 1;
+  }
+  let planes = collision_calculate_triangle_planes(&model);
+  let ti = 0;
+  while ti < model.triangles.len() {
+    let t = model_triangle_at(&model, ti);
+    let surf = t.surface;
+    if !((ignore_see_through and is_see_through(surf))
+      or (ignore_shoot_through and is_shoot_through(surf))) {
+      let pl = planes.get(ti).assume();
+      let (_, nd) = collision_process_line_triangle(
+        &newline, &model.vertices, &t, &pl, &point, mut_coldist);
+      mut_coldist = nd;
+    }
+    ti += 1;
+  }
+  if mut_coldist < mindist {
+    point.point = mat4_transform_point(&matrix, point.point);
+    point.normal = mat4_multiply3x3(&matrix, point.normal);
+    return (true, mut_coldist);
+  }
+  (false, mindist)
+}
+
+/// CCollision::ProcessVerticalLine scalar branch (including reVC bug: only
+/// IsSeeThroughVertical, no ignoreShootThrough check).
+pub fn collision_process_vertical_line(
+  &line: &ColLine,
+  &matrix: &Mat4,
+  &model: &CColModel,
+  &point: &ColPoint,
+  mindist: F32,
+  ignore_see_through: Bool,
+  ignore_shoot_through: Bool,
+  &poly: &StoredCollPoly,
+) -> (Bool, F32) {
+  let newline = ColLine({
+    p0: mat4_multiply_inverse(&matrix, line.p0),
+    p1: mat4_multiply_inverse(&matrix, line.p1),
+  });
+  let bbox = model_bbox(&model);
+  if !collision_test_line_box(&newline, &bbox) { return (false, mindist); }
+  let mut_coldist = mindist;
+  let i = 0;
+  while i < model.spheres.len() {
+    let s = model_sphere_at(&model, i);
+    if !(ignore_see_through and is_see_through_vertical(s.surface)) {
+      let (_, nd) = collision_process_line_sphere(&newline, &s, &point, mut_coldist);
+      mut_coldist = nd;
+    }
+    i += 1;
+  }
+  let bi = 0;
+  while bi < model.boxes.len() {
+    let b = model_box_at(&model, bi);
+    if !(ignore_see_through and is_see_through_vertical(b.surface)) {
+      let (_, nd) = collision_process_line_box(&newline, &b, &point, mut_coldist);
+      mut_coldist = nd;
+    }
+    bi += 1;
+  }
+  let planes = collision_calculate_triangle_planes(&model);
+  poly.valid = false;
+  let temp_poly = stored_coll_poly_new();
+  temp_poly.valid = false;
+  let ti = 0;
+  while ti < model.triangles.len() {
+    let t = model_triangle_at(&model, ti);
+    if !(ignore_see_through and is_see_through_vertical(t.surface)) {
+      let pl = planes.get(ti).assume();
+      let (_, nd) = process_line_triangle_impl(
+        &newline, &model.vertices, &t, &pl, &point, mut_coldist, &temp_poly, true);
+      mut_coldist = nd;
+    }
+    ti += 1;
+  }
+  if mut_coldist < mindist {
+    point.point = mat4_transform_point(&matrix, point.point);
+    point.normal = mat4_multiply3x3(&matrix, point.normal);
+    if temp_poly.valid {
+      let poly_va = mat4_transform_point(&matrix, temp_poly.verts.get(0).assume());
+      let poly_vb = mat4_transform_point(&matrix, temp_poly.verts.get(1).assume());
+      let poly_vc = mat4_transform_point(&matrix, temp_poly.verts.get(2).assume());
+      stored_poly_set_verts(&poly, poly_va, poly_vb, poly_vc);
+    }
+    return (true, mut_coldist);
+  }
+  (false, mindist)
+}
+
+// ---------------------------------------------------------------------------
+// ProcessColModels (exact scalar port)
+// ---------------------------------------------------------------------------
+
+pub struct* ColModelCollisionResult(pub {
+  count: N32,
+  sphere_points: Array[ColPoint],
+  line_points: Array[ColPoint],
+  line_dists: Array[F32],
+});
+
+/// CCollision::ProcessColModels: checks model A's spheres/lines against model
+/// B's spheres/boxes/triangles; returns collision count and world-space
+/// sphere/line ColPoints.
+pub fn collision_process_col_models(
+  &matrix_a: &Mat4,
+  &model_a: &CColModel,
+  &matrix_b: &Mat4,
+  &model_b: &CColModel,
+) -> ColModelCollisionResult {
+  let sphere_points: Array[ColPoint] = Array::empty;
+  let line_points: Array[ColPoint] = Array::empty;
+  let line_dists: Array[F32] = Array::empty;
+  let li_init = 0;
+  while li_init < model_a.lines.len() {
+    line_points.push_back(col_point_new());
+    line_dists.push_back(1.0);
+    li_init += 1;
+  }
+  let inv_b = mat4_invert(&matrix_b);
+  let mat_ab = mat4_mul(&inv_b, &matrix_a);
+  let bsphere_a = model_a.bounding_sphere;
+  let bsphere_ab_center = mat4_transform_point(&mat_ab, rw_to_vec3(&bsphere_a.center));
+  let bsphere_ab = ColSphere({
+    center: bsphere_ab_center,
+    radius: bsphere_a.radius,
+    surface: 0,
+    piece: 0,
+  });
+  let bbox_b = model_bbox(&model_b);
+  if !collision_test_sphere_box(&bsphere_ab, &bbox_b) {
+    return ColModelCollisionResult({
+      count: 0, sphere_points, line_points, line_dists,
+    });
+  }
+
+  // transform A's spheres and lines into B space
+  let spheres_a: Array[ColSphere] = Array::empty;
+  let i: N32 = 0;
+  while i < model_a.spheres.len() {
+    let s = model_a.spheres.get(i).assume();
+    let c = mat4_transform_point(&mat_ab, rw_to_vec3(&s.center));
+    spheres_a.push_back(ColSphere({
+      center: c, radius: s.radius, surface: s.surface, piece: s.piece,
+    }));
+    i += 1;
+  }
+  let lines_a: Array[ColLine] = Array::empty;
+  let l1: N32 = 0;
+  while l1 < model_a.lines.len() {
+    let l = model_a.lines.get(l1).assume();
+    lines_a.push_back(ColLine({
+      p0: mat4_transform_point(&mat_ab, rw_to_vec3(&l.p0)),
+      p1: mat4_transform_point(&mat_ab, rw_to_vec3(&l.p1)),
+    }));
+    l1 += 1;
+  }
+  let sphere_indices_a: Array[N32] = Array::empty;
+  let i2: N32 = 0;
+  while i2 < spheres_a.len() {
+    let s = spheres_a.get(i2).assume();
+    if collision_test_sphere_box(&s, &bbox_b) {
+      sphere_indices_a.push_back(i2);
+    }
+    i2 += 1;
+  }
+  let num_lines_a = lines_a.len();
+  if sphere_indices_a.len() == 0 and num_lines_a == 0 {
+    return ColModelCollisionResult({
+      count: 0, sphere_points, line_points, line_dists,
+    });
+  }
+
+  // B to A space
+  let inv_a = mat4_invert(&matrix_a);
+  let mat_ba = mat4_mul(&inv_a, &matrix_b);
+  let bbox_a = model_bbox(&model_a);
+
+  let spheres_b: Array[ColSphere] = Array::empty;
+  let sphere_indices_b: Array[N32] = Array::empty;
+  let ib: N32 = 0;
+  while ib < model_b.spheres.len() {
+    let s = model_b.spheres.get(ib).assume();
+    let c = mat4_transform_point(&mat_ba, rw_to_vec3(&s.center));
+    let cs = ColSphere({ center: c, radius: s.radius, surface: s.surface, piece: s.piece });
+    spheres_b.push_back(cs);
+    if collision_test_sphere_box(&cs, &bbox_a) {
+      sphere_indices_b.push_back(ib);
+    }
+    ib += 1;
+  }
+  let box_indices_b: Array[N32] = Array::empty;
+  let bx: N32 = 0;
+  while bx < model_b.boxes.len() {
+    let b = model_box_at(&model_b, bx);
+    if collision_test_sphere_box(&bsphere_ab, &b) {
+      box_indices_b.push_back(bx);
+    }
+    bx += 1;
+  }
+  let planes_b = collision_calculate_triangle_planes(&model_b);
+  let triangle_indices_b: Array[N32] = Array::empty;
+  let tb: N32 = 0;
+  while tb < model_b.triangles.len() {
+    let t = model_triangle_at(&model_b, tb);
+    let pl = planes_b.get(tb).assume();
+    if collision_test_sphere_triangle(&bsphere_ab, &model_b.vertices, &t, &pl) {
+      triangle_indices_b.push_back(tb);
+    }
+    tb += 1;
+  }
+  if sphere_indices_b.len() == 0 and box_indices_b.len() == 0
+    and triangle_indices_b.len() == 0 {
+    return ColModelCollisionResult({
+      count: 0, sphere_points, line_points, line_dists,
+    });
+  }
+
+  // Process A's spheres against B's collision volumes.
+  let num_collisions: N32 = 0;
+  let si: N32 = 0;
+  while si < sphere_indices_a.len() and num_collisions < MAX_COLLISION_POINTS {
+    let ia = sphere_indices_a.get(si).assume();
+    let sph_a = spheres_a.get(ia).assume();
+    let mut_coldist: F32 = 1.0e24;
+    let mut_has = false;
+    let pnt = col_point_new();
+    let sj: N32 = 0;
+    while sj < sphere_indices_b.len() {
+      let jb = sphere_indices_b.get(sj).assume();
+      let sb = model_sphere_at(&model_b, jb);
+      let (hit, nd) = collision_process_sphere_sphere(&sph_a, &sb, &pnt, mut_coldist);
+      mut_coldist = nd;
+      if hit { mut_has = true; }
+      sj += 1;
+    }
+    let bj: N32 = 0;
+    while bj < box_indices_b.len() {
+      let kb = box_indices_b.get(bj).assume();
+      let bb = model_box_at(&model_b, kb);
+      let (hit, nd) = collision_process_sphere_box(&sph_a, &bb, &pnt, mut_coldist);
+      mut_coldist = nd;
+      if hit { mut_has = true; }
+      bj += 1;
+    }
+    let tj: N32 = 0;
+    while tj < triangle_indices_b.len() {
+      let kt = triangle_indices_b.get(tj).assume();
+      let tri = model_triangle_at(&model_b, kt);
+      let pl = planes_b.get(kt).assume();
+      let (hit, nd) = collision_process_sphere_triangle(
+        &sph_a, &model_b.vertices, &tri, &pl, &pnt, mut_coldist);
+      mut_coldist = nd;
+      if hit { mut_has = true; }
+      tj += 1;
+    }
+    if mut_has {
+      sphere_points.push_back(pnt);
+      num_collisions += 1;
+    }
+    si += 1;
+  }
+  let sp_i: N32 = 0;
+  while sp_i < sphere_points.len() {
+    let pt = sphere_points.get(sp_i).assume();
+    let mut_w = ColPoint({
+      point: mat4_transform_point(&matrix_b, pt.point),
+      normal: mat4_multiply3x3(&matrix_b, pt.normal),
+      surface_a: pt.surface_a, piece_a: pt.piece_a,
+      surface_b: pt.surface_b, piece_b: pt.piece_b,
+      depth: pt.depth,
+    });
+    sphere_points.at(sp_i).assume().* = mut_w;
+    sp_i += 1;
+  }
+
+  // A's lines against B's collision volumes
+  let la: N32 = 0;
+  while la < num_lines_a {
+    let line_a = lines_a.get(la).assume();
+    let mut_collided = false;
+    let lp = line_points.get(la).assume();
+    let mut_ld = line_dists.get(la).assume();
+    let sj: N32 = 0;
+    while sj < sphere_indices_b.len() {
+      let jb = sphere_indices_b.get(sj).assume();
+      let sb = model_sphere_at(&model_b, jb);
+      let (hit, nd) = collision_process_line_sphere(&line_a, &sb, &lp, mut_ld);
+      mut_ld = nd;
+      if hit {
+        col_point_set_surfaces(&lp, 0, 0, sb.surface, sb.piece);
+        mut_collided = true;
+      }
+      sj += 1;
+    }
+    let bj: N32 = 0;
+    while bj < box_indices_b.len() {
+      let kb = box_indices_b.get(bj).assume();
+      let bb = model_box_at(&model_b, kb);
+      let (hit, nd) = collision_process_line_box(&line_a, &bb, &lp, mut_ld);
+      mut_ld = nd;
+      if hit {
+        col_point_set_surfaces(&lp, 0, 0, bb.surface, bb.piece);
+        mut_collided = true;
+      }
+      bj += 1;
+    }
+    let tj: N32 = 0;
+    while tj < triangle_indices_b.len() {
+      let kt = triangle_indices_b.get(tj).assume();
+      let tri = model_triangle_at(&model_b, kt);
+      let pl = planes_b.get(kt).assume();
+      let (hit, nd) = collision_process_line_triangle(
+        &line_a, &model_b.vertices, &tri, &pl, &lp, mut_ld);
+      mut_ld = nd;
+      if hit { mut_collided = true; }
+      tj += 1;
+    }
+    if mut_collided {
+      lp.point = mat4_transform_point(&matrix_b, lp.point);
+      lp.normal = mat4_multiply3x3(&matrix_b, lp.normal);
+    }
+    line_points.at(la).assume().* = lp;
+    line_dists.at(la).assume().* = mut_ld;
+    la += 1;
+  }
+
+  ColModelCollisionResult({
+    count: num_collisions,
+    sphere_points,
+    line_points,
+    line_dists,
+  })
+}
