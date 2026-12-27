@@ -1,0 +1,393 @@
+/// reVC `animation/RpAnimBlend.cpp` / `RpAnimBlend.h` port.
+///
+/// The RenderWare clump plugin API becomes explicit functions over an
+/// `AnimBlendClumpData` owned by the caller (the game entity/rig handle hook).
+/// The global `gpAnimBlendClump` used by FrameUpdate callbacks becomes an
+/// explicit clump parameter threaded through `frame_update`.
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, AnimBlendFrameData, anim_blend_clump_association_count,
+  FRAME_VELOCITY_EXTRACTION, FRAME_VELOCITY_EXTRACTION_3D,
+  FRAME_UPDATE_KEYFRAMES, FRAME_COMPRESSED,
+  anim_blend_clump_data_new, anim_blend_clump_init_skinned,
+  anim_blend_clump_init_not_skinned, anim_blend_clump_remove_all_associations,
+  anim_blend_clump_remove_associations, anim_blend_clump_set_blend_deltas,
+  anim_blend_clump_find_frame, anim_blend_clump_find_bone,
+  anim_blend_clump_fill_frame_array,
+  anim_blend_clump_remove_association as anim_blend_clump_remove_association_public,
+};
+use #revc::animation::anim_blend_association::{
+  AnimBlendAssociation, AnimCallbackEvent,
+  anim_blend_association_update_blend, anim_blend_association_update_time_step,
+  anim_blend_association_update_time, anim_blend_association_is_partial,
+  anim_blend_association_is_movement, anim_blend_association_is_running,
+  anim_blend_association_is_repeating,
+};
+use #revc::animation::anim_blend_hierarchy::AnimBlendHierarchy;
+use #revc::animation::anim_blend_node::anim_blend_node_find_key_frame;
+use #revc::animation::anim_manager::{
+  AnimManager, anim_manager_uncompress_animation,
+};
+use #revc::animation::frame_update::{
+  AnimBlendFrameUpdateContext, frame_update_context_new,
+  frame_update_callback_non_skinned, frame_update_callback_skinned,
+  frame_update_callback_non_skinned_compressed,
+  frame_update_callback_skinned_compressed, frame_update_callback_offscreen,
+};
+
+/// RpAnimBlendPluginAttach: no RW plugin registry needed in Vine; explicit
+/// clump data is attached by the caller.  Retained as a compatibility symbol.
+pub fn rp_anim_blend_plugin_attach() -> Bool { true }
+
+/// RpAnimBlendClumpInit (skinned/non-skinned explicit rig helpers live in
+/// `anim_blend_clump_data`; this re-exports the constructors).
+pub fn rp_anim_blend_allocate_data() -> AnimBlendClumpData {
+  anim_blend_clump_data_new()
+}
+
+pub fn rp_anim_blend_clump_is_initialized(&clump: &AnimBlendClumpData) -> Bool {
+  clump.num_frames != 0
+}
+
+pub fn rp_anim_blend_clump_set_blend_deltas(
+  &clump: &AnimBlendClumpData,
+  mask: N32,
+  delta: F32,
+) {
+  anim_blend_clump_set_blend_deltas(&clump, mask, delta);
+}
+
+pub fn rp_anim_blend_clump_association_count(&clump: &AnimBlendClumpData) -> N32 {
+  anim_blend_clump_association_count(&clump)
+}
+
+pub fn rp_anim_blend_clump_remove_all_associations(&clump: &AnimBlendClumpData) {
+  anim_blend_clump_remove_all_associations(&clump);
+}
+
+pub fn rp_anim_blend_clump_remove_associations(
+  &clump: &AnimBlendClumpData,
+  mask: N32,
+) {
+  anim_blend_clump_remove_associations(&clump, mask);
+}
+
+/// RpAnimBlendGetNextAssociation(assoc).
+pub fn rp_anim_blend_get_next_association(
+  &clump: &AnimBlendClumpData,
+  assoc_handle: I32,
+) -> I32 {
+  if assoc_handle < +0 or (assoc_handle as N32) >= clump.associations.len() { return -1; }
+  clump.associations.get(assoc_handle as N32).assume().link.next
+}
+
+/// RpAnimBlendGetNextAssociation(assoc, mask).
+pub fn rp_anim_blend_get_next_association_mask(
+  &clump: &AnimBlendClumpData,
+  assoc_handle: I32,
+  mask: N32,
+) -> I32 {
+  if assoc_handle < +0 or (assoc_handle as N32) >= clump.associations.len() { return -1; }
+  let link = clump.associations.get(assoc_handle as N32).assume().link.next;
+  while link >= +0 {
+    let &a = clump.associations.at(link as N32).assume();
+    if (a.flags & mask) != 0 { return link; }
+    link = a.link.next;
+  }
+  -1
+}
+
+pub fn rp_anim_blend_clump_fill_frame_array(
+  &clump: &AnimBlendClumpData,
+) -> Array[I32] {
+  anim_blend_clump_fill_frame_array(&clump)
+}
+
+pub fn rp_anim_blend_clump_find_frame(
+  &clump: &AnimBlendClumpData,
+  name: String,
+) -> I32 {
+  anim_blend_clump_find_frame(&clump, name)
+}
+
+pub fn rp_anim_blend_clump_find_bone(
+  &clump: &AnimBlendClumpData,
+  bone_tag: I32,
+) -> I32 {
+  anim_blend_clump_find_bone(&clump, bone_tag)
+}
+
+pub fn rp_anim_blend_clump_get_association(
+  &clump: &AnimBlendClumpData,
+  id: N32,
+) -> I32 {
+  let link = clump.link.next;
+  while link >= +0 {
+    let &a = clump.associations.at(link as N32).assume();
+    if a.anim_id == (id as I32) { return link; }
+    link = a.link.next;
+  }
+  -1
+}
+
+/// RpAnimBlendClumpGetMainAssociation returns (main, second, secondBlend);
+/// main blend is available from the returned association's blendAmount.
+pub fn rp_anim_blend_clump_get_main_association(
+  &clump: &AnimBlendClumpData,
+) -> (I32, I32, F32) {
+  let main_assoc: I32 = -1;
+  let second_assoc: I32 = -1;
+  let main_blend = 0.0;
+  let second_blend = 0.0;
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    if !anim_blend_association_is_partial(&assoc) {
+      if assoc.blend_amount > main_blend {
+        second_blend = main_blend;
+        main_blend = assoc.blend_amount;
+        second_assoc = main_assoc;
+        main_assoc = link;
+      } else {
+        if assoc.blend_amount > second_blend {
+          second_blend = assoc.blend_amount;
+          second_assoc = link;
+        }
+      }
+    }
+    link = assoc.link.next;
+  }
+  (main_assoc, second_assoc, second_blend)
+}
+
+pub fn rp_anim_blend_clump_get_main_partial_association(
+  &clump: &AnimBlendClumpData,
+) -> I32 {
+  let main_assoc: I32 = -1;
+  let main_blend = 0.0;
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    if anim_blend_association_is_partial(&assoc) {
+      if assoc.blend_amount > main_blend {
+        main_blend = assoc.blend_amount;
+        main_assoc = link;
+      }
+    }
+    link = assoc.link.next;
+  }
+  main_assoc
+}
+
+pub fn rp_anim_blend_clump_get_main_association_n(
+  &clump: &AnimBlendClumpData,
+  n: I32,
+) -> I32 {
+  let i: I32 = +0;
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    if !anim_blend_association_is_partial(&assoc) {
+      if i == n { return link; }
+      i += +1;
+    }
+    link = assoc.link.next;
+  }
+  -1
+}
+
+pub fn rp_anim_blend_clump_get_main_partial_association_n(
+  &clump: &AnimBlendClumpData,
+  n: I32,
+) -> I32 {
+  let i: I32 = +0;
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    if anim_blend_association_is_partial(&assoc) {
+      if i == n { return link; }
+      i += +1;
+    }
+    link = assoc.link.next;
+  }
+  -1
+}
+
+pub fn rp_anim_blend_clump_get_first_association_mask(
+  &clump: &AnimBlendClumpData,
+  mask: N32,
+) -> I32 {
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    if (assoc.flags & mask) != 0 { return link; }
+    link = assoc.link.next;
+  }
+  -1
+}
+
+pub fn rp_anim_blend_clump_get_first_association(
+  &clump: &AnimBlendClumpData,
+) -> I32 {
+  if !rp_anim_blend_clump_is_initialized(&clump) { return -1; }
+  clump.link.next
+}
+
+/// RpAnimBlendNodeUpdateKeyframes: refresh keyframe positions for a delayed
+/// (off-screen) render when velocity extraction did not need them earlier.
+pub fn rp_anim_blend_node_update_keyframes(
+  &clump: &AnimBlendClumpData,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      let hi = assoc.hierarchy;
+      if hi >= +0 and (hi as N32) < hierarchies.len() {
+        let &hier = hierarchies.at(hi as N32).assume();
+        let i = 0;
+        while i < clump.num_frames and i < assoc.nodes.len() {
+          let &frame = clump.frames.at(i).assume();
+          if (frame.flag & FRAME_VELOCITY_EXTRACTION) == 0 or clump.velocity_mode != 2 {
+            let &node = assoc.nodes.at(i).assume();
+            if node.sequence >= +0 and (node.sequence as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(node.sequence as N32).assume();
+              let _ = anim_blend_node_find_key_frame(
+                &node, &seq, assoc.current_time - assoc.time_step,
+                anim_blend_association_is_repeating(&assoc),
+              );
+            }
+          }
+          i += 1;
+        }
+      }
+    }
+    k += 1;
+  }
+}
+
+/// RpAnimBlendClumpUpdateAnimations (explicit clump + manager + hook events).
+/// Mirrors the two-pass blend/time update, relative movement speed, keyframe
+/// refresh, per-frame callbacks and final time advancement.
+pub fn rp_anim_blend_clump_update_animations(
+  &clump: &AnimBlendClumpData,
+  &mgr: &AnimManager,
+  time_delta: F32,
+  do_render: Bool,
+  &events: &Array[AnimCallbackEvent],
+) {
+  if clump.link.next < +0 { return; }
+
+  // Pass 1: blend update, deleting faded-out associations.
+  let link = clump.link.next;
+  while link >= +0 {
+    let &assoc = clump.associations.at(link as N32).assume();
+    let next = assoc.link.next;
+    if !anim_blend_association_update_blend(&assoc, time_delta, link, &events) {
+      let _ = anim_blend_clump_remove_association_public(&clump, link);
+    }
+    link = next;
+  }
+
+  // Gather active associations with loaded sequences (up to 11, matching the
+  // reference updateData.nodes[11] limit) and movement timing weights.
+  let active_handles: Array[I32] = Array::empty;
+  let total_length = 0.0;
+  let total_blend = 0.0;
+  let foobar: N32 = 0;
+  let link2 = clump.link.next;
+  while link2 >= +0 {
+    let &assoc = clump.associations.at(link2 as N32).assume();
+    let hi = assoc.hierarchy;
+    let mut_has_sequences = false;
+    if hi >= +0 and (hi as N32) < mgr.animations.len() {
+      let &h = mgr.animations.at(hi as N32).assume();
+      if h.sequences.len() > 0 { mut_has_sequences = true; }
+    }
+    if mut_has_sequences {
+      anim_manager_uncompress_animation(&mgr, hi);
+      if active_handles.len() < 11 { active_handles.push_back(link2); }
+      if anim_blend_association_is_movement(&assoc) {
+        let &h = mgr.animations.at(hi as N32).assume();
+        total_length += h.total_length / assoc.speed * assoc.blend_amount;
+        total_blend += assoc.blend_amount;
+      } else {
+        foobar = 1;
+      }
+    }
+    link2 = assoc.link.next;
+  }
+
+  let rel_speed = if total_length == 0.0 { 1.0 } else { total_blend / total_length };
+  let link3 = clump.link.next;
+  while link3 >= +0 {
+    let &assoc = clump.associations.at(link3 as N32).assume();
+    let hi = assoc.hierarchy;
+    if hi >= +0 and (hi as N32) < mgr.animations.len() {
+      let &h = mgr.animations.at(hi as N32).assume();
+      anim_blend_association_update_time_step(&assoc, time_delta, rel_speed, &h);
+    }
+    link3 = assoc.link.next;
+  }
+
+  let ctx = frame_update_context_new(foobar, active_handles);
+  if do_render {
+    if clump.frames.len() > 0 {
+      if (clump.frames.get(0).assume().flag & FRAME_UPDATE_KEYFRAMES) != 0 {
+        rp_anim_blend_node_update_keyframes(&clump, &ctx, &mgr.animations);
+      }
+    }
+    let compressed = clump.frames.len() > 0 and
+      (clump.frames.get(0).assume().flag & FRAME_COMPRESSED) != 0;
+    let fi = 0;
+    while fi < clump.frames.len() {
+      if clump.skinned {
+        if compressed {
+          frame_update_callback_skinned_compressed(&clump, fi, &ctx, &mgr.animations);
+        } else {
+          frame_update_callback_skinned(&clump, fi, &ctx, &mgr.animations);
+        }
+      } else {
+        if compressed {
+          frame_update_callback_non_skinned_compressed(&clump, fi, &ctx, &mgr.animations);
+        } else {
+          frame_update_callback_non_skinned(&clump, fi, &ctx, &mgr.animations);
+        }
+      }
+      fi += 1;
+    }
+    if clump.frames.len() > 0 {
+      clump.frames.at(0).assume().*.flag =
+        clump.frames.get(0).assume().flag & !FRAME_UPDATE_KEYFRAMES;
+    }
+  } else {
+    let fi = 0;
+    while fi < clump.frames.len() {
+      frame_update_callback_offscreen(&clump, fi, &ctx, &mgr.animations);
+      fi += 1;
+    }
+    if clump.frames.len() > 0 {
+      clump.frames.at(0).assume().*.flag =
+        clump.frames.get(0).assume().flag | FRAME_UPDATE_KEYFRAMES;
+    }
+  }
+
+  // Final pass: advance clip times and emit finish callbacks.
+  let link4 = clump.link.next;
+  while link4 >= +0 {
+    let &assoc = clump.associations.at(link4 as N32).assume();
+    let next = assoc.link.next;
+    let hi = assoc.hierarchy;
+    if hi >= +0 and (hi as N32) < mgr.animations.len() {
+      let &h = mgr.animations.at(hi as N32).assume();
+      let _ = anim_blend_association_update_time(&assoc, time_delta, rel_speed, &h, link4, &events);
+    }
+    link4 = next;
+  }
+}

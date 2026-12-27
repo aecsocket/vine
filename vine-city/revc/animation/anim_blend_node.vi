@@ -1,0 +1,436 @@
+/// reVC `animation/AnimBlendNode.cpp` / `AnimBlendNode.h` port.
+///
+/// A node owns the interpolated state of one keyframe pair of one
+/// `AnimBlendSequence`.  The reference's `sequence`/`association` pointers
+/// become an explicit sequence index (`-1` nil) plus scalar association state
+/// passed into each update; the association keeps the node array.
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #librw::plugins::math::{
+  Quat, quat, quat_identity, quat_dot, quat_neg, quat_add, quat_scale,
+  quat_normalize, sin_f32, cos_f32, acos_f32, pi,
+};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot,
+};
+use #revc::animation::anim_blend_sequence::{
+  AnimBlendSequence, KeyFrame, KF_ROT, KF_TRANS,
+  anim_blend_sequence_get_key_frame, anim_blend_sequence_get_key_frame_compressed,
+  key_frame_compressed_get_rotation, key_frame_compressed_set_rotation,
+  key_frame_compressed_get_translation, key_frame_compressed_get_delta_time,
+};
+
+pub struct* AnimBlendNode(pub {
+  theta: F32,
+  inv_sin: F32,
+  frame_a: I32,
+  frame_b: I32,
+  remaining_time: F32,
+  sequence: I32, // sequence index in hierarchy (-1 nil)
+});
+
+pub fn anim_blend_node_new() -> AnimBlendNode {
+  AnimBlendNode({
+    theta: 0.0,
+    inv_sin: 0.0,
+    frame_a: -1,
+    frame_b: -1,
+    remaining_time: 0.0,
+    sequence: -1,
+  })
+}
+
+/// CAnimBlendNode::Init.
+pub fn anim_blend_node_init(&n: &AnimBlendNode) {
+  n.frame_a = -1;
+  n.frame_b = -1;
+  n.remaining_time = 0.0;
+  n.theta = 0.0;
+  n.inv_sin = 0.0;
+  n.sequence = -1;
+}
+
+pub fn anim_quat_normalise(q: Quat) -> Quat {
+  let sq = quat_dot(q, q);
+  if sq == 0.0 {
+    quat(0.0, 0.0, 0.0, 1.0)
+  } else {
+    quat_scale(q, 1.0 / sq.sqrt())
+  }
+}
+
+pub fn anim_quat_sub(a: Quat, b: Quat) -> Quat {
+  quat(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
+}
+
+/// CQuaternion::Slerp(q1, q2, theta, invSin, t) with precomputed angle.
+pub fn anim_quat_slerp_pre(
+  q1: Quat,
+  q2: Quat,
+  theta_in: F32,
+  inv_sin: F32,
+  t: F32,
+) -> Quat {
+  if theta_in == 0.0 {
+    q2
+  } else {
+    let theta = theta_in;
+    if theta > pi / 2.0 {
+      let th = pi - theta;
+      let w1 = sin_f32((1.0 - t) * th) * inv_sin;
+      let w2 = -sin_f32(t * th) * inv_sin;
+      quat_add(quat_scale(q1, w1), quat_scale(q2, w2))
+    } else {
+      let w1 = sin_f32((1.0 - t) * theta) * inv_sin;
+      let w2 = sin_f32(t * theta) * inv_sin;
+      quat_add(quat_scale(q1, w1), quat_scale(q2, w2))
+    }
+  }
+}
+
+fn blend_of(partial: Bool, blend_amount: F32, weight: F32) -> F32 {
+  if partial { blend_amount } else { blend_amount * weight }
+}
+
+/// CAnimBlendNode::CalcDeltas.
+pub fn anim_blend_node_calc_deltas(&n: &AnimBlendNode, &seq: &AnimBlendSequence) {
+  if (seq.type_flags & KF_ROT) == 0 { return; }
+  let kf_a = anim_blend_sequence_get_key_frame(&seq, n.frame_a as N32);
+  let kf_b = anim_blend_sequence_get_key_frame(&seq, n.frame_b as N32);
+  let cos = quat_dot(kf_a.rotation, kf_b.rotation);
+  if cos > 1.0 { cos = 1.0; }
+  n.theta = acos_f32(cos);
+  n.inv_sin = if n.theta == 0.0 { 0.0 } else { 1.0 / sin_f32(n.theta) };
+}
+
+/// CAnimBlendNode::CalcDeltasCompressed (preserves the reference's
+/// negate/write-back sequence in the cos<0 branch).
+pub fn anim_blend_node_calc_deltas_compressed(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+) {
+  if (seq.type_flags & KF_ROT) == 0 { return; }
+  let ckf_a = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_a as N32);
+  let ckf_b = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_b as N32);
+  let rot_a = key_frame_compressed_get_rotation(&ckf_a);
+  let mut_rot_b = key_frame_compressed_get_rotation(&ckf_b);
+  let mut_cos = quat_dot(rot_a, mut_rot_b);
+  if mut_cos < 0.0 {
+    mut_rot_b = quat_neg(mut_rot_b);
+    // kfB->SetRotation(-rotB) in C++: after rotB = -rotB, -rotB is the
+    // original value again; write that back if the compressed frame exists.
+    if (n.frame_b as N32) < seq.key_frames_compressed.len() {
+      let &frame_b = seq.key_frames_compressed.at(n.frame_b as N32).assume();
+      let back = quat_neg(mut_rot_b);
+      key_frame_compressed_set_rotation(&frame_b, back);
+    }
+    mut_cos = quat_dot(rot_a, mut_rot_b);
+  }
+  if mut_cos > 1.0 { mut_cos = 1.0; }
+  n.theta = acos_f32(mut_cos);
+  n.inv_sin = if n.theta == 0.0 { 0.0 } else { 1.0 / sin_f32(n.theta) };
+}
+
+/// CAnimBlendNode::NextKeyFrame.
+pub fn anim_blend_node_next_key_frame(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  repeating: Bool,
+) -> Bool {
+  if seq.num_frames <= 1 { return false; }
+  let looped = false;
+  n.frame_b = n.frame_a;
+  let guard = 0;
+  while n.remaining_time <= 0.0 and guard < 100000 {
+    n.frame_a += +1;
+    if n.frame_a >= (seq.num_frames as I32) {
+      if !repeating {
+        n.frame_a -= +1;
+        n.remaining_time = 0.0;
+        return false;
+      }
+      looped = true;
+      n.frame_a = +0;
+    }
+    let kf = anim_blend_sequence_get_key_frame(&seq, n.frame_a as N32);
+    n.remaining_time += kf.delta_time;
+  }
+  n.frame_b = n.frame_a - +1;
+  if n.frame_b < +0 { n.frame_b += seq.num_frames as I32; }
+  anim_blend_node_calc_deltas(&n, &seq);
+  looped
+}
+
+/// CAnimBlendNode::NextKeyFrameCompressed.
+pub fn anim_blend_node_next_key_frame_compressed(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  repeating: Bool,
+) -> Bool {
+  if seq.num_frames <= 1 { return false; }
+  let looped = false;
+  n.frame_b = n.frame_a;
+  let guard = 0;
+  while n.remaining_time <= 0.0 and guard < 100000 {
+    n.frame_a += +1;
+    if n.frame_a >= (seq.num_frames as I32) {
+      if !repeating {
+        n.frame_a -= +1;
+        n.remaining_time = 0.0;
+        return false;
+      }
+      looped = true;
+      n.frame_a = +0;
+    }
+    let ckf = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_a as N32);
+    n.remaining_time += key_frame_compressed_get_delta_time(&ckf);
+  }
+  n.frame_b = n.frame_a - +1;
+  if n.frame_b < +0 { n.frame_b += seq.num_frames as I32; }
+  anim_blend_node_calc_deltas_compressed(&n, &seq);
+  looped
+}
+
+/// CAnimBlendNode::FindKeyFrame(t): place the node at absolute clip time t.
+pub fn anim_blend_node_find_key_frame(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  t_in: F32,
+  repeating: Bool,
+) -> Bool {
+  if seq.num_frames < 1 { return false; }
+  n.frame_a = +0;
+  n.frame_b = n.frame_a;
+  let mut_t = t_in;
+  if seq.num_frames == 1 {
+    n.remaining_time = 0.0;
+  } else {
+    let done = false;
+    let guard = 0;
+    while !done and guard < 100000 {
+      guard += 1;
+      n.frame_a += +1;
+      let kf = anim_blend_sequence_get_key_frame(&seq, n.frame_a as N32);
+      if mut_t > kf.delta_time {
+        mut_t -= kf.delta_time;
+        if n.frame_a + +1 >= (seq.num_frames as I32) {
+          if !repeating {
+            anim_blend_node_calc_deltas(&n, &seq);
+            n.remaining_time = 0.0;
+            return false;
+          }
+          n.frame_a = +0;
+        }
+        n.frame_b = n.frame_a;
+      } else {
+        n.remaining_time = kf.delta_time - mut_t;
+        done = true;
+      }
+    }
+  }
+  anim_blend_node_calc_deltas(&n, &seq);
+  true
+}
+
+/// CAnimBlendNode::SetupKeyFrameCompressed.
+pub fn anim_blend_node_setup_key_frame_compressed(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+) -> Bool {
+  if seq.num_frames < 1 { return false; }
+  n.frame_a = +1;
+  n.frame_b = +0;
+  if seq.num_frames == 1 {
+    n.frame_a = +0;
+    n.remaining_time = 0.0;
+  } else {
+    let ckf = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_a as N32);
+    n.remaining_time = key_frame_compressed_get_delta_time(&ckf);
+  }
+  anim_blend_node_calc_deltas_compressed(&n, &seq);
+  true
+}
+
+/// CAnimBlendNode::Update.  Returns (looped, trans, rot).
+pub fn anim_blend_node_update(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_running: Bool,
+  assoc_repeating: Bool,
+  assoc_time_step: F32,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> (Bool, Vec3, Quat) {
+  let looped = false;
+  let trans = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  if assoc_running {
+    n.remaining_time -= assoc_time_step;
+    if n.remaining_time <= 0.0 {
+      looped = anim_blend_node_next_key_frame(&n, &seq, assoc_repeating);
+    }
+  }
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  if blend > 0.0 and n.frame_a >= +0 and n.frame_b >= +0 {
+    let kf_a = anim_blend_sequence_get_key_frame(&seq, n.frame_a as N32);
+    let kf_b = anim_blend_sequence_get_key_frame(&seq, n.frame_b as N32);
+    let t = if kf_a.delta_time == 0.0 {
+      0.0
+    } else {
+      (kf_a.delta_time - n.remaining_time) / kf_a.delta_time
+    };
+    if (seq.type_flags & KF_TRANS) != 0 {
+      let d = vec3_sub(kf_a.translation, kf_b.translation);
+      trans = vec3_add(kf_b.translation, vec3_scale(d, t));
+      trans = vec3_scale(trans, blend);
+    }
+    if (seq.type_flags & KF_ROT) != 0 {
+      let r = anim_quat_slerp_pre(kf_b.rotation, kf_a.rotation, n.theta, n.inv_sin, t);
+      rot = quat_scale(r, blend);
+    }
+  }
+  (looped, trans, rot)
+}
+
+/// CAnimBlendNode::UpdateCompressed.  Returns (looped, trans, rot).
+pub fn anim_blend_node_update_compressed(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_running: Bool,
+  assoc_repeating: Bool,
+  assoc_time_step: F32,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> (Bool, Vec3, Quat) {
+  let looped = false;
+  let trans = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  if assoc_running {
+    n.remaining_time -= assoc_time_step;
+    if n.remaining_time <= 0.0 {
+      looped = anim_blend_node_next_key_frame_compressed(&n, &seq, assoc_repeating);
+    }
+  }
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  if blend > 0.0 and n.frame_a >= +0 and n.frame_b >= +0 {
+    let ckf_a = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_a as N32);
+    let ckf_b = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_b as N32);
+    let dt_a = key_frame_compressed_get_delta_time(&ckf_a);
+    let t = if dt_a == 0.0 {
+      0.0
+    } else {
+      (dt_a - n.remaining_time) / dt_a
+    };
+    if (seq.type_flags & KF_TRANS) != 0 {
+      let ta = key_frame_compressed_get_translation(&ckf_a);
+      let tb = key_frame_compressed_get_translation(&ckf_b);
+      trans = vec3_add(tb, vec3_scale(vec3_sub(ta, tb), t));
+      trans = vec3_scale(trans, blend);
+    }
+    if (seq.type_flags & KF_ROT) != 0 {
+      let rot_a = key_frame_compressed_get_rotation(&ckf_a);
+      let rot_b = key_frame_compressed_get_rotation(&ckf_b);
+      let r = anim_quat_slerp_pre(rot_b, rot_a, n.theta, n.inv_sin, t);
+      rot = quat_scale(r, blend);
+    }
+  }
+  (looped, trans, rot)
+}
+
+/// CAnimBlendNode::GetCurrentTranslation.
+pub fn anim_blend_node_get_current_translation(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> Vec3 {
+  let trans = vec3(0.0, 0.0, 0.0);
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  if blend > 0.0 and n.frame_a >= +0 and n.frame_b >= +0 {
+    let kf_a = anim_blend_sequence_get_key_frame(&seq, n.frame_a as N32);
+    let kf_b = anim_blend_sequence_get_key_frame(&seq, n.frame_b as N32);
+    let t = if kf_a.delta_time == 0.0 {
+      0.0
+    } else {
+      (kf_a.delta_time - n.remaining_time) / kf_a.delta_time
+    };
+    if (seq.type_flags & KF_TRANS) != 0 {
+      let d = vec3_sub(kf_a.translation, kf_b.translation);
+      trans = vec3_add(kf_b.translation, vec3_scale(d, t));
+      trans = vec3_scale(trans, blend);
+    }
+  }
+  trans
+}
+
+/// CAnimBlendNode::GetCurrentTranslationCompressed.
+pub fn anim_blend_node_get_current_translation_compressed(
+  &n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> Vec3 {
+  let trans = vec3(0.0, 0.0, 0.0);
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  if blend > 0.0 and n.frame_a >= +0 and n.frame_b >= +0 {
+    let ckf_a = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_a as N32);
+    let ckf_b = anim_blend_sequence_get_key_frame_compressed(&seq, n.frame_b as N32);
+    let dt_a = key_frame_compressed_get_delta_time(&ckf_a);
+    let t = if dt_a == 0.0 {
+      0.0
+    } else {
+      (dt_a - n.remaining_time) / dt_a
+    };
+    if (seq.type_flags & KF_TRANS) != 0 {
+      let ta = key_frame_compressed_get_translation(&ckf_a);
+      let tb = key_frame_compressed_get_translation(&ckf_b);
+      trans = vec3_add(tb, vec3_scale(vec3_sub(ta, tb), t));
+      trans = vec3_scale(trans, blend);
+    }
+  }
+  trans
+}
+
+/// CAnimBlendNode::GetEndTranslation.
+pub fn anim_blend_node_get_end_translation(
+  &_n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> Vec3 {
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  let nframes = seq.num_frames;
+  let is_trans = (seq.type_flags & KF_TRANS) != 0;
+  if blend > 0.0 and nframes > 0 and is_trans {
+    let last_idx = nframes - 1;
+    let kf = seq.key_frames.get(last_idx).assume();
+    vec3_scale(kf.translation, blend)
+  } else {
+    vec3(0.0, 0.0, 0.0)
+  }
+}
+
+/// CAnimBlendNode::GetEndTranslationCompressed.
+pub fn anim_blend_node_get_end_translation_compressed(
+  &_n: &AnimBlendNode,
+  &seq: &AnimBlendSequence,
+  assoc_partial: Bool,
+  assoc_blend_amount: F32,
+  weight: F32,
+) -> Vec3 {
+  let blend = blend_of(assoc_partial, assoc_blend_amount, weight);
+  let nframes = seq.num_frames;
+  let is_trans = (seq.type_flags & KF_TRANS) != 0;
+  if blend > 0.0 and nframes > 0 and is_trans {
+    let last_idx = nframes - 1;
+    let ckf = seq.key_frames_compressed.get(last_idx).assume();
+    vec3_scale(key_frame_compressed_get_translation(&ckf), blend)
+  } else {
+    vec3(0.0, 0.0, 0.0)
+  }
+}

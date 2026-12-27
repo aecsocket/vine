@@ -1,0 +1,743 @@
+/// reVC `animation/CutsceneMgr.cpp` / `CutsceneMgr.h` port.
+///
+/// Static manager state becomes an explicit `CutsceneMgr` record owning
+/// cutscene objects (with their explicit clump animation data), the cutscene
+/// association group, CUTS.DIR entries, timer/offset/load-status state and
+/// resource flags.  Host streaming/camera/audio/player/world/pool side
+/// effects are represented as explicit state/return hooks rather than globals;
+/// the host entity/rig bridge is the object handle + owned `AnimBlendClumpData`.
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::plugins::stream::{ld_u32, ld_u8};
+use #revc::math::Vec3;
+use #revc::math::{vec3, vec3_add};
+use #revc::animation::anim_blend_sequence::{
+  KF_TRANS, anim_blend_sequence_get_key_frame,
+  anim_blend_sequence_get_key_frame_compressed, key_frame_compressed_get_translation,
+};
+use #revc::animation::anim_blend_hierarchy::AnimBlendHierarchy;
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, anim_blend_clump_data_new,
+  anim_blend_clump_remove_all_associations,
+  anim_blend_clump_data_add_association, FRAME_COMPRESSED,
+  anim_blend_clump_find_frame, anim_blend_clump_find_bone,
+};
+use #revc::animation::anim_blend_association::{
+  AnimBlendAssociation,
+  ASSOC_HAS_TRANSLATION, ASSOC_REPEAT, ASSOC_RUNNING,
+  anim_blend_association_set_current_time, anim_blend_association_is_running,
+};
+use #revc::animation::anim_blend_assoc_group::{
+  AnimBlendAssocGroup, anim_blend_assoc_group_new,
+  anim_blend_assoc_group_get_animation_by_name,
+  anim_blend_assoc_group_copy_animation_by_name,
+  anim_blend_assoc_group_create_associations_from_block,
+};
+use #revc::animation::anim_manager::{
+  AnimManager, anim_manager_load_anim_file,
+  anim_manager_remove_last_anim_file,
+};
+use #revc::animation::rp_anim_blend::{
+  rp_anim_blend_clump_get_first_association,
+};
+
+pub const CUTSCENENAMESIZE: N32 = 8;
+pub const CUTSCENEDIRSIZE: N32 = 512;
+pub const CUTSCENE_OBJ_MAX: N32 = 50;
+pub const CUTSCENE_DIR_ENTRY_SIZE: N32 = 32;
+
+pub const CUTSCENE_LOADING_0: N32 = 0;
+pub const CUTSCENE_LOADING_AUDIO: N32 = 1;
+pub const CUTSCENE_LOADING_2: N32 = 2;
+pub const CUTSCENE_LOADING_3: N32 = 3;
+pub const CUTSCENE_LOADING_4: N32 = 4;
+
+pub struct* CutsceneDirEntry(pub {
+  offset: N32, // in 2048-byte CD image sectors (C++ << 11)
+  size: N32,
+  name: String,
+});
+
+pub struct* CutsceneObject(pub {
+  handle: I32,       // host/game object handle hook (-1 none)
+  model_id: I32,
+  clump: AnimBlendClumpData,
+  position: Vec3,
+  has_shadow: Bool,
+  attached: Bool,
+  attach_parent_handle: I32,
+  attach_parent_object_index: I32,
+  attach_frame_index: I32,
+  attach_bone_tag: I32,
+});
+
+pub struct* CutsceneMgr(pub {
+  running: Bool,
+  cutscene_processing: Bool,
+  loaded: Bool,
+  anim_loaded: Bool,
+  use_lod_multiplier: Bool,
+  cutscene_name: String,
+  cutscene_associations: AnimBlendAssocGroup,
+  cutscene_offset: Vec3,
+  cutscene_timer: F32,
+  was_cutscene_skipped: Bool,
+  cutscene_load_status: N32,
+  use_cutscene_shadows: Bool,
+  objects: Array[CutsceneObject],
+  num_cutscene_objs: N32,
+  dir_entries: Array[CutsceneDirEntry],
+  cam_loaded: Bool,
+  cam_finish_time_ms: F32,
+  cam_spline_position: F32,
+  uncompressed_anims: Array[String],
+  audio_track_id: I32,
+  // Explicit external-side-effect hooks/flags (C++ mutates globals):
+  everything_removed: Bool,
+  streaming_disabled: Bool,
+  process_cutscene_only: Bool,
+  player_hidden: Bool,
+  player_safe: Bool,
+  controls_disabled: Bool,
+  weapons_saved_count: N32,
+  weapons_saved_ids: Array[I32],
+  weapons_saved_ammo: Array[I32],
+});
+
+fn ci_equal(a: String, b: String) -> Bool {
+  if a.len() != b.len() { return false; }
+  let al = a as List[Char];
+  let bl = b as List[Char];
+  let ok = true;
+  let i = 0;
+  while i < al.len() and ok {
+    let ca = al.get(i).assume() as N32;
+    let cb = bl.get(i).assume() as N32;
+    let la = if ca >= 65 and ca <= 90 { ca + 32 } else { ca };
+    let lb = if cb >= 65 and cb <= 90 { cb + 32 } else { cb };
+    if la != lb { ok = false; }
+    i += 1;
+  }
+  ok
+}
+
+fn truncate_cutscene_name(name: String) -> String {
+  // C++ char ms_cutsceneName[CUTSCENENAMESIZE=8]; keep a C-string-safe 7 chars.
+  if name.len() > CUTSCENENAMESIZE - 1 {
+    let (p, _) = name.split_at(CUTSCENENAMESIZE - 1);
+    p
+  } else { name }
+}
+
+pub fn cutscene_mgr_new() -> CutsceneMgr {
+  CutsceneMgr({
+    running: false,
+    cutscene_processing: false,
+    loaded: false,
+    anim_loaded: false,
+    use_lod_multiplier: false,
+    cutscene_name: "",
+    cutscene_associations: anim_blend_assoc_group_new(),
+    cutscene_offset: vec3(0.0, 0.0, 0.0),
+    cutscene_timer: 0.0,
+    was_cutscene_skipped: false,
+    cutscene_load_status: 0,
+    use_cutscene_shadows: true,
+    objects: Array::empty,
+    num_cutscene_objs: 0,
+    dir_entries: Array::empty,
+    cam_loaded: false,
+    cam_finish_time_ms: 0.0,
+    cam_spline_position: 0.0,
+    uncompressed_anims: Array::empty,
+    audio_track_id: -1,
+    everything_removed: false,
+    streaming_disabled: false,
+    process_cutscene_only: false,
+    player_hidden: false,
+    player_safe: false,
+    controls_disabled: false,
+    weapons_saved_count: 0,
+    weapons_saved_ids: Array::empty,
+    weapons_saved_ammo: Array::empty,
+  })
+}
+
+/// CCutsceneMgr::Initialise (the CUTS.DIR host read is replaced by
+/// `cutscene_mgr_read_dir` over a decoded Buffer).
+pub fn cutscene_mgr_initialise(&mgr: &CutsceneMgr) {
+  mgr.num_cutscene_objs = 0;
+  mgr.objects = Array::empty;
+  mgr.loaded = false;
+  mgr.was_cutscene_skipped = false;
+  mgr.running = false;
+  mgr.use_lod_multiplier = false;
+  mgr.anim_loaded = false;
+  mgr.cutscene_processing = false;
+  mgr.dir_entries = Array::empty;
+  mgr.uncompressed_anims = Array::empty;
+  mgr.use_cutscene_shadows = true;
+  mgr.cutscene_load_status = 0;
+}
+
+pub fn cutscene_mgr_shutdown(&mgr: &CutsceneMgr) {
+  mgr.dir_entries = Array::empty;
+}
+
+/// CUTS.DIR parser (CDirectory::ReadDirFile over a decoded Buffer).
+/// Entry layout: uint32 offset, uint32 size, char name[24].  FIX_BUGS skips
+/// duplicate names.
+pub fn cutscene_mgr_read_dir(&mgr: &CutsceneMgr, &buf: &Buffer, len: N32) -> N32 {
+  mgr.dir_entries = Array::empty;
+  let p = 0;
+  let added_count = 0;
+  while p + 32 <= len {
+    let offset = ld_u32(&buf, p);
+    let size = ld_u32(&buf, p + 4);
+    let chars = [];
+    let i = 0;
+    let stop = false;
+    while i < 24 and !stop {
+      let c = ld_u8(&buf, p + 8 + i);
+      if c == 0 { stop = true; } else { chars.push_back(c as Char); i += 1; }
+    }
+    let name = chars as String;
+    // FIX_BUGS AddItem: don't add if already exists.
+    let dup = false;
+    let e = 0;
+    while e < mgr.dir_entries.len() {
+      if ci_equal(mgr.dir_entries.get(e).assume().name, name) { dup = true; }
+      e += 1;
+    }
+    if !dup and mgr.dir_entries.len() < CUTSCENEDIRSIZE {
+      mgr.dir_entries.push_back(CutsceneDirEntry({ offset, size, name }));
+      added_count += 1;
+    }
+    p += 32;
+  }
+  added_count
+}
+
+/// CDirectory::FindItem returns (offset, size) in 2048-byte sectors.
+pub fn cutscene_mgr_dir_find(
+  &mgr: &CutsceneMgr,
+  name: String,
+) -> Option[(N32, N32)] {
+  let i = 0;
+  while i < mgr.dir_entries.len() {
+    let e = mgr.dir_entries.get(i).assume();
+    if ci_equal(e.name, name) { return Some((e.offset, e.size)); }
+    i += 1;
+  }
+  None()
+}
+
+/// LoadCutsceneData animation/data phase with explicit decoded IFP buffer and
+/// rig clump.  `has_cuts_img_anim` corresponds to CUTS.DIR finding
+/// "<name>.IFP" (if false the reference leaves ms_animLoaded=false).
+/// External streaming/player/timer/audio side effects are represented by the
+/// manager fields/flags and audio_track_id instead of globals.
+pub fn cutscene_mgr_load_cutscene_data(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+  cutscene_name: String,
+  &ifp_buf: &Buffer,
+  ifp_len: N32,
+  has_cuts_img_anim: Bool,
+  &template_clump: &AnimBlendClumpData,
+  cam_loaded: Bool,
+  cam_finish_time_ms: F32,
+) -> Bool {
+  mgr.cutscene_processing = true;
+  mgr.was_cutscene_skipped = false;
+  mgr.cutscene_name = truncate_cutscene_name(cutscene_name);
+  let mut_anim_ok = true;
+  if has_cuts_img_anim {
+    let loaded = anim_manager_load_anim_file(
+      &anim_mgr, &ifp_buf, ifp_len, true, &mgr.uncompressed_anims,
+    );
+    if loaded {
+      let created = anim_blend_assoc_group_create_associations_from_block(
+        &mgr.cutscene_associations, &anim_mgr, mgr.cutscene_name, &template_clump,
+      );
+      let _ = created;
+      mgr.anim_loaded = true;
+    } else {
+      mgr.anim_loaded = false;
+      mut_anim_ok = false;
+    }
+  } else {
+    mgr.anim_loaded = false;
+  }
+  mgr.cam_loaded = cam_loaded;
+  mgr.cam_finish_time_ms = cam_finish_time_ms;
+  mgr.cam_spline_position = 0.0;
+  if !ci_equal(mgr.cutscene_name, "finale") {
+    mgr.audio_track_id = find_cutscene_audio_track_id(cutscene_name);
+  } else {
+    mgr.audio_track_id = -1;
+  }
+  mgr.cutscene_timer = 0.0;
+  mgr.loaded = true;
+  mgr.cutscene_offset = vec3(0.0, 0.0, 0.0);
+  // Explicit player/control hook state (reference toggles FindPlayerPed/Pad).
+  mgr.player_hidden = true;
+  mgr.controls_disabled = true;
+  mgr.player_safe = true;
+  mut_anim_ok
+}
+
+/// CCutsceneMgr::FinishCutscene.
+pub fn cutscene_mgr_finish_cutscene(&mgr: &CutsceneMgr) {
+  mgr.was_cutscene_skipped = true;
+  if mgr.cam_loaded {
+    mgr.cutscene_timer = mgr.cam_finish_time_ms * 0.001;
+  }
+  mgr.player_hidden = false;
+  mgr.player_safe = false;
+}
+
+/// CCutsceneMgr::SetupCutsceneToStart.  The two CTimer::Update calls after
+/// positioning are an external timer hook (caller advances its Timer).
+pub fn cutscene_mgr_setup_cutscene_to_start(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+) {
+  // Camera spline/widescreen hooks: host reads mgr.cutscene_offset/cam flags.
+  mgr.cutscene_offset.z += 1.0;
+  let i = mgr.objects.len() as I32 - +1;
+  while i >= +0 {
+    let &obj = mgr.objects.at(i as N32).assume();
+    let first = rp_anim_blend_clump_get_first_association(&obj.clump);
+    if first >= +0 and (first as N32) < obj.clump.associations.len() {
+      let &assoc = obj.clump.associations.at(first as N32).assume();
+      let hi = assoc.hierarchy;
+      if hi >= +0 and (hi as N32) < anim_mgr.animations.len() {
+        let &hier = anim_mgr.animations.at(hi as N32).assume();
+        if obj.attach_parent_handle >= +0 {
+          assoc.flags = assoc.flags & !ASSOC_HAS_TRANSLATION;
+        } else {
+          if hier.sequences.len() > 0 {
+            let seq0 = hier.sequences.get(0).assume();
+            let trans = if (seq0.type_flags & KF_TRANS) != 0 {
+              if hier.compressed {
+                let ck = anim_blend_sequence_get_key_frame_compressed(&seq0, 0);
+                key_frame_compressed_get_translation(&ck)
+              } else {
+                anim_blend_sequence_get_key_frame(&seq0, 0).translation
+              }
+            } else {
+              vec3(0.0, 0.0, 0.0)
+            };
+            obj.position = vec3_add(mgr.cutscene_offset, trans);
+          } else {
+            obj.position = mgr.cutscene_offset;
+          }
+        }
+      } else {
+        obj.position = mgr.cutscene_offset;
+      }
+      assoc.flags = assoc.flags | ASSOC_RUNNING;
+    } else {
+      obj.position = mgr.cutscene_offset;
+    }
+    // World add / UpdateRpHAnim hooks are performed by the host using
+    // obj.position and obj.clump, then re-read through getters.
+    i -= +1;
+  }
+  mgr.running = true;
+  mgr.cutscene_timer = 0.0;
+}
+
+fn cutscene_object_clear_associations(&mgr: &CutsceneMgr, object_index: I32) {
+  let &obj = mgr.objects.at(object_index as N32).assume();
+  anim_blend_clump_remove_all_associations(&obj.clump);
+}
+
+fn cutscene_template_hierarchy(&mgr: &CutsceneMgr, tidx: I32) -> I32 {
+  let &templ = mgr.cutscene_associations.assoc_list.at(tidx as N32).assume();
+  templ.hierarchy
+}
+
+fn cutscene_object_add_assoc(
+  &mgr: &CutsceneMgr,
+  object_index: I32,
+  anim: AnimBlendAssociation,
+  set_compressed: Bool,
+) -> I32 {
+  let &obj = mgr.objects.at(object_index as N32).assume();
+  let handle = anim_blend_clump_data_add_association(&obj.clump, anim);
+  if set_compressed and obj.clump.frames.len() > 0 {
+    obj.clump.frames.at(0).assume().*.flag |= FRAME_COMPRESSED;
+  }
+  handle
+}
+
+/// CCutsceneMgr::SetCutsceneAnim: replace an object's associations with a
+/// fresh copy of the named cutscene animation (stopped at time 0 and ready
+/// for SetupCutsceneToStart).  Returns the new clump association handle or -1.
+pub fn cutscene_mgr_set_cutscene_anim(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+  anim_name: String,
+  object_index: I32,
+) -> I32 {
+  if object_index < +0 or (object_index as N32) >= mgr.objects.len() { return -1; }
+  cutscene_object_clear_associations(&mgr, object_index);
+  let tidx = anim_blend_assoc_group_get_animation_by_name(
+    &mgr.cutscene_associations, &anim_mgr, anim_name,
+  );
+  if tidx < +0 { return -1; }
+  // If template hierarchy is compressed, keepCompressed = true (reference).
+  let templ_hi = cutscene_template_hierarchy(&mgr, tidx);
+  let keep_compressed = false;
+  if templ_hi >= +0 and (templ_hi as N32) < anim_mgr.animations.len() {
+    let &h = anim_mgr.animations.at(templ_hi as N32).assume();
+    if h.compressed {
+      h.keep_compressed = true;
+      keep_compressed = true;
+    }
+  }
+  match anim_blend_assoc_group_copy_animation_by_name(
+    &mgr.cutscene_associations, &anim_mgr, anim_name,
+  ) {
+    Some(anim_val) {
+      let pnew = anim_val;
+      let hi2 = pnew.hierarchy;
+      if hi2 >= +0 and (hi2 as N32) < anim_mgr.animations.len() {
+        let &h = anim_mgr.animations.at(hi2 as N32).assume();
+        anim_blend_association_set_current_time(&pnew, 0.0, &h);
+        pnew.flags = pnew.flags & !ASSOC_RUNNING;
+        pnew.flags = pnew.flags | ASSOC_HAS_TRANSLATION;
+      } else {
+        pnew.flags = pnew.flags & !ASSOC_RUNNING;
+        pnew.flags = pnew.flags | ASSOC_HAS_TRANSLATION;
+      }
+      cutscene_object_add_assoc(&mgr, object_index, pnew, keep_compressed)
+    }
+    None() { -1 }
+  }
+}
+
+/// CCutsceneMgr::SetCutsceneAnimToLoop.
+pub fn cutscene_mgr_set_cutscene_anim_to_loop(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+  anim_name: String,
+) -> Bool {
+  let tidx = anim_blend_assoc_group_get_animation_by_name(
+    &mgr.cutscene_associations, &anim_mgr, anim_name,
+  );
+  if tidx < +0 { return false; }
+  let &a = mgr.cutscene_associations.assoc_list.at(tidx as N32).assume();
+  a.flags = a.flags | ASSOC_REPEAT;
+  true
+}
+
+/// CCutsceneMgr::AddCutsceneHead: reference returns nil (unimplemented in VC
+/// PC build); kept as -1.
+pub fn cutscene_mgr_add_cutscene_head(
+  &_mgr: &CutsceneMgr,
+  _handle: I32,
+  _model_id: I32,
+) -> I32 { -1 }
+
+/// CCutsceneMgr::CreateCutsceneObject adapted to explicit clump data.  Model
+/// col/sphere edits, shadow creation and streaming memory hooks are deferred
+/// to the host; the object record stores model/handle/clump/position/shadow.
+pub fn cutscene_mgr_create_cutscene_object(
+  &mgr: &CutsceneMgr,
+  model_id: I32,
+  external_handle: I32,
+  clump: AnimBlendClumpData,
+) -> I32 {
+  let idx = mgr.objects.len();
+  mgr.objects.push_back(CutsceneObject({
+    handle: external_handle,
+    model_id,
+    clump,
+    position: vec3(0.0, 0.0, 0.0),
+    has_shadow: mgr.use_cutscene_shadows,
+    attached: false,
+    attach_parent_handle: -1,
+    attach_parent_object_index: -1,
+    attach_frame_index: -1,
+    attach_bone_tag: -1,
+  }));
+  mgr.num_cutscene_objs = mgr.objects.len();
+  idx as I32
+}
+
+/// CCutsceneMgr::DeleteCutsceneData.  Restores flags and removes objects and
+/// the cutscene animation block; host player/pad/audio/streaming/pool side
+/// effects are represented by reset flags and the saved-weapon fields.
+pub fn cutscene_mgr_delete_cutscene_data(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+) {
+  if !mgr.loaded { return; }
+  mgr.cutscene_processing = false;
+  mgr.use_lod_multiplier = false;
+  mgr.use_cutscene_shadows = true;
+  mgr.objects = Array::empty;
+  mgr.num_cutscene_objs = 0;
+  if mgr.anim_loaded {
+    anim_manager_remove_last_anim_file(&anim_mgr);
+  }
+  mgr.anim_loaded = false;
+  mgr.uncompressed_anims = Array::empty;
+  // Camera restore hook: cam_loaded stays as in the reference; camera spline
+  // restoration is host-side (cam_spline_position reset for the next load).
+  mgr.cam_spline_position = 0.0;
+  mgr.running = false;
+  mgr.loaded = false;
+  mgr.player_hidden = false;
+  mgr.controls_disabled = false;
+  mgr.player_safe = false;
+  mgr.streaming_disabled = false;
+  mgr.process_cutscene_only = false;
+  if mgr.everything_removed {
+    mgr.everything_removed = false;
+    mgr.weapons_saved_count = 0;
+    mgr.weapons_saved_ids = Array::empty;
+    mgr.weapons_saved_ammo = Array::empty;
+  }
+}
+
+/// CCutsceneMgr::Update.  `time_step_seconds` is
+/// CTimer::GetTimeStepNonClippedInSeconds() supplied explicitly; camera-input
+/// skip checks and object bounding-box updates are host hooks.
+pub fn cutscene_mgr_update(
+  &mgr: &CutsceneMgr,
+  &anim_mgr: &AnimManager,
+  time_step_seconds: F32,
+) {
+  when {
+    mgr.cutscene_load_status == CUTSCENE_LOADING_AUDIO {
+      cutscene_mgr_setup_cutscene_to_start(&mgr, &anim_mgr);
+      // Audio: host plays preloaded cutscene music if audio_track_id >= 0.
+      mgr.cutscene_load_status = CUTSCENE_LOADING_2;
+    }
+    mgr.cutscene_load_status == CUTSCENE_LOADING_2 {
+      mgr.cutscene_load_status = CUTSCENE_LOADING_3;
+    }
+    mgr.cutscene_load_status == CUTSCENE_LOADING_3 {
+      mgr.cutscene_load_status = CUTSCENE_LOADING_4;
+    }
+    mgr.cutscene_load_status == CUTSCENE_LOADING_4 {
+      mgr.cutscene_load_status = CUTSCENE_LOADING_0;
+    }
+    _ { }
+  }
+  if !mgr.running { return; }
+  mgr.cutscene_timer += time_step_seconds;
+  // Object bounding-box updates (CUTOBJ/SPECIAL) are host collision hooks.
+}
+
+pub fn cutscene_mgr_has_cutscene_finished(&mgr: &CutsceneMgr) -> Bool {
+  !mgr.cam_loaded or mgr.cam_spline_position == 1.0
+}
+
+pub fn cutscene_mgr_get_cutscene_time_ms(&mgr: &CutsceneMgr) -> I32 {
+  (1000.0 * mgr.cutscene_timer) as I32
+}
+
+/// CCutsceneMgr::LoadAnimationUncompressed: append an animation name to the
+/// uncompressed whitelist (max 8 entries; null terminator modelled by len).
+pub fn cutscene_mgr_load_animation_uncompressed(&mgr: &CutsceneMgr, name: String) {
+  if mgr.uncompressed_anims.len() < 8 {
+    mgr.uncompressed_anims.push_back(name);
+  }
+}
+
+/// CCutsceneMgr::AttachObjectToParent.  Stores explicit parent handle and
+/// root frame index (0 when the parent clump has frames).
+pub fn cutscene_mgr_attach_object_to_parent(
+  &mgr: &CutsceneMgr,
+  object_index: I32,
+  parent_handle: I32,
+  &parent_clump: &AnimBlendClumpData,
+) {
+  if object_index < +0 or (object_index as N32) >= mgr.objects.len() { return; }
+  let &obj = mgr.objects.at(object_index as N32).assume();
+  obj.attached = true;
+  obj.attach_parent_handle = parent_handle;
+  obj.attach_parent_object_index = -1;
+  obj.attach_frame_index = if parent_clump.frames.len() > 0 { +0 } else { -1 };
+  obj.attach_bone_tag = -1;
+}
+
+/// CCutsceneMgr::AttachObjectToFrame.
+pub fn cutscene_mgr_attach_object_to_frame(
+  &mgr: &CutsceneMgr,
+  object_index: I32,
+  parent_handle: I32,
+  frame: String,
+  &parent_clump: &AnimBlendClumpData,
+) {
+  if object_index < +0 or (object_index as N32) >= mgr.objects.len() { return; }
+  let &obj = mgr.objects.at(object_index as N32).assume();
+  obj.attached = true;
+  obj.attach_parent_handle = parent_handle;
+  obj.attach_parent_object_index = -1;
+  obj.attach_frame_index = anim_blend_clump_find_frame(&parent_clump, frame);
+  obj.attach_bone_tag = -1;
+}
+
+/// CCutsceneMgr::AttachObjectToBone.  Resolves the bone tag to a frame index
+/// via the parent clump's bone mapping (replaces HAnimIDGetIndex/matrix array).
+pub fn cutscene_mgr_attach_object_to_bone(
+  &mgr: &CutsceneMgr,
+  object_index: I32,
+  parent_object_index: I32,
+  parent_handle: I32,
+  &parent_clump: &AnimBlendClumpData,
+  bone_tag: I32,
+) {
+  if object_index < +0 or (object_index as N32) >= mgr.objects.len() { return; }
+  let &obj = mgr.objects.at(object_index as N32).assume();
+  obj.attached = true;
+  obj.attach_parent_handle = parent_handle;
+  obj.attach_parent_object_index = parent_object_index;
+  obj.attach_bone_tag = bone_tag;
+  obj.attach_frame_index = anim_blend_clump_find_bone(&parent_clump, bone_tag);
+}
+
+/// CCutsceneMgr::RemoveEverythingFromTheWorldForTheBiggestFuckoffCutsceneEver
+/// state phase.  Pool/streaming/world/radar/weapon-pool removal is performed
+/// by the host using these explicit flags; weapon snapshot fields are
+/// populated by the host before calling (or via `cutscene_mgr_save_weapons`).
+pub fn cutscene_mgr_remove_everything_for_cutscene(&mgr: &CutsceneMgr) {
+  mgr.streaming_disabled = true;
+  mgr.process_cutscene_only = true;
+  mgr.cutscene_processing = true;
+  mgr.everything_removed = true;
+}
+
+/// Record the player's saved weapon snapshot (reference copies total ammo
+/// from slots into SavedWeaponIDs/Ammo and clears weapons).
+pub fn cutscene_mgr_save_weapons(
+  &mgr: &CutsceneMgr,
+  &weapon_ids: &Array[I32],
+  &weapon_ammo: &Array[I32],
+) {
+  mgr.weapons_saved_ids = weapon_ids;
+  mgr.weapons_saved_ammo = weapon_ammo;
+  mgr.weapons_saved_count = weapon_ids.len();
+}
+
+
+/// CutsceneMgr.cpp musicNameIdAssoc / FindCutsceneAudioTrackId.
+pub fn find_cutscene_audio_track_id(name: String) -> I32 {
+  when {
+    ci_equal(name, "ASS_1") { +27 }
+    ci_equal(name, "ASS_2") { +28 }
+    ci_equal(name, "BANK_1") { +29 }
+    ci_equal(name, "BANK_2A") { +30 }
+    ci_equal(name, "BANK_2B") { +31 }
+    ci_equal(name, "BANK_3A") { +32 }
+    ci_equal(name, "BANK_3B") { +33 }
+    ci_equal(name, "BANK_4") { +34 }
+    ci_equal(name, "BIKE_1") { +35 }
+    ci_equal(name, "BIKE_2") { +36 }
+    ci_equal(name, "BIKE_3") { +37 }
+    ci_equal(name, "BUD_1") { +38 }
+    ci_equal(name, "BUD_2") { +39 }
+    ci_equal(name, "BUD_3") { +40 }
+    ci_equal(name, "CAP_1") { +41 }
+    ci_equal(name, "CAR_1") { +42 }
+    ci_equal(name, "CNT_1A") { +43 }
+    ci_equal(name, "CNT_1B") { +44 }
+    ci_equal(name, "CNT_2") { +45 }
+    ci_equal(name, "COK_1") { +46 }
+    ci_equal(name, "COK_2A") { +47 }
+    ci_equal(name, "COK_2B") { +48 }
+    ci_equal(name, "COK_3") { +49 }
+    ci_equal(name, "COK_4A") { +50 }
+    ci_equal(name, "COK_4A2") { +51 }
+    ci_equal(name, "COK_4B") { +52 }
+    ci_equal(name, "COL_1") { +53 }
+    ci_equal(name, "COL_2") { +54 }
+    ci_equal(name, "COL_3A") { +55 }
+    ci_equal(name, "COL_4A") { +56 }
+    ci_equal(name, "COL_5A") { +57 }
+    ci_equal(name, "COL_5B") { +58 }
+    ci_equal(name, "CUB_1") { +59 }
+    ci_equal(name, "CUB_2") { +60 }
+    ci_equal(name, "CUB_3") { +61 }
+    ci_equal(name, "CUB_4") { +62 }
+    ci_equal(name, "DRUG_1") { +63 }
+    ci_equal(name, "FIN") { +64 }
+    ci_equal(name, "FIN_2") { +65 }
+    ci_equal(name, "FINALE") { +66 }
+    ci_equal(name, "HAT_1") { +67 }
+    ci_equal(name, "HAT_2") { +68 }
+    ci_equal(name, "HAT_3") { +69 }
+    ci_equal(name, "ICE_1") { +70 }
+    ci_equal(name, "INT_A") { +71 }
+    ci_equal(name, "INT_B") { +72 }
+    ci_equal(name, "INT_D") { +73 }
+    ci_equal(name, "INT_M") { +74 }
+    ci_equal(name, "LAW_1A") { +75 }
+    ci_equal(name, "LAW_1B") { +76 }
+    ci_equal(name, "LAW_2A") { +77 }
+    ci_equal(name, "LAW_2B") { +78 }
+    ci_equal(name, "LAW_2C") { +79 }
+    ci_equal(name, "LAW_3") { +80 }
+    ci_equal(name, "LAW_4") { +81 }
+    ci_equal(name, "PHIL_1") { +82 }
+    ci_equal(name, "PHIL_2") { +83 }
+    ci_equal(name, "PORN_1") { +84 }
+    ci_equal(name, "PORN_2") { +85 }
+    ci_equal(name, "PORN_3") { +86 }
+    ci_equal(name, "PORN_4") { +87 }
+    ci_equal(name, "RESC_1A") { +88 }
+    ci_equal(name, "ROK_1") { +89 }
+    ci_equal(name, "ROK_2") { +90 }
+    ci_equal(name, "ROK_3A") { +91 }
+    ci_equal(name, "STRIPA") { +92 }
+    ci_equal(name, "TAX_1") { +93 }
+    ci_equal(name, "TEX_1") { +94 }
+    ci_equal(name, "TEX_2") { +95 }
+    ci_equal(name, "TEX_3") { +96 }
+    ci_equal(name, "GSPOT") { +97 }
+    ci_equal(name, "FIST") { +98 }
+    ci_equal(name, "EL_PH1") { +99 }
+    ci_equal(name, "EL_PH2") { +100 }
+    _ { -1 }
+  }
+}
+// ---------------------------------------------------------------------------
+// Header inline accessors / small hooks (CutsceneMgr.h)
+// ---------------------------------------------------------------------------
+
+pub fn cutscene_mgr_start_cutscene_processing(&mgr: &CutsceneMgr) {
+  mgr.cutscene_processing = true;
+}
+
+pub fn cutscene_mgr_is_running(&mgr: &CutsceneMgr) -> Bool { mgr.running }
+pub fn cutscene_mgr_has_loaded(&mgr: &CutsceneMgr) -> Bool { mgr.loaded }
+pub fn cutscene_mgr_is_cutscene_processing(&mgr: &CutsceneMgr) -> Bool { mgr.cutscene_processing }
+pub fn cutscene_mgr_was_cutscene_skipped(&mgr: &CutsceneMgr) -> Bool { mgr.was_cutscene_skipped }
+pub fn cutscene_mgr_use_lod_multiplier(&mgr: &CutsceneMgr) -> Bool { mgr.use_lod_multiplier }
+pub fn cutscene_mgr_get_cutscene_name(&mgr: &CutsceneMgr) -> String { mgr.cutscene_name }
+
+pub fn cutscene_mgr_get_cutscene_object_handle(&mgr: &CutsceneMgr, id: I32) -> I32 {
+  if id < +0 or (id as N32) >= mgr.objects.len() { return -1; }
+  mgr.objects.get(id as N32).assume().handle
+}
+
+pub fn cutscene_mgr_set_cutscene_offset(&mgr: &CutsceneMgr, offset: Vec3) {
+  mgr.cutscene_offset = offset;
+}
+
+pub fn cutscene_mgr_disable_cutscene_shadows(&mgr: &CutsceneMgr) {
+  mgr.use_cutscene_shadows = false;
+}
+
+/// Header spelling `GetCutsceneTimeInMilleseconds` (sic).
+pub fn cutscene_mgr_get_cutscene_time_in_milleseconds(&mgr: &CutsceneMgr) -> I32 {
+  cutscene_mgr_get_cutscene_time_ms(&mgr)
+}
