@@ -2,12 +2,22 @@
 ///
 /// Static MaximumWantedLevel/nMaximumWantedLevel become instance fields so
 /// multiple worlds can own independent wanted state.  CStats mutations and
-/// timer/RNG inputs are explicit parameters; audio report and cop entity
-/// actions are externalized (cop handles cleared on pursuit reset).
+/// timer/RNG inputs are explicit parameters; audio report stays an external
+/// hook.  ResetPolicePursuit resets live CCopPed state through an explicit
+/// `WantedCopPool` (default no-pool wrapper keeps handle-only compatibility).
 use #root::data::Array;
 use #revc::math::{Vec3, vec3, vec3_sub, vec3_length};
 use #revc::core::timer::{Timer, timer_get_time_ms};
 use #revc::core::stats::{Stats};
+use #revc::core::pools::{
+  Pool, pool_new, pool_alloc_slot, pool_handle_for_slot, pool_slot_for_handle,
+};
+use #revc::peds::cop_ped::CopPed;
+use #revc::peds::ped::{
+  PedRng, ped_rng_range_i32, ped_dying_or_dead,
+  ped_set_wander_path_with_paths, PED_NONE, OBJECTIVE_NONE,
+};
+use #revc::control::path_find::PathFindState;
 
 // eCrimeType (core/Crime.h)
 pub const CRIME_NONE: N32 = 0;
@@ -435,8 +445,81 @@ pub fn wanted_update(
   }
 }
 
-/// CWanted::ResetPolicePursuit: clears cop handles/current count (cop entity
-/// state resets are external because CCopPed is not ported here).
+/// Explicit owned CCopPed pool for CWanted::ResetPolicePursuit.  Handles are
+/// standard CPool handles (`slot << 8 | id`) stored in `Wanted.cops`.
+pub struct* WantedCopPool(pub {
+  pool: Pool[CopPed],
+});
+
+pub fn wanted_cop_pool_new(size: N32, initial: CopPed) -> WantedCopPool {
+  WantedCopPool({ pool: pool_new(size, initial) })
+}
+
+pub fn wanted_cop_pool_alloc(&p: &WantedCopPool, cop: CopPed) -> I32 {
+  let slot = pool_alloc_slot(&p.pool);
+  if slot < +0 { return -1; }
+  p.pool.entries.at(slot as N32).assume().* = cop;
+  pool_handle_for_slot(&p.pool, slot)
+}
+
+pub fn wanted_cop_pool_slot(&p: &WantedCopPool, handle: I32) -> I32 {
+  pool_slot_for_handle(&p.pool, handle)
+}
+
+pub fn wanted_cop_pool_get(&p: &WantedCopPool, handle: I32) -> Option[CopPed] {
+  let slot = pool_slot_for_handle(&p.pool, handle);
+  if slot < +0 { None() } else { Some(p.pool.entries.get(slot as N32).assume()) }
+}
+
+pub fn wanted_cop_pool_set(&p: &WantedCopPool, handle: I32, cop: CopPed) -> Bool {
+  let slot = pool_slot_for_handle(&p.pool, handle);
+  if slot < +0 { false } else {
+    p.pool.entries.at(slot as N32).assume().* = cop;
+    true
+  }
+}
+
+/// CWanted::ResetPolicePursuit with live cop entity reset (Wanted.cpp:457-481):
+/// clears pursuit flag, objective/prev objective and last ped state on every
+/// listed cop, calls SetWanderPath(random 0..7) for non-dying/dead cops via
+/// the explicit path-find store, then clears handles/current count.
+pub fn wanted_reset_police_pursuit_with_pool(
+  &w: &Wanted,
+  &pool: &WantedCopPool,
+  &pf: &PathFindState,
+  time_ms: N32,
+  los_clear: Bool,
+  &rng: &PedRng,
+) {
+  let i = 0;
+  while i < WANTED_MAX_COPS {
+    let handle = w.cops.get(i).assume();
+    if handle >= +0 {
+      let slot = pool_slot_for_handle(&pool.pool, handle);
+      if slot >= +0 {
+        let mut_cop = pool.pool.entries.get(slot as N32).assume();
+        mut_cop.is_in_pursuit = false;
+        mut_cop.ped.objective = OBJECTIVE_NONE;
+        mut_cop.ped.pg0.prev_objective = OBJECTIVE_NONE;
+        mut_cop.ped.pg1.last_ped_state = PED_NONE;
+        if !ped_dying_or_dead(&mut_cop.ped) {
+          let dir = ped_rng_range_i32(&rng, +0, +8);
+          let _ = ped_set_wander_path_with_paths(
+            &mut_cop.ped, dir, &rng, &pf, time_ms, los_clear,
+          );
+        }
+        pool.pool.entries.at(slot as N32).assume().* = mut_cop;
+      }
+    }
+    w.cops.at(i).assume().* = -1;
+    i += 1;
+  }
+  w.current_cops = 0;
+}
+
+/// CWanted::ResetPolicePursuit compatibility default (no cop pool supplied):
+/// clears handles/current count.  Pool-backed worlds use
+/// `wanted_reset_police_pursuit_with_pool`.
 pub fn wanted_reset_police_pursuit(&w: &Wanted) {
   let i = 0;
   while i < WANTED_MAX_COPS {
@@ -449,6 +532,19 @@ pub fn wanted_reset_police_pursuit(&w: &Wanted) {
 /// CWanted::Reset: ResetPolicePursuit then Initialise.
 pub fn wanted_reset(&w: &Wanted) {
   wanted_reset_police_pursuit(&w);
+  wanted_initialise(&w);
+}
+
+/// CWanted::Reset with live cop pool reset.
+pub fn wanted_reset_with_pool(
+  &w: &Wanted,
+  &pool: &WantedCopPool,
+  &pf: &PathFindState,
+  time_ms: N32,
+  los_clear: Bool,
+  &rng: &PedRng,
+) {
+  wanted_reset_police_pursuit_with_pool(&w, &pool, &pf, time_ms, los_clear, &rng);
   wanted_initialise(&w);
 }
 
@@ -488,6 +584,21 @@ pub fn wanted_suspend(&w: &Wanted, &stats: &Stats, &timer: &Timer) {
   w.chaos = +0;
   w.wanted_level = 0;
   wanted_reset_police_pursuit(&w);
+}
+
+/// CWanted::Suspend with live cop pool reset.
+pub fn wanted_suspend_with_pool(
+  &w: &Wanted, &stats: &Stats, &timer: &Timer,
+  &pool: &WantedCopPool, &pf: &PathFindState,
+  time_ms: N32, los_clear: Bool, &rng: &PedRng,
+) {
+  stats.wanted_stars_evaded += w.wanted_level as I32;
+  w.min_chaos = w.chaos;
+  w.min_wanted_level = w.wanted_level;
+  w.last_time_suspended = timer_get_time_ms(&timer);
+  w.chaos = +0;
+  w.wanted_level = 0;
+  wanted_reset_police_pursuit_with_pool(&w, &pool, &pf, time_ms, los_clear, &rng);
 }
 
 pub fn wanted_is_ignored(&w: &Wanted) -> Bool {
