@@ -339,6 +339,20 @@ Environment: host Linux, 32 CPUs, `target/release/hivm` built with
   still the canonical FPGA target. This branch is stacked on
   `exp/revc-render-backend`; integration path is the same as that note.
 
+## Dependency update: minifb 0.29.1
+
+Bumped workspace `minifb` from `0.29.0` to `0.29.1` (crates.io, 2026-12-10).
+Upstream 0.29.1 fixes the Wayland keyboard keymap failure seen on other hosts:
+it now parses keymaps with `xkb_keymap_new_from_buffer` instead of requiring a
+NUL terminator at `size-1` (`Compositor sent an unterminated keymap` on
+compositors such as niri), and also fixes an X11 early-window-creation double
+free, X11 missing-input-method window failure, and numpad NumLock-off mapping.
+`Cargo.lock` updated (`minifb 0.29.1`, `orbclient 0.4.6`); `cargo build
+--release --bin hivm` and `cargo test --release -p hivm --lib` pass (32/32).
+The `env -u WAYLAND_DISPLAY ... DISPLAY=:0` workaround is still useful when a
+host has no usable Wayland session, but the keymap bug should no longer appear
+on Wayland hosts with 0.29.1.
+
 ## Cross-links
 
 - `slop/REVC_RENDER_BACKEND.md` — swappable command stream + native backend
