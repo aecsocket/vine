@@ -14,7 +14,7 @@ use #revc::core::pools::{
 };
 use #revc::peds::cop_ped::CopPed;
 use #revc::peds::ped::{
-  PedRng, ped_rng_range_i32, ped_dying_or_dead,
+  PedRng, ped_rng_new, ped_rng_range_i32, ped_dying_or_dead,
   ped_set_wander_path_with_paths, PED_NONE, OBJECTIVE_NONE,
 };
 use #revc::control::path_find::PathFindState;
@@ -65,6 +65,12 @@ pub fn crime_being_qd_new() -> CrimeBeingQd {
   })
 }
 
+/// Explicit owned CCopPed pool for CWanted::ResetPolicePursuit.  Handles are
+/// standard CPool handles (`slot << 8 | id`) stored in `Wanted.cops`.
+pub struct* WantedCopPool(pub {
+  pool: Pool[CopPed],
+});
+
 pub struct* Wanted(pub {
   chaos: I32,
   min_chaos: I32,
@@ -88,6 +94,13 @@ pub struct* Wanted(pub {
   cops: Array[I32],
   maximum_wanted_level: N32,
   n_maximum_wanted_level: N32,
+  // Optional attached pool/path context so the default reset/suspend APIs
+  // can clean up live cops (reference CWanted has global pool/path access).
+  cop_reset_pool: Option[&WantedCopPool],
+  cop_reset_paths: Option[&PathFindState],
+  cop_reset_rng: PedRng,
+  cop_reset_time_ms: N32,
+  cop_reset_los_clear: Bool,
 });
 
 pub fn wanted_new() -> Wanted {
@@ -114,6 +127,11 @@ pub fn wanted_new() -> Wanted {
     cops: Array::new(WANTED_MAX_COPS, -1),
     maximum_wanted_level: 6,
     n_maximum_wanted_level: 9600,
+    cop_reset_pool: None(),
+    cop_reset_paths: None(),
+    cop_reset_rng: ped_rng_new(1),
+    cop_reset_time_ms: 0,
+    cop_reset_los_clear: true,
   });
   wanted_initialise(&w);
   w
@@ -445,12 +463,6 @@ pub fn wanted_update(
   }
 }
 
-/// Explicit owned CCopPed pool for CWanted::ResetPolicePursuit.  Handles are
-/// standard CPool handles (`slot << 8 | id`) stored in `Wanted.cops`.
-pub struct* WantedCopPool(pub {
-  pool: Pool[CopPed],
-});
-
 pub fn wanted_cop_pool_new(size: N32, initial: CopPed) -> WantedCopPool {
   WantedCopPool({ pool: pool_new(size, initial) })
 }
@@ -517,19 +529,62 @@ pub fn wanted_reset_police_pursuit_with_pool(
   w.current_cops = 0;
 }
 
-/// CWanted::ResetPolicePursuit compatibility default (no cop pool supplied):
-/// clears handles/current count.  Pool-backed worlds use
-/// `wanted_reset_police_pursuit_with_pool`.
-pub fn wanted_reset_police_pursuit(&w: &Wanted) {
-  let i = 0;
-  while i < WANTED_MAX_COPS {
-    w.cops.at(i).assume().* = -1;
-    i += 1;
-  }
-  w.current_cops = 0;
+/// Attach an explicit pool/path context to a `Wanted` so the default
+/// `wanted_reset_police_pursuit` / `wanted_reset` / `wanted_suspend` APIs
+/// perform the live CCopPed cleanup of reference `ResetPolicePursuit`.
+/// Re-call to refresh time/RNG/LOS state; without attachment the defaults
+/// remain handle-only compatibility wrappers.
+pub fn wanted_attach_cop_reset_context(
+  &w: &Wanted,
+  &pool: &WantedCopPool,
+  &pf: &PathFindState,
+  time_ms: N32,
+  los_clear: Bool,
+  &rng: &PedRng,
+) {
+  let rng_copy = ped_rng_new(rng.state);
+  w.cop_reset_pool = Some(&pool);
+  w.cop_reset_paths = Some(&pf);
+  w.cop_reset_rng = rng_copy;
+  w.cop_reset_time_ms = time_ms;
+  w.cop_reset_los_clear = los_clear;
 }
 
-/// CWanted::Reset: ResetPolicePursuit then Initialise.
+/// CWanted::ResetPolicePursuit compatibility default.  When an explicit
+/// cop pool/path context was attached via `wanted_attach_cop_reset_context`,
+/// this performs the full pool-aware live cop reset; otherwise it clears
+/// handles/current count only (documented poolless fallback).
+pub fn wanted_reset_police_pursuit(&w: &Wanted) {
+  let mut_did_pool = false;
+  match w.cop_reset_pool {
+    Some(pool) {
+      match w.cop_reset_paths {
+        Some(pf) {
+          let mut_rng = w.cop_reset_rng;
+          wanted_reset_police_pursuit_with_pool(
+            &w, pool, pf, w.cop_reset_time_ms,
+            w.cop_reset_los_clear, &mut_rng,
+          );
+          w.cop_reset_rng = mut_rng;
+          mut_did_pool = true;
+        }
+        None() { }
+      }
+    }
+    None() { }
+  }
+  if !mut_did_pool {
+    let i = 0;
+    while i < WANTED_MAX_COPS {
+      w.cops.at(i).assume().* = -1;
+      i += 1;
+    }
+    w.current_cops = 0;
+  }
+}
+
+/// CWanted::Reset: ResetPolicePursuit then Initialise.  Pool-aware when an
+/// explicit context is attached; otherwise handle-only fallback.
 pub fn wanted_reset(&w: &Wanted) {
   wanted_reset_police_pursuit(&w);
   wanted_initialise(&w);
@@ -575,7 +630,9 @@ pub fn wanted_update_crimes_q(
   }
 }
 
-/// CWanted::Suspend.
+/// CWanted::Suspend.  Pool-aware when an explicit reset context is attached;
+/// otherwise handle-only fallback.  Pool-backed callers may alternatively
+/// use `wanted_suspend_with_pool`.
 pub fn wanted_suspend(&w: &Wanted, &stats: &Stats, &timer: &Timer) {
   stats.wanted_stars_evaded += w.wanted_level as I32;
   w.min_chaos = w.chaos;

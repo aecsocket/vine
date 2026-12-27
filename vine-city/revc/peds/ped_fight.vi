@@ -84,6 +84,7 @@ use #revc::peds::ped_ai::{
 use #revc::weapons::weapon_info::{
   WeaponInfo, weapon_info_is_flag_set,
 };
+use #revc::weapons::weapon::weapon_state_is_reloading;
 
 // ---------------------------------------------------------------------------
 // FightMove record + fistfite.dat parser (LoadFightData)
@@ -755,7 +756,36 @@ pub fn fight_hit_none() -> FightHitOutcome {
   FightHitOutcome({ hit: false, damage: 0.0, killed: false, victim_handle: -1 })
 }
 
+/// Explicit player identity for fight target filtering.  Reference
+/// `FightStrike` compares `m_pedInObjective` and `nearPed` against
+/// `FindPlayerPed()`; the library has no global player, so callers supply the
+/// player ped handle (`-1` when no player is present).
+pub struct* PedFightContext(pub {
+  player_handle: I32,
+});
+
+pub fn ped_fight_context_new(player_handle: I32) -> PedFightContext {
+  PedFightContext({ player_handle })
+}
+
+/// Reference FightStrike objective filter:
+/// `(m_pedInObjective != FindPlayerPed() || nearPed == FindPlayerPed())`.
+/// When no player handle is supplied, the check degrades to reference's
+/// "objective is not the player" branch (allows all victims) for legacy
+/// callers.
+fn ped_fight_strike_target_allowed(
+  &p: &Ped,
+  victim_handle: I32,
+  player_handle: I32,
+) -> Bool {
+  if player_handle < +0 { return true; }
+  p.ped_in_objective != player_handle or victim_handle == player_handle
+}
+
 /// CPed::FightStrike against one victim, using upright hit spheres.
+/// Compatibility wrapper: derives the player handle only when the victim is
+/// the player (`victim_handle`); use `ped_fight_strike_with_context` to pass
+/// the explicit player handle for full objective filtering.
 pub fn ped_fight_strike(
   &p: &Ped,
   &victim: &Ped,
@@ -767,6 +797,26 @@ pub fn ped_fight_strike(
   time_ms: N32,
   &rng: &PedRng,
 ) -> FightHitOutcome {
+  let player_handle = if ped_is_player(&victim) { victim_handle } else { -1 };
+  ped_fight_strike_with_context(
+    &p, &victim, victim_handle, touched_node_pos, fight_with_weapon,
+    &weapon_info, &moves, time_ms, &rng, player_handle,
+  )
+}
+
+/// CPed::FightStrike with explicit `FindPlayerPed()` handle.
+pub fn ped_fight_strike_with_context(
+  &p: &Ped,
+  &victim: &Ped,
+  victim_handle: I32,
+  touched_node_pos: Vec3,
+  fight_with_weapon: Bool,
+  &weapon_info: &WeaponInfo,
+  &moves: &FightMoveTable,
+  time_ms: N32,
+  &rng: &PedRng,
+  player_handle: I32,
+) -> FightHitOutcome {
   let out = fight_hit_none();
   if p.pg2.fight_state == FIGHTSTATE_JUST_ATTACKED { return out; }
   let cur_move = fight_move_get(&moves, p.pg2.cur_fight_move);
@@ -777,9 +827,8 @@ pub fn ped_fight_strike(
   if !(victim.physical.entity.uses_collision or victim.pg1.ped_state == PED_DEAD) {
     return out;
   }
-  if p.ped_in_objective >= +0 and !ped_is_player(&p) and victim_handle != p.ped_in_objective {
-    // Reference filters when objective player; keep objective target filter
-    // for non-player peds when objective exists.
+  if !ped_fight_strike_target_allowed(&p, victim_handle, player_handle) {
+    return out;
   }
   let mut_max_dist = 1.0 + radius;
   if non_weapon_melee { mut_max_dist = mut_max_dist + 0.1; }
@@ -919,9 +968,12 @@ pub fn ped_fight_hit_ped(
     let method = if mut_fighting_with_weapon { p.pg2.weapons.weapon_type } else { WEAPONTYPE_UNARMED };
     out.hit = true;
     out.damage = dmg;
-    mut_killed = ped_inflict_damage(
-      &victim, victim_handle, false, method, dmg, piece, direction as N32,
-      ped_is_player(&p), time_ms, &rng,
+    let damage_ctx = ped_damage_context_new();
+    damage_ctx.victim_handle = victim_handle;
+    damage_ctx.damaged_by_ped_type = p.ped_type as I32;
+    mut_killed = ped_inflict_damage_with_context(
+      &victim, victim_handle, ped_is_player(&p), method, dmg, piece,
+      direction as N32, ped_is_player(&p), time_ms, &rng, &damage_ctx,
     );
   } else {
     out.hit = true;
@@ -1071,8 +1123,43 @@ fn hit_sound_offset(row: N32, col: N32) -> N32 {
   }}}}}}}}}}}}}}
 }
 
-/// CPed::InflictDamage.  `damaged_by_is_player` and `damaged_by_is_player_vehicle`
-/// replace FindPlayerPed/Vehicle checks; returns true when the ped dies.
+/// Explicit player state/context for `CPed::InflictDamage` (PedFight.cpp:
+/// 2661-2675, 3063-3077, 3129-3168).  Compatibility defaults mirror a normal
+/// damageable, non-fireproof player with no havoc/timestamp history.
+pub struct* PedDamageContext(pub {
+  player_handle: I32,
+  victim_handle: I32,
+  damaged_by_ped_type: I32,
+  can_be_damaged: Bool,
+  fireproof: Bool,
+  annoy_player_ped_called: Bool,
+  havoc_level: N32,
+  media_attention: F32,
+  time_last_armour_loss: N32,
+  time_last_health_loss: N32,
+});
+
+pub fn ped_damage_context_new() -> PedDamageContext {
+  PedDamageContext({
+    player_handle: -1,
+    victim_handle: -1,
+    damaged_by_ped_type: -1,
+    can_be_damaged: true,
+    fireproof: false,
+    annoy_player_ped_called: false,
+    havoc_level: 0,
+    media_attention: 0.0,
+    time_last_armour_loss: 0,
+    time_last_health_loss: 0,
+  })
+}
+
+/// CPed::InflictDamage.  `damaged_by_is_player_self` replaces
+/// `damagedBy == FindPlayerPed()` and `damaged_by_is_player` replaces
+/// `damagedBy == FindPlayerPed() || damagedBy == FindPlayerVehicle()`;
+/// returns true when the ped dies.  Compatibility wrapper using a default
+/// player context; use `ped_inflict_damage_with_context` to read back
+/// havoc/timestamps and supply player gate state.
 pub fn ped_inflict_damage(
   &victim: &Ped,
   damaged_by_handle: I32,
@@ -1085,7 +1172,53 @@ pub fn ped_inflict_damage(
   time_ms: N32,
   &rng: &PedRng,
 ) -> Bool {
+  let ctx = ped_damage_context_new();
+  ped_inflict_damage_with_context(
+    &victim, damaged_by_handle, damaged_by_is_player_self, method, damage,
+    ped_piece, direction, damaged_by_is_player, time_ms, &rng, &ctx,
+  )
+}
+
+/// CPed::InflictDamage with explicit player state/context.
+pub fn ped_inflict_damage_with_context(
+  &victim: &Ped,
+  damaged_by_handle: I32,
+  damaged_by_is_player_self: Bool,
+  method: N32,
+  damage: F32,
+  ped_piece: N32,
+  direction: N32,
+  damaged_by_is_player: Bool,
+  time_ms: N32,
+  &rng: &PedRng,
+  &ctx: &PedDamageContext,
+) -> Bool {
   let is_player_victim = ped_is_player(&victim);
+  let mut_damaged_by_is_this = false;
+  if ctx.player_handle >= +0 and ctx.victim_handle >= +0 {
+    mut_damaged_by_is_this = ctx.player_handle == ctx.victim_handle;
+  } else { if is_player_victim and damaged_by_is_player_self {
+    mut_damaged_by_is_this = true;
+  }}
+  if damaged_by_is_player_self and !mut_damaged_by_is_this and damage > 3.0 {
+    ctx.havoc_level += 1;
+  }
+  if is_player_victim {
+    if !ctx.can_be_damaged { return false; }
+    if damaged_by_handle >= +0
+      and ctx.damaged_by_ped_type == (PEDTYPE_GANG7 as I32) {
+      return false;
+    }
+    if (method == WEAPONTYPE_FLAMETHROWER or method == WEAPONTYPE_MOLOTOV)
+      and ctx.fireproof {
+      return false;
+    }
+    // CPlayerPed::AnnoyPlayerPed(false).
+    ctx.annoy_player_ped_called = true;
+    if victim.stats.temper < +52 {
+      victim.stats.temper = victim.stats.temper + 1 as I32;
+    }
+  }
   if ped_dying_or_dead(&victim) { return false; }
   if method == WEAPONTYPE_DROWNING and !victim.pg0.drowns_in_water { return false; }
   if !ped_uses_collision_local(&victim)
@@ -1158,6 +1291,7 @@ pub fn ped_inflict_damage(
     if victim.body_part_just_came_off { mut_will_linger = true; }
   }
   if victim.armour != 0.0 and method != WEAPONTYPE_DROWNING {
+    if is_player_victim { ctx.time_last_armour_loss = time_ms; }
     if mut_health_impact < victim.armour {
       victim.armour = victim.armour - mut_health_impact;
       mut_health_impact = 0.0;
@@ -1167,6 +1301,7 @@ pub fn ped_inflict_damage(
     }
   }
   if mut_health_impact != 0.0 {
+    if is_player_victim { ctx.time_last_health_loss = time_ms; }
     victim.pg2.last_wep_dam = method as I32;
     victim.pg2.last_dam_entity = damaged_by_handle;
   }
@@ -1178,7 +1313,11 @@ pub fn ped_inflict_damage(
     if method != WEAPONTYPE_DROWNING {
       victim.health = 0.0;
       let _ = ped_set_die(&victim, 0xFFFFFFFF, 4.0, 0.0, time_ms);
-      if damaged_by_is_player { victim.threat_entity = damaged_by_handle; }
+      if damaged_by_is_player {
+        ctx.havoc_level += 10;
+        ctx.media_attention += 5.0;
+        victim.threat_entity = damaged_by_handle;
+      }
       return true;
     }
     victim.health = 0.0;
@@ -1189,9 +1328,12 @@ pub fn ped_inflict_damage(
   // Die animation selection; exact anim ids are deferred to AnimManager.
   let _ = direction;
   let _ = mut_headshot;
-  let _ = damaged_by_is_player_self;
   let _ = ped_set_die(&victim, 0xFFFFFFFF, 4.0, 0.0, time_ms);
-  if damaged_by_is_player { victim.threat_entity = damaged_by_handle; }
+  if damaged_by_is_player {
+    ctx.havoc_level += 10;
+    ctx.media_attention += 5.0;
+    victim.threat_entity = damaged_by_handle;
+  }
   true
 }
 
@@ -1236,9 +1378,32 @@ pub fn ped_check_for_point_blank_peds(
   NO_POINT_BLANK_PED
 }
 
+/// Explicit player/animation state for `CPed::SetAttack` (PedFight.cpp:
+/// 268-315).  Reload animation association presence and the player
+/// `m_bHaveTargetSelected` / `m_fMoveSpeed` fields are owned by the
+/// animation/player layers, so callers pass them explicitly.
+pub struct* PedSetAttackContext(pub {
+  reload_anim_active: Bool,
+  crouch_reload_anim_active: Bool,
+  have_target_selected: Bool,
+  player_move_speed: F32,
+});
+
+pub fn ped_set_attack_context_new() -> PedSetAttackContext {
+  PedSetAttackContext({
+    reload_anim_active: false,
+    crouch_reload_anim_active: false,
+    have_target_selected: false,
+    player_move_speed: 0.0,
+  })
+}
+
 /// CPed::SetAttack(CEntity* victim) state selection (animation hooks
 /// replaced by `current_anim`/`is_attacking`).  Returns true if the ped
-/// entered/continues attack state.
+/// entered/continues attack state.  Compatibility wrapper: uses weapon
+/// reload state as the default reload association hook and zero player
+/// movement speed; use `ped_set_attack_with_context` for explicit reload
+/// association/target-selected/move-speed state.
 pub fn ped_set_attack(
   &p: &Ped,
   victim_handle: I32,
@@ -1249,8 +1414,38 @@ pub fn ped_set_attack(
   &rng: &PedRng,
   time_ms: N32,
 ) -> Bool {
+  let ctx = ped_set_attack_context_new();
+  ctx.reload_anim_active = weapon_state_is_reloading(&p.pg2.weapons);
+  ped_set_attack_with_context(
+    &p, victim_handle, victim_pos, victim_is_ped, victim_in_control,
+    &weapon_info, &rng, time_ms, &ctx,
+  )
+}
+
+/// CPed::SetAttack with explicit reload association / player state context.
+pub fn ped_set_attack_with_context(
+  &p: &Ped,
+  victim_handle: I32,
+  victim_pos: Vec3,
+  victim_is_ped: Bool,
+  victim_in_control: Bool,
+  &weapon_info: &WeaponInfo,
+  &rng: &PedRng,
+  time_ms: N32,
+  &ctx: &PedSetAttackContext,
+) -> Bool {
   if p.attack_timer > time_ms or p.wait_state == WAITSTATE_SURPRISE
     or (p.is_ducking and !p.crouch_when_shooting) {
+    return p.is_attacking;
+  }
+  if weapon_info_is_flag_set(&weapon_info, WEAPONFLAG_RELOAD)
+    and (ctx.reload_anim_active or ctx.crouch_reload_anim_active) {
+    if !ped_is_player(&p) or p.pg1.ped_state != PED_ATTACK
+      or ctx.have_target_selected {
+      p.is_attacking = false;
+    } else {
+      p.is_attacking = true;
+    }
     return p.is_attacking;
   }
   let wt = p.pg2.weapons.weapon_type;
@@ -1282,6 +1477,16 @@ pub fn ped_set_attack(
       ped_start_fight_attack_with_table(
         &p, pressure, false, &target, &near, &weapon_info, &moves, &rng, time_ms,
       );
+    }
+    return true;
+  }
+  if weapon_info_is_flag_set(&weapon_info, WEAPONFLAG_PARTIALATTACK)
+    and ((ped_is_player(&p) and ctx.player_move_speed >= 1.0)
+      or p.move_state == PEDMOVE_WALK or p.move_state == PEDMOVE_RUN) {
+    if p.pg1.ped_state != PED_ATTACK {
+      ped_set_ped_state(&p, PED_ATTACK);
+      p.is_attacking = false;
+      p.pg2.current_anim = 20; // MELEE_ATTACK_START hook
     }
     return true;
   }
@@ -1337,6 +1542,27 @@ pub fn ped_fight_with_victim(
   anim_dt: F32,
   &rng: &PedRng,
 ) -> FightHitOutcome {
+  let player_handle = if ped_is_player(&victim) { target.handle } else { -1 };
+  ped_fight_with_victim_with_context(
+    &p, &target, &victim, &near, &weapon_info, &moves, time_ms, anim_dt,
+    &rng, &ped_fight_context_new(player_handle),
+  )
+}
+
+/// CPed::FightWithVictim / FightStrike helper with explicit player identity
+/// for the FightStrike objective-target filter.
+pub fn ped_fight_with_victim_with_context(
+  &p: &Ped,
+  &target: &FightTarget,
+  &victim: &Ped,
+  &near: &Array[PedNearInfo],
+  &weapon_info: &WeaponInfo,
+  &moves: &FightMoveTable,
+  time_ms: N32,
+  anim_dt: F32,
+  &rng: &PedRng,
+  &ctx: &PedFightContext,
+) -> FightHitOutcome {
   let out = fight_hit_none();
   let wt = p.pg2.weapons.weapon_type;
   let mut_fight_with_weapon = weapon_info_is_flag_set(&weapon_info, WEAPONFLAG_FIGHTMODE)
@@ -1360,9 +1586,9 @@ pub fn ped_fight_with_victim(
       and anim_time <= cur.end_fire_time and p.pg2.fight_state >= FIGHTSTATE_NO_MOVE {
       let move_id_snap = p.pg2.cur_fight_move;
       let node_pos = ped_node_pos_for_move(&p, move_id_snap);
-      let res = ped_fight_strike(
+      let res = ped_fight_strike_with_context(
         &p, &victim, target.handle, node_pos, mut_fight_with_weapon,
-        &weapon_info, &moves, time_ms, &rng,
+        &weapon_info, &moves, time_ms, &rng, ctx.player_handle,
       );
       p.pg2.fight_button_pressure = 0;
       return res;
