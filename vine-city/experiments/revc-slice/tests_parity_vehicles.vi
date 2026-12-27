@@ -12,25 +12,46 @@
 ///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
 use #root::data::Array;
 use #hivm::buffer::Buffer;
+use #librw::plugins::geoplg::{
+  CColModel, CColBox as RWCColBox, CColSphere as RWCColSphere,
+  CColLine as RWCColLine,
+};
+use #librw::plugins::math::{
+  Vec3 as RwVec3, Sphere as RwSphere, BBox as RwBBox,
+};
 use #librw::gta::text::{
   buffer_lines, fields_of_line, parse_i32, parse_f32,
 };
 use #revc::math::{
   Vec3, Vec2, Mat4, vec2, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length,
-  vec3_length_sq, mat4_from_pos_rot_z, sin_f32, cos_f32, PI, HALF_PI, TWO_PI,
+  vec3_length_sq, mat4_from_pos_rot_z, mat4_transform_point, sin_f32, cos_f32, PI, HALF_PI, TWO_PI,
 };
 use #revc::core::pad::{
   Pad, pad_new, ControllerState, controller_state_new, pad_set_new_state,
+  pad_advance_input,
   pad_set_disable_player_controls, PLAYERCONTROL_CAMERA,
   pad_get_car_gun_up_down, pad_get_look_left, pad_get_exit_vehicle,
 };
 use #revc::core::surface_table::{
   SURFACE_RUBBER, SURFACE_WHEELBASE, SURFACE_DEFAULT, ADHESIVE_SAND, ADHESIVE_LOOSE,
-  surface_get_adhesion_group,
+  SURFACE_WATER, surface_get_adhesion_group, surface_get_wet_multiplier,
 };
 use #revc::collision::{
   CollisionDB, CollisionWorld, collision_db_new, collision_world_new,
-  collision_world_add_box, ColPoint, col_point_new,
+  collision_world_add_box, collision_world_add_box_filtered,
+  collision_world_add_instance_filtered,
+  collision_world_line, collision_world_line_filtered,
+  collision_world_sphere, collision_world_sphere_filtered,
+  collision_world_process_vertical_line,
+  collision_world_process_vertical_line_filtered,
+  collision_world_find_ground_z_for_coord_filtered,
+  collision_world_process_col_model,
+  collision_process_col_models, empty_col_model,
+  CollisionFilter, collision_filter_all, collision_filter_none,
+  collision_filter_include, collision_filter_exclude,
+  COLLISION_CATEGORY_WORLD, COLLISION_CATEGORY_VEHICLE,
+  COLLISION_CATEGORY_PED, COLLISION_CATEGORY_OBJECT,
+  ColPoint, col_point_new,
 };
 use #revc::vehicles::handling_mgr::{
   HandlingData, HandlingDB, BikeHandlingData, FlyingHandlingData,
@@ -167,7 +188,10 @@ use #revc::vehicles::floater::{
   MI_RIO, MI_PREDATOR, MI_SPEEDER, MI_REEFER, MI_TROPIC, MI_SQUALO,
   MI_SKIMMER, MI_COASTG, MI_DINGHY, MI_MARQUIS, MI_JETMAX,
 };
+use #revc::renderer::water_cannon::{WaterCannons, water_cannons_new};
+use #revc::core::fire::{FireManager, fire_manager_new, Fire, NUM_FIRES};
 use #revc::entities::entity::{
+  ENTITY_TYPE_BUILDING, ENTITY_TYPE_VEHICLE, ENTITY_TYPE_PED, ENTITY_TYPE_OBJECT,
   STATUS_PLAYER, STATUS_SIMPLE, STATUS_PHYSICS, STATUS_ABANDONED,
   STATUS_WRECKED, STATUS_PLAYER_REMOTE, STATUS_PLAYER_DISABLED,
   STATUS_TRAIN_MOVING, STATUS_TRAIN_NOT_MOVING, STATUS_PLANE, STATUS_HELI,
@@ -196,6 +220,22 @@ use #revc::vehicles::automobile::{
   automobile_spring_impulse, automobile_spring_dampening_impulse,
   automobile_handbrake_rear_brake, automobile_traction_factors,
   automobile_wheel_adhesion,
+  automobile_control_context_default, automobile_process_control_ctx,
+  AutomobileControlContext,
+  vehicle_physics_context_default, vehicle_physics_step_processed_ctx,
+  VehiclePhysicsContext,
+  automobile_build_col_model, VehicleCollisionEntity,
+  automobile_process_entity_collision, automobile_process_world_col_collision,
+  automobile_spawn_flying_component_record, NUM_TEMP_OBJECTS,
+  MI_CAR_DOOR_ID, MI_CAR_BUMPER_ID, MI_CAR_PANEL_ID, MI_CAR_BONNET_ID,
+  MI_CAR_BOOT_ID, MI_CAR_WHEEL_ID,
+  automobile_firetruck_control, automobile_tank_control, TankControlState,
+  automobile_blow_up_cars_in_path_candidates, TankPathEntity,
+  automobile_hydraulic_control, HYDRAULIC_UPPER_EXT, HYDRAULIC_LOWER_EXT,
+  automobile_process_buoyancy, AutomobileOccupantContext,
+  automobile_do_hover_suspension_ratios,
+  automobile_place_on_road_properly,
+  automobile_rcbandit_check_hit_wheels, RcBanditWheelNeighbor,
   vehicle_update_physics, vehicle_update_physics_inputs,
   vehicle_enter, vehicle_exit, vehicle_reset, vehicle_upright,
   vehicle_is_upright, vehicle_forward_speed, vehicle_lateral_speed,
@@ -1252,6 +1292,28 @@ fn flat_ground_world() -> CollisionWorld {
   collision_world_add_box(&w, vec3(-500.0, -500.0, -5.0), vec3(500.0, 500.0, 0.0), 0);
   w
 }
+fn make_box_col_model(min: Vec3, max: Vec3, surface: N32) -> CColModel {
+  let m = empty_col_model();
+  let c = vec3((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5);
+  let dx = max.x - min.x;
+  let dy = max.y - min.y;
+  let dz = max.z - min.z;
+  m.bounding_box = RwBBox({
+    inf: RwVec3({ x: min.x, y: min.y, z: min.z }),
+    sup: RwVec3({ x: max.x, y: max.y, z: max.z }),
+  });
+  m.bounding_sphere = RwSphere({
+    center: RwVec3({ x: c.x, y: c.y, z: c.z }),
+    radius: 0.5 * (dx * dx + dy * dy + dz * dz).sqrt(),
+  });
+  m.boxes.push_back(RWCColBox({
+    min: RwVec3({ x: min.x, y: min.y, z: min.z }),
+    max: RwVec3({ x: max.x, y: max.y, z: max.z }),
+    surface, piece: 0,
+  }));
+  m
+}
+
 fn flat_water() -> WaterSurface {
   let ws = water_surface_new();
   water_surface_add_patch(&ws, -1000.0, -1000.0, 1000.0, 1000.0, 0.0, vec3(0.0, 0.0, 1.0));
@@ -1811,6 +1873,492 @@ fn automobile_tests(&io: &IO, &db: &HandlingDB) -> Bool {
     asand.wheel_col_points.get(0).assume().surface_b == 18
     and approx(asand.wheel_col_points.get(0).assume().point.z, 0.0, 0.0001)
     and asand.wheel_col_points.get(3).assume().surface_b == 18) and ok;
+  // --- round-3 multibody / collision / special controls ---
+  let cdb3 = collision_db_new();
+  let cw3 = collision_world_new();
+  let _ = collision_world_add_box_filtered(
+    &cw3, vec3(-100.0, -100.0, -5.0), vec3(100.0, 100.0, 0.0), 1,
+    COLLISION_CATEGORY_WORLD,
+  );
+  let acol = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.3), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let gcm = automobile_build_col_model(&acol);
+  ok = check(&io, "automobile.col_model_build_geometry",
+    gcm.lines.len() == 4 and gcm.spheres.len() >= 5
+    and approx(gcm.bounding_box.sup.y, 2.0, 0.0001)
+    and approx(gcm.bounding_box.inf.z, -0.5, 0.0001)) and ok;
+  let l0m = gcm.lines.get(0).assume();
+  let l0p0 = mat4_transform_point(
+    &acol.vehicle.matrix, vec3(l0m.p0.x, l0m.p0.y, l0m.p0.z),
+  );
+  let l0p1 = mat4_transform_point(
+    &acol.vehicle.matrix, vec3(l0m.p1.x, l0m.p1.y, l0m.p1.z),
+  );
+  let exp_ratio = (l0p0.z - 0.0) / (l0p0.z - l0p1.z);
+  let gm = make_box_col_model(vec3(-50.0, -50.0, -5.0), vec3(50.0, 50.0, 0.0), 1);
+  let gent = VehicleCollisionEntity({
+    handle: +42, entity_type: ENTITY_TYPE_BUILDING, model_id: +1,
+    transform: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    model: gm, position: vec3(0.0, 0.0, 0.0), infinite_mass: false,
+  });
+  let gres = automobile_process_entity_collision(&acol, &h, &gent);
+  ok = check(&io, "automobile.process_entity_collision_ground_lines",
+    gres.num_wheel_collisions == 4 and gres.line_points.len() == 4
+    and gres.line_dists.len() == 4
+    and approx(gres.line_dists.get(0).assume(), exp_ratio, 0.001)
+    and approx(acol.suspension_spring_ratio.get(0).assume(), exp_ratio, 0.001)
+    and approx(acol.wheel_col_points.get(0).assume().point.z, 0.0, 0.001)
+    and acol.wheel_col_points.get(0).assume().surface_b == 1
+    and acol.surface_touched == 1
+    and acol.vehicle.cur_ground_entity == +42
+    and acol.collision_records_count == 1
+    and acol.collision_records.get(0).assume() == +42
+    and acol.vehicle.has_contacted
+    and acol.vehicle.has_hit_wall
+    and gres.num_collisions == 5) and ok;
+  // Ped entity disables suspension lines (no wheel collisions).
+  let ratio_before = acol.suspension_spring_ratio.get(0).assume();
+  let pedm = make_box_col_model(vec3(-50.0, -50.0, -5.0), vec3(50.0, 50.0, 0.0), 1);
+  let p_ent = VehicleCollisionEntity({
+    handle: +43, entity_type: ENTITY_TYPE_PED, model_id: +2,
+    transform: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    model: pedm, position: vec3(0.0, 0.0, 0.0), infinite_mass: false,
+  });
+  let pres = automobile_process_entity_collision(&acol, &h, &p_ent);
+  ok = check(&io, "automobile.process_entity_collision_ped_no_lines",
+    pres.num_wheel_collisions == 0
+    and approx(acol.suspension_spring_ratio.get(0).assume(), ratio_before, 0.00001)) and ok;
+  // DODO vs vehicle disables lines.
+  let adodo = automobile_new_geometry(
+    &h, 0xFFFFFFFE, vec3(0.0, 0.0, 0.3), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let vm = make_box_col_model(vec3(-50.0, -50.0, -5.0), vec3(50.0, 50.0, 0.0), 1);
+  let v_ent = VehicleCollisionEntity({
+    handle: +44, entity_type: ENTITY_TYPE_VEHICLE, model_id: +150,
+    transform: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    model: vm, position: vec3(0.0, 0.0, 0.0), infinite_mass: false,
+  });
+  let dres = automobile_process_entity_collision(&adodo, &h, &v_ent);
+  ok = check(&io, "automobile.process_entity_collision_dodo_vehicle_no_lines",
+    dres.num_wheel_collisions == 0
+    and approx(adodo.suspension_spring_ratio.get(0).assume(), 1.0, 0.00001)) and ok;
+  // Wall object infinite mass sphere collision sets has_hit_wall.
+  let acol2 = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.3), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 2,
+  );
+  let wallm = make_box_col_model(vec3(-2.0, 1.3, 0.0), vec3(2.0, 2.0, 3.0), 0);
+  let wall_ent = VehicleCollisionEntity({
+    handle: +45, entity_type: ENTITY_TYPE_OBJECT, model_id: +3,
+    transform: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    model: wallm, position: vec3(0.0, 1.65, 1.5), infinite_mass: true,
+  });
+  let wres_ent = automobile_process_entity_collision(&acol2, &h, &wall_ent);
+  ok = check(&io, "automobile.process_entity_collision_wall_infinite_mass",
+    wres_ent.num_collisions >= 1 and acol2.vehicle.has_hit_wall
+    and acol2.collision_records.get(0).assume() == +45) and ok;
+  // World col-model collision and explicit filters.
+  let acw = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.3), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 3,
+  );
+  let f_world = collision_filter_include(COLLISION_CATEGORY_WORLD);
+  let f_veh = collision_filter_include(COLLISION_CATEGORY_VEHICLE);
+  let acw_res = automobile_process_world_col_collision(&acw, &cdb3, &cw3, &f_world);
+  ok = check(&io, "automobile.world_col_collision_world_filter",
+    acw_res.num_wheel_collisions == 4
+    and approx(acw_res.line_dists.get(0).assume(), exp_ratio, 0.001)
+    and acw.wheel_col_points.get(0).assume().surface_b == 1
+    and acw.surface_touched == 1) and ok;
+  let acw2 = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.3), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 4,
+  );
+  let acw_res2 = automobile_process_world_col_collision(&acw2, &cdb3, &cw3, &f_veh);
+  ok = check(&io, "automobile.world_col_collision_vehicle_filter_excludes_world",
+    acw_res2.num_wheel_collisions == 0 and acw_res2.num_collisions == 0
+    and approx(acw2.suspension_spring_ratio.get(0).assume(), 1.0, 0.00001)) and ok;
+  // Filtered line / vertical ground query on categorized boxes.
+  let _ = collision_world_add_box_filtered(
+    &cw3, vec3(-5.0, 10.0, -1.0), vec3(5.0, 11.0, 3.0), 7,
+    COLLISION_CATEGORY_VEHICLE,
+  );
+  let hit_w = collision_world_line_filtered(
+    &cdb3, &cw3, vec3(0.0, 0.0, 1.0), vec3(0.0, 20.0, 1.0), &f_world,
+  );
+  let hit_v = collision_world_line_filtered(
+    &cdb3, &cw3, vec3(0.0, 0.0, 1.0), vec3(0.0, 20.0, 1.0), &f_veh,
+  );
+  let z_world = collision_world_find_ground_z_for_coord_filtered(
+    &cdb3, &cw3, 20.0, 20.0, &f_world,
+  );
+  let z_veh = collision_world_find_ground_z_for_coord_filtered(
+    &cdb3, &cw3, 20.0, 20.0, &f_veh,
+  );
+  ok = check(&io, "collision.filtered_queries_categories",
+    !hit_w.hit and hit_v.hit and hit_v.surface == 7
+    and approx(hit_v.point.y, 10.0, 0.001)
+    and approx(z_world, 0.0, 0.001) and approx(z_veh, 20.0, 0.001)) and ok;
+  ok = check(&io, "collision.wet_multiplier_surface",
+    approx(surface_get_wet_multiplier(0, 1.0), 0.75, 0.0001)
+    and approx(surface_get_wet_multiplier(2, 1.0), 0.6, 0.0001)
+    and approx(surface_get_wet_multiplier(18, 1.0), 1.5, 0.0001)) and ok;
+
+  // Wet-road adhesion context: lateral slip is clamped less with wet roads.
+  let cw_dry = flat_ground_world();
+  let adry = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.7), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let awet = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.7), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  adry.vehicle.status = STATUS_PLAYER;
+  awet.vehicle.status = STATUS_PLAYER;
+  let cctx_dry = automobile_control_context_default();
+  let mut_cctx_wet = automobile_control_context_default();
+  mut_cctx_wet.wet_roads = 1.0;
+  let pz3 = pad_new();
+  let k3 = 0;
+  while k3 < 120 {
+    automobile_process_control_ctx(
+      &adry, &h, &pz3, &cdb3, &cw_dry, 50.0 / 30.0, true, true, false, &cctx_dry,
+    );
+    automobile_process_control_ctx(
+      &awet, &h, &pz3, &cdb3, &cw_dry, 50.0 / 30.0, true, true, false, &mut_cctx_wet,
+    );
+    k3 += 1;
+  }
+  adry.vehicle.velocity = vec3(0.5, 0.2, 0.0);
+  awet.vehicle.velocity = vec3(0.5, 0.2, 0.0);
+  let ctx_wet_phys = vehicle_physics_context_default();
+  ctx_wet_phys.wet_roads = 1.0;
+  let ctx_dry_phys = vehicle_physics_context_default();
+  k3 = 0;
+  while k3 < 8 {
+    vehicle_physics_step_processed_ctx(
+      &adry.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &ctx_dry_phys,
+    );
+    vehicle_physics_step_processed_ctx(
+      &awet.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &ctx_wet_phys,
+    );
+    k3 += 1;
+  }
+  let dry_lat = abs_f32(adry.vehicle.velocity.x);
+  let wet_lat = abs_f32(awet.vehicle.velocity.x);
+  ok = check(&io, "automobile.wet_road_adhesion_context",
+    dry_lat < wet_lat - 0.001 and dry_lat >= 0.0) and ok;
+
+  // Burst tyre spring ratio bump and lateral jitter with explicit RNG.
+  let ab0 = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.7), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let ab1 = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.7), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  ab0.vehicle.status = STATUS_PLAYER;
+  ab1.vehicle.status = STATUS_PLAYER;
+  let ctx_settle = vehicle_physics_context_default();
+  k3 = 0;
+  while k3 < 120 {
+    vehicle_physics_step_processed_ctx(
+      &ab0.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &ctx_settle,
+    );
+    vehicle_physics_step_processed_ctx(
+      &ab1.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &ctx_settle,
+    );
+    k3 += 1;
+  }
+  ab0.vehicle.velocity = vec3(0.2, 0.6, 0.0);
+  ab1.vehicle.velocity = vec3(0.2, 0.6, 0.0);
+  ab0.vehicle.gas_pedal = 0.0;
+  ab1.vehicle.gas_pedal = 0.0;
+  let mut_bctx0 = vehicle_physics_context_default();
+  mut_bctx0.wheel_burst_mask = 1;
+  mut_bctx0.burst_rand_fl = 0.0;
+  let mut_bctx1 = vehicle_physics_context_default();
+  mut_bctx1.wheel_burst_mask = 1;
+  mut_bctx1.burst_rand_fl = 0.9;
+  vehicle_physics_step_processed_ctx(
+    &ab0.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &mut_bctx0,
+  );
+  vehicle_physics_step_processed_ctx(
+    &ab1.vehicle, &h, &cdb3, &cw_dry, 50.0 / 30.0, &mut_bctx1,
+  );
+  ok = check(&io, "automobile.burst_ratio_and_lateral_jitter_context",
+    ab0.vehicle.wheel_fl_compression < ab1.vehicle.wheel_fl_compression
+    and abs_f32(ab0.vehicle.velocity.x - ab1.vehicle.velocity.x) > 0.0001
+    and finite(ab0.vehicle.velocity.x) and finite(ab1.vehicle.velocity.x)) and ok;
+
+  // Per-wheel tWheelState persistence: handbrake locks rear wheels to FIXED
+  // and Automobile.wheel_state mirrors Vehicle per-wheel state.
+  let astate = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.7), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  astate.vehicle.status = STATUS_PLAYER;
+  k3 = 0;
+  while k3 < 120 {
+    automobile_process_control(&astate, &h, &pz3, &cdb3, &cw_dry, 50.0 / 30.0, true, true, false);
+    k3 += 1;
+  }
+  astate.vehicle.velocity = vec3(0.0, 0.5, 0.0);
+  let phb = pad_new();
+  let cshb = controller_state_new();
+  cshb.right_shoulder1 = +255;
+  pad_set_new_state(&phb, cshb);
+  automobile_process_control(&astate, &h, &phb, &cdb3, &cw_dry, 1.0, true, true, false);
+  ok = check(&io, "automobile.wheel_state_persisted_mapping",
+    astate.vehicle.wheel_rl_state != WHEEL_STATE_NORMAL
+    and astate.vehicle.wheel_rr_state != WHEEL_STATE_NORMAL
+    and astate.wheel_state.get(1).assume() == astate.vehicle.wheel_rl_state
+    and astate.wheel_state.get(3).assume() == astate.vehicle.wheel_rr_state
+    and astate.vehicle.wheel_rl_skid) and ok;
+
+  // Flying component detailed record hook + temp count cap/lifetime.
+  let afly = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  afly.vehicle.velocity = vec3(1.0, 2.0, 0.5);
+  let fidx = automobile_spawn_flying_component_record(
+    &afly, CAR_BONNET, COMPGROUP_BONNET, 1000, 5, vec3(0.0, 0.0, 0.0), false,
+  );
+  let wfidx = automobile_spawn_flying_component_record(
+    &afly, CAR_WHEEL_LF, COMPGROUP_WHEEL, 2000, 11, vec3(10.0, 0.0, 0.0), false,
+  );
+  let over = automobile_spawn_flying_component_record(
+    &afly, CAR_BONNET, COMPGROUP_BONNET, 3000, NUM_TEMP_OBJECTS,
+    vec3(0.0, 0.0, 0.0), false,
+  );
+  let frec = afly.flying_component_records.get(fidx as N32).assume();
+  let wrec = afly.flying_component_records.get(wfidx as N32).assume();
+  ok = check(&io, "automobile.spawn_flying_component_record",
+    fidx == +0 and wfidx == +1 and over == -1
+    and frec.model_id == MI_CAR_BONNET_ID
+    and approx(frec.mass, 10.0, 0.0001)
+    and approx(frec.turn_mass, 25.0, 0.0001)
+    and approx(frec.air_resistance, 0.97, 0.0001)
+    and approx(frec.elasticity, 0.1, 0.0001)
+    and approx(frec.buoyancy, 10.0 * GRAVITY / 0.75, 0.0001)
+    and frec.end_of_life_ms == 21000
+    and wrec.model_id == MI_CAR_WHEEL_ID
+    and approx(wrec.turn_mass, 5.0, 0.0001)
+    and approx(wrec.air_resistance, 0.99, 0.0001)
+    and approx(wrec.turn_speed.x, 0.5, 0.0001)
+    and wrec.end_of_life_ms == 12000) and ok;
+
+  // FireTruck player water cannon control.
+  let wc3 = water_cannons_new();
+  let fm3 = fire_manager_new();
+  let afire = automobile_new_geometry(
+    &h, 137, vec3(0.0, 0.0, 1.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  afire.vehicle.status = STATUS_PLAYER;
+  let pfire = pad_new();
+  let csfire = controller_state_new();
+  csfire.circle = +255;
+  csfire.right_stick_x = +64;
+  csfire.right_stick_y = +6400;
+  pad_set_new_state(&pfire, csfire);
+  let fr3 = automobile_firetruck_control(
+    &afire, &pfire, &wc3, &fm3, 123, true, 5000, 1.0,
+  );
+  let ud_clamped = afire.car_gun_ud;
+  ok = check(&io, "automobile.firetruck_player_cannon",
+    fr3.fired and approx(ud_clamped, 0.3, 0.0001)
+    and approx(afire.car_gun_lr, 64.0 * 0.00025, 0.0001)
+    and wc3.cannons.get(0).assume().id == 123
+    and wc3.cannons.get(0).assume().used.get(0).assume()
+    and finite(fr3.cannon_dir.x) and finite(fr3.cannon_dir.z)) and ok;
+  // FireTruck AI targets furthest fire and sprays conditionally.
+  let fm4 = fire_manager_new();
+  let fcomm = fm4.fires.get(0).assume();
+  fcomm.is_ongoing = true;
+  fcomm.is_script_fire = false;
+  fcomm.pos = vec3(20.0, 10.0, 0.0);
+  fm4.fires.at(0).assume().* = fcomm;
+  let afire2 = automobile_new_geometry(
+    &h, 137, vec3(0.0, 0.0, 1.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  afire2.vehicle.status = STATUS_PHYSICS;
+  let wc4 = water_cannons_new();
+  let pzfire = pad_new();
+  let fr4 = automobile_firetruck_control(
+    &afire2, &pzfire, &wc4, &fm4, 124, false, 1024, 1.0,
+  );
+  ok = check(&io, "automobile.firetruck_ai_target_and_spray",
+    fr4.fired and approx(afire2.car_gun_ud, 0.4, 0.01)
+    and wc4.cannons.get(0).assume().id == 124) and ok;
+
+  // Tank turret rotation, shot, LOS clamp, cooldown, and speed recoil.
+  let atank = automobile_new_geometry(
+    &h, 162, vec3(0.0, 0.0, 1.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  atank.vehicle.status = STATUS_PLAYER;
+  let ptank = pad_new();
+  let cstank = controller_state_new();
+  cstank.circle = +255;
+  pad_set_new_state(&ptank, cstank);
+  let tstate = TankControlState({ last_shot_ms: 0 });
+  let cwt = flat_ground_world();
+  let _ = collision_world_add_box(&cwt, vec3(-10.0, 29.0, -1.0), vec3(10.0, 31.0, 5.0), 0);
+  let tank_res = automobile_tank_control(
+    &atank, &ptank, true, true, &tstate, 1000, 1.0, &cdb3, &cwt,
+    &collision_filter_all(),
+  );
+  ok = check(&io, "automobile.tank_control_shot_recoil_los",
+    tank_res.fired and tstate.last_shot_ms == 1000
+    and tank_res.hit_something and tank_res.explosion_requested
+    and tank_res.point2.y > tank_res.point1.y
+    and tank_res.point2.y < 29.5
+    and tank_res.dust_particles > 0
+    and tank_res.gunsmoke_particles == 15
+    and tank_res.gunflash_particles == 3
+    and approx(atank.vehicle.velocity.z, 0.05, 0.001)
+    and atank.vehicle.velocity.y < -0.001) and ok;
+  let tank_cd = automobile_tank_control(
+    &atank, &ptank, true, true, &tstate, 1500, 1.0, &cdb3, &cwt,
+    &collision_filter_all(),
+  );
+  ok = check(&io, "automobile.tank_control_cooldown",
+    !tank_cd.fired and tstate.last_shot_ms == 1000) and ok;
+  // BlowUpCarsInPath candidates from collision records.
+  atank.vehicle.velocity = vec3(0.0, 0.5, 0.0);
+  atank.collision_records.at(0).assume().* = +5;
+  atank.collision_records_count = 1;
+  let tpe: Array[TankPathEntity] = Array::empty;
+  tpe.push_back(TankPathEntity({
+    handle: +5, is_vehicle: true, model_id: 150, render_scorched: false,
+  }));
+  tpe.push_back(TankPathEntity({
+    handle: +6, is_vehicle: true, model_id: 150, render_scorched: false,
+  }));
+  let cand = automobile_blow_up_cars_in_path_candidates(&atank, &tpe);
+  ok = check(&io, "automobile.tank_blow_up_cars_in_path_candidates",
+    cand.len() == 1 and cand.get(0).assume() == +5) and ok;
+
+  // Hydraulic suspension control + reset state machine.
+  let avood = automobile_new_geometry(
+    &h, 142, vec3(0.0, 0.0, 1.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  avood.vehicle.status = STATUS_PLAYER;
+  let phyd = pad_new();
+  let hyd0 = automobile_hydraulic_control(&avood, &h, &phyd, true, 1.0);
+  let upper_init = avood.suspension_upper_limit.get(0).assume();
+  let line_init = avood.suspension_line_length.get(0).assume();
+  ok = check(&io, "automobile.hydraulic_init_special_col",
+    hyd0.used_special_col_model and avood.vehicle.using_special_col_model
+    and hyd0.audio_event == 2
+    and approx(upper_init, h.suspension_upper_limit + HYDRAULIC_UPPER_EXT, 0.0001)
+    and approx(line_init,
+      (h.suspension_upper_limit + HYDRAULIC_UPPER_EXT)
+        - (h.suspension_lower_limit + HYDRAULIC_LOWER_EXT)
+        + 0.5 * avood.wheel_scale, 0.0001)) and ok;
+  let cshyd = controller_state_new();
+  cshyd.left_shock = +255;
+  pad_advance_input(&phyd, cshyd);
+  let hyd1 = automobile_hydraulic_control(&avood, &h, &phyd, true, 1.0);
+  ok = check(&io, "automobile.hydraulic_horn_extended",
+    avood.hydraulic_state == 100 and hyd1.used_special_col_model
+    and hyd1.audio_event == 2
+    and approx(avood.suspension_upper_limit.get(0).assume(),
+      h.suspension_upper_limit - 0.2, 0.0001)
+    and approx(avood.suspension_line_length.get(0).assume(),
+      (h.suspension_upper_limit - h.suspension_lower_limit)
+        + 0.5 * avood.wheel_scale, 0.0001)) and ok;
+  pad_advance_input(&phyd, controller_state_new());
+  pad_advance_input(&phyd, cshyd);
+  let hyd2 = automobile_hydraulic_control(&avood, &h, &phyd, true, 1.0);
+  ok = check(&io, "automobile.hydraulic_horn_toggle_off",
+    avood.hydraulic_state == 0 and hyd2.used_special_col_model
+    and approx(avood.suspension_upper_limit.get(0).assume(),
+      h.suspension_upper_limit + HYDRAULIC_UPPER_EXT, 0.0001)) and ok;
+  avood.vehicle.status = STATUS_PHYSICS;
+  let hyd3 = automobile_hydraulic_control(&avood, &h, &phyd, true, 1.0);
+  ok = check(&io, "automobile.hydraulic_nonplayer_reset",
+    !avood.vehicle.using_special_col_model and avood.hydraulic_state == 0
+    and !hyd3.used_special_col_model
+    and approx(avood.suspension_upper_limit.get(0).assume(),
+      h.suspension_upper_limit, 0.0001)
+    and approx(avood.suspension_line_length.get(0).assume(),
+      (h.suspension_upper_limit - h.suspension_lower_limit)
+        + 0.5 * avood.wheel_scale, 0.0001)) and ok;
+
+  // Automobile buoyancy / hover suspension / PlaceOnRoadProperly.
+  let ws3 = water_surface_new();
+  water_surface_add_patch(&ws3, -100.0, -100.0, 100.0, 100.0, 0.0, vec3(0.0, 0.0, 1.0));
+  let abuoy = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.2), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let occ3 = AutomobileOccupantContext({
+    driver_present: true, driver_is_player: true,
+    passenger_present: false, passenger_is_player: false,
+  });
+  let bres = automobile_process_buoyancy(&abuoy, &ws3, &occ3, false, false, 1.0);
+  ok = check(&io, "automobile.process_buoyancy_applied",
+    bres.applied and bres.touched_water and bres.impulse_z > 0.0
+    and abuoy.vehicle.touching_water
+    and bres.in_water == abuoy.vehicle.is_in_water
+    and bres.is_drowning == abuoy.vehicle.is_drowning
+    and finite(bres.impulse_ratio)) and ok;
+  let ws_dry = water_surface_new();
+  let bres_dry = automobile_process_buoyancy(&abuoy, &ws_dry, &occ3, false, false, 1.0);
+  ok = check(&io, "automobile.process_buoyancy_dry",
+    !bres_dry.applied and !abuoy.vehicle.touching_water) and ok;
+  let ahov = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 0.5), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let hov_changed = automobile_do_hover_suspension_ratios(&ahov, &ws3);
+  ok = check(&io, "automobile.do_hover_suspension_ratios",
+    hov_changed and ahov.suspension_spring_ratio.get(0).assume() < 1.0
+    and ahov.wheel_col_points.get(0).assume().surface_b == SURFACE_WATER
+    and approx(ahov.wheel_col_points.get(0).assume().point.z, 0.0, 0.0001)) and ok;
+  let aroad = automobile_new_geometry(
+    &h, 150, vec3(0.0, 0.0, 5.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  automobile_place_on_road_properly(&aroad, &cdb3, &cw3);
+  ok = check(&io, "automobile.place_on_road_properly",
+    approx(aroad.vehicle.pos.z, aroad.height_above_road, 0.0001)
+    and approx(aroad.vehicle.matrix.up.z, 1.0, 0.0001)
+    and approx(aroad.vehicle.matrix.forward.y, 1.0, 0.0001)) and ok;
+
+  // RC bandit wheel-hit check with explicit neighbor scan codes.
+  let arc = automobile_new_geometry(
+    &h, 171, vec3(0.0, 0.0, 0.0), 0.0, RANDOM_VEHICLE, 0.6,
+    vec3(-1.0, -2.0, -0.5), vec3(1.0, 2.0, 0.5), 1,
+  );
+  let nbs: Array[RcBanditWheelNeighbor] = Array::empty;
+  let nw: Array[Vec3] = Array::empty;
+  nw.push_back(vec3(0.0, 0.0, 0.0));
+  nw.push_back(vec3(1.0, 0.0, 0.0));
+  nw.push_back(vec3(0.0, 1.0, 0.0));
+  nw.push_back(vec3(1.0, 1.0, 0.0));
+  let nspr: Array[F32] = Array::new(4, 1.0);
+  nspr.at(0).assume().* = 0.5;
+  nbs.push_back(RcBanditWheelNeighbor({
+    handle: +7, is_car: true, model_id: 150,
+    transform: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    pos: vec3(0.0, 0.0, 0.0), wheel_local_positions: nw, wheel_scale: 0.6,
+    spring_ratio_prev: nspr, status: STATUS_PLAYER, scan_code: 0,
+  }));
+  let rchit = automobile_rcbandit_check_hit_wheels(&arc, &nbs, +99, 50);
+  ok = check(&io, "automobile.rcbandit_check_hit_wheels",
+    rchit == +1 and nbs.get(0).assume().scan_code == 50) and ok;
+
   ok = check(&io, "automobile.process_delayed_explosion_timer",
     access_bomb_timer(&ap) == +0) and ok;
   ok

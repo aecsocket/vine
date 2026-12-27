@@ -28,7 +28,12 @@ CLEAR_RGB = (0x9F, 0xC5, 0xE8)
 # spring/damper -> transmission -> biased ProcessWheel) and strict vertical
 # wheel ground/surface casts, which deliberately changes the driven trajectory
 # while preserving deterministic reproducibility.
-GOLDEN_FREEROAM_HASH = 1392906524
+# Round-3 vehicle multibody/contact fidelity: ProcessWheel suspension anti-dive
+# separate turn force, exact per-wheel FIXED/SPINNING/SKIDDING state
+# persistence, burst/sand wheel-ratio adjustments and wet-road/context hooks
+# deliberately changed the driven trajectory again (still 37.3m, 4 wheels
+# contact).  Previous values: 249653925, 3887357173, 1392906524.
+GOLDEN_FREEROAM_HASH = 850149922
 
 EXPECTED_LAYOUT = [
     "revc.vi",

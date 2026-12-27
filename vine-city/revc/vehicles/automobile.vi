@@ -17,24 +17,38 @@ use #revc::entities::entity::{
   STATUS_PLAYER, STATUS_PLAYER_REMOTE, STATUS_SIMPLE, STATUS_PHYSICS,
   STATUS_ABANDONED, STATUS_WRECKED, STATUS_PLAYER_DISABLED,
   STATUS_PLAYER_PLAYBACKFROMBUFFER,
+  ENTITY_TYPE_BUILDING, ENTITY_TYPE_VEHICLE, ENTITY_TYPE_PED,
+  ENTITY_TYPE_OBJECT, ENTITY_TYPE_DUMMY,
 };
 use #revc::math::{
   Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
   vec3_length, vec3_length_sq, vec3_normalize, mat4_from_pos_rot_z,
-  mat4_transform_vector, sin_f32, cos_f32, atan2_f32, PI, HALF_PI,
+  mat4_transform_vector, mat4_transform_point, mat4_invert,
+  sin_f32, cos_f32, atan2_f32, PI, HALF_PI, TWO_PI,
 };
 use #revc::core::pad::{
   Pad, pad_get_accelerate, pad_get_brake, pad_get_hand_brake,
   pad_get_steering_left_right, pad_get_horn, pad_get_steering_up_down,
   pad_are_player_controls_disabled, pad_get_exit_vehicle,
   pad_get_car_gun_fired, pad_get_car_gun_just_down,
+  pad_get_car_gun_left_right, pad_get_car_gun_up_down,
   pad_get_weapon_just_down, pad_get_horn_just_down,
 };
 use #revc::collision::{ColPoint, col_point_new};
 use #revc::collision::{
-  CollisionDB, CollisionWorld, collision_world_line,
+  CollisionDB, CollisionWorld, CollisionFilter, collision_filter_all,
+  collision_category_for_entity_type,
+  collision_world_line, collision_world_line_filtered,
   collision_world_process_vertical_line,
+  collision_world_process_col_model,
+  collision_process_col_models, collision_process_col_models_with_lines,
+  empty_col_model,
+  ColLine, ColSphere, ColBox, ColTriangle,
 };
+use #librw::plugins::geoplg::{
+  CColModel, CColSphere, CColBox, CColLine, CColTriangle,
+};
+use #librw::plugins::math::{Sphere, BBox, Vec3 as RwVec3};
 use #revc::vehicles::handling_mgr::{
   HandlingData, GRAVITY, DEG_TO_RAD, PI_F32,
   HANDLING_IS_VAN, HANDLING_IS_BUS, HANDLING_IS_LOW, HANDLING_IS_BIG,
@@ -104,10 +118,21 @@ use #revc::vehicles::door::{
 use #revc::core::surface_table::{
   SURFACE_WHEELBASE, SURFACE_DEFAULT, ADHESIVE_SAND,
   surface_is_soft_landing, surface_get_adhesion_group,
+  surface_get_wet_multiplier,
 };
 use #revc::vehicles::transmission::{
   transmission_calculate_drive_acceleration,
   transmission_calculate_gear_for_simple_car,
+};
+use #revc::renderer::water_cannon::{
+  WaterCannons, water_cannons_update_one,
+};
+use #revc::core::fire::{
+  FireManager, fire_manager_find_furthest_fire,
+};
+use #revc::control::path_find::general_get_atan_of_xy;
+use #revc::vehicles::floater::{
+  WaterSurface, Buoyancy, buoyancy_new, buoyancy_process, water_surface_get_level,
 };
 
 fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
@@ -160,10 +185,14 @@ struct* WheelResponse(pub {
   linear: Vec3,
   angular: Vec3,
   skid: Bool,
+  state: N32,
 });
 
 fn wheel_response_zero() -> WheelResponse {
-  WheelResponse({ linear: vec3(0.0, 0.0, 0.0), angular: vec3(0.0, 0.0, 0.0), skid: false })
+  WheelResponse({
+    linear: vec3(0.0, 0.0, 0.0), angular: vec3(0.0, 0.0, 0.0),
+    skid: false, state: WHEEL_STATE_NORMAL,
+  })
 }
 
 fn wheel_sample_none() -> WheelSample {
@@ -365,7 +394,8 @@ fn torque_impulse_for_point(
   &v: &Vehicle, &h: &HandlingData, impulse: Vec3, point_world: Vec3,
 ) -> Vec3 {
   let rel = vec3_sub(point_world, v.pos);
-  let com_off = mat4_transform_vector(&v.matrix, h.centre_of_mass);
+  let com_local = if v.use_vehicle_com { v.centre_of_mass } else { h.centre_of_mass };
+  let com_off = mat4_transform_vector(&v.matrix, com_local);
   let r = vec3_sub(rel, com_off);
   vec3_cross(r, impulse)
 }
@@ -452,10 +482,23 @@ pub struct* VehiclePhysicsContext(pub {
   wheel_missing_mask: N32,
   tire_temperature: F32,
   doing_burnout: Bool,
+  // CWeather::WetRoads 0..1 (applied only in STATUS_PLAYER adhesion and sand).
+  wet_roads: F32,
+  // Deterministic CGeneral random draws in [0,1) for burst wheel suspension
+  // jitter and lateral ProcessWheel jitter per CARWHEEL FL/RL/FR/RR.
+  burst_rand_fl: F32,
+  burst_rand_rl: F32,
+  burst_rand_fr: F32,
+  burst_rand_rr: F32,
+  // Strong-grip / cheat3 multipliers (Automobile.cpp:295-309, 838-920).
+  strong_grip1: Bool,
+  strong_grip2: Bool,
+  cheat3: Bool,
+  is_player_vehicle: Bool,
 });
 
 /// Default context for legacy `vehicle_update_physics_inputs` callers: unity
-/// traction, no burst/missing wheels, cold tires.
+/// traction, no burst/missing wheels, cold tires, dry road, no cheats.
 pub fn vehicle_physics_context_default() -> VehiclePhysicsContext {
   VehiclePhysicsContext({
     traction_scale: 1.0,
@@ -464,6 +507,15 @@ pub fn vehicle_physics_context_default() -> VehiclePhysicsContext {
     wheel_missing_mask: 0,
     tire_temperature: 1.0,
     doing_burnout: false,
+    wet_roads: 0.0,
+    burst_rand_fl: 0.5,
+    burst_rand_rl: 0.5,
+    burst_rand_fr: 0.5,
+    burst_rand_rr: 0.5,
+    strong_grip1: false,
+    strong_grip2: false,
+    cheat3: false,
+    is_player_vehicle: true,
   })
 }
 
@@ -540,7 +592,9 @@ fn process_wheel(
   brake_in: F32,
   adhesion: F32,
   gas_pedal: F32,
-  was_skid: Bool,
+  state_in: N32,
+  is_burst: Bool,
+  burst_rand: F32,
   time_step: F32,
 ) -> WheelResponse {
   let mut_fwd: F32 = 0.0;
@@ -554,9 +608,8 @@ fn process_wheel(
   let driving = mut_thrust != 0.0;
   let contact_fwd = vec3_dot(contact_speed, wheel_fwd);
   let contact_right = vec3_dot(contact_speed, wheel_right);
-  let wow = if wheels_on_ground > 0 { wheels_on_ground as F32 } else { 1.0 };
-  let already_skidding = was_skid;
-  let mut_new_skid = false;
+  let already_skidding = state_in != WHEEL_STATE_NORMAL;
+  let mut_state = WHEEL_STATE_NORMAL;
 
   let mut_adh = adhesion * time_step;
   if already_skidding {
@@ -564,7 +617,17 @@ fn process_wheel(
   }
 
   if contact_right != 0.0 {
-    mut_right = -contact_right / wow;
+    let mut_contact_right = contact_right;
+    let wow = if wheels_on_ground > 0 { wheels_on_ground as F32 } else { 1.0 };
+    mut_right = -mut_contact_right / wow;
+    if is_burst {
+      // CVehicle::ProcessWheel burst lateral jitter: Min(contactSpeedFwd,
+      // fBurstSpeedMax=0.3f) * random(-fBurstTyreMod..+0.13f).
+      let fwdspeed = if contact_fwd < 0.3 { contact_fwd } else { 0.3 };
+      let jitter = (burst_rand * 2.0 - 1.0) * 0.13;
+      mut_right = mut_right + fwdspeed * jitter;
+    }
+    let _ = mut_contact_right;
   }
 
   if driving {
@@ -576,6 +639,7 @@ fn process_wheel(
     }
   } else {
     if contact_fwd != 0.0 {
+      let wow = if wheels_on_ground > 0 { wheels_on_ground as F32 } else { 1.0 };
       mut_fwd = -contact_fwd / wow;
       if !braking and gas_pedal < 0.01 {
         let mass_safe = if h.mass > 0.1 { h.mass } else { 0.1 };
@@ -586,7 +650,7 @@ fn process_wheel(
       }
       if mut_brake > mut_adh {
         if abs_f32(contact_fwd) > 0.005 {
-          mut_new_skid = true;
+          mut_state = WHEEL_STATE_FIXED;
         }
       } else {
         if mut_fwd > 0.0 {
@@ -600,7 +664,13 @@ fn process_wheel(
 
   let speed_sq = mut_right * mut_right + mut_fwd * mut_fwd;
   if mut_adh * mut_adh < speed_sq {
-    mut_new_skid = true;
+    if mut_state != WHEEL_STATE_FIXED {
+      if driving and contact_fwd < 0.2 {
+        mut_state = WHEEL_STATE_SPINNING;
+      } else {
+        mut_state = WHEEL_STATE_SKIDDING;
+      }
+    }
     let l = speed_sq.sqrt();
     if l > 0.000001 {
       let tloss = if already_skidding { 1.0 } else { h.traction_loss };
@@ -620,18 +690,48 @@ fn process_wheel(
       vec3_scale(wheel_fwd, mut_fwd),
       vec3_scale(wheel_right, mut_right),
     );
+    let mut_turn_dir = total;
+    let mut_separate = false;
+    if h.suspension_antidive_multiplier > 0.0 {
+      if braking {
+        mut_separate = true;
+        mut_turn_dir = vec3_sub(
+          total, vec3_scale(wheel_fwd, h.suspension_antidive_multiplier * mut_fwd),
+        );
+      } else {
+        if driving {
+          mut_separate = true;
+          mut_turn_dir = vec3_sub(
+            total, vec3_scale(wheel_fwd, 0.5 * h.suspension_antidive_multiplier * mut_fwd),
+          );
+        }
+      }
+    }
     let speed = vec3_length(total);
+    let mut_turn_speed = speed;
+    if mut_separate { mut_turn_speed = vec3_length(mut_turn_dir); }
+    let direction = if speed > 0.000001 {
+      vec3_scale(total, 1.0 / speed)
+    } else { vec3(0.0, 0.0, 0.0) };
+    if mut_separate {
+      let td_len = vec3_length(mut_turn_dir);
+      if td_len > 0.000001 { mut_turn_dir = vec3_scale(mut_turn_dir, 1.0 / td_len); }
+    } else {
+      mut_turn_dir = direction;
+    }
     if speed > 0.000001 {
-      let direction = vec3_scale(total, 1.0 / speed);
       let impulse = vec3_scale(direction, speed * h.mass);
       lin = impulse;
       let r_rel = vec3_sub(contact_point, v.pos);
-      let gm = get_mass_effective(&h, r_rel, direction);
-      let turn_imp = vec3_scale(direction, speed * gm);
+      let gm = get_mass_effective(&h, r_rel, mut_turn_dir);
+      let turn_imp = vec3_scale(mut_turn_dir, mut_turn_speed * gm);
       ang = torque_impulse_for_point(&v, &h, turn_imp, contact_point);
     }
   }
-  WheelResponse({ linear: lin, angular: ang, skid: mut_new_skid })
+  WheelResponse({
+    linear: lin, angular: ang,
+    skid: mut_state != WHEEL_STATE_NORMAL, state: mut_state,
+  })
 }
 
 fn contact_speed_at(&v: &Vehicle, point: Vec3) -> Vec3 {
@@ -778,7 +878,8 @@ fn sweep_vehicle_walls(
   }
 
   if mut_vn < -0.0000001 {
-    let com_off = mat4_transform_vector(&v.matrix, h.centre_of_mass);
+    let com_local = if v.use_vehicle_com { v.centre_of_mass } else { h.centre_of_mass };
+    let com_off = mat4_transform_vector(&v.matrix, com_local);
     let com_world = vec3_add(impact_pos, com_off);
     let r_com = vec3_sub(best_point, com_world);
     let c_rn = vec3_cross(r_com, mut_n);
@@ -915,6 +1016,10 @@ pub fn vehicle_reset(&v: &Vehicle, pos: Vec3, heading: F32) {
   v.wheel_fr_skid = false;
   v.wheel_rl_skid = false;
   v.wheel_rr_skid = false;
+  v.wheel_fl_state = WHEEL_STATE_NORMAL;
+  v.wheel_fr_state = WHEEL_STATE_NORMAL;
+  v.wheel_rl_state = WHEEL_STATE_NORMAL;
+  v.wheel_rr_state = WHEEL_STATE_NORMAL;
   v.horn = false;
 }
 
@@ -1057,14 +1162,98 @@ pub fn vehicle_physics_step_processed_ctx(
   let burst_fr = (ctx.wheel_burst_mask & 4) != 0;
   let burst_rr = (ctx.wheel_burst_mask & 8) != 0;
 
-  let c_fl = s_fl.contact and !miss_fl;
-  let c_fr = s_fr.contact and !miss_fr;
-  let c_rl = s_rl.contact and !miss_rl;
-  let c_rr = s_rr.contact and !miss_rr;
-  let r_fl = if miss_fl { 1.0 } else { s_fl.ratio };
-  let r_fr = if miss_fr { 1.0 } else { s_fr.ratio };
-  let r_rl = if miss_rl { 1.0 } else { s_rl.ratio };
-  let r_rr = if miss_rr { 1.0 } else { s_rr.ratio };
+  // Reference Automobile.cpp:748-771 wheel ratio post-processing:
+  // missing -> 1.0; burst random bumpy ratio; sand surface adjustment with
+  // fwdSpeed *= 0.7 sequentially in CARWHEEL FL/RL/FR/RR order.
+  let fwd_speed_ratio = abs_f32(vec3_dot(v.velocity, v.matrix.forward));
+  let mut_sand_fwd = fwd_speed_ratio;
+  let spring_len_raw = h.suspension_upper_limit - h.suspension_lower_limit;
+  let spring_safe = if spring_len_raw > 0.001 { spring_len_raw } else { 1.0 };
+  let bump_scale = radius / spring_safe;
+  let mut_r_fl = if miss_fl { 1.0 } else { s_fl.ratio };
+  let mut_r_rl = if miss_rl { 1.0 } else { s_rl.ratio };
+  let mut_r_fr = if miss_fr { 1.0 } else { s_fr.ratio };
+  let mut_r_rr = if miss_rr { 1.0 } else { s_rr.ratio };
+  // FL
+  if !miss_fl {
+    if burst_fl {
+      let range = (40.0 * fwd_speed_ratio) as N32 as F32 + 98.0;
+      if ctx.burst_rand_fl * range < 100.0 {
+        mut_r_fl += 0.3 * bump_scale;
+        if mut_r_fl > 1.0 { mut_r_fl = 1.0; }
+      }
+    } else {
+      if surface_get_adhesion_group(s_fl.surface) == ADHESIVE_SAND and v.model_id != 162 {
+        mut_sand_fwd *= 0.7;
+        let mut_f = 1.0 - mut_sand_fwd / 0.3 - 0.7 * ctx.wet_roads;
+        if mut_f < 0.4 { mut_f = 0.4; }
+        mut_r_fl += 0.35 * mut_f * bump_scale;
+        if mut_r_fl > 1.0 { mut_r_fl = 1.0; }
+      }
+    }
+  }
+  // RL
+  if !miss_rl {
+    if burst_rl {
+      let range = (40.0 * fwd_speed_ratio) as N32 as F32 + 98.0;
+      if ctx.burst_rand_rl * range < 100.0 {
+        mut_r_rl += 0.3 * bump_scale;
+        if mut_r_rl > 1.0 { mut_r_rl = 1.0; }
+      }
+    } else {
+      if surface_get_adhesion_group(s_rl.surface) == ADHESIVE_SAND and v.model_id != 162 {
+        mut_sand_fwd *= 0.7;
+        let mut_f = 1.0 - mut_sand_fwd / 0.3 - 0.7 * ctx.wet_roads;
+        if mut_f < 0.4 { mut_f = 0.4; }
+        mut_r_rl += 0.35 * mut_f * bump_scale;
+        if mut_r_rl > 1.0 { mut_r_rl = 1.0; }
+      }
+    }
+  }
+  // FR
+  if !miss_fr {
+    if burst_fr {
+      let range = (40.0 * fwd_speed_ratio) as N32 as F32 + 98.0;
+      if ctx.burst_rand_fr * range < 100.0 {
+        mut_r_fr += 0.3 * bump_scale;
+        if mut_r_fr > 1.0 { mut_r_fr = 1.0; }
+      }
+    } else {
+      if surface_get_adhesion_group(s_fr.surface) == ADHESIVE_SAND and v.model_id != 162 {
+        mut_sand_fwd *= 0.7;
+        let mut_f = 1.0 - mut_sand_fwd / 0.3 - 0.7 * ctx.wet_roads;
+        if mut_f < 0.4 { mut_f = 0.4; }
+        mut_r_fr += 0.35 * mut_f * bump_scale;
+        if mut_r_fr > 1.0 { mut_r_fr = 1.0; }
+      }
+    }
+  }
+  // RR
+  if !miss_rr {
+    if burst_rr {
+      let range = (40.0 * fwd_speed_ratio) as N32 as F32 + 98.0;
+      if ctx.burst_rand_rr * range < 100.0 {
+        mut_r_rr += 0.3 * bump_scale;
+        if mut_r_rr > 1.0 { mut_r_rr = 1.0; }
+      }
+    } else {
+      if surface_get_adhesion_group(s_rr.surface) == ADHESIVE_SAND and v.model_id != 162 {
+        mut_sand_fwd *= 0.7;
+        let mut_f = 1.0 - mut_sand_fwd / 0.3 - 0.7 * ctx.wet_roads;
+        if mut_f < 0.4 { mut_f = 0.4; }
+        mut_r_rr += 0.35 * mut_f * bump_scale;
+        if mut_r_rr > 1.0 { mut_r_rr = 1.0; }
+      }
+    }
+  }
+  let r_fl = mut_r_fl;
+  let r_fr = mut_r_fr;
+  let r_rl = mut_r_rl;
+  let r_rr = mut_r_rr;
+  let c_fl = r_fl < 1.0;
+  let c_fr = r_fr < 1.0;
+  let c_rl = r_rl < 1.0;
+  let c_rr = r_rr < 1.0;
   let comp_fl = if c_fl { 1.0 - r_fl } else { 0.0 };
   let comp_fr = if c_fr { 1.0 - r_fr } else { 0.0 };
   let comp_rl = if c_rl { 1.0 - r_rl } else { 0.0 };
@@ -1140,10 +1329,11 @@ pub fn vehicle_physics_step_processed_ctx(
   // divided by m_fForceMultiplier (Automobile.cpp:836-838).
   let fm = if v.force_multiplier > 0.001 { v.force_multiplier } else { 1.0 };
   let fwd_speed_signed = vec3_dot(v.velocity, v.matrix.forward);
+  let grip_cheat = ctx.strong_grip1 or ctx.cheat3;
   let (drive_accel_raw, new_gear) = transmission_calculate_drive_acceleration(
-    &h.transmission, gas_pedal, v.gear, time_step, fwd_speed_signed, false,
+    &h.transmission, gas_pedal, v.gear, time_step, fwd_speed_signed, grip_cheat,
   );
-  let drive_accel = drive_accel_raw / fm;
+  let mut_drive_accel = drive_accel_raw / fm;
   v.gear = new_gear;
 
   let neutral_handling = v.status != STATUS_PLAYER
@@ -1154,7 +1344,19 @@ pub fn vehicle_physics_step_processed_ctx(
   let mut_traction = if v.status == STATUS_PHYSICS {
     0.004 * ctx.traction_scale
   } else { 0.004 };
-  let traction = mut_traction * h.traction_multiplier / 4.0 / fm;
+  mut_traction *= h.traction_multiplier / 4.0 / fm;
+  if ctx.cheat3 { mut_traction *= 4.0; }
+  let mut_accel = mut_drive_accel;
+  if !ctx.is_player_vehicle and (ctx.strong_grip1 or ctx.cheat3) {
+    mut_traction *= 1.2;
+    mut_accel *= 1.4;
+    if ctx.strong_grip2 or ctx.cheat3 {
+      mut_traction *= 1.3;
+      mut_accel *= 1.4;
+    }
+  }
+  let traction = mut_traction;
+  let drive_accel = mut_accel;
 
   let drive_type = h.transmission.n_drive_type;
   let has_front = drive_type != 82; // HasFrontWheelDrive: nDriveType != 'R'
@@ -1186,11 +1388,31 @@ pub fn vehicle_physics_step_processed_ctx(
     s_rl.surface, mut_rear_traction, traction_bias_rear, burst_rl, ctx.wheel_damage_effect);
   let ad_rr = automobile_wheel_adhesion(
     s_rr.surface, mut_rear_traction, traction_bias_rear, burst_rr, ctx.wheel_damage_effect);
+  // CSurfaceTable::GetWetMultiplier applies for STATUS_PLAYER only
+  // (Automobile.cpp:955,998,1101,1146).
+  let mut_ad_fl = ad_fl;
+  let mut_ad_fr = ad_fr;
+  let mut_ad_rl = ad_rl;
+  let mut_ad_rr = ad_rr;
+  if v.status == STATUS_PLAYER {
+    mut_ad_fl = mut_ad_fl * surface_get_wet_multiplier(s_fl.surface, ctx.wet_roads);
+    mut_ad_fr = mut_ad_fr * surface_get_wet_multiplier(s_fr.surface, ctx.wet_roads);
+    mut_ad_rl = mut_ad_rl * surface_get_wet_multiplier(s_rl.surface, ctx.wet_roads);
+    mut_ad_rr = mut_ad_rr * surface_get_wet_multiplier(s_rr.surface, ctx.wet_roads);
+  }
+  let ad_fl_w = mut_ad_fl;
+  let ad_fr_w = mut_ad_fr;
+  let ad_rl_w = mut_ad_rl;
+  let ad_rr_w = mut_ad_rr;
 
   let mut_skid_fl = false;
   let mut_skid_fr = false;
   let mut_skid_rl = false;
   let mut_skid_rr = false;
+  let mut_state_fl = v.wheel_fl_state;
+  let mut_state_fr = v.wheel_fr_state;
+  let mut_state_rl = v.wheel_rl_state;
+  let mut_state_rr = v.wheel_rr_state;
   if mut_count > 0 {
     let mut_tr_lin = vec3(0.0, 0.0, 0.0);
     let mut_tr_ang = vec3(0.0, 0.0, 0.0);
@@ -1217,48 +1439,52 @@ pub fn vehicle_physics_step_processed_ctx(
     let wr_front = vec3_add(vec3_scale(wf, sn), vec3_scale(wr, cs));
 
     let gas_for_wheel = v.gas_pedal;
-    let prev_skid_fl = v.wheel_fl_skid;
-    let prev_skid_fr = v.wheel_fr_skid;
-    let prev_skid_rl = v.wheel_rl_skid;
-    let prev_skid_rr = v.wheel_rr_skid;
     let thrust_front = if has_front { drive_accel } else { 0.0 };
     let thrust_rear = if has_rear { drive_accel } else { 0.0 };
 
     if c_fl {
       let r = process_wheel(
         &v, &h, wf_front, wr_front, cs_fl, p_fl, mut_count,
-        thrust_front, brake_front, ad_fl, gas_for_wheel, prev_skid_fl, time_step,
+        thrust_front, brake_front, ad_fl_w, gas_for_wheel,
+        mut_state_fl, burst_fl, ctx.burst_rand_fl, time_step,
       );
       mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
       mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_fl = r.skid;
+      mut_state_fl = r.state;
     }
     if c_fr {
       let r = process_wheel(
         &v, &h, wf_front, wr_front, cs_fr, p_fr, mut_count,
-        thrust_front, brake_front, ad_fr, gas_for_wheel, prev_skid_fr, time_step,
+        thrust_front, brake_front, ad_fr_w, gas_for_wheel,
+        mut_state_fr, burst_fr, ctx.burst_rand_fr, time_step,
       );
       mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
       mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_fr = r.skid;
+      mut_state_fr = r.state;
     }
     if c_rl {
       let r = process_wheel(
         &v, &h, wf, wr, cs_rl, p_rl, mut_count,
-        thrust_rear, brake_rear, ad_rl, gas_for_wheel, prev_skid_rl, time_step,
+        thrust_rear, brake_rear, ad_rl_w, gas_for_wheel,
+        mut_state_rl, burst_rl, ctx.burst_rand_rl, time_step,
       );
       mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
       mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_rl = r.skid;
+      mut_state_rl = r.state;
     }
     if c_rr {
       let r = process_wheel(
         &v, &h, wf, wr, cs_rr, p_rr, mut_count,
-        thrust_rear, brake_rear, ad_rr, gas_for_wheel, prev_skid_rr, time_step,
+        thrust_rear, brake_rear, ad_rr_w, gas_for_wheel,
+        mut_state_rr, burst_rr, ctx.burst_rand_rr, time_step,
       );
       mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
       mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_rr = r.skid;
+      mut_state_rr = r.state;
     }
     if h.inv_mass > 0.0 {
       v.velocity = vec3_add(v.velocity, vec3_scale(mut_tr_lin, h.inv_mass));
@@ -1279,6 +1505,10 @@ pub fn vehicle_physics_step_processed_ctx(
   v.wheel_fr_skid = mut_skid_fr;
   v.wheel_rl_skid = mut_skid_rl;
   v.wheel_rr_skid = mut_skid_rr;
+  v.wheel_fl_state = mut_state_fl;
+  v.wheel_fr_state = mut_state_fr;
+  v.wheel_rl_state = mut_state_rl;
+  v.wheel_rr_state = mut_state_rr;
 
   // Move + rotate with collision substeps (CPhysical::ProcessCollision substepping).
   let disp = vec3_scale(v.velocity, time_step);
@@ -1335,6 +1565,24 @@ pub fn vehicle_update_physics(
 /// Raw RwFrame/Audio/CWorld/CColModel handles are explicit parameters or
 /// stable handles; renderer/object spawning is recorded in `flying_components`
 /// and node visibility flags instead of creating Rw/CWorld objects.
+/// CAutomobile::SpawnFlyingComponent transient object record (CObject
+/// creation/render is an explicit caller hook; physics/state fields exact).
+pub struct* FlyingComponent(pub {
+  component: N32,
+  model_id: I32,
+  position: Vec3,
+  velocity: Vec3,
+  turn_speed: Vec3,
+  mass: F32,
+  turn_mass: F32,
+  air_resistance: F32,
+  elasticity: F32,
+  buoyancy: F32,
+  end_of_life_ms: N32,
+  render_scorched: Bool,
+  spawn_time_ms: N32,
+});
+
 pub struct* Automobile(pub {
   vehicle: Vehicle,
   damage: DamageManager,
@@ -1368,6 +1616,7 @@ pub struct* Automobile(pub {
   bus_door_timer_start: N32,
   suspension_spring_length: Array[F32],
   suspension_line_length: Array[F32],
+  suspension_upper_limit: Array[F32],
   height_above_road: F32,
   traction: F32,
   tire_temperature: F32,
@@ -1397,6 +1646,18 @@ pub struct* Automobile(pub {
   wheel_local_positions: Array[Vec3],
   // Deferred render/object hooks: component groups requested to spawn.
   flying_components: Array[N32],
+  // Detailed SpawnFlyingComponent records (physics/state hook).
+  flying_component_records: Array[FlyingComponent],
+  // CPhysical collision records (PHYSICAL_MAX_COLLISIONRECORDS = 6).
+  collision_records: Array[I32],
+  collision_records_count: N32,
+  surface_touched: N32,
+  // Hydraulic special suspension (normal line data for restore/special model).
+  normal_suspension_spring_length: Array[F32],
+  normal_suspension_line_length: Array[F32],
+  special_col_min_z: F32,
+  special_col_sphere_radius: F32,
+  special_jump_triggered: Bool,
   rng_state: N32,
   // Remote-control flags (CVehicle.h bDisableRemoteDetonation*).
   disable_remote_detonation: Bool,
@@ -1477,6 +1738,7 @@ pub fn automobile_new_geometry(
   v.mass = h.mass;
   v.turn_mass = h.turn_mass;
   v.centre_of_mass = h.centre_of_mass;
+  v.use_vehicle_com = true;
   v.air_resistance = if h.mass > 0.0 { h.dimension.x * h.dimension.z / h.mass } else { 0.0 };
   v.elasticity = 0.05;
   v.buoyancy = h.buoyancy;
@@ -1551,6 +1813,7 @@ pub fn automobile_new_geometry(
   let speeds: Array[F32] = Array::new(4, 0.0);
   let spring_len: Array[F32] = Array::new(4, 0.0);
   let line_len: Array[F32] = Array::new(4, 0.0);
+  let upper_lim: Array[F32] = Array::new(4, 0.0);
   let ground_phys: Array[I32] = Array::new(4, -1);
   let ground_off: Array[Vec3] = Array::empty;
   let gi = 0;
@@ -1578,6 +1841,9 @@ pub fn automobile_new_geometry(
     ri += 1;
   }
   let wheel_states: Array[N32] = Array::new(4, WHEEL_STATE_NORMAL);
+  let collision_recs: Array[I32] = Array::new(6, -1);
+  let norm_spring: Array[F32] = Array::new(4, 0.0);
+  let norm_line: Array[F32] = Array::new(4, 0.0);
 
   let a = Automobile({
     vehicle: v,
@@ -1612,6 +1878,7 @@ pub fn automobile_new_geometry(
     bus_door_timer_start: 0,
     suspension_spring_length: spring_len,
     suspension_line_length: line_len,
+    suspension_upper_limit: upper_lim,
     height_above_road: 0.0,
     traction: 1.0,
     tire_temperature: 1.0,
@@ -1639,6 +1906,15 @@ pub fn automobile_new_geometry(
     bbox_max,
     wheel_local_positions: wheel_local,
     flying_components: Array::empty,
+    flying_component_records: Array::empty,
+    collision_records: collision_recs,
+    collision_records_count: 0,
+    surface_touched: SURFACE_DEFAULT,
+    normal_suspension_spring_length: norm_spring,
+    normal_suspension_line_length: norm_line,
+    special_col_min_z: 0.0,
+    special_col_sphere_radius: 0.0,
+    special_jump_triggered: false,
     rng_state: mut_rng,
     disable_remote_detonation: false,
     disable_remote_detonation_on_contact: false,
@@ -1688,6 +1964,7 @@ pub fn automobile_setup_suspension_lines(&a: &Automobile, &h: &HandlingData) {
     a.suspension_spring_length.at(i).assume().* =
       h.suspension_upper_limit - h.suspension_lower_limit;
     a.suspension_line_length.at(i).assume().* = p0.z - p1.z;
+    a.suspension_upper_limit.at(i).assume().* = h.suspension_upper_limit;
     i += 1;
   }
   let p0_0 = a.wheel_local_positions.get(0).assume().z + h.suspension_upper_limit;
@@ -1704,6 +1981,15 @@ pub fn automobile_setup_suspension_lines(&a: &Automobile, &h: &HandlingData) {
   let p1_0 = p0_0 + (h.suspension_lower_limit - h.suspension_upper_limit) - a.wheel_scale * 0.5;
   if a.bbox_min.z > p1_0 {
     a.bbox_min.z = p1_0;
+  }
+  // Save normal suspension line geometry for hydraulic restore/col model.
+  let ns: N32 = 0;
+  while ns < 4 {
+    a.normal_suspension_spring_length.at(ns).assume().* =
+      a.suspension_spring_length.get(ns).assume();
+    a.normal_suspension_line_length.at(ns).assume().* =
+      a.suspension_line_length.get(ns).assume();
+    ns += 1;
   }
   // RCBANDIT special radii are recorded via wheel_scale/bounds consumers.
 }
@@ -1803,7 +2089,7 @@ pub fn automobile_process_control_inputs(
 /// `node_visible`; actual CObject/RW spawning is deferred.
 fn automobile_damage_component(&a: &Automobile, &h: &HandlingData, piece: N32, dmg: F32) {
   if piece == CAR_PIECE_BUMP_FRONT or piece == CAR_PIECE_BONNET {
-    let dmg_b = dmg * 12.0;
+    let dmg_b = dmg;
     if damage_manager_apply_damage(&a.damage, COMPONENT_BUMPER_FRONT, dmg_b, h.collision_damage_multiplier) {
       automobile_set_bumper_damage(&a, CAR_BUMP_FRONT, VEHBUMPER_FRONT, false);
       if damage_manager_get_panel_status(&a.damage, VEHBUMPER_FRONT) == PANEL_STATUS_MISSING {
@@ -1819,7 +2105,7 @@ fn automobile_damage_component(&a: &Automobile, &h: &HandlingData, piece: N32, d
     }
   } else {
     if piece == CAR_PIECE_BUMP_REAR or piece == CAR_PIECE_BOOT {
-      let dmg_b = dmg * 12.0;
+      let dmg_b = dmg;
       if damage_manager_apply_damage(&a.damage, COMPONENT_BUMPER_REAR, dmg_b, h.collision_damage_multiplier) {
         automobile_set_bumper_damage(&a, CAR_BUMP_REAR, VEHBUMPER_REAR, false);
         if damage_manager_get_panel_status(&a.damage, VEHBUMPER_REAR) == PANEL_STATUS_MISSING {
@@ -1900,6 +2186,23 @@ pub fn automobile_vehicle_damage(
   progress_100: Bool,
   random_100: N32,
 ) -> Bool {
+  automobile_vehicle_damage_ex(
+    &a, &h, impulse_in, damaged_piece_in, is_player_vehicle,
+    progress_100, random_100, -1, -1,
+  )
+}
+
+pub fn automobile_vehicle_damage_ex(
+  &a: &Automobile,
+  &h: &HandlingData,
+  impulse_in: F32,
+  damaged_piece_in: N32,
+  is_player_vehicle: Bool,
+  progress_100: Bool,
+  random_100: N32,
+  player_vehicle_handle: I32,
+  player_ped_handle: I32,
+) -> Bool {
   let _ = random_100;
   let mut_impulse = impulse_in;
   let mut_piece = damaged_piece_in;
@@ -1944,13 +2247,23 @@ pub fn automobile_vehicle_damage(
 
     let mut_damage = (mut_impulse - min_impulse) * h.collision_damage_multiplier * 0.6 * mut_mult;
     if a.vehicle.model_id == 195 or a.vehicle.model_id == 231 { mut_damage = mut_damage * 30.0; }
+    if a.vehicle.model_id == 158 and player_ped_handle >= +0
+      and a.vehicle.damage_entity == player_ped_handle {
+      mut_damage = mut_damage * 7.0;
+    }
     if mut_damage > 0.0 {
       let old_health = a.vehicle.health;
       if is_player_vehicle {
         a.vehicle.health = a.vehicle.health - (if a.vehicle.take_less_damage { mut_damage / 6.0 } else { mut_damage / 2.0 });
       } else {
         if a.vehicle.take_less_damage { a.vehicle.health = a.vehicle.health - mut_damage / 12.0; }
-        else { a.vehicle.health = a.vehicle.health - mut_damage / 4.0; }
+        else {
+          if a.vehicle.damage_entity == player_vehicle_handle {
+            a.vehicle.health = a.vehicle.health - mut_damage / 1.5;
+          } else {
+            a.vehicle.health = a.vehicle.health - mut_damage / 4.0;
+          }
+        }
       }
       if a.vehicle.health <= 0.0 and old_health > 0.0 { a.vehicle.health = 1.0; }
       mut_applied = true;
@@ -2052,7 +2365,7 @@ pub fn automobile_set_panel_damage(
     automobile_set_component_visibility(&a, component, true);
   } else {
     if status == PANEL_STATUS_MISSING {
-      if !no_flying { a.flying_components.push_back(COMPGROUP_PANEL); }
+      if !no_flying { a.flying_components.push_back(COMPGROUP_PANEL); flying_simple_record(&a, component, COMPGROUP_PANEL); }
       automobile_set_component_visibility(&a, component, false);
     }
   }
@@ -2066,7 +2379,7 @@ pub fn automobile_set_bumper_damage(
     automobile_set_component_visibility(&a, component, true);
   } else {
     if status == PANEL_STATUS_MISSING {
-      if !no_flying { a.flying_components.push_back(COMPGROUP_BUMPER); }
+      if !no_flying { a.flying_components.push_back(COMPGROUP_BUMPER); flying_simple_record(&a, component, COMPGROUP_BUMPER); }
       automobile_set_component_visibility(&a, component, false);
     }
   }
@@ -2089,9 +2402,9 @@ pub fn automobile_set_door_damage(
   } else {
     if mut_status == DOOR_STATUS_MISSING {
       if !no_flying {
-        if door == DOOR_BONNET { a.flying_components.push_back(COMPGROUP_BONNET); }
-        else { if door == DOOR_BOOT { a.flying_components.push_back(COMPGROUP_BOOT); }
-        else { a.flying_components.push_back(COMPGROUP_DOOR); } }
+        if door == DOOR_BONNET { a.flying_components.push_back(COMPGROUP_BONNET); flying_simple_record(&a, component, COMPGROUP_BONNET); }
+        else { if door == DOOR_BOOT { a.flying_components.push_back(COMPGROUP_BOOT); flying_simple_record(&a, component, COMPGROUP_BOOT); }
+        else { a.flying_components.push_back(COMPGROUP_DOOR); flying_simple_record(&a, component, COMPGROUP_DOOR); } }
       }
       automobile_set_component_visibility(&a, component, false);
     }
@@ -2118,9 +2431,9 @@ pub fn automobile_set_door_damage_with_flags(
   } else {
     if mut_status == DOOR_STATUS_MISSING {
       if !no_flying {
-        if door == DOOR_BONNET { a.flying_components.push_back(COMPGROUP_BONNET); }
-        else { if door == DOOR_BOOT { a.flying_components.push_back(COMPGROUP_BOOT); }
-        else { a.flying_components.push_back(COMPGROUP_DOOR); } }
+        if door == DOOR_BONNET { a.flying_components.push_back(COMPGROUP_BONNET); flying_simple_record(&a, component, COMPGROUP_BONNET); }
+        else { if door == DOOR_BOOT { a.flying_components.push_back(COMPGROUP_BOOT); flying_simple_record(&a, component, COMPGROUP_BOOT); }
+        else { a.flying_components.push_back(COMPGROUP_DOOR); flying_simple_record(&a, component, COMPGROUP_DOOR); } }
       }
       automobile_set_component_visibility(&a, component, false);
     }
@@ -2196,6 +2509,7 @@ pub fn automobile_blow_up_car(&a: &Automobile, culprit: I32) -> Bool {
     automobile_set_door_damage(&a, CAR_DOOR_LR, DOOR_REAR_LEFT, false);
     automobile_set_door_damage(&a, CAR_DOOR_RR, DOOR_REAR_RIGHT, false);
     a.flying_components.push_back(COMPGROUP_WHEEL);
+    flying_simple_record(&a, CAR_WHEEL_LF, COMPGROUP_WHEEL);
     automobile_set_component_visibility(&a, CAR_WHEEL_LF, false);
   }
   a.taxi_light = false;
@@ -2273,6 +2587,7 @@ pub fn automobile_process_swinging_door(&a: &Automobile, component: N32, door: N
   if door == DOOR_BONNET and d.door_state == DOORST_OPEN as I32
     and vec3_dot(a.vehicle.velocity, a.vehicle.matrix.forward) > 0.4 {
     a.flying_components.push_back(COMPGROUP_BONNET);
+    flying_simple_record(&a, component, COMPGROUP_BONNET);
     automobile_set_component_visibility(&a, component, false);
     damage_manager_set_door_status(&a.damage, DOOR_BONNET, DOOR_STATUS_MISSING);
     return true;
@@ -2368,6 +2683,346 @@ pub fn automobile_get_component_world_position(&a: &Automobile, component: N32) 
   )
 }
 
+// ---------------------------------------------------------------------------
+// CAutomobile::ProcessEntityCollision / ProcessColModels contact path
+// ---------------------------------------------------------------------------
+
+fn rw_vec3(p: Vec3) -> RwVec3 { RwVec3({ x: p.x, y: p.y, z: p.z }) }
+
+/// Build an explicit CAutomobile collision model from deterministic geometry
+/// (suspension lines + wheel/body spheres + local bbox).  Model-info clump /
+/// COL lookup is a caller geometry hook (`automobile_new_geometry`).
+pub fn automobile_build_col_model(&a: &Automobile) -> CColModel {
+  let model = empty_col_model();
+  let bmin = a.bbox_min;
+  let bmax = a.bbox_max;
+  model.bounding_box = BBox({ inf: rw_vec3(bmin), sup: rw_vec3(bmax) });
+  let center = vec3((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5, (bmin.z + bmax.z) * 0.5);
+  let dx = bmax.x - bmin.x;
+  let dy = bmax.y - bmin.y;
+  let dz = bmax.z - bmin.z;
+  let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+  model.bounding_sphere = Sphere({ center: rw_vec3(center), radius });
+  let h_guess_upper = 0.0;
+  let h_guess_lower = 0.0;
+  let _ = h_guess_upper;
+  let _ = h_guess_lower;
+
+  // Suspension lines use stored spring/line/upper geometry (hydraulic-aware).
+  let lines: Array[CColLine] = Array::empty;
+  let spheres: Array[CColSphere] = Array::empty;
+  let pieces: Array[N32] = Array::empty;
+  pieces.push_back(CAR_PIECE_WHEEL_LF);
+  pieces.push_back(CAR_PIECE_WHEEL_LR);
+  pieces.push_back(CAR_PIECE_WHEEL_RF);
+  pieces.push_back(CAR_PIECE_WHEEL_RR);
+  let i: N32 = 0;
+  while i < 4 {
+    let wp = a.wheel_local_positions.get(i).assume();
+    let line_len = a.suspension_line_length.get(i).assume();
+    let p0 = vec3(wp.x, wp.y, wp.z + a.suspension_upper_limit.get(i).assume());
+    let p1 = vec3(wp.x, wp.y, p0.z - line_len);
+    lines.push_back(CColLine({ p0: rw_vec3(p0), p1: rw_vec3(p1) }));
+    spheres.push_back(CColSphere({
+      radius: a.wheel_scale * 0.5,
+      center: rw_vec3(wp),
+      surface: SURFACE_WHEELBASE,
+      piece: pieces.get(i).assume(),
+    }));
+    i += 1;
+  }
+  // Body sphere fallback so ProcessColModels sphere tests cover body contact.
+  let body_radius = if dx < dz { dx * 0.5 } else { dz * 0.5 };
+  spheres.push_back(CColSphere({
+    radius: body_radius,
+    center: rw_vec3(vec3(center.x, center.y, center.z + dz * 0.1)),
+    surface: SURFACE_CAR_DEFAULT_FALLBACK,
+    piece: 0,
+  }));
+  model.lines = lines;
+  model.spheres = spheres;
+  model
+}
+
+pub const SURFACE_CAR_DEFAULT_FALLBACK: N32 = 0; // SURFACE_DEFAULT
+
+pub struct* VehicleCollisionEntity(pub {
+  handle: I32,
+  entity_type: N32,
+  model_id: I32,
+  transform: Mat4,
+  model: CColModel,
+  position: Vec3,
+  infinite_mass: Bool,
+});
+
+pub struct* VehicleEntityCollisionResult(pub {
+  num_collisions: N32,
+  num_wheel_collisions: N32,
+  col_points: Array[ColPoint],
+  line_points: Array[ColPoint],
+  line_dists: Array[F32],
+});
+
+pub fn automobile_process_entity_collision(
+  &a: &Automobile,
+  &h: &HandlingData,
+  &ent: &VehicleCollisionEntity,
+) -> VehicleEntityCollisionResult {
+  let _ = h;
+  if a.vehicle.status != STATUS_SIMPLE {
+    a.vehicle.vehicle_col_processed = true;
+  }
+  let model = automobile_build_col_model(&a);
+  let lines_disabled = a.vehicle.is_vehicle_being_shifted
+    or a.vehicle.skip_line_col
+    or ent.entity_type == ENTITY_TYPE_PED
+    or (a.vehicle.model_id == 0xFFFFFFFE and ent.entity_type == ENTITY_TYPE_VEHICLE);
+  if lines_disabled { model.lines = Array::empty; }
+
+  let prev_fl = a.suspension_spring_ratio.get(0).assume();
+  let prev_rl = a.suspension_spring_ratio.get(1).assume();
+  let prev_fr = a.suspension_spring_ratio.get(2).assume();
+  let prev_rr = a.suspension_spring_ratio.get(3).assume();
+
+  let res = collision_process_col_models_with_lines(
+    &a.vehicle.matrix, &model, &ent.transform, &ent.model,
+    &a.wheel_col_points, &a.suspension_spring_ratio,
+  );
+
+  let mut_wheel_collisions: N32 = 0;
+  if model.lines.len() > 0 {
+    let i: N32 = 0;
+    while i < 4 and i < res.line_points.len() {
+      let ratio = res.line_dists.get(i).assume();
+      a.suspension_spring_ratio.at(i).assume().* = ratio;
+      let pt = res.line_points.get(i).assume();
+      a.wheel_col_points.at(i).assume().* = pt;
+      let prev = if i == 0 { prev_fl } else { if i == 1 { prev_rl }
+        else { if i == 2 { prev_fr } else { prev_rr } } };
+      if ratio < 1.0 and ratio < prev {
+        mut_wheel_collisions += 1;
+        if ent.entity_type == ENTITY_TYPE_VEHICLE or ent.entity_type == ENTITY_TYPE_OBJECT {
+          a.ground_physical.at(i).assume().* = ent.handle;
+          a.ground_offset.at(i).assume().* = vec3_sub(pt.point, ent.position);
+        }
+        a.surface_touched = pt.surface_b;
+        if ent.entity_type == ENTITY_TYPE_BUILDING {
+          a.vehicle.cur_ground_entity = ent.handle;
+        }
+      }
+      i += 1;
+    }
+  }
+
+  let num_collisions = res.count;
+  if num_collisions > 0 or mut_wheel_collisions > 0 {
+    // CPhysical::AddCollisionRecord dedupe, cap 6.
+    if !vehicle_collision_has_record(&a, ent.handle) {
+      if a.collision_records_count < 6 {
+        a.collision_records.at(a.collision_records_count).assume().* = ent.handle;
+        a.collision_records_count += 1;
+      }
+    }
+    a.vehicle.has_contacted = true;
+    if num_collisions > 0 {
+      if ent.entity_type == ENTITY_TYPE_BUILDING
+        or (ent.entity_type == ENTITY_TYPE_OBJECT and ent.infinite_mass) {
+        a.vehicle.has_hit_wall = true;
+      }
+    }
+    if (ent.entity_type == ENTITY_TYPE_VEHICLE) and a.vehicle.alarm_state == -1 {
+      a.vehicle.alarm_state = +15000;
+    }
+  }
+  VehicleEntityCollisionResult({
+    num_collisions,
+    num_wheel_collisions: mut_wheel_collisions,
+    col_points: res.sphere_points,
+    line_points: res.line_points,
+    line_dists: res.line_dists,
+  })
+}
+
+fn vehicle_collision_has_record(&a: &Automobile, handle: I32) -> Bool {
+  let i: N32 = 0;
+  while i < a.collision_records_count {
+    if a.collision_records.get(i).assume() == handle { return true; }
+    i += 1;
+  }
+  false
+}
+
+/// ProcessEntityCollision against category-filtered CollisionWorld geometry
+/// (building/world boxes + placed COL instances) using the same suspension
+/// line / sphere col-model query.
+pub fn automobile_process_world_col_collision(
+  &a: &Automobile,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  &filter: &CollisionFilter,
+) -> VehicleEntityCollisionResult {
+  if a.vehicle.status != STATUS_SIMPLE {
+    a.vehicle.vehicle_col_processed = true;
+  }
+  let model = automobile_build_col_model(&a);
+  let lines_disabled = a.vehicle.is_vehicle_being_shifted or a.vehicle.skip_line_col;
+  if lines_disabled { model.lines = Array::empty; }
+  let prev_fl = a.suspension_spring_ratio.get(0).assume();
+  let prev_rl = a.suspension_spring_ratio.get(1).assume();
+  let prev_fr = a.suspension_spring_ratio.get(2).assume();
+  let prev_rr = a.suspension_spring_ratio.get(3).assume();
+  let res = collision_world_process_col_model(
+    &db, &w, &a.vehicle.matrix, &model, &filter,
+  );
+  let mut_wheel_collisions: N32 = 0;
+  if model.lines.len() > 0 {
+    let i: N32 = 0;
+    while i < 4 and i < res.line_points.len() {
+      let ratio = res.line_dists.get(i).assume();
+      a.suspension_spring_ratio.at(i).assume().* = ratio;
+      a.wheel_col_points.at(i).assume().* = res.line_points.get(i).assume();
+      let prev = if i == 0 { prev_fl } else { if i == 1 { prev_rl }
+        else { if i == 2 { prev_fr } else { prev_rr } } };
+      if ratio < 1.0 and ratio < prev {
+        mut_wheel_collisions += 1;
+        a.surface_touched = res.line_points.get(i).assume().surface_b;
+      }
+      i += 1;
+    }
+  }
+  let num_collisions = res.sphere_points.len() as N32;
+  if num_collisions > 0 {
+    a.vehicle.has_hit_wall = true;
+    a.vehicle.has_contacted = true;
+  }
+  VehicleEntityCollisionResult({
+    num_collisions,
+    num_wheel_collisions: mut_wheel_collisions,
+    col_points: res.sphere_points,
+    line_points: res.line_points,
+    line_dists: res.line_dists,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// CAutomobile::SpawnFlyingComponent detail record hook
+// ---------------------------------------------------------------------------
+
+pub const NUM_TEMP_OBJECTS: N32 = 40;
+pub const MI_CAR_DOOR_ID: I32 = +240;
+pub const MI_CAR_BUMPER_ID: I32 = +241;
+pub const MI_CAR_PANEL_ID: I32 = +242;
+pub const MI_CAR_BONNET_ID: I32 = +243;
+pub const MI_CAR_BOOT_ID: I32 = +244;
+pub const MI_CAR_WHEEL_ID: I32 = +245;
+
+fn flying_simple_record(&a: &Automobile, component: N32, group: N32) {
+  let _ = automobile_spawn_flying_component_record(
+    &a, component, group, 0, 0, vec3(0.0, 0.0, 0.0), false,
+  );
+}
+
+/// CAutomobile::SpawnFlyingComponent physics/state record (CObject creation
+/// and RW frame cloning are explicit caller hooks).  Returns record index or
+/// -1 when NUMTEMPOBJECTS (40) is reached.
+pub fn automobile_spawn_flying_component_record(
+  &a: &Automobile,
+  component: N32,
+  comp_group: N32,
+  now_ms: N32,
+  temp_objects_count: N32,
+  camera_pos: Vec3,
+  camera_active: Bool,
+) -> I32 {
+  if temp_objects_count >= NUM_TEMP_OBJECTS { return -1; }
+  let mut_model_id = MI_CAR_PANEL_ID;
+  if component == CAR_WINDSCREEN {
+    mut_model_id = MI_CAR_BONNET_ID;
+  } else {
+    if comp_group == COMPGROUP_BUMPER { mut_model_id = MI_CAR_BUMPER_ID; }
+    else { if comp_group == COMPGROUP_WHEEL { mut_model_id = MI_CAR_WHEEL_ID; }
+    else { if comp_group == COMPGROUP_DOOR { mut_model_id = MI_CAR_DOOR_ID; }
+    else { if comp_group == COMPGROUP_BONNET { mut_model_id = MI_CAR_BONNET_ID; }
+    else { if comp_group == COMPGROUP_BOOT { mut_model_id = MI_CAR_BOOT_ID; }
+    else { mut_model_id = MI_CAR_PANEL_ID; } } } } }
+  }
+  let m = a.vehicle.matrix;
+  let mut_pos = automobile_get_component_world_position(&a, component);
+  let mut_vel = a.vehicle.velocity;
+  if mut_vel.z > 0.0 {
+    mut_vel.z = mut_vel.z * 1.5;
+  } else {
+    if m.up.z > 0.0 and (comp_group == COMPGROUP_BONNET
+      or comp_group == COMPGROUP_BOOT or component == CAR_WINDSCREEN) {
+      mut_vel.z = mut_vel.z * -1.5 + 0.04;
+    } else {
+      mut_vel.z = mut_vel.z * 0.25;
+    }
+  }
+  mut_vel.x = mut_vel.x * 0.75;
+  mut_vel.y = mut_vel.y * 0.75;
+  let mut_turn = vec3_scale(a.vehicle.angular_velocity, 2.0);
+  let mut_dist = vec3_sub(mut_pos, a.vehicle.pos);
+  let mut_dlen = vec3_length(mut_dist);
+  if mut_dlen > 0.000001 { mut_dist = vec3_scale(mut_dist, 1.0 / mut_dlen); }
+  if comp_group == COMPGROUP_BONNET or comp_group == COMPGROUP_BOOT
+    or component == CAR_WINDSCREEN {
+    mut_dist = vec3_add(mut_dist, m.up);
+    if m.up.z > 0.0 {
+      let hs = Vec3({ x: a.vehicle.velocity.x, y: a.vehicle.velocity.y, z: 0.0 });
+      let speed = vec3_length(hs);
+      mut_pos = vec3_add(mut_pos, vec3_scale(m.up, speed));
+    }
+  }
+  let mut_mass: F32 = 10.0;
+  let mut_turn_mass: F32 = 25.0;
+  let mut_air_res: F32 = 0.97;
+  let mut_elasticity: F32 = 0.1;
+  let mut_buoyancy: F32 = mut_mass * GRAVITY / 0.75;
+  if comp_group == COMPGROUP_WHEEL {
+    mut_turn_mass = 5.0;
+    mut_turn.x = 0.5;
+    mut_air_res = 0.99;
+  }
+  // obj->ApplyMoveForce(dist) => velocity += dist * inv_mass.
+  mut_vel = vec3_add(mut_vel, vec3_scale(mut_dist, 1.0 / mut_mass));
+  if a.vehicle.status == STATUS_WRECKED and camera_active {
+    let mut_cdist = vec3_sub(camera_pos, a.vehicle.pos);
+    if vec3_dot(mut_dist, mut_cdist) > -0.5 {
+      let cl = vec3_length(mut_cdist);
+      if cl > 0.000001 { mut_cdist = vec3_scale(mut_cdist, 1.0 / cl); }
+      mut_cdist.z = mut_cdist.z + 0.3;
+      // Unqualified ApplyMoveForce on CAutomobile (reference line 5593).
+      if a.vehicle.mass > 0.0001 {
+        a.vehicle.velocity = vec3_add(
+          a.vehicle.velocity, vec3_scale(vec3_scale(mut_cdist, 5.0), 1.0 / a.vehicle.mass),
+        );
+      }
+    }
+  }
+  let mut_life_ms: N32 = 20000;
+  if temp_objects_count > 20 { mut_life_ms = 4000; } // 20000/5.0
+  else { if temp_objects_count > 10 { mut_life_ms = 10000; } } // 20000/2.0
+  let rec = FlyingComponent({
+    component,
+    model_id: mut_model_id,
+    position: mut_pos,
+    velocity: mut_vel,
+    turn_speed: mut_turn,
+    mass: mut_mass,
+    turn_mass: mut_turn_mass,
+    air_resistance: mut_air_res,
+    elasticity: mut_elasticity,
+    buoyancy: mut_buoyancy,
+    end_of_life_ms: now_ms + mut_life_ms,
+    render_scorched: a.vehicle.render_scorched,
+    spawn_time_ms: now_ms,
+  });
+  a.flying_component_records.push_back(rec);
+  (a.flying_component_records.len() as I32) - +1
+}
+
 /// Update the four wheel CColPoints from ground queries (using the newly
 /// ported ColPoint record with exact point/normal/surface/piece/depth fields).
 /// SurfaceB is SURFACE_DEFAULT when the world query exposes no surface.
@@ -2419,12 +3074,850 @@ pub fn automobile_update_wheel_col_points(
   }
 }
 
+// ---------------------------------------------------------------------------
+// CAutomobile special vehicle controls / buoyancy / hover / road placement
+// ---------------------------------------------------------------------------
+
+pub struct* FireTruckControlResult(pub {
+  fired: Bool,
+  cannon_pos: Vec3,
+  cannon_dir: Vec3,
+  audio_rotate: Bool,
+});
+
+/// CAutomobile::FireTruckControl (Automobile.cpp:3241-3303).  Water cannon
+/// state update is routed through the existing pure WaterCannons port; audio
+/// and particle hooks are returned/explicit caller side.
+pub fn automobile_firetruck_control(
+  &a: &Automobile,
+  &pad: &Pad,
+  &water_cannons: &WaterCannons,
+  &fire_manager: &FireManager,
+  cannon_id: N32,
+  is_player_vehicle: Bool,
+  now_ms: N32,
+  time_step: F32,
+) -> FireTruckControlResult {
+  let nofire = FireTruckControlResult({
+    fired: false,
+    cannon_pos: vec3(0.0, 0.0, 0.0),
+    cannon_dir: vec3(0.0, 0.0, 1.0),
+    audio_rotate: false,
+  });
+  if is_player_vehicle {
+    if !pad_get_car_gun_fired(&pad) { return nofire; }
+    a.car_gun_lr = a.car_gun_lr
+      + (pad_get_car_gun_left_right(&pad) as F32) * 0.00025 * time_step;
+    a.car_gun_ud = a.car_gun_ud
+      + (pad_get_car_gun_up_down(&pad) as F32) * 0.0001 * time_step;
+    a.car_gun_ud = auto_clamp(a.car_gun_ud, 0.05, 0.3);
+    let m = a.vehicle.matrix;
+    let cannon_pos = mat4_transform_point(&m, vec3(0.0, 1.5, 1.9));
+    let mut_dir_raw = vec3(
+      sin_f32(a.car_gun_lr) * cos_f32(a.car_gun_ud),
+      cos_f32(a.car_gun_lr) * cos_f32(a.car_gun_ud),
+      sin_f32(a.car_gun_ud),
+    );
+    let mut_dir = mat4_transform_vector(&m, mut_dir_raw);
+    let (nr, rnd) = auto_lcg_next(a.rng_state);
+    a.rng_state = nr;
+    mut_dir.z = mut_dir.z + ((rnd & 0xF) as F32) / 1000.0;
+    water_cannons_update_one(&water_cannons, cannon_id, cannon_pos, mut_dir, now_ms);
+    return FireTruckControlResult({
+      fired: true, cannon_pos, cannon_dir: mut_dir, audio_rotate: false,
+    });
+  }
+  if a.vehicle.status != STATUS_PHYSICS { return nofire; }
+  let fire_idx = fire_manager_find_furthest_fire(
+    &fire_manager, a.vehicle.pos, 10.0, 35.0,
+  );
+  if fire_idx < +0 { return nofire; }
+  let fire = fire_manager.fires.get(fire_idx as N32).assume();
+  let target_angle = general_get_atan_of_xy(
+    fire.pos.x - a.vehicle.pos.x, fire.pos.y - a.vehicle.pos.y,
+  );
+  let fwd_angle = general_get_atan_of_xy(
+    a.vehicle.matrix.forward.x, a.vehicle.matrix.forward.y,
+  );
+  let target_cannon_angle = fwd_angle - target_angle;
+  let angle_delta = time_step * 0.01;
+  let mut_delta = target_cannon_angle - a.car_gun_lr;
+  while mut_delta < PI { mut_delta += TWO_PI; }
+  while mut_delta > PI { mut_delta -= TWO_PI; }
+  if abs_f32(mut_delta) < angle_delta {
+    a.car_gun_lr = target_cannon_angle;
+  } else {
+    if mut_delta > 0.0 { a.car_gun_lr = a.car_gun_lr + angle_delta; }
+    else { a.car_gun_lr = a.car_gun_lr - angle_delta; }
+  }
+  let up_down = sin_f32(((now_ms & 0xFFF) as F32) / 4096.0 * TWO_PI);
+  a.car_gun_ud = 0.2 + 0.2 * up_down;
+  let mut_fired = false;
+  let mut_pos = vec3(0.0, 0.0, 0.0);
+  let mut_dir = vec3(0.0, 0.0, 1.0);
+  if ((now_ms >> 10) & 3) != 0 {
+    let m = a.vehicle.matrix;
+    mut_pos = mat4_transform_point(&m, vec3(0.0, 0.0, 2.2));
+    let dir_raw = vec3(
+      sin_f32(a.car_gun_lr) * cos_f32(a.car_gun_ud),
+      cos_f32(a.car_gun_lr) * cos_f32(a.car_gun_ud),
+      sin_f32(a.car_gun_ud),
+    );
+    mut_dir = mat4_transform_vector(&m, dir_raw);
+    let (nr, rnd) = auto_lcg_next(a.rng_state);
+    a.rng_state = nr;
+    mut_dir.z = mut_dir.z + ((rnd & 0xF) as F32) / 1000.0;
+    water_cannons_update_one(&water_cannons, cannon_id, mut_pos, mut_dir, now_ms);
+    mut_fired = true;
+  }
+  FireTruckControlResult({
+    fired: mut_fired, cannon_pos: mut_pos, cannon_dir: mut_dir,
+    audio_rotate: false,
+  })
+}
+
+pub struct* TankControlState(pub {
+  last_shot_ms: N32,
+});
+
+pub struct* TankControlResult(pub {
+  fired: Bool,
+  audio_rotate: Bool,
+  turret_dir: Vec3,
+  point1: Vec3,
+  point2: Vec3,
+  hit_something: Bool,
+  hit_model: I32,
+  explosion_requested: Bool,
+  dust_particles: N32,
+  gunsmoke_particles: N32,
+  gunflash_particles: N32,
+  gunsmoke_dir: Vec3,
+  flash_lifespan_ms: N32,
+});
+
+/// CAutomobile::TankControl (Automobile.cpp:3305-3405).  Turret rotation,
+/// recoil speed change, line-of-sight clamped shot point, explosion/particle
+/// and audio hooks returned as explicit data.
+pub fn automobile_tank_control(
+  &a: &Automobile,
+  &pad: &Pad,
+  is_player_vehicle: Bool,
+  wb_state_playing: Bool,
+  &state: &TankControlState,
+  now_ms: N32,
+  time_step: F32,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  &filter: &CollisionFilter,
+) -> TankControlResult {
+  let mut_res = TankControlResult({
+    fired: false, audio_rotate: false,
+    turret_dir: vec3(0.0, 0.0, 0.0),
+    point1: vec3(0.0, 0.0, 0.0), point2: vec3(0.0, 0.0, 0.0),
+    hit_something: false, hit_model: -1, explosion_requested: false,
+    dust_particles: 0, gunsmoke_particles: 0, gunflash_particles: 0,
+    gunsmoke_dir: vec3(0.0, 0.0, 0.0), flash_lifespan_ms: 0,
+  });
+  if !is_player_vehicle { return mut_res; }
+  if !wb_state_playing { return mut_res; }
+  let turret_base = vec3(0.0, -1.394, 2.296);
+  let gun_end = vec3(0.0, 1.813, 2.979);
+  let base_to_end = vec3_sub(gun_end, turret_base);
+  let prev_angle = a.car_gun_lr;
+  a.car_gun_lr = a.car_gun_lr
+    - (pad_get_car_gun_left_right(&pad) as F32) * 0.00015 * time_step;
+  if a.car_gun_lr < 0.0 { a.car_gun_lr = a.car_gun_lr + TWO_PI; }
+  if a.car_gun_lr > TWO_PI { a.car_gun_lr = a.car_gun_lr - TWO_PI; }
+  if a.car_gun_lr != prev_angle { mut_res.audio_rotate = true; }
+  if pad_get_car_gun_just_down(&pad) and now_ms > state.last_shot_ms + 800 {
+    state.last_shot_ms = now_ms;
+    let turret_dir_raw = vec3(sin_f32(-a.car_gun_lr), cos_f32(-a.car_gun_lr), 0.0);
+    let turret_dir = mat4_transform_vector(&a.vehicle.matrix, turret_dir_raw);
+    let c = cos_f32(a.car_gun_lr);
+    let s = sin_f32(a.car_gun_lr);
+    let rotated_end = vec3(
+      c * base_to_end.x - s * base_to_end.y,
+      s * base_to_end.x + c * base_to_end.y,
+      base_to_end.z - 1.0,
+    );
+    let rotated_base = vec3_add(rotated_end, turret_base);
+    let point1 = mat4_transform_point(&a.vehicle.matrix, rotated_base);
+    let mut_point2 = vec3_add(point1, vec3_scale(turret_dir, 60.0));
+    a.vehicle.velocity = vec3_sub(a.vehicle.velocity, vec3_scale(turret_dir, 0.06));
+    a.vehicle.velocity.z = a.vehicle.velocity.z + 0.05;
+    let hit = collision_world_line_filtered(&db, &w, point1, mut_point2, &filter);
+    if hit.hit {
+      mut_point2 = vec3_add(
+        hit.point, vec3_scale(vec3_sub(hit.point, point1), -0.04),
+      );
+      mut_res.hit_something = true;
+      mut_res.hit_model = hit.model;
+    }
+    let shot_dir_raw = vec3_sub(mut_point2, point1);
+    let shot_dist = vec3_length(shot_dir_raw);
+    let shot_dir = if shot_dist > 0.000001 {
+      vec3_scale(shot_dir_raw, 1.0 / shot_dist)
+    } else { turret_dir };
+    let n = (shot_dist / 4.0) as N32;
+    mut_res.fired = true;
+    mut_res.turret_dir = turret_dir;
+    mut_res.point1 = point1;
+    mut_res.point2 = mut_point2;
+    mut_res.explosion_requested = true;
+    mut_res.dust_particles = n;
+    mut_res.gunsmoke_particles = 15;
+    mut_res.gunsmoke_dir = shot_dir;
+    let mut_life: N32 = 250;
+    if vec3_length(a.vehicle.velocity) > 0.08 { mut_life = 125; }
+    mut_res.flash_lifespan_ms = mut_life;
+    mut_res.gunflash_particles = 3;
+  }
+  mut_res
+}
+
+pub struct* TankPathEntity(pub {
+  handle: I32,
+  is_vehicle: Bool,
+  model_id: N32,
+  render_scorched: Bool,
+});
+
+/// CAutomobile::BlowUpCarsInPath candidates from this frame's collision
+/// records (Automobile.cpp:5114-5130).  Caller applies BlowUpCar/event hooks.
+pub fn automobile_blow_up_cars_in_path_candidates(
+  &a: &Automobile,
+  &entities: &Array[TankPathEntity],
+) -> Array[I32] {
+  let result: Array[I32] = Array::empty;
+  if vec3_length(a.vehicle.velocity) <= 0.1 or !a.tank_detonate_cars {
+    return result;
+  }
+  let ci: N32 = 0;
+  while ci < a.collision_records_count {
+    let rec = a.collision_records.get(ci).assume();
+    let ei: N32 = 0;
+    while ei < entities.len() {
+      let e = entities.get(ei).assume();
+      if e.handle == rec and e.is_vehicle and e.model_id != 162
+        and !e.render_scorched {
+        result.push_back(rec);
+      }
+      ei += 1;
+    }
+    ci += 1;
+  }
+  result
+}
+
+pub struct* HydraulicControlResult(pub {
+  used_special_col_model: Bool,
+  audio_event: N32, // 0 none, 1 HYDRAULIC_1, 2 HYDRAULIC_2, 3 HYDRAULIC_3
+  audio_value: F32,
+  set_prev_ratio: Bool,
+  max_delta: F32,
+  special_col_min_z: F32,
+  special_col_sphere_radius: F32,
+});
+
+pub const HYDRAULIC_UPPER_EXT: F32 = -0.16;
+pub const HYDRAULIC_LOWER_EXT: F32 = 0.16;
+
+/// CAutomobile::HydraulicControl (Automobile.cpp:3407-3696) with normal/
+/// special suspension geometry stored on Automobile.  Audio one-shot requests
+/// are returned in HydraulicControlResult; the special suspension geometry is
+/// consumed by automobile_build_col_model and explicit contexts.
+pub fn automobile_hydraulic_control(
+  &a: &Automobile,
+  &h: &HandlingData,
+  &pad: &Pad,
+  wb_state_playing: Bool,
+  time_step: F32,
+) -> HydraulicControlResult {
+  let mut_res = HydraulicControlResult({
+    used_special_col_model: a.vehicle.using_special_col_model,
+    audio_event: 0, audio_value: 0.0, set_prev_ratio: false,
+    max_delta: 0.0, special_col_min_z: a.special_col_min_z,
+    special_col_sphere_radius: a.special_col_sphere_radius,
+  });
+  let wheel_radius = 0.5 * a.wheel_scale;
+  let normal_upper = h.suspension_upper_limit;
+  let normal_lower = h.suspension_lower_limit;
+  let normal_spring = normal_upper - normal_lower;
+  let extended_upper = normal_upper - 0.2;
+  let extended_lower = normal_lower - 0.2;
+  let extended_spring = extended_upper - extended_lower;
+
+  if a.vehicle.status != STATUS_PLAYER {
+    if !a.vehicle.using_special_col_model { return mut_res; }
+    let mut_wp: Array[F32] = Array::new(4, 0.0);
+    let i: N32 = 0;
+    while i < 4 {
+      let wz = a.wheel_local_positions.get(i).assume().z;
+      let p0z = wz + a.suspension_upper_limit.get(i).assume();
+      mut_wp.at(i).assume().* =
+        p0z - a.suspension_spring_ratio.get(i).assume()
+        * a.suspension_line_length.get(i).assume();
+      i += 1;
+    }
+    i = 0;
+    while i < 4 {
+      let wz = a.wheel_local_positions.get(i).assume().z;
+      let line_len = normal_spring + wheel_radius;
+      a.suspension_spring_length.at(i).assume().* = normal_spring;
+      a.suspension_line_length.at(i).assume().* = line_len;
+      a.suspension_upper_limit.at(i).assume().* = normal_upper;
+      let ratio = (wz + normal_upper - mut_wp.get(i).assume()) / line_len;
+      a.suspension_spring_ratio.at(i).assume().* =
+        if ratio > 1.0 { 1.0 } else { ratio };
+      i += 1;
+    }
+    if a.hydraulic_state == 0 { mut_res.audio_event = 1; }
+    else { if a.hydraulic_state >= 100 { mut_res.audio_event = 2; } }
+    a.vehicle.using_special_col_model = false;
+    a.hydraulic_state = 0;
+    mut_res.used_special_col_model = false;
+    return mut_res;
+  }
+
+  let mut_num_upper = normal_upper;
+  let mut_num_lower = normal_lower;
+  let mut_num_spring = normal_spring;
+
+  if !a.vehicle.using_special_col_model {
+    a.vehicle.using_special_col_model = true;
+    mut_res.used_special_col_model = true;
+    if a.velocity_change_for_audio > 0.1 {
+      a.hydraulic_state = 20;
+    } else {
+      a.hydraulic_state = 0;
+      mut_num_upper = mut_num_upper + HYDRAULIC_UPPER_EXT;
+      mut_num_spring = mut_num_upper - (mut_num_lower + HYDRAULIC_LOWER_EXT);
+      mut_res.audio_event = 2;
+    }
+    let normal_line_len = mut_num_spring + wheel_radius;
+    let i: N32 = 0;
+    while i < 4 {
+      let wz = a.wheel_local_positions.get(i).assume().z;
+      let old_p0z = wz + h.suspension_upper_limit;
+      let wheel_pos = old_p0z - a.suspension_spring_ratio.get(i).assume()
+        * a.suspension_line_length.get(i).assume();
+      a.suspension_spring_length.at(i).assume().* = mut_num_spring;
+      a.suspension_line_length.at(i).assume().* = normal_line_len;
+      a.suspension_upper_limit.at(i).assume().* = mut_num_upper;
+      if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+        let ratio = (wz + mut_num_upper - wheel_pos) / normal_line_len;
+        a.suspension_spring_ratio.at(i).assume().* =
+          if ratio > 1.0 { 1.0 } else { ratio };
+      }
+      i += 1;
+    }
+    mut_res.audio_event = 2;
+    let wz0 = a.wheel_local_positions.get(0).assume().z;
+    let mut_min_z = wz0 + extended_lower - wheel_radius;
+    if a.special_col_min_z == 0.0 { a.special_col_min_z = a.bbox_min.z; }
+    if mut_min_z < a.special_col_min_z { a.special_col_min_z = mut_min_z; }
+    let rmin = vec3_length(vec3(a.bbox_min.x, a.bbox_min.y, a.special_col_min_z));
+    let rmax = vec3_length(a.bbox_max);
+    let radius = if rmin > rmax { rmin } else { rmax };
+    if a.special_col_sphere_radius < radius {
+      a.special_col_sphere_radius = radius;
+    }
+    mut_res.special_col_min_z = a.special_col_min_z;
+    mut_res.special_col_sphere_radius = a.special_col_sphere_radius;
+    return mut_res;
+  }
+
+  if !wb_state_playing { return mut_res; }
+  let mut_set_prev = false;
+  if a.hydraulic_state < 20 and a.velocity_change_for_audio > 0.2 {
+    if a.hydraulic_state == 0 {
+      a.hydraulic_state = 20;
+      mut_res.audio_event = 1;
+      mut_set_prev = true;
+    } else {
+      a.hydraulic_state = a.hydraulic_state + 1;
+    }
+  } else {
+    if a.hydraulic_state != 0 {
+      if a.hydraulic_state < 21 and a.velocity_change_for_audio < 0.1 {
+        a.hydraulic_state = a.hydraulic_state - 1;
+        if a.hydraulic_state == 0 { mut_res.audio_event = 2; }
+      }
+    }
+  }
+
+  if pad_get_horn_just_down(&pad) {
+    if a.hydraulic_state < 100 {
+      a.hydraulic_state = 100;
+    } else {
+      if a.velocity_change_for_audio > 0.1 { a.hydraulic_state = 20; }
+      else { a.hydraulic_state = 0; }
+    }
+    if a.hydraulic_state < 100 {
+      if a.hydraulic_state == 0 {
+        mut_num_upper = mut_num_upper + HYDRAULIC_UPPER_EXT;
+        mut_num_lower = mut_num_lower + HYDRAULIC_LOWER_EXT;
+        mut_num_spring = mut_num_upper - mut_num_lower;
+      }
+      let line_len = mut_num_spring + wheel_radius;
+      let i: N32 = 0;
+      while i < 4 {
+        let wz = a.wheel_local_positions.get(i).assume().z;
+        let old_p0z = wz + a.suspension_upper_limit.get(i).assume();
+        let wheel_pos = old_p0z - a.suspension_spring_ratio.get(i).assume()
+          * a.suspension_line_length.get(i).assume();
+        a.suspension_spring_length.at(i).assume().* = mut_num_spring;
+        a.suspension_line_length.at(i).assume().* = line_len;
+        a.suspension_upper_limit.at(i).assume().* = mut_num_upper;
+        if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+          let ratio = (wz + mut_num_upper - wheel_pos) / line_len;
+          a.suspension_spring_ratio.at(i).assume().* =
+            if ratio > 1.0 { 1.0 } else { ratio };
+        }
+        i += 1;
+      }
+      mut_res.audio_event = 2;
+    } else {
+      let line_len = extended_spring + wheel_radius;
+      let i: N32 = 0;
+      while i < 4 {
+        let wz = a.wheel_local_positions.get(i).assume().z;
+        let old_p0z = wz + a.suspension_upper_limit.get(i).assume();
+        let wheel_pos = old_p0z - a.suspension_spring_ratio.get(i).assume()
+          * a.suspension_line_length.get(i).assume();
+        a.suspension_spring_length.at(i).assume().* = extended_spring;
+        a.suspension_line_length.at(i).assume().* = line_len;
+        a.suspension_upper_limit.at(i).assume().* = extended_upper;
+        if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+          let ratio = (wz + extended_upper - wheel_pos) / line_len;
+          a.suspension_spring_ratio.at(i).assume().* =
+            if ratio > 1.0 { 1.0 } else { ratio };
+        }
+        mut_set_prev = true;
+        i += 1;
+      }
+      mut_res.audio_event = 2;
+    }
+  } else {
+    let rear = (pad_get_car_gun_up_down(&pad) as F32) / 128.0;
+    let front = -rear;
+    let right = (pad_get_car_gun_left_right(&pad) as F32) / 128.0;
+    let left = -right;
+    let mut_sc: Array[F32] = Array::new(4, 0.0);
+    // CARWHEEL order FL(0), RL(1), FR(2), RR(3).
+    mut_sc.at(0).assume().* = if front + left > 0.0 { front + left } else { 0.0 };
+    mut_sc.at(1).assume().* = if rear + left > 0.0 { rear + left } else { 0.0 };
+    mut_sc.at(2).assume().* = if front + right > 0.0 { front + right } else { 0.0 };
+    mut_sc.at(3).assume().* = if rear + right > 0.0 { rear + right } else { 0.0 };
+    let mut_max_delta: F32 = 0.0;
+    if a.hydraulic_state < 100 {
+      if a.hydraulic_state == 0 {
+        mut_num_upper = mut_num_upper + HYDRAULIC_UPPER_EXT;
+        mut_num_lower = mut_num_lower + HYDRAULIC_LOWER_EXT;
+        mut_num_spring = mut_num_upper - mut_num_lower;
+      }
+      let i: N32 = 0;
+      while i < 4 {
+        let mut_scv = mut_sc.get(i).assume();
+        if mut_scv > 1.0 { mut_scv = 1.0; }
+        let upper_limit = mut_scv * (extended_upper - mut_num_upper) + mut_num_upper;
+        let spring_len = mut_scv * (extended_spring - mut_num_spring) + mut_num_spring;
+        let line_len = spring_len + wheel_radius;
+        let wz = a.wheel_local_positions.get(i).assume().z;
+        let old_p0z = wz + a.suspension_upper_limit.get(i).assume();
+        let old_p1z = old_p0z - a.suspension_line_length.get(i).assume();
+        let wheel_pos = old_p0z - a.suspension_spring_ratio.get(i).assume()
+          * a.suspension_line_length.get(i).assume();
+        let new_p0z = wz + upper_limit;
+        let new_p1z = new_p0z - line_len;
+        let delta = new_p1z - old_p1z;
+        if abs_f32(delta) > abs_f32(mut_max_delta) { mut_max_delta = delta; }
+        a.suspension_spring_length.at(i).assume().* = spring_len;
+        a.suspension_line_length.at(i).assume().* = line_len;
+        a.suspension_upper_limit.at(i).assume().* = upper_limit;
+        if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+          let ratio = (new_p0z - wheel_pos) / line_len;
+          a.suspension_spring_ratio.at(i).assume().* =
+            if ratio > 1.0 { 1.0 } else { ratio };
+        }
+        i += 1;
+      }
+    } else {
+      if a.hydraulic_state < 104 { a.hydraulic_state = a.hydraulic_state + 1; }
+      if a.velocity_change_for_audio < 0.1 {
+        mut_num_upper = mut_num_upper + HYDRAULIC_UPPER_EXT;
+        mut_num_lower = mut_num_lower + HYDRAULIC_LOWER_EXT;
+        mut_num_spring = mut_num_upper - mut_num_lower;
+      }
+      let i: N32 = 0;
+      while i < 4 {
+        let mut_scv = mut_sc.get(i).assume();
+        if mut_scv > 1.0 { mut_scv = 1.0; }
+        let upper_limit = mut_scv * (mut_num_upper - extended_upper) + extended_upper;
+        let spring_len = mut_scv * (mut_num_spring - extended_spring) + extended_spring;
+        let line_len = spring_len + wheel_radius;
+        let wz = a.wheel_local_positions.get(i).assume().z;
+        let old_p0z = wz + a.suspension_upper_limit.get(i).assume();
+        let old_p1z = old_p0z - a.suspension_line_length.get(i).assume();
+        let wheel_pos = old_p0z - a.suspension_spring_ratio.get(i).assume()
+          * a.suspension_line_length.get(i).assume();
+        let new_p0z = wz + upper_limit;
+        let new_p1z = new_p0z - line_len;
+        let delta = new_p1z - old_p1z;
+        if abs_f32(delta) > abs_f32(mut_max_delta) { mut_max_delta = delta; }
+        a.suspension_spring_length.at(i).assume().* = spring_len;
+        a.suspension_line_length.at(i).assume().* = line_len;
+        a.suspension_upper_limit.at(i).assume().* = upper_limit;
+        if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+          let ratio = (new_p0z - wheel_pos) / line_len;
+          a.suspension_spring_ratio.at(i).assume().* =
+            if ratio > 1.0 { 1.0 } else { ratio };
+        }
+        i += 1;
+      }
+    }
+    let limit_diff = extended_lower - mut_num_lower;
+    mut_res.max_delta = mut_max_delta;
+    if limit_diff != 0.0 and abs_f32(mut_max_delta / limit_diff) > 0.01 {
+      let mut_f = (mut_max_delta + limit_diff) / 2.0 / limit_diff;
+      mut_f = auto_clamp(mut_f, 0.0, 1.0);
+      mut_res.audio_event = 3;
+      mut_res.audio_value = mut_f;
+      if mut_f < 0.4 or mut_f > 0.6 { mut_set_prev = true; }
+      if mut_f < 0.25 { mut_res.audio_event = 2; }
+      else { if mut_f > 0.75 { mut_res.audio_event = 1; } }
+    }
+  }
+
+  if mut_set_prev {
+    let i: N32 = 0;
+    while i < 4 {
+      let wr = 1.0 - a.suspension_spring_length.get(i).assume()
+        / a.suspension_line_length.get(i).assume();
+      let denom = 1.0 - wr;
+      if denom > 0.00001 {
+        a.suspension_spring_ratio_prev.at(i).assume().* =
+          (a.suspension_spring_ratio.get(i).assume() - wr) / denom;
+      }
+      i += 1;
+    }
+  }
+  mut_res.set_prev_ratio = mut_set_prev;
+  mut_res.used_special_col_model = a.vehicle.using_special_col_model;
+  mut_res
+}
+
+pub struct* AutomobileOccupantContext(pub {
+  driver_present: Bool,
+  driver_is_player: Bool,
+  passenger_present: Bool,
+  passenger_is_player: Bool,
+});
+
+pub struct* AutomobileBuoyancyResult(pub {
+  applied: Bool,
+  touched_water: Bool,
+  in_water: Bool,
+  is_drowning: Bool,
+  impulse_ratio: F32,
+  heli_hit_water_hard: Bool,
+  driver_drown_damage: Bool,
+  passenger_drown_damage: Bool,
+  splash: Bool,
+  wheel_splash: Bool,
+  initial_speed_z: F32,
+  impulse_z: F32,
+});
+
+/// CAutomobile::ProcessBuoyancy (Automobile.cpp:3698-3865) using existing
+/// explicit WaterSurface/buoyancy port; ped drowning/particle/audio hooks are
+/// returned explicitly.
+pub fn automobile_process_buoyancy(
+  &a: &Automobile,
+  &water: &WaterSurface,
+  &occ: &AutomobileOccupantContext,
+  is_real_heli: Bool,
+  hover_cheat: Bool,
+  time_step: F32,
+) -> AutomobileBuoyancyResult {
+  let mut_res = AutomobileBuoyancyResult({
+    applied: false, touched_water: false, in_water: false, is_drowning: false,
+    impulse_ratio: 0.0, heli_hit_water_hard: false,
+    driver_drown_damage: false, passenger_drown_damage: false,
+    splash: false, wheel_splash: false,
+    initial_speed_z: 0.0, impulse_z: 0.0,
+  });
+  let buoy = buoyancy_new();
+  let (applied, point, impulse) = buoyancy_process(
+    &buoy, &water, a.bbox_min, a.bbox_max,
+    a.vehicle.pos, a.vehicle.matrix, a.vehicle.model_id as I32,
+    false, a.vehicle.buoyancy, time_step,
+  );
+  if applied {
+    mut_res.applied = true;
+    mut_res.touched_water = true;
+    a.vehicle.touching_water = true;
+    let ts_safe = if time_step > 0.01 { time_step } else { 0.01 };
+    let ratio = if a.vehicle.mass > 0.0 {
+      impulse.z / (GRAVITY * a.vehicle.mass * ts_safe)
+    } else { 0.0 };
+    mut_res.impulse_ratio = ratio;
+    mut_res.impulse_z = impulse.z;
+    let water_res = auto_pow(1.0 - 0.05 * ratio, time_step);
+    a.vehicle.velocity = vec3_scale(a.vehicle.velocity, water_res);
+    a.vehicle.angular_velocity = vec3_scale(a.vehicle.angular_velocity, water_res);
+    let mut_heli_hit = false;
+    if is_real_heli and a.wheel_speed.get(1).assume() > 0.15 {
+      if a.vehicle.model_id == 177 { // MI_SEASPAR
+        if ratio > 3.0 {
+          a.wheel_speed.at(1).assume().* = 0.0;
+          mut_heli_hit = true;
+        }
+      } else {
+        let mut_strength = 8.0 * ratio;
+        if mut_strength < 1.0 { mut_strength = 1.0; }
+        vehicle_apply_move_force(&a.vehicle, vec3_scale(impulse, -2.0 / mut_strength));
+        vehicle_apply_turn_force(
+          &a.vehicle, vec3_scale(impulse, -1.0 / mut_strength), point,
+        );
+        if ratio > 0.9 {
+          a.wheel_speed.at(1).assume().* = 0.0;
+          mut_heli_hit = true;
+        } else {
+          mut_res.heli_hit_water_hard = mut_heli_hit;
+          return mut_res;
+        }
+      }
+    }
+    mut_res.heli_hit_water_hard = mut_heli_hit;
+    vehicle_apply_move_force(&a.vehicle, impulse);
+    vehicle_apply_turn_force(&a.vehicle, impulse, point);
+    let initial_speed = a.vehicle.velocity;
+    mut_res.initial_speed_z = initial_speed.z;
+    let upz = a.vehicle.matrix.up.z;
+    let seaspar_ok = a.vehicle.model_id == 177 and ratio < 3.0
+      and (upz > -0.5 or ratio < 0.6);
+    let hover_ok = hover_cheat and a.vehicle.status == STATUS_PLAYER and upz > 0.1;
+    let spring_one = a.suspension_spring_ratio.get(0).assume() == 1.0
+      or a.suspension_spring_ratio.get(1).assume() == 1.0
+      or a.suspension_spring_ratio.get(2).assume() == 1.0
+      or a.suspension_spring_ratio.get(3).assume() == 1.0;
+    if seaspar_ok or hover_ok {
+      a.vehicle.is_in_water = false;
+      a.vehicle.is_drowning = false;
+    } else {
+      if mut_heli_hit or ratio > 1.0 or (ratio > 0.6 and spring_one) {
+        a.vehicle.is_in_water = true;
+        a.vehicle.is_drowning = true;
+        if a.vehicle.velocity.z < -0.1 { a.vehicle.velocity.z = -0.1; }
+        if occ.driver_present and (occ.driver_is_player or !a.water_tight) {
+          mut_res.driver_drown_damage = true;
+        }
+        if occ.passenger_present and (occ.passenger_is_player or !a.water_tight) {
+          mut_res.passenger_drown_damage = true;
+        }
+      } else {
+        a.vehicle.is_in_water = false;
+        a.vehicle.is_drowning = false;
+      }
+    }
+    mut_res.in_water = a.vehicle.is_in_water;
+    mut_res.is_drowning = a.vehicle.is_drowning;
+    if (initial_speed.z < -0.1 and impulse.z > 0.3) or mut_heli_hit {
+      mut_res.splash = true;
+      if a.vehicle.velocity.z < -0.2 { a.vehicle.velocity.z = -0.2; }
+    }
+  } else {
+    a.vehicle.is_in_water = false;
+    a.vehicle.is_drowning = false;
+    a.vehicle.touching_water = false;
+    mut_res.in_water = false;
+    mut_res.is_drowning = false;
+    let i: N32 = 0;
+    while i < 4 {
+      if a.suspension_spring_ratio.get(i).assume() < 1.0
+        and a.wheel_col_points.get(i).assume().surface_b == 19 { // WATER
+        let pt = a.wheel_col_points.get(i).assume().point;
+        let local_rel = vec3_sub(
+          vec3_add(pt, vec3_scale(a.vehicle.matrix.up, 0.3)), a.vehicle.pos,
+        );
+        let vsp = vec3_add(
+          a.vehicle.velocity,
+          vec3_cross(a.vehicle.angular_velocity, local_rel),
+        );
+        let hsp = Vec3({ x: vsp.x, y: vsp.y, z: 0.0 });
+        if vec3_length_sq(hsp) > 0.05 * 0.05 { mut_res.wheel_splash = true; }
+      }
+      i += 1;
+    }
+  }
+  mut_res
+}
+
+/// CAutomobile::DoHoverSuspensionRatios (Automobile.cpp:3946-3983).
+pub fn automobile_do_hover_suspension_ratios(
+  &a: &Automobile, &water: &WaterSurface,
+) -> Bool {
+  if a.vehicle.matrix.up.z < 0.1 { return false; }
+  let mut_any = false;
+  let i: N32 = 0;
+  while i < 4 {
+    let wp = a.wheel_local_positions.get(i).assume();
+    let upper = mat4_transform_point(
+      &a.vehicle.matrix,
+      vec3(wp.x, wp.y, wp.z + a.suspension_upper_limit.get(i).assume()),
+    );
+    let lower = mat4_transform_point(
+      &a.vehicle.matrix,
+      vec3(wp.x, wp.y, wp.z + a.suspension_upper_limit.get(i).assume()
+        - a.suspension_line_length.get(i).assume()),
+    );
+    let z = if a.suspension_spring_ratio.get(i).assume() < 1.0 {
+      a.wheel_col_points.get(i).assume().point.z
+    } else { -100.0 };
+    match water_surface_get_level(&water, lower.x, lower.y) {
+      Some(water_z) {
+        if water_z > z and lower.z - 1.0 < water_z {
+          let mut_ratio: F32;
+          if lower.z < water_z {
+            if upper.z < water_z { mut_ratio = 0.0; }
+            else {
+              let dz = upper.z - lower.z;
+              mut_ratio = if dz > 0.000001 { (upper.z - water_z) / dz } else { 0.0 };
+            }
+          } else {
+            mut_ratio = 0.99999;
+          }
+          a.suspension_spring_ratio.at(i).assume().* = mut_ratio;
+          let pt = a.wheel_col_points.get(i).assume();
+          pt.point = vec3(
+            (lower.x - upper.x) * mut_ratio + upper.x,
+            (lower.y - upper.y) * mut_ratio + upper.y,
+            water_z,
+          );
+          pt.normal = vec3(0.0, 0.0, 1.0);
+          pt.surface_b = 19; // SURFACE_WATER
+          a.wheel_col_points.at(i).assume().* = pt;
+          mut_any = true;
+        }
+      }
+      None() { }
+    }
+    i += 1;
+  }
+  mut_any
+}
+
+/// CAutomobile::PlaceOnRoadProperly (Automobile.cpp:4049-4092).
+pub fn automobile_place_on_road_properly(
+  &a: &Automobile, &db: &CollisionDB, &w: &CollisionWorld,
+) {
+  let len_fwd = a.bbox_max.y;
+  let len_back = -a.bbox_min.y;
+  let f = a.vehicle.matrix.forward;
+  let p = a.vehicle.pos;
+  let front = vec3(p.x + f.x * len_fwd, p.y + f.y * len_fwd, p.z + 5.0);
+  let front_z: F32;
+  match collision_world_process_vertical_line(
+    &db, &w, front.x, front.y, front.z, p.z - 5.0, false,
+  ) {
+    Some(hit) { front_z = hit.point.z; }
+    None() { front_z = a.vehicle.map_object_height_ahead; }
+  }
+  let rear = vec3(p.x - f.x * len_back, p.y - f.y * len_back, p.z + 5.0);
+  let rear_z: F32;
+  match collision_world_process_vertical_line(
+    &db, &w, rear.x, rear.y, rear.z, p.z - 5.0, false,
+  ) {
+    Some(hit) { rear_z = hit.point.z; }
+    None() { rear_z = a.vehicle.map_object_height_behind; }
+  }
+  let len = len_fwd + len_back;
+  let angle = atan2_f32(front_z - rear_z, len);
+  let c = cos_f32(angle);
+  let s = sin_f32(angle);
+  let right = vec3((front.y - rear.y) / len, -(front.x - rear.x) / len, 0.0);
+  let forward = vec3(-c * right.y, c * right.x, s);
+  let up = vec3_cross(right, forward);
+  a.vehicle.matrix = Mat4({
+    right,
+    forward,
+    up,
+    pos: vec3(
+      (front.x + rear.x) * 0.5,
+      (front.y + rear.y) * 0.5,
+      (front_z + rear_z) * 0.5 + a.height_above_road,
+    ),
+  });
+  a.vehicle.pos = a.vehicle.matrix.pos;
+  update_vehicle_derived(&a.vehicle);
+}
+
+pub struct* RcBanditWheelNeighbor(pub {
+  handle: I32,
+  is_car: Bool,
+  model_id: N32,
+  transform: Mat4,
+  pos: Vec3,
+  wheel_local_positions: Array[Vec3],
+  wheel_scale: F32,
+  spring_ratio_prev: Array[F32],
+  status: N32,
+  scan_code: N32,
+});
+
+/// CAutomobile::RcbanditCheckHitWheels / RcbanditCheck1CarWheels with an
+/// explicit neighbor array replacing CWorld sector lists.  Returns 1 on a
+/// hit.  Neighbor scan codes are updated (m_scanCode) when tested.
+pub fn automobile_rcbandit_check_hit_wheels(
+  &a: &Automobile,
+  &neighbors: &Array[RcBanditWheelNeighbor],
+  self_handle: I32,
+  scan_code: N32,
+) -> I32 {
+  let inv_car = mat4_invert(&a.vehicle.matrix);
+  let bmin = a.bbox_min;
+  let bmax = a.bbox_max;
+  let i: N32 = 0;
+  while i < neighbors.len() {
+    let nb = neighbors.get(i).assume();
+    if nb.handle == self_handle { i += 1; continue; }
+    if nb.is_car and nb.model_id != 171 and nb.scan_code != scan_code {
+      nb.scan_code = scan_code;
+      neighbors.at(i).assume().* = nb;
+      if abs_f32(a.vehicle.pos.x - nb.pos.x) < 10.0
+        and abs_f32(a.vehicle.pos.y - nb.pos.y) < 10.0 {
+        let wi: N32 = 0;
+        while wi < 4 {
+          if nb.spring_ratio_prev.get(wi).assume() < 1.0
+            or nb.status == STATUS_SIMPLE {
+            let wl = nb.wheel_local_positions.get(wi).assume();
+            let world_w = mat4_transform_point(&nb.transform, wl);
+            let local_c = mat4_transform_point(&inv_car, world_w);
+            let r = nb.wheel_scale * 0.25;
+            if local_c.x + r >= bmin.x and local_c.x - r <= bmax.x
+              and local_c.y + r >= bmin.y and local_c.y - r <= bmax.y
+              and local_c.z + r >= bmin.z and local_c.z - r <= bmax.z {
+              return +1;
+            }
+          }
+          wi += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  +0
+}
+
 fn automobile_sand_effect(
-  &a: &Automobile, &h: &HandlingData, time_step: F32, physics_status: Bool,
+  &a: &Automobile, &h: &HandlingData, time_step: F32,
+  physics_status: Bool, wet_roads: F32,
 ) -> Bool {
   let model = a.vehicle.model_id as I32;
   // PLAYER excludes MI_RCBANDIT/MI_RHINO; PHYSICS excludes
-  // MI_RCBANDIT/MI_SANDKING/MI_BFINJECT (Automobile.cpp:436,505).
+  // MI_RCBANDIT/MI_SANDKING/MI_BFINJECT (Automobile.cpp:432-450,501-512).
   if physics_status {
     if model == +171 or model == +225 or model == +154 { return false; }
   } else {
@@ -2442,6 +3935,15 @@ fn automobile_sand_effect(
   if !mut_on_sand { return false; }
   let up = a.vehicle.matrix.up;
   let v = a.vehicle.velocity;
+  if physics_status {
+    a.stuck_in_sand = true;
+    let factor = if wet_roads > 0.0 { 1.0 - wet_roads } else { 1.0 };
+    a.vehicle.velocity = vec3_add(
+      a.vehicle.velocity,
+      vec3_scale(v, -time_step * 0.01 * factor),
+    );
+    return true;
+  }
   let parallel_raw = vec3_sub(v, vec3_scale(up, vec3_dot(v, up)));
   let fsq = vec3_length_sq(parallel_raw);
   let mut_parallel = parallel_raw;
@@ -2456,8 +3958,39 @@ fn automobile_sand_effect(
     mut_slowdown = 0.01;
   }
   if (h.flags & HANDLING_GOOD_INSAND) != 0 { mut_slowdown = mut_slowdown * 0.5; }
+  if wet_roads > 0.2 { mut_slowdown = mut_slowdown * (1.2 - wet_roads); }
   a.vehicle.velocity = vec3_add(a.vehicle.velocity, vec3_scale(mut_parallel, -time_step * mut_slowdown));
   true
+}
+
+/// Explicit CAutomobile::ProcessControl context inputs replacing weather,
+/// random draws and cheat/strong-grip/wanted globals.
+pub struct* AutomobileControlContext(pub {
+  wet_roads: F32,
+  burst_rand_fl: F32,
+  burst_rand_rl: F32,
+  burst_rand_fr: F32,
+  burst_rand_rr: F32,
+  strong_grip1: Bool,
+  strong_grip2: Bool,
+  cheat3: Bool,
+  car_has_nitro: Bool,
+  wb_state_playing: Bool,
+});
+
+pub fn automobile_control_context_default() -> AutomobileControlContext {
+  AutomobileControlContext({
+    wet_roads: 0.0,
+    burst_rand_fl: 0.5,
+    burst_rand_rl: 0.5,
+    burst_rand_fr: 0.5,
+    burst_rand_rr: 0.5,
+    strong_grip1: false,
+    strong_grip2: false,
+    cheat3: false,
+    car_has_nitro: false,
+    wb_state_playing: true,
+  })
 }
 
 /// CAutomobile::ProcessControl (Automobile.cpp:264-760) status switch +
@@ -2479,9 +4012,41 @@ pub fn automobile_process_control(
   is_player_vehicle: Bool,
   progress_100: Bool,
 ) {
+  let ctx = automobile_control_context_default();
+  automobile_process_control_ctx(
+    &a, &h, &pad, &db, &w, time_step, player_controlled, is_player_vehicle,
+    progress_100, &ctx,
+  );
+}
+
+pub fn automobile_process_control_ctx(
+  &a: &Automobile,
+  &h: &HandlingData,
+  &pad: &Pad,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+  player_controlled: Bool,
+  is_player_vehicle: Bool,
+  progress_100: Bool,
+  &ctx: &AutomobileControlContext,
+) {
   a.doing_burnout = +0;
   a.stuck_in_sand = false;
+  a.special_jump_triggered = false;
   a.vehicle.resting_on_physical = false;
+  // Set CentreOfMass (Automobile.cpp:355-364).
+  if ctx.strong_grip1 or ctx.cheat3 {
+    a.vehicle.centre_of_mass.z =
+      0.3 * a.suspension_spring_length.get(0).assume() - 1.0 * a.height_above_road;
+  } else {
+    if (h.flags & HANDLING_NONPLAYER_STABILISER) != 0
+      and a.vehicle.status == STATUS_PHYSICS {
+      a.vehicle.centre_of_mass.z = h.centre_of_mass.z - 0.2 * h.dimension.z;
+    } else {
+      a.vehicle.centre_of_mass = h.centre_of_mass;
+    }
+  }
   let status = a.vehicle.status;
   let mut_driving_in_sand = false;
 
@@ -2502,7 +4067,7 @@ pub fn automobile_process_control(
     // not owned by this module).
     if player_controlled {
       automobile_process_control_inputs(&a, &h, &pad, time_step);
-      mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, false);
+      mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, false, ctx.wet_roads);
       // CarGunJustDown -> ActivateBomb is a deferred script/bomb hook.
     }
   } else {
@@ -2539,7 +4104,7 @@ pub fn automobile_process_control(
           a.vehicle.brake_pedal = 1.0;
           a.vehicle.handbrake_on = true;
         }
-        mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, true);
+        mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, true, ctx.wet_roads);
       } else {
         if status == STATUS_ABANDONED {
           if vec3_length_sq(a.vehicle.velocity) < 0.1 * 0.1 {
@@ -2587,6 +4152,26 @@ pub fn automobile_process_control(
     }
   }
   a.vehicle.handbrake = if a.vehicle.handbrake_on { 1.0 } else { 0.0 };
+  // Special control default branch: cheat3 / taxi nitro hydraulic jump
+  // (Automobile.cpp:646-697).  Firetruck/Tank/Hydraulic are explicit APIs.
+  let model_id_special = a.vehicle.model_id;
+  if model_id_special != 137 and model_id_special != 162 and model_id_special != 142 {
+    if ctx.cheat3 or ctx.car_has_nitro {
+      if a.vehicle.status == STATUS_PLAYER
+        and vec3_length_sq(a.vehicle.velocity) > 0.2 * 0.2
+        and a.suspension_spring_ratio.get(0).assume() < 1.0
+        and pad_get_horn_just_down(&pad) {
+        a.vehicle.velocity.z = a.vehicle.velocity.z + 0.4;
+        let tm = if a.vehicle.turn_mass > 0.0 { a.vehicle.turn_mass } else { h.turn_mass };
+        vehicle_apply_turn_force(
+          &a.vehicle,
+          vec3_scale(a.vehicle.matrix.up, tm * 0.01),
+          a.vehicle.matrix.forward,
+        );
+        a.special_jump_triggered = true;
+      }
+    }
+  }
   let _ = mut_driving_in_sand;
   let mut_burst_mask: N32 = 0;
   let mut_missing_mask: N32 = 0;
@@ -2609,6 +4194,15 @@ pub fn automobile_process_control(
     wheel_missing_mask: mut_missing_mask,
     tire_temperature: a.tire_temperature,
     doing_burnout: a.doing_burnout != +0,
+    wet_roads: ctx.wet_roads,
+    burst_rand_fl: ctx.burst_rand_fl,
+    burst_rand_rl: ctx.burst_rand_rl,
+    burst_rand_fr: ctx.burst_rand_fr,
+    burst_rand_rr: ctx.burst_rand_rr,
+    strong_grip1: ctx.strong_grip1,
+    strong_grip2: ctx.strong_grip2,
+    cheat3: ctx.cheat3,
+    is_player_vehicle: is_player_vehicle,
   });
   vehicle_physics_step_processed_ctx(
     &a.vehicle, &h, &db, &w, time_step, &phys_ctx,
@@ -2663,20 +4257,20 @@ pub fn automobile_process_control(
   a.wheels_on_ground = mut_wheels;
   a.vehicle.wheel_contact_count = mut_wheels;
 
-  // Wheel state/rotation (ProcessWheelRotation).
+  // Wheel state/rotation (ProcessWheelRotation) using persisted per-wheel
+  // tWheelState values written by ProcessWheel.
   let radius = auto_clamp(a.wheel_scale * 0.5, 0.15, 0.75);
+  let states = [a.vehicle.wheel_fl_state, a.vehicle.wheel_fr_state,
+                a.vehicle.wheel_rl_state, a.vehicle.wheel_rr_state];
   i = 0;
   while i < 4 {
     let src = if i == 0 { 0 } else { if i == 1 { 2 } else { if i == 2 { 1 } else { 3 } } };
     let contact = contacts.get(src).assume();
-    let skid = if src == 0 { a.vehicle.wheel_fl_skid }
-      else { if src == 1 { a.vehicle.wheel_fr_skid }
-      else { if src == 2 { a.vehicle.wheel_rl_skid } else { a.vehicle.wheel_rr_skid } } };
-    let mut_state = WHEEL_STATE_NORMAL;
-    if contact and skid { mut_state = WHEEL_STATE_SKIDDING; }
-    else { if a.vehicle.gas_pedal > 0.5 and a.vehicle.speed < 0.1 and contact and drive_type != 70 {
-      mut_state = WHEEL_STATE_SPINNING;
-    } }
+    let mut_state = states.get(src).assume();
+    if a.vehicle.gas_pedal < 0.0
+      and (i == 1 or i == 3) and mut_state == WHEEL_STATE_SPINNING {
+      mut_state = WHEEL_STATE_NORMAL;
+    }
     a.wheel_state.at(i).assume().* = mut_state;
     if a.wheel_timer.get(i).assume() > 0.0 {
       let rot = vehicle_process_wheel_rotation(
