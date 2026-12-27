@@ -25,6 +25,7 @@ use #revc::weapons::weapon_info::{
   WEAPONSLOT_SUBMACHINEGUN,
   WEAPONSLOT_UNARMED,
   WEAPONSTATE_FIRING,
+  WEAPONSTATE_MELEE_MADECONTACT,
   WEAPONSTATE_OUT_OF_AMMO,
   WEAPONSTATE_READY,
   WEAPONSTATE_RELOADING,
@@ -64,6 +65,8 @@ use #revc::weapons::weapon_info::{
   WeaponInfo,
   weapon_db_info,
   weapon_type_is_shotgun,
+  weapon_type_is_2handed,
+  WEAPONFLAG_CANAIM,
 };
 use #revc::weapons::weapon_effects::{
   WeaponEffects, WeaponHooks, weapon_effects_new, weapon_effects_init,
@@ -122,10 +125,20 @@ pub struct* WeaponSlot(pub {
   clip_ammo: I32,
   reserve_ammo: I32,
   owned: Bool,
+  // Per-slot CWeapon state captured by `weapon_state_select_slot_exact`.
+  // Legacy `weapon_state_select_slot` still clears active timers.
+  state: N32,
+  cooldown_ms: F32,
+  reload_ms: F32,
+  aiming: Bool,
 });
 
 fn weapon_slot_empty() -> WeaponSlot {
-  WeaponSlot({ weapon_type: WEAPONTYPE_UNARMED, clip_ammo: +0, reserve_ammo: +0, owned: false })
+  WeaponSlot({
+    weapon_type: WEAPONTYPE_UNARMED, clip_ammo: +0, reserve_ammo: +0,
+    owned: false, state: WEAPONSTATE_READY, cooldown_ms: 0.0,
+    reload_ms: 0.0, aiming: false,
+  })
 }
 
 pub struct* WeaponState(pub {
@@ -150,6 +163,10 @@ pub fn weapon_state_new() -> WeaponState {
     clip_ammo: +0,
     reserve_ammo: +0,
     owned: true,
+    state: WEAPONSTATE_READY,
+    cooldown_ms: 0.0,
+    reload_ms: 0.0,
+    aiming: false,
   });
   slots.at(WEAPONSLOT_UNARMED).assume().* = unarmed;
   WeaponState({
@@ -189,6 +206,10 @@ fn weapon_state_store_active(&w: &WeaponState) {
   s.clip_ammo = w.clip_ammo;
   s.reserve_ammo = w.reserve_ammo;
   s.owned = true;
+  s.state = w.state;
+  s.cooldown_ms = w.cooldown_ms;
+  s.reload_ms = w.reload_ms;
+  s.aiming = w.aiming;
   weapon_slot_set(&w, cs, s);
 }
 
@@ -198,6 +219,10 @@ fn weapon_state_load_active(&w: &WeaponState) {
   w.weapon_type = s.weapon_type;
   w.clip_ammo = s.clip_ammo;
   w.reserve_ammo = s.reserve_ammo;
+  w.state = s.state;
+  w.cooldown_ms = s.cooldown_ms;
+  w.reload_ms = s.reload_ms;
+  w.aiming = s.aiming;
 }
 
 fn weapon_state_refresh_action_state(&w: &WeaponState, &db: &WeaponDB) {
@@ -247,6 +272,10 @@ pub fn weapon_state_give(&w: &WeaponState, weapon_type: N32, ammo: I32, &db: &We
     clip_ammo: mut_clip,
     reserve_ammo: mut_reserve,
     owned: true,
+    state: WEAPONSTATE_READY,
+    cooldown_ms: 0.0,
+    reload_ms: 0.0,
+    aiming: false,
   });
   weapon_slot_set(&w, slot, new_slot);
   if slot == w.current_slot {
@@ -283,6 +312,59 @@ pub fn weapon_state_select_slot(&w: &WeaponState, slot: N32) -> Bool {
   w.aiming = false;
   w.state = WEAPONSTATE_READY;
   weapon_state_load_active(&w);
+  weapon_state_store_active(&w);
+  true
+}
+
+/// CPed::HasWeaponSlot: slot holds a non-Unarmed weapon type.
+pub fn weapon_state_has_slot(&w: &WeaponState, slot: N32) -> Bool {
+  if slot >= TOTAL_WEAPON_SLOTS { return false; }
+  let s = weapon_slot_get(&w, slot);
+  s.owned and s.weapon_type != WEAPONTYPE_UNARMED
+}
+
+pub fn weapon_state_slot_type(&w: &WeaponState, slot: N32) -> N32 {
+  if slot >= TOTAL_WEAPON_SLOTS { return WEAPONTYPE_UNARMED; }
+  weapon_slot_get(&w, slot).weapon_type
+}
+
+pub fn weapon_state_slot_owned(&w: &WeaponState, slot: N32) -> Bool {
+  if slot >= TOTAL_WEAPON_SLOTS { return false; }
+  weapon_slot_get(&w, slot).owned
+}
+
+/// Select the slot owning `weapon_type` with per-slot state preserved (used by
+/// ReplaceWeaponWhenExitingVehicle for m_storedWeapon).
+pub fn weapon_state_select_type_exact(&w: &WeaponState, weapon_type: N32, &db: &WeaponDB) -> Bool {
+  let info = weapon_db_info(&db, weapon_type);
+  let slot = info.weapon_slot;
+  if slot >= TOTAL_WEAPON_SLOTS { return false; }
+  let s = weapon_slot_get(&w, slot);
+  if !s.owned or s.weapon_type != weapon_type { return false; }
+  weapon_state_select_slot_exact(&w, slot, &db)
+}
+
+/// CPlayerPed::MakeChangesForNewWeapon slot switch: per-slot CWeapon state
+/// (type/ammo/state/timer/aim) is stored and restored exactly instead of
+/// clearing timers.  Out-of-range slots are ignored; selecting an empty slot
+/// falls back to its default Unarmed state like reference `SetCurrentWeapon`.
+pub fn weapon_state_select_slot_exact(&w: &WeaponState, slot: N32, &db: &WeaponDB) -> Bool {
+  if slot >= TOTAL_WEAPON_SLOTS { return false; }
+  let old = w.current_slot;
+  if old != slot {
+    weapon_state_store_active(&w);
+    w.current_slot = slot;
+    weapon_state_load_active(&w);
+  }
+  let info = weapon_db_info(&db, w.weapon_type);
+  let cap = info.ammo as I32;
+  let total = w.clip_ammo + w.reserve_ammo;
+  let clip = if total < cap { total } else { cap };
+  w.clip_ammo = if clip > +0 { clip } else { +0 };
+  w.reserve_ammo = total - w.clip_ammo;
+  if w.reserve_ammo < +0 { w.reserve_ammo = +0; }
+  if (info.flags & WEAPONFLAG_CANAIM) != 0 { w.aiming = false; }
+  weapon_state_store_active(&w);
   true
 }
 
@@ -351,6 +433,25 @@ pub fn weapon_state_ammo_total(&w: &WeaponState) -> I32 {
 
 pub fn weapon_state_set_aiming(&w: &WeaponState, aiming: Bool) {
   w.aiming = aiming;
+  weapon_state_store_active(&w);
+}
+
+/// CWeapon::Reload: refill the clip from the slot's total ammo
+/// (`Min(m_nAmmoTotal, m_nAmountofAmmunition)`).  No-op when total is zero.
+/// Returns true if any rounds were placed in the clip.
+pub fn weapon_state_reload_now(&w: &WeaponState, &db: &WeaponDB) -> Bool {
+  let info = weapon_db_info(&db, w.weapon_type);
+  let cap = info.ammo as I32;
+  let total = w.clip_ammo + w.reserve_ammo;
+  if total <= +0 {
+    return false;
+  }
+  let clip = if total >= cap { cap } else { total };
+  w.clip_ammo = clip;
+  w.reserve_ammo = total - clip;
+  if w.reserve_ammo < +0 { w.reserve_ammo = +0; }
+  weapon_state_store_active(&w);
+  true
 }
 
 pub fn weapon_state_set_seed(&w: &WeaponState, seed: N32) {
@@ -400,24 +501,17 @@ pub fn weapon_state_update(&w: &WeaponState, dt_ms: F32, &db: &WeaponDB) -> Bool
     w.melee_cooldown_ms = w.melee_cooldown_ms - mut_dt;
     if w.melee_cooldown_ms < 0.0 { w.melee_cooldown_ms = 0.0; }
   }
+  // CWeapon::Update case WEAPONSTATE_MELEE_MADECONTACT.
+  if w.state == WEAPONSTATE_MELEE_MADECONTACT {
+    w.state = WEAPONSTATE_READY;
+  }
   if w.reload_ms > 0.0 {
     w.reload_ms = w.reload_ms - mut_dt;
     if w.reload_ms <= 0.0 {
       w.reload_ms = 0.0;
-      let info = weapon_db_info(&db, w.weapon_type);
-      let cap = info.ammo as I32;
-      let mut_space = cap - w.clip_ammo;
-      if mut_space < +0 { mut_space = +0; }
-      let moved = if mut_space < w.reserve_ammo { mut_space } else { w.reserve_ammo };
-      if moved > +0 {
-        w.clip_ammo += moved;
-        w.reserve_ammo -= moved;
-      }
-      if w.clip_ammo > +0 or w.reserve_ammo == +0 {
-        w.state = if w.clip_ammo > +0 { WEAPONSTATE_READY } else { WEAPONSTATE_OUT_OF_AMMO };
-      } else {
-        w.state = WEAPONSTATE_READY;
-      }
+      // CWeapon::Update calls Reload() then sets WEAPONSTATE_READY.
+      let _ = weapon_state_reload_now(&w, &db);
+      w.state = WEAPONSTATE_READY;
       reload_completed = true;
       weapon_state_store_active(&w);
     }
@@ -610,7 +704,8 @@ fn fire_melee_common(
   if use_weapon_cooldown {
     w.cooldown_ms = rate;
     w.melee_cooldown_ms = rate;
-    w.state = WEAPONSTATE_FIRING;
+    // CWeapon::Fire starts FIRING, FireMelee sets MELEE_MADECONTACT on hit.
+    w.state = if hit { WEAPONSTATE_MELEE_MADECONTACT } else { WEAPONSTATE_FIRING };
   } else {
     w.melee_cooldown_ms = rate;
   }
@@ -652,6 +747,10 @@ pub fn weapon_fire(
   aim_dir: Vec3,
 ) -> ShotResult {
   let mut_r = shot_result_empty_for(&w);
+  // CWeapon::Fire state gate: only READY/FIRING may fire.
+  if w.state != WEAPONSTATE_READY and w.state != WEAPONSTATE_FIRING {
+    return mut_r;
+  }
   if w.reload_ms > 0.0 or w.cooldown_ms > 0.0 {
     return mut_r;
   }
@@ -917,6 +1016,7 @@ pub struct* WeaponFireCtx(pub {
   attack_button_counter: F32,
   has_seek_target: Bool,
   seek_target_distance: F32,
+  fast_reload: Bool,
 });
 
 pub fn weapon_fire_ctx_new() -> WeaponFireCtx {
@@ -945,6 +1045,7 @@ pub fn weapon_fire_ctx_new() -> WeaponFireCtx {
     attack_button_counter: 0.0,
     has_seek_target: false,
     seek_target_distance: 0.0,
+    fast_reload: false,
   })
 }
 
@@ -1056,6 +1157,7 @@ fn weapon_is_explosive_stats_type(t: N32) -> Bool {
 fn runtime_consume_round(
   &w: &WeaponState,
   &info: &WeaponInfo,
+  fast_reload: Bool,
 ) -> Bool {
   w.clip_ammo -= +1;
   w.shot_counter += 1;
@@ -1065,7 +1167,7 @@ fn runtime_consume_round(
   let mut_reload_started = false;
   if w.clip_ammo <= +0 {
     if w.reserve_ammo > +0 and info.reload > 0 {
-      w.reload_ms = info.reload as F32;
+      w.reload_ms = if fast_reload { (info.reload / 4) as F32 } else { info.reload as F32 };
       w.state = WEAPONSTATE_RELOADING;
       mut_reload_started = true;
     } else {
@@ -1419,6 +1521,9 @@ pub fn weapon_runtime_fire(
   &hooks: &WeaponHooks,
 ) -> WeaponFireResult {
   let res = weapon_fire_result_empty();
+  if w.state != WEAPONSTATE_READY and w.state != WEAPONSTATE_FIRING {
+    return res;
+  }
   if w.reload_ms > 0.0 or w.cooldown_ms > 0.0 {
     return res;
   }
@@ -1432,6 +1537,7 @@ pub fn weapon_runtime_fire(
         return res;
       }
       if runtime_trigger_reload_if_empty(&w, &db) {
+        if ctx.fast_reload and w.reload_ms > 0.0 { w.reload_ms = w.reload_ms / 4.0; }
         res.reload_started = true;
         res.shot = shot_result_empty_for(&w);
         res.shot.reload_started = true;
@@ -1441,13 +1547,19 @@ pub fn weapon_runtime_fire(
       if w.clip_ammo <= +0 {
         return res;
       }
-      let reload_started = runtime_consume_round(&w, &info);
+      let reload_started = runtime_consume_round(&w, &info, ctx.fast_reload);
       let dir = normalize_dir(ctx.camera_front);
       let speed = vec3_scale(dir, 16.0);
       let created = bullet_info_add_bullet(
         &rt.bullets, ctx.shooter_handle, w.weapon_type, ctx.camera_source,
         speed, &db, ctx.time_ms,
       );
+      if ctx.shooter_is_ped {
+        weapon_hooks_world(
+          &hooks, WKH_REGISTER_EVENT, ctx.shooter_handle, ctx.camera_source,
+          1000.0, 0.0, EVENT_GUNSHOT,
+        );
+      }
       res.fired = true;
       res.bullet_created = created;
       res.reload_started = reload_started;
@@ -1471,6 +1583,9 @@ pub fn weapon_runtime_fire(
       return res;
     }
     let s = weapon_fire(&w, &db, &cdb, &cw, origin, aim_dir);
+    if ctx.fast_reload and s.reload_started and w.reload_ms > 0.0 {
+      w.reload_ms = w.reload_ms / 4.0;
+    }
     res.shot = s;
     res.fired = s.fired;
     res.reload_started = s.reload_started;
@@ -1478,6 +1593,7 @@ pub fn weapon_runtime_fire(
     return res;
   }
   if runtime_trigger_reload_if_empty(&w, &db) {
+    if ctx.fast_reload and w.reload_ms > 0.0 { w.reload_ms = w.reload_ms / 4.0; }
     res.reload_started = true;
     res.shot = shot_result_empty_for(&w);
     res.shot.reload_started = true;
@@ -1506,10 +1622,18 @@ pub fn weapon_runtime_fire(
     return res;
   }
   if info.fire_type == WEAPON_FIRE_PROJECTILE {
+    let wt = w.weapon_type;
+    // CWeapon::Fire ROCKETLAUNCHER seek-target distance gate.
+    if wt == WEAPONTYPE_ROCKETLAUNCHER and ctx.shooter_is_ped
+      and ctx.has_seek_target and !ctx.shooter_is_player
+      and ctx.seek_target_distance <= 8.0
+    {
+      return res;
+    }
     let mut_power = 0.0;
-    if w.weapon_type == WEAPONTYPE_MOLOTOV or w.weapon_type == WEAPONTYPE_GRENADE
-      or w.weapon_type == WEAPONTYPE_DETONATOR_GRENADE
-      or w.weapon_type == WEAPONTYPE_TEARGAS
+    if wt == WEAPONTYPE_MOLOTOV or wt == WEAPONTYPE_GRENADE
+      or wt == WEAPONTYPE_DETONATOR_GRENADE
+      or wt == WEAPONTYPE_TEARGAS
     {
       if ctx.shooter_is_player {
         mut_power = ctx.attack_button_counter * 0.0375;
@@ -1525,10 +1649,21 @@ pub fn weapon_runtime_fire(
       }
     }
     let fired = runtime_fire_projectile_impl(
-      &rt, &cdb, &cw, w.weapon_type, origin, mut_power, &ctx, &hooks,
+      &rt, &cdb, &cw, wt, origin, mut_power, &ctx, &hooks,
     );
     if !fired { return res; }
-    let reload_started = runtime_consume_round(&w, &info);
+    let reload_started = runtime_consume_round(&w, &info, ctx.fast_reload);
+    let ammo_clip = w.clip_ammo;
+    let ammo_reserve = w.reserve_ammo;
+    let cd = w.cooldown_ms;
+    // CWeapon::Fire DETONATOR_GRENADE grants/selects the detonator.
+    if wt == WEAPONTYPE_DETONATOR_GRENADE {
+      let _ = weapon_state_give(&w, WEAPONTYPE_DETONATOR, +1, &db);
+      let dslot = weapon_db_info(&db, WEAPONTYPE_DETONATOR).weapon_slot;
+      let _ = weapon_state_select_slot(&w, dslot);
+      w.state = WEAPONSTATE_READY;
+      weapon_state_store_active(&w);
+    }
     res.fired = true;
     res.reload_started = reload_started;
     res.projectile_created = projectile_info_in_use_count(&rt.projectiles) > 0;
@@ -1539,16 +1674,16 @@ pub fn weapon_runtime_fire(
     res.shot.distance = 0.0;
     res.shot.surface = 0;
     res.shot.model = -1;
-    res.shot.fired_weapon = w.weapon_type;
-    res.shot.ammo_after = w.clip_ammo;
-    res.shot.reserve_after = w.reserve_ammo;
-    res.shot.cooldown_ms = w.cooldown_ms;
+    res.shot.fired_weapon = wt;
+    res.shot.ammo_after = ammo_clip;
+    res.shot.reserve_after = ammo_reserve;
+    res.shot.cooldown_ms = cd;
     res.shot.damage = info.damage;
     res.shot.melee = false;
     res.shot.reload_started = reload_started;
     res.shot.hit_count = 0;
     res.shot.pellet_count = 1;
-    runtime_record_fire_effects(&db, w.weapon_type, &res.shot, &ctx, &hooks);
+    runtime_record_fire_effects(&db, wt, &res.shot, &ctx, &hooks);
     return res;
   }
   if info.fire_type == WEAPON_FIRE_AREA_EFFECT {
@@ -1556,7 +1691,7 @@ pub fn weapon_runtime_fire(
       &rt, &db, w.weapon_type, origin, &ctx, &hooks,
     );
     if !added { return res; }
-    let reload_started = runtime_consume_round(&w, &info);
+    let reload_started = runtime_consume_round(&w, &info, ctx.fast_reload);
     if w.weapon_type == WEAPONTYPE_FLAMETHROWER {
       weapon_hooks_audio(
         &hooks, SOUND_WEAPON_FLAMETHROWER_FIRE, ctx.shooter_handle,
@@ -1589,7 +1724,7 @@ pub fn weapon_runtime_fire(
     if ctx.camera_mode != CAMERA_MODE_CAMERA {
       return res;
     }
-    let reload_started = runtime_consume_round(&w, &info);
+    let reload_started = runtime_consume_round(&w, &info, ctx.fast_reload);
     hooks.photos_taken += 1;
     weapon_hooks_event(&hooks, 2001);
     res.fired = true;
