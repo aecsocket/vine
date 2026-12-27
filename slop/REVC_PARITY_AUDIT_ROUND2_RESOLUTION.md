@@ -63,6 +63,14 @@ explicitly listed instead of claimed closed.
   freeroam golden updated `249653925 -> 3887357173` (runtime/vehicle/camera
   merge) then `3887357173 -> 1392906524` (round-2 reference-ordered vehicle
   physics/strict wheel ground). `verify_freeroam.py` updated with comment.
-- Full `run.py`, `run_freeroam.py`, and quick-launch smoke rerun on final tip
-  are recorded in `slop/REVC_PARITY.md` §0 and this section after completion:
-  see final verification log entries below (updated on completion).
+- Full `run.py` on final merged tip `75d771f3` (note commit `788528ae`):
+  **45/45 PASS**, `slice.golden_hash obs=1848565296 exp=1848565296`.
+- Full `run_freeroam.py` on final merged tip: **76/76 PASS**, all 15 suites
+  green, `gameplay.golden_hash obs=1392906524 exp=1392906524`, runtime
+  animation/camera/HUD wiring markers present.
+- Headless Ocean Beach quick-launch on final merged tip
+  (`--headless --max-presents 4 --quick-launch ocean-beach`): rc=0,
+  `play_hud radar_tiles=64 count=64 weapon_icons=20 colt45_icon=true`,
+  `play_first_frame pixels=58026 tris=43154 vis=84 status=0`,
+  `play_end ticks=4 frames=4 ... key_dropped=0 mouse_dropped=0`,
+  `ALL_REVC_PLAY ok=true`.

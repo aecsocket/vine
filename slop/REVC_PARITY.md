@@ -118,6 +118,14 @@ disposition and remaining documented debt are in
 intentionally `1392906524` after reference-ordered vehicle physics; V0 slice
 golden hash remains `1848565296`.
 
+Final merged-tree verification at `75d771f3` (note commit `788528ae`): all 16
+`tests_parity_*.vi` suites plus `tests_hud_assets.vi`,
+`tests_runtime_integration.vi`, and `tests_play_input.vi` pass; `run.py`
+45/45 PASS (`1848565296`); `run_freeroam.py` 76/76 PASS (`1392906524`);
+headless Ocean Beach quick-launch rc=0 with 64 radar tiles, 20 weapon icons,
+`play_first_frame pixels=58026 tris=43154 vis=84 status=0`,
+`ALL_REVC_PLAY ok=true`.
+
 ### Audit fix wave (post-port parity corrections)
 
 A static parity audit (`slop/REVC_PARITY_AUDIT.md`) identified 29 confirmed
