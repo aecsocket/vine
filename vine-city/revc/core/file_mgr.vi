@@ -1,0 +1,445 @@
+/// reVC `core/FileMgr.cpp` / `FileMgr.h` (CFileMgr) with an explicit,
+/// pure in-memory virtual filesystem.
+///
+/// No host IO or paths are touched: callers seed/read virtual files owned by
+/// `FileManager`; open handles (1..19 like reVC), text CRLF<->LF translation,
+/// seek/readline/write/load semantics mirror `myfopen/myfgetc/myfputc/myfgets/
+/// myfread/myfwrite/myfseek` and `CFileMgr::*`.  Directory string handling
+/// mirrors the reference `ChangeDir`/`SetDir` trailing-backslash behavior.
+use #root::data::Array;
+
+pub const FILEMGR_PATH_SIZE: N32 = 1024;
+pub const FILEMGR_NUMFILES: N32 = 20;
+pub const FILEMGR_EOF: I32 = -1;
+
+pub struct* VfsFile(pub {
+  path: String,
+  data: Array[N32], // bytes 0..255
+});
+
+pub struct* FileHandle(pub {
+  open: Bool,
+  is_text: Bool,
+  file_index: I32,
+  pos: N32,
+  eof: Bool,
+  readable: Bool,
+  writable: Bool,
+});
+
+fn file_handle_closed() -> FileHandle {
+  FileHandle({
+    open: false, is_text: false, file_index: -1, pos: 0, eof: false,
+    readable: false, writable: false,
+  })
+}
+
+pub struct* FileManager(pub {
+  root_dir: String,
+  dir_name: String,
+  files: Array[VfsFile],
+  handles: Array[FileHandle],
+});
+
+fn ascii_lower_char(c: N32) -> N32 {
+  if c >= 65 and c <= 90 { c + 32 } else { c }
+}
+
+fn path_norm_char(c: Char) -> Char {
+  let v = c as N32;
+  if v == 47 { 92 as Char } else { c }
+}
+
+fn path_ci_equal(a: String, b: String) -> Bool {
+  let al = a as List[Char];
+  let bl = b as List[Char];
+  if al.len() != bl.len() { return false; }
+  let ok = true;
+  let i = 0;
+  while i < al.len() and ok {
+    let ca = ascii_lower_char(path_norm_char(al.get(i).assume()) as N32);
+    let cb = ascii_lower_char(path_norm_char(bl.get(i).assume()) as N32);
+    if ca != cb { ok = false; }
+    i += 1;
+  }
+  ok
+}
+
+fn bytes_from_string(s: String) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  for c in s {
+    out.push_back((c as N32) & 0xFF);
+  }
+  out
+}
+
+/// `CFileMgr::Initialise` (PC branch): root = cwd + "\\".
+pub fn file_manager_new(cwd: String) -> FileManager {
+  let root = cwd ++ "\\";
+  let files: Array[VfsFile] = Array::empty;
+  let closed = file_handle_closed();
+  let handles: Array[FileHandle] = Array::new(FILEMGR_NUMFILES, closed);
+  FileManager({ root_dir: root, dir_name: root, files, handles })
+}
+
+pub fn file_mgr_initialise(&fm: &FileManager, cwd: String) {
+  fm.root_dir = cwd ++ "\\";
+  fm.dir_name = fm.root_dir;
+}
+
+/// Pure seeding helper (maps to host file existence outside revc): add or
+/// replace a virtual file with raw bytes.
+pub fn file_mgr_add_file(&fm: &FileManager, path: String, bytes: Array[N32]) -> Bool {
+  let idx = file_mgr_find_file(&fm, path);
+  let data: Array[N32] = Array::empty;
+  let i = 0;
+  while i < bytes.len() {
+    data.push_back(bytes.get(i).assume() & 0xFF);
+    i += 1;
+  }
+  if idx >= +0 {
+    let f = fm.files.get(idx as N32).assume();
+    f.data = data;
+    fm.files.at(idx as N32).assume().* = f;
+  } else {
+    fm.files.push_back(VfsFile({ path, data }));
+  }
+  true
+}
+
+fn file_mgr_add_file_path(&fm: &FileManager, path: String) -> I32 {
+  let idx = fm.files.len();
+  fm.files.push_back(VfsFile({ path, data: Array::empty }));
+  idx as I32
+}
+
+fn file_mgr_find_file(&fm: &FileManager, path: String) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < fm.files.len() and found < +0 {
+    if path_ci_equal(fm.files.get(i).assume().path, path) {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+fn effective_path(&fm: &FileManager, file: String) -> String {
+  fm.dir_name ++ file
+}
+
+fn mode_has(mode: String, ch: N32) -> Bool {
+  let found = false;
+  for c in mode {
+    if (c as N32) == ch { found = true; }
+  }
+  found
+}
+
+/// `myfopen`: reserve fd 1..19, parse text/binary mode, open virtual file.
+fn myfopen(&fm: &FileManager, filename: String, mode: String) -> I32 {
+  let fd: I32 = +0;
+  let i: N32 = 1;
+  while i < FILEMGR_NUMFILES and fd == +0 {
+    if !fm.handles.get(i).assume().open { fd = i as I32; }
+    i += 1;
+  }
+  if fd == +0 { return +0; }
+
+  let is_text = !mode_has(mode, 98); // 'b'
+  let has_r = mode_has(mode, 114);
+  let has_w = mode_has(mode, 119);
+  let has_a = mode_has(mode, 97);
+  let has_plus = mode_has(mode, 43);
+  let readable = has_r or has_plus;
+  let writable = has_w or has_a or has_plus;
+
+  let path = effective_path(&fm, filename);
+  let mut_idx = file_mgr_find_file(&fm, path);
+  if mut_idx < +0 {
+    if has_r and !has_w and !has_a and !has_plus {
+      return +0; // fopen("missing", "r") fails
+    }
+    mut_idx = file_mgr_add_file_path(&fm, path);
+  } else { if has_w {
+    // "w"/"w+" truncates
+    let f = fm.files.get(mut_idx as N32).assume();
+    f.data = Array::empty;
+    fm.files.at(mut_idx as N32).assume().* = f;
+  } }
+
+  let start_pos: N32 = if has_a {
+    fm.files.get(mut_idx as N32).assume().data.len()
+  } else { 0 };
+
+  fm.handles.at(fd as N32).assume().* = FileHandle({
+    open: true,
+    is_text,
+    file_index: mut_idx,
+    pos: start_pos,
+    eof: false,
+    readable,
+    writable,
+  });
+  fd
+}
+
+/// `CFileMgr::OpenFile`.
+pub fn file_mgr_open(&fm: &FileManager, file: String, mode: String) -> I32 {
+  myfopen(&fm, file, mode)
+}
+
+pub fn file_mgr_open_read(&fm: &FileManager, file: String, mode: String) -> I32 {
+  file_mgr_open(&fm, file, mode)
+}
+
+pub fn file_mgr_open_file_for_writing(&fm: &FileManager, file: String) -> I32 {
+  file_mgr_open(&fm, file, "wb")
+}
+
+fn handle_valid(&fm: &FileManager, fd: I32) -> Bool {
+  if fd <= +0 or fd >= (FILEMGR_NUMFILES as I32) { false } else { fm.handles.get(fd as N32).assume().open }
+}
+
+/// `myfgetc`: text mode translates CRLF to LF.
+fn myfgetc(&fm: &FileManager, fd: I32) -> I32 {
+  if !handle_valid(&fm, fd) { return -1; }
+  let h = fm.handles.get(fd as N32).assume();
+  let f = fm.files.get(h.file_index as N32).assume();
+  if h.pos >= f.data.len() {
+    h.eof = true;
+    fm.handles.at(fd as N32).assume().* = h;
+    return -1;
+  }
+  let mut_pos = h.pos;
+  let c = f.data.get(mut_pos).assume();
+  mut_pos += 1;
+  if h.is_text and c == 13 {
+    // translate CRLF to LF; ungetc-like lookahead without consuming non-LF
+    if mut_pos < f.data.len() and f.data.get(mut_pos).assume() == 10 {
+      h.pos = mut_pos + 1;
+      fm.handles.at(fd as N32).assume().* = h;
+      return +10;
+    }
+    h.pos = mut_pos;
+    fm.handles.at(fd as N32).assume().* = h;
+    return +13;
+  }
+  h.pos = mut_pos;
+  fm.handles.at(fd as N32).assume().* = h;
+  c as I32
+}
+
+fn myfputc(&fm: &FileManager, fd: I32, c: N32) -> I32 {
+  if !handle_valid(&fm, fd) { return -1; }
+  let h = fm.handles.get(fd as N32).assume();
+  if !h.writable { return -1; }
+  let f = fm.files.get(h.file_index as N32).assume();
+  let mut_pos = h.pos;
+  if h.is_text and c == 10 {
+    // translate LF to CRLF
+    if mut_pos < f.data.len() { f.data.at(mut_pos).assume().* = 13; } else { f.data.push_back(13); }
+    mut_pos += 1;
+  }
+  if mut_pos < f.data.len() { f.data.at(mut_pos).assume().* = c & 0xFF; } else {
+    while f.data.len() < mut_pos {
+      f.data.push_back(0);
+    }
+    f.data.push_back(c & 0xFF);
+  }
+  mut_pos += 1;
+  h.pos = mut_pos;
+  fm.files.at(h.file_index as N32).assume().* = f;
+  fm.handles.at(fd as N32).assume().* = h;
+  c as I32
+}
+
+/// `CFileMgr::Read` (myfread): reads up to `len` bytes with text translation.
+pub fn file_mgr_read(&fm: &FileManager, fd: I32, len: N32) -> Array[N32] {
+  let out: Array[N32] = Array::empty;
+  if len <= 0 or !handle_valid(&fm, fd) { return out; }
+  let i: N32 = 0;
+  while i < len {
+    let c = myfgetc(&fm, fd);
+    if c == -1 { break; }
+    out.push_back(c as N32);
+    i += 1;
+  }
+  out
+}
+
+/// `CFileMgr::Write` (myfwrite): text mode writes LF as CRLF.
+pub fn file_mgr_write(&fm: &FileManager, fd: I32, bytes: Array[N32]) -> N32 {
+  if !handle_valid(&fm, fd) { return 0; }
+  let count: N32 = 0;
+  let i = 0;
+  while i < bytes.len() {
+    let c = bytes.get(i).assume() & 0xFF;
+    let r = myfputc(&fm, fd, c);
+    if r == -1 { break; }
+    count += 1;
+    i += 1;
+  }
+  count
+}
+
+/// `CFileMgr::Seek` / myfseek.  Mirrors the reference `return !!myfseek(...)`
+/// quirk: returns false on a successful seek and true when seek fails.
+/// Callers can still observe the new position via subsequent reads.
+pub fn file_mgr_seek(&fm: &FileManager, fd: I32, offset: I32, whence: N32) -> Bool {
+  if !handle_valid(&fm, fd) { return true; }
+  let h = fm.handles.get(fd as N32).assume();
+  let f = fm.files.get(h.file_index as N32).assume();
+  let base: I32 = if whence == 0 { +0 } else { if whence == 1 { h.pos as I32 } else { if whence == 2 { f.data.len() as I32 } else { return true; } } };
+  let new_pos = base + offset;
+  if new_pos < +0 { return true; }
+  h.pos = new_pos as N32;
+  h.eof = false;
+  fm.handles.at(fd as N32).assume().* = h;
+  false // in reVC `!!fseek` is false on success
+}
+
+/// `CFileMgr::ReadLine` / myfgets: up to `len-1` chars, includes trailing LF.
+pub fn file_mgr_read_line(&fm: &FileManager, fd: I32, len: N32) -> Option[String] {
+  if !handle_valid(&fm, fd) { return None(); }
+  let max_chars: N32 = if len > 0 { len - 1 } else { 0 };
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  let got_any = false;
+  let stop = false;
+  while i < max_chars and !stop {
+    let c = myfgetc(&fm, fd);
+    if c == -1 {
+      stop = true;
+    } else {
+      got_any = true;
+      out.push_back((c as N32) as Char);
+      i += 1;
+      if c == +10 { stop = true; }
+    }
+  }
+  if !got_any {
+    // myfgets returns nil only when EOF at first char (even for len<=1)
+    let h = fm.handles.get(fd as N32).assume();
+    if h.eof { return None(); }
+  }
+  Some(out as String)
+}
+
+/// `CFileMgr::CloseFile` / myfclose: 0 success, EOF(-1) when already closed.
+pub fn file_mgr_close(&fm: &FileManager, fd: I32) -> I32 {
+  if fd <= +0 or fd >= (FILEMGR_NUMFILES as I32) { return FILEMGR_EOF; }
+  let h = fm.handles.get(fd as N32).assume();
+  if !h.open { return FILEMGR_EOF; }
+  fm.handles.at(fd as N32).assume().* = file_handle_closed();
+  +0
+}
+
+/// `CFileMgr::GetErrorReadWrite` returns myfeof (1 when EOF flag set).
+pub fn file_mgr_get_error_read_write(&fm: &FileManager, fd: I32) -> I32 {
+  if fd <= +0 or fd >= (FILEMGR_NUMFILES as I32) { return +0; }
+  let h = fm.handles.get(fd as N32).assume();
+  if h.eof { +1 } else { +0 }
+}
+
+pub struct* FileLoadResult(pub {
+  ok: Bool,
+  len: I32,
+  data: Array[N32],
+});
+
+/// `CFileMgr::LoadFile`: read in 0x4000 chunks, append NUL, close.
+pub fn file_mgr_load_file(
+  &fm: &FileManager,
+  file: String,
+  maxlen: I32,
+  mode: String,
+) -> FileLoadResult {
+  let fd = myfopen(&fm, file, mode);
+  if fd == +0 {
+    let empty: Array[N32] = Array::empty;
+    return FileLoadResult({ ok: false, len: -1, data: empty });
+  }
+  let out: Array[N32] = Array::empty;
+  let mut_len: I32 = +0;
+  let stop = false;
+  while !stop {
+    let chunk = file_mgr_read(&fm, fd, 0x4000);
+    let n = chunk.len();
+    let i = 0;
+    while i < n {
+      if mut_len < maxlen - +1 {
+        out.push_back(chunk.get(i).assume());
+        mut_len += +1;
+      }
+      i += 1;
+    }
+    if n != 0x4000 { stop = true; }
+    if mut_len >= maxlen - +1 { stop = true; }
+  }
+  out.push_back(0); // C++ buf[len] = 0
+  file_mgr_close(&fm, fd);
+  FileLoadResult({ ok: true, len: mut_len, data: out })
+}
+
+pub fn file_mgr_get_root_dir_name(&fm: &FileManager) -> String {
+  fm.root_dir
+}
+
+/// `CFileMgr::ChangeDir` (PC/Windows path rules incl. trailing backslash).
+pub fn file_mgr_change_dir(&fm: &FileManager, dir: String) {
+  let rest = dir;
+  let chars = rest as List[Char];
+  if chars.len() > 0 and (chars.get(0).assume() as N32) == 92 {
+    fm.dir_name = fm.root_dir;
+    let out: List[Char] = [];
+    let i = 1;
+    while i < chars.len() {
+      out.push_back(chars.get(i).assume());
+      i += 1;
+    }
+    rest = out as String;
+  }
+  if rest.len() > 0 {
+    fm.dir_name = fm.dir_name ++ rest;
+    let rl = rest as List[Char];
+    if (rl.get(rl.len() - 1).assume() as N32) != 92 {
+      fm.dir_name = fm.dir_name ++ "\\";
+    }
+  }
+}
+
+/// `CFileMgr::SetDir`: reset to root then append dir (with trailing `\`).
+pub fn file_mgr_set_dir(&fm: &FileManager, dir: String) {
+  fm.dir_name = fm.root_dir;
+  if dir.len() > 0 {
+    fm.dir_name = fm.dir_name ++ dir;
+    let dl = dir as List[Char];
+    if (dl.get(dl.len() - 1).assume() as N32) != 92 {
+      fm.dir_name = fm.dir_name ++ "\\";
+    }
+  }
+}
+
+/// `CFileMgr::SetDirMyDocuments`: host user-folder resolution is external;
+/// caller supplies the already-resolved folder path.
+pub fn file_mgr_set_dir_my_documents(&fm: &FileManager, user_folder: String) {
+  fm.dir_name = user_folder;
+}
+
+/// `CFileMgr::ResolveBundledGameFile` is Apple-only in reVC; false baseline.
+pub fn file_mgr_resolve_bundled_game_file(
+  &fm: &FileManager, file: String, path_size: N32,
+) -> Option[String] {
+  let _ = (fm, file, path_size);
+  None()
+}
+
+pub fn file_mgr_get_dir_name(&fm: &FileManager) -> String {
+  fm.dir_name
+}
+
+pub fn file_mgr_file_count(&fm: &FileManager) -> N32 {
+  fm.files.len()
+}

@@ -1,0 +1,169 @@
+/// reVC `core/Directory.cpp` / `Directory.h` (CDirectory + DirectoryInfo).
+///
+/// Explicit owned entries replace `new DirectoryInfo[maxEntries]`; binary
+/// dir files are read/written through the pure virtual `FileManager`.
+use #root::data::Array;
+use #revc::core::file_mgr::{
+  FileManager, file_mgr_open, file_mgr_read, file_mgr_write, file_mgr_close,
+  file_mgr_open_file_for_writing,
+};
+use #revc::core::general::general_faststricmp_equal;
+
+pub const DIRECTORY_ENTRY_SIZE: N32 = 32;
+pub const DIRECTORY_NAME_SIZE: N32 = 24;
+
+pub struct* DirectoryInfo(pub {
+  offset: N32,
+  size: N32,
+  name: String,
+});
+
+pub struct* DirLookup(pub {
+  offset: N32,
+  size: N32,
+});
+
+fn truncate_name(name: String) -> String {
+  let out: List[Char] = [];
+  let i = 0;
+  for c in name {
+    if i < DIRECTORY_NAME_SIZE - 1 { out.push_back(c); }
+    i += 1;
+  }
+  out as String
+}
+
+pub fn directory_info(offset: N32, size: N32, name: String) -> DirectoryInfo {
+  DirectoryInfo({ offset, size, name: truncate_name(name) })
+}
+
+pub struct* Directory(pub {
+  entries: Array[DirectoryInfo],
+  max_entries: N32,
+  num_entries: N32,
+});
+
+/// CDirectory(maxEntries).
+pub fn directory_new(max_entries: N32) -> Directory {
+  Directory({ entries: Array::empty, max_entries, num_entries: 0 })
+}
+
+fn u32_le_at(bytes: Array[N32], off: N32) -> N32 {
+  let b0 = if off < bytes.len() { bytes.get(off).assume() & 0xFF } else { 0 };
+  let b1 = if off + 1 < bytes.len() { bytes.get(off + 1).assume() & 0xFF } else { 0 };
+  let b2 = if off + 2 < bytes.len() { bytes.get(off + 2).assume() & 0xFF } else { 0 };
+  let b3 = if off + 3 < bytes.len() { bytes.get(off + 3).assume() & 0xFF } else { 0 };
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn parse_entry(bytes: Array[N32]) -> DirectoryInfo {
+  let offset = u32_le_at(bytes, 0);
+  let size = u32_le_at(bytes, 4);
+  let chars: List[Char] = [];
+  let i = 8;
+  let stop = false;
+  while i < 8 + DIRECTORY_NAME_SIZE and !stop {
+    let b = if i < bytes.len() { bytes.get(i).assume() & 0xFF } else { 0 };
+    if b == 0 { stop = true; } else { chars.push_back(b as Char); }
+    i += 1;
+  }
+  DirectoryInfo({ offset, size, name: chars as String })
+}
+
+fn append_u32_le(&bytes: &Array[N32], v: N32) {
+  bytes.push_back(v & 0xFF);
+  bytes.push_back((v >> 8) & 0xFF);
+  bytes.push_back((v >> 16) & 0xFF);
+  bytes.push_back((v >> 24) & 0xFF);
+}
+
+/// CDirectory::ReadDirFile via explicit FileManager.
+pub fn directory_read_dir_file(&d: &Directory, &fm: &FileManager, filename: String) {
+  let fd = file_mgr_open(&fm, filename, "rb");
+  if fd == +0 { return; }
+  let stop = false;
+  while !stop {
+    let chunk = file_mgr_read(&fm, fd, DIRECTORY_ENTRY_SIZE);
+    if chunk.len() == 0 {
+      stop = true;
+    } else {
+      let info = parse_entry(chunk);
+      directory_add_item(&d, info);
+    }
+  }
+  file_mgr_close(&fm, fd);
+}
+
+/// CDirectory::WriteDirFile via explicit FileManager.
+pub fn directory_write_dir_file(
+  &d: &Directory, &fm: &FileManager, filename: String,
+) -> Bool {
+  let fd = file_mgr_open_file_for_writing(&fm, filename);
+  if fd == +0 { return false; }
+  let bytes: Array[N32] = Array::empty;
+  let i: N32 = 0;
+  while i < d.num_entries {
+    let e = d.entries.get(i).assume();
+    append_u32_le(&bytes, e.offset);
+    append_u32_le(&bytes, e.size);
+    let chars = e.name as List[Char];
+    let k = 0;
+    while k < DIRECTORY_NAME_SIZE {
+      if k < chars.len() { bytes.push_back((chars.get(k).assume() as N32) & 0xFF); } else { bytes.push_back(0); }
+      k += 1;
+    }
+    i += 1;
+  }
+  let total = d.num_entries * DIRECTORY_ENTRY_SIZE;
+  let n = file_mgr_write(&fm, fd, bytes);
+  file_mgr_close(&fm, fd);
+  n == total
+}
+
+/// CDirectory::AddItem: FIX_BUGS skips duplicate case-insensitive names.
+pub fn directory_add_item(&d: &Directory, info: DirectoryInfo) -> Bool {
+  if d.num_entries >= d.max_entries { return false; }
+  match directory_find_item(&d, info.name) {
+    Some(_) { return false; }
+    None() { }
+  }
+  d.entries.push_back(DirectoryInfo({
+    offset: info.offset, size: info.size, name: truncate_name(info.name),
+  }));
+  d.num_entries += 1;
+  true
+}
+
+/// CDirectory::AddItem(dirinfo, imgId): set high byte of offset to imgId.
+pub fn directory_add_item_with_img(&d: &Directory, info: DirectoryInfo, img_id: I32) -> Bool {
+  let di = DirectoryInfo({
+    offset: info.offset | ((img_id as N32) << 24),
+    size: info.size,
+    name: info.name,
+  });
+  directory_add_item(&d, di)
+}
+
+/// CDirectory::FindItem: case-insensitive faststricmp match, returns offset/size.
+pub fn directory_find_item(&d: &Directory, name: String) -> Option[DirLookup] {
+  let i: N32 = 0;
+  let found = false;
+  let out_offset: N32 = 0;
+  let out_size: N32 = 0;
+  while i < d.num_entries and !found {
+    let e = d.entries.get(i).assume();
+    if general_faststricmp_equal(e.name, name) {
+      found = true;
+      out_offset = e.offset;
+      out_size = e.size;
+    }
+    i += 1;
+  }
+  if found { Some(DirLookup({ offset: out_offset, size: out_size })) } else { None() }
+}
+
+pub fn directory_num_entries(&d: &Directory) -> N32 { d.num_entries }
+
+pub fn directory_get(&d: &Directory, i: N32) -> Option[DirectoryInfo] {
+  if i >= d.num_entries as N32 { None() } else { Some(d.entries.get(i).assume()) }
+}

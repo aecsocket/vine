@@ -1,0 +1,326 @@
+/// reVC `core/EventList.cpp` / `EventList.h` (CEventList, CEvent, enums).
+///
+/// `EventList` owns the 64-slot `gaEvent` array and first-free cursor.
+/// Entity pointers become explicit handles/refs.  Crime reporting maps event
+/// types to `eCrimeType` and invokes `Wanted` like `ReportCrimeForEvent`;
+/// the GOODBOY/ped-chase/message/money special case needs world/text/ped state
+/// and is deferred (documented in the slop note).
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_sub, vec3_length};
+use #revc::core::timer::{Timer, timer_get_time_ms};
+use #revc::core::wanted::{
+  Wanted, CRIME_NONE, CRIME_HIT_PED, CRIME_RUN_REDLIGHT, CRIME_HIT_COP,
+  CRIME_POSSESSION_GUN, CRIME_STEAL_CAR, CRIME_RUNOVER_PED, CRIME_RUNOVER_COP,
+  CRIME_SHOOT_PED, CRIME_SHOOT_COP, CRIME_EXPLOSION, CRIME_PED_BURNED,
+  CRIME_COP_BURNED, CRIME_VEHICLE_BURNED, CRIME_HIT_PED_NASTYWEAPON,
+  CRIME_HIT_COP_NASTYWEAPON, CRIME_SHOOT_HELI, wanted_register_crime,
+  wanted_register_crime_immediately, wanted_set_wanted_level_no_drop,
+};
+use #revc::core::stats::Stats;
+
+pub const NUMEVENTS: N32 = 64;
+
+pub const EVENT_NULL: N32 = 0;
+pub const EVENT_ASSAULT: N32 = 1;
+pub const EVENT_RUN_REDLIGHT: N32 = 2;
+pub const EVENT_ASSAULT_POLICE: N32 = 3;
+pub const EVENT_GUNSHOT: N32 = 4;
+pub const EVENT_INJURED_PED: N32 = 5;
+pub const EVENT_DEAD_PED: N32 = 6;
+pub const EVENT_FIRE: N32 = 7;
+pub const EVENT_STEAL_CAR: N32 = 8;
+pub const EVENT_HIT_AND_RUN: N32 = 9;
+pub const EVENT_HIT_AND_RUN_COP: N32 = 10;
+pub const EVENT_SHOOT_PED: N32 = 11;
+pub const EVENT_SHOOT_COP: N32 = 12;
+pub const EVENT_EXPLOSION: N32 = 13;
+pub const EVENT_PED_SET_ON_FIRE: N32 = 14;
+pub const EVENT_COP_SET_ON_FIRE: N32 = 15;
+pub const EVENT_CAR_SET_ON_FIRE: N32 = 16;
+pub const EVENT_ASSAULT_NASTYWEAPON: N32 = 17;
+pub const EVENT_ASSAULT_NASTYWEAPON_POLICE: N32 = 18;
+pub const EVENT_UNK: N32 = 19;
+pub const EVENT_ICECREAM: N32 = 20;
+pub const EVENT_ATM: N32 = 21;
+pub const EVENT_SHOPSTALL: N32 = 22;
+pub const EVENT_SHOPWINDOW: N32 = 23;
+pub const EVENT_LAST_EVENT: N32 = 24;
+
+pub const EVENT_ENTITY_NONE: N32 = 0;
+pub const EVENT_ENTITY_PED: N32 = 1;
+pub const EVENT_ENTITY_VEHICLE: N32 = 2;
+pub const EVENT_ENTITY_OBJECT: N32 = 3;
+
+pub const EVENT_STATE_0: N32 = 0;
+pub const EVENT_STATE_CANDELETE: N32 = 1;
+pub const EVENT_STATE_CLEAR: N32 = 2;
+
+pub struct* Event(pub {
+  event_type: N32,
+  entity_type: N32,
+  entity_ref: I32,
+  criminal_handle: I32,
+  posn: Vec3,
+  timeout: N32,
+  state: N32,
+});
+
+pub fn event_new() -> Event {
+  Event({
+    event_type: EVENT_NULL,
+    entity_type: EVENT_ENTITY_NONE,
+    entity_ref: +0,
+    criminal_handle: -1,
+    posn: vec3(0.0, 0.0, 0.0),
+    timeout: 0,
+    state: EVENT_STATE_0,
+  })
+}
+
+pub struct* EventList(pub {
+  events: Array[Event],
+  first_free_slot_index: N32,
+});
+
+pub fn event_list_new() -> EventList {
+  let e = EventList({
+    events: Array::new(NUMEVENTS, event_new()),
+    first_free_slot_index: 0,
+  });
+  event_list_initialise(&e);
+  e
+}
+
+/// CEventList::Initialise.
+pub fn event_list_initialise(&e: &EventList) {
+  let i = 0;
+  while i < NUMEVENTS {
+    e.events.at(i).assume().* = event_new();
+    i += 1;
+  }
+  e.first_free_slot_index = 0;
+}
+
+/// CEventList::Update.
+pub fn event_list_update(&e: &EventList, &timer: &Timer) {
+  let now = timer_get_time_ms(&timer);
+  e.first_free_slot_index = 0;
+  let i = 0;
+  while i < NUMEVENTS {
+    let ev = e.events.get(i).assume();
+    if ev.event_type == EVENT_NULL {
+      i += 1;
+      continue;
+    }
+    if now > ev.timeout or ev.state == EVENT_STATE_CANDELETE {
+      ev.event_type = EVENT_NULL;
+      ev.state = EVENT_STATE_0;
+    }
+    if ev.state == EVENT_STATE_CLEAR {
+      ev.state = EVENT_STATE_CANDELETE;
+    }
+    e.events.at(i).assume().* = ev;
+    i += 1;
+  }
+}
+
+/// CEventList::RegisterEvent(type, entityType, ent, criminal, timeout).
+/// `entity_ref` replaces pool lookup.  Returns true when a new slot was filled
+/// (reference reports crime only in that case).  Crime reporting is in
+/// `event_list_register_entity_report` so callers without player/wanted state
+/// can still queue events (Fire, etc.).
+pub fn event_list_register_entity(
+  &e: &EventList, &timer: &Timer,
+  event_type: N32, entity_type: N32, entity_ref: I32, posn: Vec3,
+  criminal_handle: I32, timeout: N32,
+) -> Bool {
+  let i = 0;
+  while i < NUMEVENTS {
+    let ev = e.events.get(i).assume();
+    if ev.event_type == event_type and ev.entity_type == entity_type
+      and ev.entity_ref == entity_ref {
+      let mut_ev = ev;
+      mut_ev.timeout = timer_get_time_ms(&timer) + timeout;
+      e.events.at(i).assume().* = mut_ev;
+      return false;
+    }
+    i += 1;
+  }
+
+  let found: I32 = -1;
+  let j: N32 = e.first_free_slot_index;
+  while j < NUMEVENTS and found < +0 {
+    if e.events.get(j).assume().event_type == EVENT_NULL {
+      e.first_free_slot_index = j;
+      found = j as I32;
+    }
+    j += 1;
+  }
+  if found >= +0 {
+    let idx = found as N32;
+    e.events.at(idx).assume().* = Event({
+      event_type,
+      entity_type,
+      entity_ref,
+      criminal_handle,
+      posn,
+      timeout: timer_get_time_ms(&timer) + timeout,
+      state: if event_type == EVENT_GUNSHOT { EVENT_STATE_CLEAR } else { EVENT_STATE_0 },
+    });
+    return true;
+  }
+  false
+}
+
+/// CEventList::RegisterEvent including `ReportCrimeForEvent` when the
+/// criminal handle equals the player ped handle.
+pub fn event_list_register_entity_report(
+  &e: &EventList, &timer: &Timer,
+  event_type: N32, entity_type: N32, entity_ref: I32, posn: Vec3,
+  criminal_handle: I32, timeout: N32, player_ped_handle: I32,
+  player_pos: Vec3, police_nearby: Bool, german_game: Bool,
+  &wanted: &Wanted, &stats: &Stats, frenzy_on_going: Bool, wanted_level_drop: I32,
+) {
+  let added = event_list_register_entity(
+    &e, &timer, event_type, entity_type, entity_ref, posn, criminal_handle, timeout,
+  );
+  if added and criminal_handle >= +0 and criminal_handle == player_ped_handle {
+    event_list_report_crime_for_event(
+      &wanted, &stats, &timer, event_type, entity_ref as N32, player_pos, false,
+      police_nearby, german_game, frenzy_on_going, wanted_level_drop,
+    );
+  }
+}
+
+/// CEventList::RegisterEvent(type, posn, timeout): position-keyed event.
+pub fn event_list_register_pos(
+  &e: &EventList, &timer: &Timer, event_type: N32, posn: Vec3, timeout: N32,
+) {
+  let i = 0;
+  while i < NUMEVENTS {
+    let ev = e.events.get(i).assume();
+    if ev.event_type == event_type
+      and ev.posn.x == posn.x and ev.posn.y == posn.y and ev.posn.z == posn.z
+      and ev.entity_type == EVENT_ENTITY_NONE {
+      let mut_ev = ev;
+      mut_ev.timeout = timer_get_time_ms(&timer) + timeout;
+      e.events.at(i).assume().* = mut_ev;
+      return;
+    }
+    i += 1;
+  }
+  let found: I32 = -1;
+  let j: N32 = e.first_free_slot_index;
+  while j < NUMEVENTS and found < +0 {
+    if e.events.get(j).assume().event_type == EVENT_NULL {
+      e.first_free_slot_index = j;
+      found = j as I32;
+    }
+    j += 1;
+  }
+  if found >= +0 {
+    let idx = found as N32;
+    e.events.at(idx).assume().* = Event({
+      event_type,
+      entity_type: EVENT_ENTITY_NONE,
+      entity_ref: +0,
+      criminal_handle: -1,
+      posn,
+      timeout: timer_get_time_ms(&timer) + timeout,
+      state: if event_type == EVENT_GUNSHOT { EVENT_STATE_CLEAR } else { EVENT_STATE_0 },
+    });
+  }
+}
+
+/// CEventList::GetEvent: first slot matching type.
+pub fn event_list_get_event(&e: &EventList, event_type: N32) -> Option[I32] {
+  let i = 0;
+  while i < NUMEVENTS {
+    if e.events.get(i as N32).assume().event_type == event_type {
+      return Some(i as I32);
+    }
+    i += 1;
+  }
+  None()
+}
+
+/// CEventList::ClearEvent.
+pub fn event_list_clear_event(&e: &EventList, index: I32) {
+  if index < +0 or (index as N32) >= NUMEVENTS { return; }
+  let ev = e.events.get(index as N32).assume();
+  if ev.state != EVENT_STATE_CANDELETE {
+    ev.state = EVENT_STATE_CLEAR;
+    e.events.at(index as N32).assume().* = ev;
+  }
+}
+
+/// CEventList::FindClosestEvent (search radius 60, 3D distance).
+pub fn event_list_find_closest_event(
+  &e: &EventList, event_type: N32, posn: Vec3,
+) -> Option[I32] {
+  let found = false;
+  let best: I32 = -1;
+  let mindist = 60.0;
+  let i = 0;
+  while i < NUMEVENTS {
+    let ev = e.events.get(i as N32).assume();
+    if ev.event_type == event_type {
+      let dist = vec3_length(vec3_sub(posn, ev.posn));
+      if dist < mindist {
+        mindist = dist;
+        found = true;
+        best = i as I32;
+      }
+    }
+    i += 1;
+  }
+  if found { Some(best) } else { None() }
+}
+
+/// Event -> Crime mapping from CEventList::ReportCrimeForEvent.
+pub fn event_list_crime_for_event(event_type: N32) -> N32 {
+  if event_type == EVENT_ASSAULT { return CRIME_HIT_PED; }
+  if event_type == EVENT_RUN_REDLIGHT { return CRIME_RUN_REDLIGHT; }
+  if event_type == EVENT_ASSAULT_POLICE { return CRIME_HIT_COP; }
+  if event_type == EVENT_GUNSHOT { return CRIME_POSSESSION_GUN; }
+  if event_type == EVENT_STEAL_CAR { return CRIME_STEAL_CAR; }
+  if event_type == EVENT_HIT_AND_RUN { return CRIME_RUNOVER_PED; }
+  if event_type == EVENT_HIT_AND_RUN_COP { return CRIME_RUNOVER_COP; }
+  if event_type == EVENT_SHOOT_PED { return CRIME_SHOOT_PED; }
+  if event_type == EVENT_SHOOT_COP { return CRIME_SHOOT_COP; }
+  if event_type == EVENT_EXPLOSION { return CRIME_EXPLOSION; }
+  if event_type == EVENT_PED_SET_ON_FIRE { return CRIME_PED_BURNED; }
+  if event_type == EVENT_COP_SET_ON_FIRE { return CRIME_COP_BURNED; }
+  if event_type == EVENT_CAR_SET_ON_FIRE { return CRIME_VEHICLE_BURNED; }
+  if event_type == EVENT_ASSAULT_NASTYWEAPON { return CRIME_HIT_PED_NASTYWEAPON; }
+  if event_type == EVENT_ASSAULT_NASTYWEAPON_POLICE { return CRIME_HIT_COP_NASTYWEAPON; }
+  CRIME_NONE
+}
+
+/// CEventList::ReportCrimeForEvent (without the GOODBOY ped-chase shortcut).
+pub fn event_list_report_crime_for_event(
+  &wanted: &Wanted, &stats: &Stats, &timer: &Timer,
+  event_type: N32, crime_id: N32, player_pos: Vec3, cops_dont_care: Bool,
+  police_nearby: Bool, german_game: Bool,
+  frenzy_on_going: Bool, wanted_level_drop: I32,
+) {
+  let crime = event_list_crime_for_event(event_type);
+  if crime == CRIME_NONE { return; }
+  let immediate = police_nearby
+    or (german_game and (crime == CRIME_SHOOT_PED or crime == CRIME_SHOOT_COP
+      or crime == CRIME_COP_BURNED or crime == CRIME_VEHICLE_BURNED));
+  if immediate {
+    wanted_register_crime_immediately(&wanted, crime, player_pos, crime_id,
+      cops_dont_care, &timer, &stats, frenzy_on_going, wanted_level_drop);
+    wanted_set_wanted_level_no_drop(&wanted, 1, &timer, &stats);
+  } else {
+    wanted_register_crime(&wanted, crime, player_pos, crime_id,
+      cops_dont_care, &timer);
+  }
+  if event_type == EVENT_ASSAULT_POLICE {
+    wanted_set_wanted_level_no_drop(&wanted, 1, &timer, &stats);
+  }
+  if event_type == EVENT_SHOOT_COP or event_type == EVENT_ASSAULT_NASTYWEAPON_POLICE {
+    wanted_set_wanted_level_no_drop(&wanted, 2, &timer, &stats);
+  }
+}

@@ -1,0 +1,425 @@
+/// reVC `core/Fire.cpp` / `Fire.h` (CFire, CFireManager).
+///
+/// Fire lifecycle, timers, script fires, finding/extinguishing, water
+/// countdown, event registration and RNG timing are ported faithfully.
+/// Entity position/damage/state side effects, particle/light/shadow/audio
+/// rendering hooks and CCarAI/Ped flee state are externalized/deferred (see
+/// slop/REVC_PARITY_CORE_SYSTEMS.md).
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_sub, vec3_length_sq};
+use #revc::core::timer::{Timer, timer_get_time_ms, timer_get_time_step};
+use #revc::core::general::{
+  RandomState, random_new, random_range_i32, random_get_number,
+};
+use #revc::core::event_list::{
+  EventList, EVENT_FIRE, EVENT_PED_SET_ON_FIRE, EVENT_COP_SET_ON_FIRE,
+  EVENT_CAR_SET_ON_FIRE, EVENT_ENTITY_NONE, EVENT_ENTITY_PED, EVENT_ENTITY_VEHICLE,
+  event_list_register_pos, event_list_register_entity,
+};
+
+pub const NUM_FIRES: N32 = 40;
+pub const MAX_FIREMEN_ATTENDING: N32 = 2;
+
+pub struct* Fire(pub {
+  is_ongoing: Bool,
+  is_script_fire: Bool,
+  propagation_flag: Bool,
+  audio_set: Bool,
+  pos: Vec3,
+  entity_handle: I32,
+  entity_type: N32,
+  source_handle: I32,
+  extinguish_time: N32,
+  start_time: N32,
+  next_time_to_add_flames: N32,
+  strength: F32,
+  water_extinguish_countdown: F32,
+  extinguished_with_water: Bool,
+});
+
+pub fn fire_new() -> Fire {
+  Fire({
+    is_ongoing: false,
+    is_script_fire: false,
+    propagation_flag: true,
+    audio_set: true,
+    pos: vec3(0.0, 0.0, 0.0),
+    entity_handle: -1,
+    entity_type: EVENT_ENTITY_NONE,
+    source_handle: -1,
+    extinguish_time: 0,
+    start_time: 0,
+    next_time_to_add_flames: 0,
+    strength: 0.8,
+    water_extinguish_countdown: 1.0,
+    extinguished_with_water: false,
+  })
+}
+
+pub struct* FireManager(pub {
+  total_fires: N32,
+  fires: Array[Fire],
+  rng: RandomState,
+  last_steam_pos: Vec3,
+});
+
+pub fn fire_manager_new() -> FireManager {
+  FireManager({
+    total_fires: 0,
+    fires: Array::new(NUM_FIRES, fire_new()),
+    rng: random_new(),
+    last_steam_pos: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+/// CFireManager::GetNextFreeFire.
+pub fn fire_manager_get_next_free_fire(&m: &FireManager) -> I32 {
+  let i = 0;
+  while i < NUM_FIRES {
+    let f = m.fires.get(i).assume();
+    if !f.is_ongoing and !f.is_script_fire { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+fn fire_report_this_fire(&m: &FireManager, idx: N32, &timer: &Timer, &events: &EventList) {
+  m.total_fires += 1;
+  let f = m.fires.get(idx).assume();
+  let _ = event_list_register_pos(&events, &timer, EVENT_FIRE, f.pos, 1000);
+}
+
+/// CFire::Extinguish (entity ped/vehicle pointer clearing deferred).
+pub fn fire_extinguish(&m: &FireManager, idx: N32) {
+  let f = m.fires.get(idx).assume();
+  if f.is_ongoing {
+    if !f.is_script_fire { m.total_fires -= 1; }
+    f.extinguish_time = 0;
+    f.is_ongoing = false;
+    f.extinguished_with_water = false;
+    f.entity_handle = -1;
+    f.entity_type = EVENT_ENTITY_NONE;
+    m.fires.at(idx).assume().* = f;
+  }
+}
+
+/// CFire::ProcessFire (timers/extinguish; damage/flames/particles deferred).
+pub fn fire_process(&m: &FireManager, idx: N32, &timer: &Timer) {
+  let time_step = timer_get_time_step(&timer);
+  let now = timer_get_time_ms(&timer);
+  let f = m.fires.get(idx).assume();
+  if !f.is_ongoing { return; }
+  let mut_wc = 0.002 * time_step + f.water_extinguish_countdown;
+  f.water_extinguish_countdown = if mut_wc > 1.0 { 1.0 } else { mut_wc };
+
+  if now > f.next_time_to_add_flames {
+    let delay: N32 = if f.water_extinguish_countdown < 0.3 { 400 } else { if f.water_extinguish_countdown < 0.7 { 200 } else { 80 } };
+    f.next_time_to_add_flames = now + delay;
+  }
+  if now < f.extinguish_time or f.is_script_fire {
+    if now > f.start_time {
+      f.start_time = now + 400;
+    }
+  } else {
+    m.fires.at(idx).assume().* = f;
+    fire_extinguish(&m, idx);
+    return;
+  }
+  m.fires.at(idx).assume().* = f;
+}
+
+/// CFireManager::Update.
+pub fn fire_manager_update(&m: &FireManager, &timer: &Timer) {
+  let i = 0;
+  while i < NUM_FIRES {
+    if m.fires.get(i).assume().is_ongoing {
+      fire_process(&m, i, &timer);
+    }
+    i += 1;
+  }
+}
+
+/// CFireManager::StartFire(pos, size, propagation).
+pub fn fire_manager_start_fire_at(
+  &m: &FireManager, pos: Vec3, size: F32, propagation: N32,
+  &timer: &Timer, &events: &EventList,
+) -> I32 {
+  let free = fire_manager_get_next_free_fire(&m);
+  if free < +0 { return -1; }
+  let idx = free as N32;
+  let now = timer_get_time_ms(&timer);
+  let mut_f = m.fires.get(idx).assume();
+  mut_f.is_ongoing = true;
+  mut_f.is_script_fire = false;
+  mut_f.propagation_flag = propagation != 0;
+  mut_f.audio_set = true;
+  mut_f.pos = pos;
+  mut_f.extinguish_time = now + 10000;
+  mut_f.start_time = now + 400;
+  mut_f.entity_handle = -1;
+  mut_f.entity_type = EVENT_ENTITY_NONE;
+  mut_f.source_handle = -1;
+  mut_f.next_time_to_add_flames = 0;
+  m.fires.at(idx).assume().* = mut_f;
+  fire_report_this_fire(&m, idx, &timer, &events);
+  let mut_f2 = m.fires.get(idx).assume();
+  mut_f2.strength = size;
+  mut_f2.extinguished_with_water = false;
+  m.fires.at(idx).assume().* = mut_f2;
+  free
+}
+
+/// CFireManager::StartFire(entityOnFire, fleeFrom, strength, propagation).
+/// `entity_type` is EVENT_ENTITY_PED or EVENT_ENTITY_VEHICLE; `ped_in_control`
+/// and `vehicle_engine_too_damaged` supply the external entity guards.
+pub fn fire_manager_start_fire_entity(
+  &m: &FireManager, entity_type: N32, entity_handle: I32, entity_pos: Vec3,
+  flee_from: I32, strength: F32, propagation: N32,
+  ped_in_control: Bool, vehicle_engine_too_damaged: Bool,
+  is_player_ped: Bool, is_cop_ped: Bool,
+  &timer: &Timer, &events: &EventList,
+) -> I32 {
+  // existing per-entity fire check
+  let existing: I32 = -1;
+  let k = 0;
+  while k < NUM_FIRES and existing < +0 {
+    let ef = m.fires.get(k).assume();
+    if ef.is_ongoing and ef.entity_handle == entity_handle and ef.entity_type == entity_type {
+      existing = k as I32;
+    }
+    k += 1;
+  }
+  if existing >= +0 { return -1; }
+  if entity_type == EVENT_ENTITY_PED and !ped_in_control { return -1; }
+  if entity_type == EVENT_ENTITY_VEHICLE and vehicle_engine_too_damaged { return -1; }
+
+  let free = fire_manager_get_next_free_fire(&m);
+  if free < +0 { return -1; }
+  let idx = free as N32;
+  let now = timer_get_time_ms(&timer);
+  let mut_f = m.fires.get(idx).assume();
+  mut_f.is_ongoing = true;
+  mut_f.extinguished_with_water = false;
+  mut_f.is_script_fire = false;
+  mut_f.pos = entity_pos;
+
+  if entity_type == EVENT_ENTITY_PED and is_player_ped {
+    mut_f.extinguish_time = now + 3333;
+  } else { if entity_type == EVENT_ENTITY_VEHICLE {
+    let r = random_range_i32(&m.rng, +4000, +5000);
+    mut_f.extinguish_time = now + (r as N32);
+  } else {
+    let r = random_range_i32(&m.rng, +10000, +11000);
+    mut_f.extinguish_time = now + (r as N32);
+  } }
+  mut_f.start_time = now + 400;
+  mut_f.entity_handle = entity_handle;
+  mut_f.entity_type = entity_type;
+  mut_f.source_handle = flee_from;
+  m.fires.at(idx).assume().* = mut_f;
+
+  if entity_type == EVENT_ENTITY_PED and flee_from >= +0 {
+    if is_cop_ped {
+      let _ = event_list_register_entity(&events, &timer, EVENT_COP_SET_ON_FIRE,
+        EVENT_ENTITY_PED, entity_handle, entity_pos, flee_from, 10000);
+    } else {
+      let _ = event_list_register_entity(&events, &timer, EVENT_PED_SET_ON_FIRE,
+        EVENT_ENTITY_PED, entity_handle, entity_pos, flee_from, 10000);
+    }
+  } else { if entity_type == EVENT_ENTITY_VEHICLE and flee_from >= +0 {
+    let _ = event_list_register_entity(&events, &timer, EVENT_CAR_SET_ON_FIRE,
+      EVENT_ENTITY_VEHICLE, entity_handle, entity_pos, flee_from, 10000);
+  } }
+
+  fire_report_this_fire(&m, idx, &timer, &events);
+  let mut_f2 = m.fires.get(idx).assume();
+  mut_f2.next_time_to_add_flames = 0;
+  mut_f2.strength = strength;
+  mut_f2.propagation_flag = propagation != 0;
+  mut_f2.audio_set = true;
+  m.fires.at(idx).assume().* = mut_f2;
+  free
+}
+
+pub struct* FireFindResult(pub {
+  index: I32,
+  distance: F32,
+});
+
+/// CFireManager::FindNearestFire.
+pub fn fire_manager_find_nearest_fire(
+  &m: &FireManager, vec_pos: Vec3,
+) -> FireFindResult {
+  let fire_id: I32 = -1;
+  let min_distance = 999999.0;
+  let j = 0;
+  while j < NUM_FIRES {
+    let f = m.fires.get(j).assume();
+    if f.is_ongoing and !f.is_script_fire {
+      let d = vec3_sub(f.pos, vec_pos);
+      let distance = (d.x * d.x + d.y * d.y).sqrt();
+      if distance < min_distance {
+        min_distance = distance;
+        fire_id = j as I32;
+      }
+    }
+    j += 1;
+  }
+  FireFindResult({ index: fire_id, distance: min_distance })
+}
+
+/// CFireManager::FindFurthestFire_NeverMindFireMen.
+pub fn fire_manager_find_furthest_fire(
+  &m: &FireManager, coords: Vec3, min_range: F32, max_range: F32,
+) -> I32 {
+  let furthest: I32 = -1;
+  let last_dist = 0.0;
+  let i = 0;
+  while i < NUM_FIRES {
+    let f = m.fires.get(i).assume();
+    if f.is_ongoing and !f.is_script_fire {
+      let d = vec3_sub(f.pos, coords);
+      let fire_dist = (d.x * d.x + d.y * d.y).sqrt();
+      if fire_dist > min_range and fire_dist < max_range and fire_dist > last_dist {
+        last_dist = fire_dist;
+        furthest = i as I32;
+      }
+    }
+    i += 1;
+  }
+  furthest
+}
+
+/// CFireManager::GetTotalActiveFires.
+pub fn fire_manager_get_total_active_fires(&m: &FireManager) -> N32 {
+  m.total_fires
+}
+
+/// CFireManager::ExtinguishPoint.
+pub fn fire_manager_extinguish_point(&m: &FireManager, point: Vec3, range: F32) {
+  let i = 0;
+  let r2 = range * range;
+  while i < NUM_FIRES {
+    let f = m.fires.get(i).assume();
+    if f.is_ongoing {
+      let d = vec3_sub(point, f.pos);
+      if vec3_length_sq(d) < r2 {
+        fire_extinguish(&m, i);
+      }
+    }
+    i += 1;
+  }
+}
+
+/// CFireManager::ExtinguishPointWithWater.
+pub fn fire_manager_extinguish_point_with_water(
+  &m: &FireManager, point: Vec3, range: F32, &timer: &Timer,
+) -> Bool {
+  let i: N32 = 0;
+  let found = false;
+  let stop = false;
+  while i < NUM_FIRES and !stop {
+    let f = m.fires.get(i).assume();
+    if f.is_ongoing {
+      let d = vec3_sub(point, f.pos);
+      if vec3_length_sq(d) < range * range {
+        found = true;
+        stop = true;
+      }
+    }
+    if !found {
+      i += 1;
+      if i >= NUM_FIRES { return false; }
+    }
+  }
+  if !found { return false; }
+  let time_step = timer_get_time_step(&timer);
+  let f = m.fires.get(i).assume();
+  f.water_extinguish_countdown -= 0.012 * time_step;
+  let r0 = random_get_number(&m.rng);
+  let r1 = random_get_number(&m.rng);
+  let r2 = random_get_number(&m.rng);
+  let sx = (((r0 as I32) - +128) as F32) * 3.1 / 200.0;
+  let sy = (((r1 as I32) - +128) as F32) * 3.1 / 200.0;
+  let sz = (r2 as F32) / 200.0;
+  m.last_steam_pos = vec3(f.pos.x + sx, f.pos.y + sy, f.pos.z + sz);
+  f.extinguished_with_water = true;
+  m.fires.at(i).assume().* = f;
+  if m.fires.get(i).assume().water_extinguish_countdown < 0.0 {
+    fire_extinguish(&m, i);
+  }
+  true
+}
+
+/// CFireManager::StartScriptFire.  Target existing fire is extinguished first;
+/// engine-damage mutation on target cars is external/deferred.
+pub fn fire_manager_start_script_fire(
+  &m: &FireManager, pos: Vec3, target_type: N32, target_handle: I32,
+  strength: F32, propagation: N32, &timer: &Timer,
+) -> I32 {
+  if target_handle >= +0 {
+    let j = 0;
+    while j < NUM_FIRES {
+      let f = m.fires.get(j).assume();
+      if f.is_ongoing and f.entity_handle == target_handle {
+        fire_extinguish(&m, j as N32);
+      }
+      j += 1;
+    }
+  }
+  let free = fire_manager_get_next_free_fire(&m);
+  if free < +0 { return -1; }
+  let idx = free as N32;
+  let now = timer_get_time_ms(&timer);
+  let f = m.fires.get(idx).assume();
+  f.is_ongoing = true;
+  f.is_script_fire = true;
+  f.propagation_flag = propagation != 0;
+  f.audio_set = true;
+  f.pos = pos;
+  f.start_time = now + 400;
+  f.entity_handle = target_handle;
+  f.entity_type = target_type;
+  f.extinguished_with_water = false;
+  f.source_handle = -1;
+  f.next_time_to_add_flames = 0;
+  f.strength = strength;
+  f.water_extinguish_countdown = 1.0;
+  m.fires.at(idx).assume().* = f;
+  free
+}
+
+/// CFireManager::IsScriptFireExtinguish.
+pub fn fire_manager_is_script_fire_extinguish(&m: &FireManager, index: I32) -> Bool {
+  if index < +0 or (index as N32) >= NUM_FIRES { return true; }
+  !m.fires.get(index as N32).assume().is_ongoing
+}
+
+/// CFireManager::RemoveAllScriptFires.
+pub fn fire_manager_remove_all_script_fires(&m: &FireManager) {
+  let i = 0;
+  while i < NUM_FIRES {
+    if m.fires.get(i).assume().is_script_fire {
+      fire_manager_remove_script_fire(&m, i as I32);
+    }
+    i += 1;
+  }
+}
+
+/// CFireManager::RemoveScriptFire.
+pub fn fire_manager_remove_script_fire(&m: &FireManager, index: I32) {
+  if index < +0 or (index as N32) >= NUM_FIRES { return; }
+  let idx = index as N32;
+  fire_extinguish(&m, idx);
+  let f = m.fires.get(idx).assume();
+  f.is_script_fire = false;
+  m.fires.at(idx).assume().* = f;
+}
+
+/// CFireManager::SetScriptFireAudio.
+pub fn fire_manager_set_script_fire_audio(&m: &FireManager, index: I32, state: Bool) {
+  if index < +0 or (index as N32) >= NUM_FIRES { return; }
+  let f = m.fires.get(index as N32).assume();
+  f.audio_set = state;
+  m.fires.at(index as N32).assume().* = f;
+}
