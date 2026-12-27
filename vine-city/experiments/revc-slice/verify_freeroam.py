@@ -211,9 +211,29 @@ def check_runtime_wiring(r: Results, s: dict):
     r.check("runtime.freeroam_hud_authentic_assets_log",
             "freeroam_hud radar_tiles=64 count=64" in log
             and "colt45_icon=true" in log
+            and "hud_assets textures=" in log and "text=true" in log
             and "freeroam_hud_runtime tiles=64 tiles_count=64" in log
             and "colt45=true" in log,
             "freeroam HUD asset/runtime log markers present")
+    r.check("runtime.script_blip_source_and_owned_runtime_wired",
+            all(tok in play for tok in (
+                "hud_runtime_sync_owned_script_blips",
+                "hud_runtime_set_player_z",
+                "hud_assets_load_text_gxt", "TEXT/american.gxt"))
+            and all(tok in freeroam for tok in (
+                "hud_runtime_sync_owned_script_blips",
+                "hud_runtime_set_player_z",
+                "hud_assets_load_text_gxt", "TEXT/american.gxt"))
+            and all(tok in bridge for tok in (
+                "script_runtime_new", "script: ScriptRuntime",
+                "hud_runtime_sync_owned_script_blips",
+                "hud_runtime_sync_script_blips_at",
+                "radar_blip_from_script_at", "player_z",
+                "radius", "source_handle")),
+            "HudRuntime owns ScriptRuntime blip source and play/freeroam sync it per frame")
+    r.check("runtime.freeroam_script_blips_empty_reference_consistent",
+            "script_blips=0" in log,
+            "default free-roam has no active script blips (no invented radar traces)")
 
 def check_unit_logs(r: Results):
     for name, marker in UNIT_MARKERS:
