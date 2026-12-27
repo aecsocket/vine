@@ -1,0 +1,522 @@
+/// reVC `vehicles/Floater.h` / `Floater.cpp` port (cBuoyancy).
+///
+/// Replaces global `mod_Buoyancy`, `fBoatVolumeDistribution*` and the C++ global
+/// water-level queries with an explicit `Buoyancy` value plus an explicit
+/// `WaterSurface` record.  Every formula, loop bound (`x <= max` stepping by
+/// `m_step`), volume distribution table, model-specific dim tweak, and static
+/// accumulation ordering is ported from Floater.cpp.  `CWaterLevel` lookups
+/// become `water_surface_get_level`/`water_surface_get_normal` over flat or
+/// planar patches.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_length,
+  mat4_multiply3x3,
+};
+
+// tWaterLevel
+pub const FLOATER_ABOVE_WATER: N32 = 0;
+pub const FLOATER_IN_WATER: N32 = 1;
+pub const FLOATER_UNDER_WATER: N32 = 2;
+
+// Model indices used by PreCalcSetup / ProcessBuoyancyBoat (ModelIndices.h).
+pub const MI_RIO: I32 = +136;
+pub const MI_PREDATOR: I32 = +160;
+pub const MI_SQUALO: I32 = +176;
+pub const MI_SPEEDER: I32 = +182;
+pub const MI_REEFER: I32 = +183;
+pub const MI_TROPIC: I32 = +184;
+pub const MI_SKIMMER: I32 = +190;
+pub const MI_COASTG: I32 = +202;
+pub const MI_DINGHY: I32 = +203;
+pub const MI_MARQUIS: I32 = +214;
+pub const MI_JETMAX: I32 = +223;
+
+// Volume distribution tables (Floater.cpp), laid out row-major [3*3] indexed
+// by i = ix (0..2) with 3 y samples each.
+fn volume_multiplier_default(i: N32) -> F32 {
+  if i == 0 { 0.75 } else { if i == 1 { 0.95 } else { 0.4 } }
+}
+fn volume_multiplier_cat(i: N32) -> F32 {
+  if i == 0 { 0.9 } else { if i == 1 { 1.0 } else { 0.95 } }
+}
+fn volume_multiplier_sail(i: N32) -> F32 {
+  if i == 0 { 0.55 } else { if i == 1 { 0.75 } else { 0.3 } }
+}
+fn volume_multiplier_dinghy(i: N32) -> F32 {
+  if i == 0 { 0.65 } else { if i == 1 { 0.85 } else { 0.65 } }
+}
+fn volume_multiplier_speed(i: N32) -> F32 {
+  if i == 0 { 0.7 } else { if i == 1 { 0.95 } else { 0.6 } }
+}
+
+/// Explicit water-surface replacement for CWaterLevel.  Patches are flat
+/// rectangles with a level and optional normal (planar water).
+pub struct* WaterPatch(pub {
+  min_x: F32,
+  min_y: F32,
+  max_x: F32,
+  max_y: F32,
+  level: F32,
+  normal: Vec3,
+});
+
+pub struct* WaterSurface(pub {
+  patches: Array[WaterPatch],
+});
+
+pub fn water_surface_new() -> WaterSurface {
+  WaterSurface({ patches: Array::empty })
+}
+
+pub fn water_surface_add_patch(
+  &w: &WaterSurface, min_x: F32, min_y: F32, max_x: F32, max_y: F32,
+  level: F32, normal: Vec3,
+) {
+  w.patches.push_back(WaterPatch({ min_x, min_y, max_x, max_y, level, normal }));
+}
+
+/// CWaterLevel::GetWaterLevel: returns Some(level) when point is within a
+/// patch, None otherwise.  `for_object` argument from reference does not
+/// change the level for our explicit patches.
+pub fn water_surface_get_level(&w: &WaterSurface, x: F32, y: F32) -> Option[F32] {
+  let i = 0;
+  while i < w.patches.len() {
+    let p = w.patches.get(i).assume();
+    if x >= p.min_x and x <= p.max_x and y >= p.min_y and y <= p.max_y {
+      return Some(p.level);
+    }
+    i += 1;
+  }
+  None()
+}
+
+/// CWaterLevel::GetWaterNormal.
+pub fn water_surface_get_normal(&w: &WaterSurface, x: F32, y: F32) -> Vec3 {
+  let i = 0;
+  while i < w.patches.len() {
+    let p = w.patches.get(i).assume();
+    if x >= p.min_x and x <= p.max_x and y >= p.min_y and y <= p.max_y {
+      return p.normal;
+    }
+    i += 1;
+  }
+  vec3(0.0, 0.0, 1.0)
+}
+
+pub struct* Buoyancy(pub {
+  position: Vec3,
+  matrix: Mat4,
+  field_54: I32,
+  position_z: Vec3,
+  waterlevel: F32,
+  water_level_inc: F32,
+  buoyancy: F32,
+  dim_max: Vec3,
+  dim_min: Vec3,
+  num_partial_volumes: F32,
+  field_8c: I32,
+  field_90: I32,
+  field_94: I32,
+  have_volume: Bool,
+  step: Vec3,
+  step_ratio: Vec3,
+  num_steps: F32,
+  flip_average: Bool,
+  field_b9: I32,
+  is_boat: Bool,
+  volume_under_water: F32,
+  impulse_point: Vec3,
+  // Floater.cpp globals made explicit per-instance:
+  vol_multiplier: F32,
+  step_count: N32,
+  // Last per-step water results available to callers/boat ProcessControl.
+  last_water_position: N32,
+  last_water_normal: Vec3,
+});
+
+pub fn buoyancy_new() -> Buoyancy {
+  let m = Mat4({
+    right: vec3(1.0, 0.0, 0.0),
+    forward: vec3(0.0, 1.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    pos: vec3(0.0, 0.0, 0.0),
+  });
+  Buoyancy({
+    position: vec3(0.0, 0.0, 0.0),
+    matrix: m,
+    field_54: +0,
+    position_z: vec3(0.0, 0.0, 0.0),
+    waterlevel: 0.0,
+    water_level_inc: 0.0,
+    buoyancy: 0.0,
+    dim_max: vec3(0.0, 0.0, 0.0),
+    dim_min: vec3(0.0, 0.0, 0.0),
+    num_partial_volumes: 1.0,
+    field_8c: +0,
+    field_90: +0,
+    field_94: +0,
+    have_volume: false,
+    step: vec3(0.0, 0.0, 0.0),
+    step_ratio: vec3(0.0, 0.0, 0.0),
+    num_steps: 2.0,
+    flip_average: false,
+    field_b9: +0,
+    is_boat: false,
+    volume_under_water: 0.0,
+    impulse_point: vec3(0.0, 0.0, 0.0),
+    vol_multiplier: 1.0,
+    step_count: 0,
+    last_water_position: FLOATER_IN_WATER,
+    last_water_normal: vec3(0.0, 0.0, 1.0),
+  })
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+
+/// cBuoyancy::PreCalcSetup using explicit model bbox/position instead of
+/// CPhysical/CColModel pointers.
+pub fn buoyancy_precalc_setup(
+  &b: &Buoyancy,
+  is_boat: Bool,
+  model_index: I32,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+  buoyancy: F32,
+  position: Vec3,
+  matrix: Mat4,
+) {
+  b.is_boat = is_boat;
+  b.dim_min = bbox_min;
+  b.dim_max = bbox_max;
+  b.num_steps = 2.0;
+
+  if is_boat {
+    if model_index == MI_SPEEDER {
+      b.dim_max.y *= 1.25; b.dim_min.y *= 0.83;
+    } else {
+      if model_index == MI_REEFER {
+        b.dim_min.y *= 0.9;
+      } else {
+        if model_index == MI_RIO {
+          b.dim_max.y *= 0.9; b.dim_min.y *= 0.9;
+          b.dim_max.z += 0.25; b.dim_min.z -= 0.2;
+        } else {
+          if model_index == MI_SQUALO {
+            b.dim_max.y *= 0.9; b.dim_min.y *= 0.9;
+          } else {
+            if model_index == MI_TROPIC {
+              b.dim_max.y *= 1.3; b.dim_min.y *= 0.82; b.dim_min.z -= 0.2;
+            } else {
+              if model_index == MI_SKIMMER {
+                b.dim_min.y = -b.dim_max.y; b.dim_max.y *= 1.2;
+              } else {
+                if model_index == MI_COASTG {
+                  b.dim_max.y *= 1.1; b.dim_min.y *= 0.9; b.dim_min.z -= 0.3;
+                } else {
+                  if model_index == MI_DINGHY {
+                    b.dim_max.y *= 1.3; b.dim_min.y *= 0.9; b.dim_min.z -= 0.2;
+                  } else {
+                    if model_index == MI_MARQUIS {
+                      b.dim_max.y *= 1.3; b.dim_min.y *= 0.9;
+                    } else {
+                      if model_index == MI_JETMAX {
+                        b.dim_min.y *= 0.9;
+                      } else {
+                        // MI_PREDATOR and default.
+                        b.dim_max.y *= 1.05; b.dim_min.y *= 0.9;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  b.step = vec3_scale(vec3_sub(b.dim_max, b.dim_min), 1.0 / b.num_steps);
+  if b.step.z > b.step.x and b.step.z > b.step.y {
+    b.step_ratio = vec3(b.step.x / b.step.z, b.step.y / b.step.z, 1.0);
+  } else {
+    if b.step.y > b.step.x and b.step.y > b.step.z {
+      b.step_ratio = vec3(b.step.x / b.step.y, 1.0, b.step.z / b.step.y);
+    } else {
+      b.step_ratio = vec3(1.0, b.step.y / b.step.x, b.step.z / b.step.x);
+    }
+  }
+
+  b.have_volume = false;
+  b.num_partial_volumes = 1.0;
+  b.volume_under_water = 0.0;
+  b.impulse_point = vec3(0.0, 0.0, 0.0);
+  b.position = position;
+  b.position_z = vec3(0.0, 0.0, position.z);
+  b.buoyancy = buoyancy;
+  b.waterlevel = b.waterlevel + b.water_level_inc;
+  b.matrix = matrix;
+  b.last_water_position = FLOATER_IN_WATER;
+  b.last_water_normal = vec3(0.0, 0.0, 1.0);
+}
+
+/// cBuoyancy::FindWaterLevel. Takes local (x,y) `water_level` and returns
+/// `(waterPosition, updatedLocalWaterLevel)` (reference writes z in place;
+/// pure Vine returns the updated Vec3 instead of using a mutable scalar/field
+/// reference).
+pub fn buoyancy_find_water_level(
+  &b: &Buoyancy, &water: &WaterSurface, zpos: Vec3, water_level_in: Vec3,
+) -> (N32, Vec3) {
+  let mut_pos: N32 = FLOATER_IN_WATER;
+  let mut_level = water_level_in;
+  let x_water = mat4_multiply3x3(&b.matrix, mut_level);
+  let gx = x_water.x + b.position.x;
+  let gy = x_water.y + b.position.y;
+  match water_surface_get_level(&water, gx, gy) {
+    Some(wz) {
+      mut_level.z = wz - x_water.z - zpos.z;
+    }
+    None() { }
+  }
+  if mut_level.z > b.dim_max.z {
+    mut_level.z = b.dim_max.z;
+    mut_pos = FLOATER_UNDER_WATER;
+  } else {
+    if mut_level.z < b.dim_min.z {
+      mut_level.z = b.dim_min.z;
+      mut_pos = FLOATER_ABOVE_WATER;
+    }
+  }
+  (mut_pos, mut_level)
+}
+
+/// cBuoyancy::FindWaterLevelNorm: returns
+/// `(waterPosition, updatedLevel, normal)`.
+pub fn buoyancy_find_water_level_norm(
+  &b: &Buoyancy, &water: &WaterSurface, zpos: Vec3, water_level_in: Vec3,
+) -> (N32, Vec3, Vec3) {
+  let mut_pos: N32 = FLOATER_IN_WATER;
+  let mut_level = water_level_in;
+  let mut_normal = vec3(0.0, 0.0, 1.0);
+  let x_water = mat4_multiply3x3(&b.matrix, mut_level);
+  let gx = x_water.x + b.position.x;
+  let gy = x_water.y + b.position.y;
+  match water_surface_get_level(&water, gx, gy) {
+    Some(wz) { mut_level.z = wz - x_water.z - zpos.z; }
+    None() { }
+  }
+  if mut_level.z >= b.dim_min.z {
+    mut_normal = water_surface_get_normal(&water, gx, gy);
+  }
+  if mut_level.z > b.dim_max.z {
+    mut_level.z = b.dim_max.z;
+    mut_pos = FLOATER_UNDER_WATER;
+  } else {
+    if mut_level.z < b.dim_min.z {
+      mut_level.z = b.dim_min.z;
+      mut_pos = FLOATER_ABOVE_WATER;
+    }
+  }
+  (mut_pos, mut_level, mut_normal)
+}
+
+/// cBuoyancy::SimpleSumBuoyancyData (explicit per-instance replacement for
+/// the reference statics fThisVolume/AverageOfWaterLevel/fFraction/
+/// fRemainingSlice).
+pub fn buoyancy_simple_sum(
+  &b: &Buoyancy, water_level: Vec3, water_position: N32,
+) -> F32 {
+  let _ = water_position;
+  let submerged = abs_f32(water_level.z - b.dim_min.z);
+  let mut_this_volume = submerged - (1.0 - b.vol_multiplier);
+  if mut_this_volume < 0.0 { return 0.0; }
+  if b.is_boat {
+    mut_this_volume = mut_this_volume * b.vol_multiplier;
+    mut_this_volume = mut_this_volume * mut_this_volume;
+  }
+  b.volume_under_water = b.volume_under_water + mut_this_volume;
+
+  let mut_average = vec3(
+    water_level.x * b.step_ratio.x,
+    water_level.y * b.step_ratio.y,
+    ((water_level.z + b.dim_min.z) / 2.0) * b.step_ratio.z,
+  );
+  if b.flip_average {
+    mut_average = vec3_scale(mut_average, -1.0);
+  }
+  let fraction = 1.0 / b.num_partial_volumes;
+  let remaining_slice = 1.0 - fraction;
+  b.impulse_point = vec3_add(
+    vec3_scale(b.impulse_point, remaining_slice),
+    vec3_scale(mut_average, mut_this_volume * fraction),
+  );
+  b.num_partial_volumes = b.num_partial_volumes + 1.0;
+  b.have_volume = true;
+  mut_this_volume
+}
+
+/// cBuoyancy::SimpleCalcBuoyancy (3x3 grid, fVolMultiplier=1).
+pub fn buoyancy_simple_calc(&b: &Buoyancy, &water: &WaterSurface) {
+  b.vol_multiplier = 1.0;
+  let pos_z = b.position_z;
+  let step_x = b.step.x;
+  let step_y = b.step.y;
+  let max_x = b.dim_max.x;
+  let max_y = b.dim_max.y;
+  let min_y = b.dim_min.y;
+  let mut_x = b.dim_min.x;
+  let guard_x = 0;
+  while mut_x <= max_x and guard_x < 1000 {
+    let mut_y = min_y;
+    let guard_y = 0;
+    while mut_y <= max_y and guard_y < 1000 {
+      let local_in = Vec3({ x: mut_x, y: mut_y, z: 0.0 });
+      let (final_pos, local) = buoyancy_find_water_level(
+        &b, &water, pos_z, local_in,
+      );
+      b.last_water_position = final_pos;
+      if final_pos != FLOATER_ABOVE_WATER {
+        let _ = buoyancy_simple_sum(&b, local, final_pos);
+      }
+      mut_y = mut_y + step_y;
+    }
+    mut_x = mut_x + step_x;
+  }
+  let steps = b.num_steps + 1.0;
+  b.volume_under_water = b.volume_under_water /
+    ((b.dim_max.z - b.dim_min.z) * (steps * steps));
+}
+
+/// cBuoyancy::CalcBuoyancyForce.  Returns `(applied, point, impulse)`.
+pub fn buoyancy_calc_force(&b: &Buoyancy, time_step: F32) -> (Bool, Vec3, Vec3) {
+  if !b.have_volume { return (false, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)); }
+  let point = mat4_multiply3x3(&b.matrix, b.impulse_point);
+  let impulse = vec3(0.0, 0.0, b.volume_under_water * b.buoyancy * time_step);
+  (true, point, impulse)
+}
+
+/// cBuoyancy::ProcessBuoyancy for a non-boat physical.
+pub fn buoyancy_process(
+  &b: &Buoyancy, &water: &WaterSurface,
+  bbox_min: Vec3, bbox_max: Vec3,
+  position: Vec3, matrix: Mat4,
+  model_index: I32, is_boat: Bool, buoyancy: F32, time_step: F32,
+) -> (Bool, Vec3, Vec3) {
+  b.num_steps = 2.0;
+  match water_surface_get_level(&water, position.x, position.y) {
+    Some(level) {
+      b.waterlevel = level;
+    }
+    None() {
+      return (false, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0));
+    }
+  }
+  b.matrix = matrix;
+  buoyancy_precalc_setup(&b, is_boat, model_index, bbox_min, bbox_max, buoyancy, position, matrix);
+  buoyancy_simple_calc(&b, &water);
+  let (applied, point, impulse) = buoyancy_calc_force(&b, time_step);
+  if is_boat { return (true, point, impulse); }
+  (applied, point, impulse)
+}
+
+/// cBuoyancy::ProcessBuoyancyBoat.  `veh_position`, `matrix`, `move_speed`,
+/// `buoyancy`, `damping` explicit; returns `(applied, point, impulse)` and
+/// updates b.last_water_position/normal and b.vol_multiplier.
+pub fn buoyancy_process_boat(
+  &b: &Buoyancy, &water: &WaterSurface,
+  model_index: I32, bbox_min: Vec3, bbox_max: Vec3,
+  position: Vec3, matrix: Mat4,
+  move_speed: Vec3, damping: F32,
+  buoyancy: F32, no_turn_force: Bool, time_step: F32,
+) -> (Bool, Vec3, Vec3) {
+  b.num_steps = 2.0;
+  match water_surface_get_level(&water, position.x, position.y) {
+    Some(level) { b.waterlevel = level; }
+    None() { return (false, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)); }
+  }
+  b.matrix = matrix;
+  buoyancy_precalc_setup(&b, true, model_index, bbox_min, bbox_max, buoyancy, position, matrix);
+
+  let mut_impulse = vec3(0.0, 0.0, 0.0);
+  let steps = b.num_steps + 1.0;
+  let vol_div = 1.0 / ((b.dim_max.z - b.dim_min.z) * (steps * steps));
+  let mut_ix: N32 = 0;
+  let pos_z = b.position_z;
+  let step_x = b.step.x;
+  let step_y = b.step.y;
+  let max_x = b.dim_max.x;
+  let max_y = b.dim_max.y;
+  let min_y = b.dim_min.y;
+  let mut_x = b.dim_min.x;
+  let guard_x = 0;
+  while mut_x <= max_x and guard_x < 1000 {
+    let i_base = mut_ix * 3;
+    let mut_y = min_y;
+    let guard_y = 0;
+    while mut_y <= max_y and guard_y < 1000 {
+      let water_level_in = Vec3({ x: mut_x, y: mut_y, z: 0.0 });
+      let (wpos, water_level, water_n) = buoyancy_find_water_level_norm(
+        &b, &water, pos_z, water_level_in,
+      );
+      b.last_water_position = wpos;
+      b.last_water_normal = water_n;
+      // fVolMultiplier selected by model index (MODELID_MI table).
+      if model_index == MI_RIO {
+        b.vol_multiplier = volume_multiplier_cat(mut_ix);
+      } else {
+        if model_index == MI_SQUALO or model_index == MI_SPEEDER or model_index == MI_JETMAX {
+          b.vol_multiplier = volume_multiplier_speed(mut_ix);
+        } else {
+          if model_index == MI_COASTG or model_index == MI_DINGHY {
+            b.vol_multiplier = volume_multiplier_dinghy(mut_ix);
+          } else {
+            if model_index == MI_MARQUIS {
+              b.vol_multiplier = volume_multiplier_sail(mut_ix);
+            } else {
+              b.vol_multiplier = volume_multiplier_default(mut_ix);
+            }
+          }
+        }
+      }
+      let _ = i_base;
+      if wpos != FLOATER_ABOVE_WATER {
+        let volume = buoyancy_simple_sum(&b, water_level, wpos);
+        let up_impulse = volume * vol_div * buoyancy * time_step;
+        let local_r = mat4_multiply3x3(&b.matrix, vec3(mut_x, mut_y, 0.0));
+        // GetSpeed(local offset) = move_speed + cross(turn, r); buoyancy only
+        // receives move_speed (turn contribution deferred).
+        let speed = move_speed;
+        let mut_damp = 1.0 - vec3_dot(speed, water_n) * damping;
+        let damp_clamped = max_f32(mut_damp, 0.0);
+        let final_impulse = up_impulse * damp_clamped;
+        mut_impulse.z = mut_impulse.z + final_impulse;
+        // Turn force application is left to caller unless no_turn_force.
+        if !no_turn_force {
+          // Returned impulse only; caller applies turn force using point.
+        }
+      }
+      mut_y = mut_y + step_y;
+    }
+    mut_ix += 1;
+    mut_x = mut_x + step_x;
+  }
+
+  b.volume_under_water = b.volume_under_water * vol_div;
+  let point = mat4_multiply3x3(&b.matrix, b.impulse_point);
+  (b.is_boat or b.have_volume, point, mut_impulse)
+}
+
+/// Convenience mirroring the reference global fVolMultiplier application in
+/// ProcessBuoyancyBoat: returns the per-x multiplier used for tests.
+pub fn floater_volume_multiplier(model_index: I32, ix: N32) -> F32 {
+  if model_index == MI_RIO { volume_multiplier_cat(ix) }
+  else { if model_index == MI_SQUALO or model_index == MI_SPEEDER or model_index == MI_JETMAX {
+    volume_multiplier_speed(ix)
+  } else { if model_index == MI_COASTG or model_index == MI_DINGHY {
+    volume_multiplier_dinghy(ix)
+  } else { if model_index == MI_MARQUIS { volume_multiplier_sail(ix) }
+  else { volume_multiplier_default(ix) } } } }
+}

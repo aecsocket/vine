@@ -1,0 +1,518 @@
+/// reVC `vehicles/CarGen.h` / `CarGen.cpp` port.
+///
+/// CCarGenerator and CTheCarGenerators globals become explicit owned
+/// `CarGenSystem` (plus explicit world context: player pose/speed, model
+/// table, obstacles, vehicle status table, collision DB/world for ground
+/// queries, deterministic random draws).  Setup/SwitchOn/Off/CalcNextGen,
+/// ProcessRange/Blockage, DoInternalProcessing spawn decisions, Process and
+/// the 4-phase CTheCarGenerators loop are faithful; actual vehicle pool
+/// allocation/world Add/streaming/audio/visibility hooks are returned via
+/// `CarGenSpawnRequest`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length_sq_2d};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_ground_z,
+};
+
+pub const CARGEN_MAXACTUALLIMIT: N32 = 100;
+pub const NUM_CARGENS: N32 = 100;
+
+// VehicleCreatedBy values used by spawned vehicles.
+pub const CAR_GEN_RANDOM_VEHICLE: N32 = 1;
+pub const CAR_GEN_PARKED_VEHICLE: N32 = 3;
+pub const CAR_GEN_STATUS_SIMPLE: N32 = 2;
+pub const CAR_GEN_STATUS_PLAYER: N32 = 0;
+pub const CAR_GEN_CARLOCK_UNLOCKED: N32 = 1;
+pub const CAR_GEN_CARLOCK_LOCKED: N32 = 2;
+
+pub struct* CarGenerator(pub {
+  model_index: I32,
+  pos: Vec3,
+  angle: F32,
+  color1: I32,
+  color2: I32,
+  force_spawn: N32,
+  alarm: N32,
+  doorlock: N32,
+  min_delay: I32,
+  max_delay: I32,
+  timer: N32,
+  vehicle_handle: I32,
+  uses_remaining: N32,
+  is_blocking: Bool,
+});
+
+pub fn car_generator_new() -> CarGenerator {
+  CarGenerator({
+    model_index: +0,
+    pos: vec3(0.0, 0.0, 0.0),
+    angle: 0.0,
+    color1: +0,
+    color2: +0,
+    force_spawn: 0,
+    alarm: 0,
+    doorlock: 0,
+    min_delay: +0,
+    max_delay: +0,
+    timer: 0,
+    vehicle_handle: -1,
+    uses_remaining: 0,
+    is_blocking: false,
+  })
+}
+
+pub struct* CarGenSystem(pub {
+  generators: Array[CarGenerator],
+  process_counter: N32,
+  num_generators: N32,
+  generate_even_if_player_close_counter: N32,
+  current_active_count: N32,
+});
+
+pub fn car_gen_system_new() -> CarGenSystem {
+  CarGenSystem({
+    generators: Array::empty,
+    process_counter: 0,
+    num_generators: 0,
+    generate_even_if_player_close_counter: 0,
+    current_active_count: 0,
+  })
+}
+
+/// Explicit model metadata replacing CVehicleModelInfo lookups.
+pub struct* CarGenModelInfo(pub {
+  model_index: N32,
+  loaded: Bool,
+  is_boat: Bool,
+  is_bike: Bool,
+  col_radius: F32,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+});
+
+pub fn car_gen_model_info_new(
+  model_index: N32, loaded: Bool, is_boat: Bool, is_bike: Bool,
+  col_radius: F32, bbox_min: Vec3, bbox_max: Vec3,
+) -> CarGenModelInfo {
+  CarGenModelInfo({
+    model_index, loaded, is_boat, is_bike, col_radius, bbox_min, bbox_max,
+  })
+}
+
+pub struct* CarGenObstacle(pub {
+  pos: Vec3,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+});
+
+/// Explicit world/camera/player/model state for generator processing.
+pub struct* CarGenContext(pub {
+  now_ms: N32,
+  player_pos: Vec3,
+  player_speed: Vec3,
+  camera_generation_dist_multiplier: F32,
+  player_in_train: Bool,
+  cutscene_processing: Bool,
+  parked_car_count: I32,
+  // Zone choose-car-model result used when generator modelIndex == -1.
+  zone_choice_model: I32,
+  models: Array[CarGenModelInfo],
+  obstacles: Array[CarGenObstacle],
+  // Status/existence of spawned vehicles indexed by handle (-1 nil).
+  vehicle_exists: Array[Bool],
+  vehicle_status: Array[I32],
+  // Deterministic random draws 0..99 for alarm/doorlock checks in spawn.
+  random_alarm_100: N32,
+  random_lock_100: N32,
+  // Pool handle allocation result returned by caller's vehicle pool.
+  next_vehicle_handle: I32,
+  // Boat range visibility gate (camera visible && not occluded).
+  boat_visible_and_not_occluded: Bool,
+});
+
+pub fn car_gen_context_new() -> CarGenContext {
+  CarGenContext({
+    now_ms: 0,
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_speed: vec3(0.0, 0.0, 0.0),
+    camera_generation_dist_multiplier: 1.0,
+    player_in_train: false,
+    cutscene_processing: false,
+    parked_car_count: +0,
+    zone_choice_model: -1,
+    models: Array::empty,
+    obstacles: Array::empty,
+    vehicle_exists: Array::empty,
+    vehicle_status: Array::empty,
+    random_alarm_100: 0,
+    random_lock_100: 0,
+    next_vehicle_handle: -1,
+    boat_visible_and_not_occluded: true,
+  })
+}
+
+/// Spawn request representing the result of CCarGenerator allocation.  The
+/// caller creates the real CBoat/CBike/CAutomobile and adds it to the world.
+pub struct* CarGenSpawnRequest(pub {
+  generator_index: N32,
+  vehicle_handle: I32,
+  model_index: I32,
+  pos: Vec3,
+  angle: F32,
+  color1: I32,
+  color2: I32,
+  alarm_state: I32,
+  door_lock: N32,
+  created_by: N32,
+  status: N32,
+  is_static: Bool,
+  engine_on: Bool,
+  lights_on: Bool,
+  is_boat: Bool,
+  is_bike: Bool,
+  extended_range: Bool,
+});
+
+fn car_gen_model_loaded(&ctx: &CarGenContext, mi: I32) -> Bool {
+  if mi < +0 { return false; }
+  let m = mi as N32;
+  let i: N32 = 0;
+  while i < ctx.models.len() {
+    let info = ctx.models.get(i).assume();
+    if info.model_index == m { return info.loaded; }
+    i += 1;
+  }
+  false
+}
+
+fn car_gen_model_info(&ctx: &CarGenContext, mi: I32) -> Option[CarGenModelInfo] {
+  if mi < +0 { return None(); }
+  let m = mi as N32;
+  let i: N32 = 0;
+  while i < ctx.models.len() {
+    let info = ctx.models.get(i).assume();
+    if info.model_index == m { return Some(info); }
+    i += 1;
+  }
+  None()
+}
+
+/// CCarGenerator::SwitchOff (FIX_BUGS: only if uses_remaining != 0).
+pub fn car_gen_switch_off(&sys: &CarGenSystem, &g: &CarGenerator) {
+  if g.uses_remaining != 0 {
+    g.uses_remaining = 0;
+    if sys.current_active_count > 0 {
+      sys.current_active_count = sys.current_active_count - 1;
+    }
+  }
+}
+
+/// CCarGenerator::SwitchOn.
+pub fn car_gen_switch_on(&sys: &CarGenSystem, &g: &CarGenerator) {
+  g.uses_remaining = 0xFFFF;
+  g.timer = g.timer; // timer set after CalcNextGen; see overload below
+  sys.current_active_count = sys.current_active_count + 1;
+}
+
+pub fn car_gen_switch_on_at(&sys: &CarGenSystem, &g: &CarGenerator, now_ms: N32) {
+  g.uses_remaining = 0xFFFF;
+  g.timer = now_ms + 4;
+  sys.current_active_count = sys.current_active_count + 1;
+}
+
+/// CCarGenerator::CalcNextGen.
+pub fn car_gen_calc_next_gen(now_ms: N32) -> N32 { now_ms + 4 }
+
+/// CCarGenerator::Setup.
+pub fn car_generator_setup(
+  &g: &CarGenerator,
+  x: F32, y: F32, z: F32, angle: F32, mi: I32,
+  color1: I32, color2: I32, force: N32, alarm: N32, lock: N32,
+  min_delay: I32, max_delay: I32, now_ms: N32,
+) {
+  g.pos = vec3(x, y, z);
+  g.angle = angle;
+  g.model_index = mi;
+  g.color1 = color1;
+  g.color2 = color2;
+  g.force_spawn = force;
+  g.alarm = alarm;
+  g.doorlock = lock;
+  g.min_delay = min_delay;
+  g.max_delay = max_delay;
+  g.vehicle_handle = -1;
+  g.timer = now_ms + 1;
+  g.uses_remaining = 0;
+  g.is_blocking = false;
+}
+
+/// CCarGenerator::CheckForBlockage over explicit obstacle table and model
+/// collision bounds.
+pub fn car_gen_check_for_blockage(
+  &g: &CarGenerator, model_radius: F32, model_bb_min: Vec3, model_bb_max: Vec3,
+  &obstacles: &Array[CarGenObstacle],
+) -> Bool {
+  let _ = model_radius;
+  let i: N32 = 0;
+  while i < obstacles.len() {
+    let o = obstacles.get(i).assume();
+    let dx = g.pos.x - o.pos.x;
+    let dy = g.pos.y - o.pos.y;
+    let dz = g.pos.z - o.pos.z;
+    if dx * dx + dy * dy + dz * dz <= model_radius * model_radius * 4.0 {
+      if g.pos.z + model_bb_min.z < o.pos.z + o.bbox_max.z + 1.0
+        and g.pos.z + model_bb_max.z > o.pos.z + o.bbox_min.z - 1.0 {
+        g.is_blocking = true;
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CCarGenerator::CheckIfWithinRangeOfAnyPlayers.
+pub fn car_gen_check_if_within_range(
+  &g: &CarGenerator, &sys: &CarGenSystem, &ctx: &CarGenContext,
+  is_boat_model: Bool,
+) -> Bool {
+  let dir_x = ctx.player_pos.x - g.pos.x;
+  let dir_y = ctx.player_pos.y - g.pos.y;
+  let distance = (dir_x * dir_x + dir_y * dir_y).sqrt();
+  let farclip = 110.0 * ctx.camera_generation_dist_multiplier;
+  let nearclip = farclip - 20.0;
+  let can_be_removed = g.model_index > +0 and is_boat_model
+    and (165.0 * ctx.camera_generation_dist_multiplier > distance)
+    and ctx.boat_visible_and_not_occluded;
+  if distance >= farclip and !can_be_removed {
+    if g.is_blocking { g.is_blocking = false; }
+    return false;
+  }
+  if sys.generate_even_if_player_close_counter != 0 { return true; }
+  if g.is_blocking { return false; }
+  if distance < nearclip and g.force_spawn == 0 { return false; }
+  // DotProduct2D(direction, FindPlayerSpeed()) <= 0.
+  let dot = dir_x * ctx.player_speed.x + dir_y * ctx.player_speed.y;
+  dot <= 0.0
+}
+
+/// CCarGenerator::DoInternalProcessing; returns Some(spawn request) if a
+/// vehicle should be created by caller, None otherwise.
+pub fn car_gen_do_internal_processing(
+  &sys: &CarGenSystem, &g: &CarGenerator, &ctx: &CarGenContext,
+  &db: &CollisionDB, &w: &CollisionWorld,
+) -> Option[CarGenSpawnRequest] {
+  if ctx.parked_car_count >= +10 { return None(); }
+  let mut_mi: I32 = +0;
+  let mut_used_zone_model = false;
+  if g.model_index >= +0 {
+    // model bounds for blockage.
+    match car_gen_model_info(&ctx, g.model_index) {
+      Some(info) {
+        if car_gen_check_for_blockage(
+          &g, info.col_radius, info.bbox_min, info.bbox_max, &ctx.obstacles,
+        ) {
+          g.timer = g.timer + 4;
+          return None();
+        }
+      }
+      None() { }
+    }
+    mut_mi = g.model_index;
+  } else {
+    mut_mi = +0 - g.model_index;
+    if g.model_index == -1 or !car_gen_model_loaded(&ctx, mut_mi) {
+      mut_mi = ctx.zone_choice_model;
+      if mut_mi < +0 { return None(); }
+      g.model_index = +0 - mut_mi;
+      g.color1 = -1;
+      g.color2 = -1;
+      mut_used_zone_model = true;
+    }
+    match car_gen_model_info(&ctx, mut_mi) {
+      Some(info) {
+        if car_gen_check_for_blockage(
+          &g, info.col_radius, info.bbox_min, info.bbox_max, &ctx.obstacles,
+        ) {
+          g.timer = g.timer + 4;
+          return None();
+        }
+      }
+      None() { }
+    }
+  }
+  if !car_gen_model_loaded(&ctx, mut_mi) { return None(); }
+  let info_opt = car_gen_model_info(&ctx, mut_mi);
+  let is_boat = match info_opt { Some(info) { info.is_boat } None() { false } };
+  let is_bike = match info_opt { Some(info) { info.is_bike } None() { false } };
+  let mut_pos = g.pos;
+  if is_boat {
+    if mut_pos.z <= -100.0 {
+      match collision_world_ground_z(&db, &w, mut_pos.x, mut_pos.y, 1000.0, 2000.0) {
+        Some(gz) { mut_pos.z = gz; }
+        None() { }
+      }
+    }
+  } else {
+    let mut_ground_found = false;
+    if mut_pos.z > -100.0 {
+      match collision_world_ground_z(&db, &w, mut_pos.x, mut_pos.y, mut_pos.z + 5.0, 30.0) {
+        Some(gz) { mut_pos.z = gz; mut_ground_found = true; }
+        None() { }
+      }
+    } else {
+      match collision_world_ground_z(&db, &w, mut_pos.x, mut_pos.y, 1000.0, 2000.0) {
+        Some(gz) { mut_pos.z = gz; mut_ground_found = true; }
+        None() { }
+      }
+    }
+    if !mut_ground_found { return None(); }
+  }
+  if ctx.next_vehicle_handle < +0 { return None(); }
+  g.vehicle_handle = ctx.next_vehicle_handle;
+  if g.uses_remaining < 0xFFFF {
+    g.uses_remaining = g.uses_remaining - 1;
+  }
+  g.timer = ctx.now_ms + 4;
+  let mut_alarm_state: I32 = +0;
+  if ctx.random_alarm_100 < g.alarm { mut_alarm_state = -1; }
+  let mut_door_lock = CAR_GEN_CARLOCK_UNLOCKED;
+  if ctx.random_lock_100 < g.doorlock { mut_door_lock = CAR_GEN_CARLOCK_LOCKED; }
+  let mut_m = mut_mi;
+  let mut_c1 = g.color1;
+  let mut_c2 = g.color2;
+  if g.model_index < -1 and mut_used_zone_model {
+    // Color picked from model info in reference; keep -1 for caller resolve.
+    mut_c1 = -1;
+    mut_c2 = -1;
+  }
+  if g.uses_remaining == 0 and sys.current_active_count > 0 {
+    sys.current_active_count = sys.current_active_count - 1;
+  }
+  Some(CarGenSpawnRequest({
+    generator_index: 0, // filled by caller/system wrapper
+    vehicle_handle: g.vehicle_handle,
+    model_index: mut_m,
+    pos: mut_pos,
+    angle: g.angle,
+    color1: mut_c1,
+    color2: mut_c2,
+    alarm_state: mut_alarm_state,
+    door_lock: mut_door_lock,
+    created_by: CAR_GEN_PARKED_VEHICLE,
+    status: CAR_GEN_STATUS_SIMPLE,
+    is_static: false,
+    engine_on: false,
+    lights_on: false,
+    is_boat: is_boat,
+    is_bike: is_bike,
+    extended_range: is_boat,
+  }))
+}
+
+/// CCarGenerator::Process for one generator.  `gen_index` identifies it in
+/// the returned spawn request.  Updates handle/timer/uses per reference.
+pub fn car_gen_process_one(
+  &sys: &CarGenSystem, &g: &CarGenerator, gen_index: N32,
+  &ctx: &CarGenContext, &db: &CollisionDB, &w: &CollisionWorld,
+) -> Option[CarGenSpawnRequest] {
+  let mut_spawn: Option[CarGenSpawnRequest] = None();
+  let within_range = if g.model_index >= +0 {
+    match car_gen_model_info(&ctx, g.model_index) {
+      Some(info) { car_gen_check_if_within_range(&g, &sys, &ctx, info.is_boat) }
+      None() { car_gen_check_if_within_range(&g, &sys, &ctx, false) }
+    }
+  } else {
+    car_gen_check_if_within_range(&g, &sys, &ctx, false)
+  };
+  let mut_just_spawned = false;
+  if g.vehicle_handle == -1
+    and (sys.generate_even_if_player_close_counter != 0 or ctx.now_ms >= g.timer)
+    and g.uses_remaining != 0 and within_range {
+    match car_gen_do_internal_processing(&sys, &g, &ctx, &db, &w) {
+      Some(req) {
+        let mut_req = req;
+        mut_req.generator_index = gen_index;
+        mut_spawn = Some(mut_req);
+        mut_just_spawned = true;
+      }
+      None() { }
+    }
+  }
+  // Newly created vehicle exists in the live game pool and is not STATUS_PLAYER
+  // yet; keep its handle for the next call.
+  if mut_just_spawned { return mut_spawn; }
+  if g.vehicle_handle == -1 { return mut_spawn; }
+  // Pool lookup: vehicle exists/status from context tables.
+  let h = g.vehicle_handle;
+  let exists = if h >= +0 and (h as N32) < ctx.vehicle_exists.len() {
+    ctx.vehicle_exists.get(h as N32).assume()
+  } else { false };
+  if !exists {
+    g.vehicle_handle = -1;
+    return mut_spawn;
+  }
+  let status = if h >= +0 and (h as N32) < ctx.vehicle_status.len() {
+    ctx.vehicle_status.get(h as N32).assume()
+  } else { +0 };
+  if status != +0 { return mut_spawn; } // only STATUS_PLAYER takes ownership
+  g.timer = g.timer + 60000;
+  g.vehicle_handle = -1;
+  g.is_blocking = true;
+  if g.model_index < +0 { g.model_index = -1; }
+  mut_spawn
+}
+
+/// CTheCarGenerators::Process: 4-phase round robin.  Returns spawned requests.
+pub fn car_gen_system_process(
+  &sys: &CarGenSystem, &ctx: &CarGenContext,
+  &db: &CollisionDB, &w: &CollisionWorld,
+) -> Array[CarGenSpawnRequest] {
+  let spawns: Array[CarGenSpawnRequest] = Array::empty;
+  if ctx.player_in_train or ctx.cutscene_processing { return spawns; }
+  sys.process_counter = (sys.process_counter + 1) % 4;
+  let mut_i = sys.process_counter;
+  while mut_i < sys.num_generators and mut_i < sys.generators.len() {
+    let &g = sys.generators.at(mut_i).assume();
+    match car_gen_process_one(&sys, &g, mut_i, &ctx, &db, &w) {
+      Some(req) { spawns.push_back(req); }
+      None() { }
+    }
+    sys.generators.at(mut_i).assume().* = g;
+    mut_i += 4;
+  }
+  if sys.generate_even_if_player_close_counter != 0 {
+    sys.generate_even_if_player_close_counter = sys.generate_even_if_player_close_counter - 1;
+  }
+  spawns
+}
+
+/// CTheCarGenerators::CreateCarGenerator.
+pub fn car_gen_system_create(
+  &sys: &CarGenSystem,
+  x: F32, y: F32, z: F32, angle: F32, mi: I32,
+  color1: I32, color2: I32, force: N32, alarm: N32, lock: N32,
+  min_delay: I32, max_delay: I32, now_ms: N32,
+) -> I32 {
+  if sys.num_generators < NUM_CARGENS {
+    let g = car_generator_new();
+    car_generator_setup(
+      &g, x, y, z, angle, mi, color1, color2, force, alarm, lock,
+      min_delay, max_delay, now_ms,
+    );
+    sys.generators.push_back(g);
+    sys.num_generators = sys.num_generators + 1;
+  }
+  (sys.num_generators as I32) - +1
+}
+
+/// CTheCarGenerators::Init.
+pub fn car_gen_system_init(&sys: &CarGenSystem) {
+  sys.generate_even_if_player_close_counter = 0;
+  sys.num_generators = 0;
+  sys.process_counter = 0;
+  sys.current_active_count = 0;
+  sys.generators = Array::empty;
+}

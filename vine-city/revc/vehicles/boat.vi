@@ -1,0 +1,735 @@
+/// reVC `vehicles/Boat.h` / `Boat.cpp` port.
+///
+/// CBoat composes the shared `Vehicle` record and owns the exact boat fields:
+/// wake trail, boom door, buoyancy volume, propeller/water resistance state,
+/// anchoring/orientation and damage/fire timers.  ProcessControlInputs,
+/// ApplyWaterResistance, wake pruning/adding, ProcessControl water physics,
+/// BlowUpCar and Teleport use faithful formulas.  Particle/audio/render/
+/// object-spawn hooks are deferred (spawned_components/events only).
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec2, Vec3, Mat4, vec2, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot,
+  vec3_cross, vec3_length, vec3_length_sq, vec3_length_2d, mat4_from_pos_rot_z,
+  mat4_transform_vector, mat4_multiply3x3, sin_f32, cos_f32, atan2_f32,
+  PI, HALF_PI, TWO_PI,
+};
+use #revc::core::pad::{
+  Pad, pad_get_accelerate, pad_get_brake, pad_get_hand_brake,
+  pad_get_steering_left_right, pad_get_horn,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_ground_z, collision_world_line,
+};
+use #revc::core::surface_table::{SURFACE_DEFAULT};
+use #revc::vehicles::handling_mgr::{
+  HandlingData, BoatHandlingData, FlyingHandlingData, GRAVITY, DEG_TO_RAD,
+  HANDLING_IS_BOAT,
+};
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_new_full, VEHICLE_TYPE_BOAT, RANDOM_VEHICLE, MISSION_VEHICLE,
+  CARLOCK_UNLOCKED, FLIGHT_MODEL_SEAPLANE,
+  vehicle_apply_move_force, vehicle_apply_turn_force,
+  vehicle_apply_gravity, vehicle_apply_air_resistance,
+  vehicle_flying_control, vehicle_blow_up_base,
+  vehicle_process_delayed_explosion, vehicle_get_speed,
+};
+use #revc::vehicles::door::{Door, door_new, door_init, DOORST_SWINGING};
+use #revc::vehicles::floater::{
+  WaterSurface, Buoyancy, buoyancy_new, buoyancy_process_boat,
+  water_surface_get_level, water_surface_get_normal,
+  FLOATER_ABOVE_WATER, MI_SKIMMER,
+};
+use #revc::entities::entity::{
+  STATUS_PLAYER, STATUS_SIMPLE, STATUS_PHYSICS, STATUS_ABANDONED,
+  STATUS_WRECKED, STATUS_PLAYER_REMOTE,
+};
+
+pub const BOAT_INVALID_ORIENTATION: F32 = -9999.99;
+pub const BOAT_MAX_WAKE_LENGTH: F32 = 50.0;
+pub const BOAT_MIN_WAKE_INTERVAL: F32 = 2.0;
+pub const BOAT_WAKE_LIFETIME: F32 = 150.0;
+pub const BOAT_F_SEAPLANE_WATER_RESISTANCE: F32 = 30.0;
+pub const BOAT_MODEL_MARQUIS: N32 = 214;
+pub const BOAT_MODEL_SKIMMER: N32 = 190;
+pub const BOAT_MODEL_PREDATOR: N32 = 160;
+pub const BOAT_MODEL_SPEEDER: N32 = 182;
+pub const BOAT_MODEL_REEFER: N32 = 183;
+pub const BOAT_MODEL_RIO: N32 = 136;
+pub const BOAT_MODEL_SQUALO: N32 = 176;
+pub const BOAT_MODEL_TROPIC: N32 = 184;
+pub const BOAT_MODEL_COASTG: N32 = 202;
+pub const BOAT_MODEL_DINGHY: N32 = 203;
+pub const BOAT_MODEL_CUPBOAT: N32 = 215;
+
+// eBoatNodes
+pub const BOAT_MOVING: N32 = 1;
+pub const BOAT_WINDSCREEN: N32 = 2;
+pub const BOAT_RUDDER: N32 = 3;
+pub const BOAT_FLAP_LEFT: N32 = 4;
+pub const BOAT_FLAP_RIGHT: N32 = 5;
+pub const BOAT_REARFLAP_LEFT: N32 = 6;
+pub const BOAT_REARFLAP_RIGHT: N32 = 7;
+pub const NUM_BOAT_NODES: N32 = 8;
+
+pub struct* Boat(pub {
+  vehicle: Vehicle,
+  boat_handling: BoatHandlingData,
+  moving_rotation: F32,
+  moving_speed: F32,
+  boat_unused1: I32,
+  boat_nodes: Array[I32],
+  boom: Door,
+  in_water_flag: Bool,       // bBoatInWater
+  propeller_in_water: Bool,
+  is_anchored: Bool,
+  orientation: F32,
+  police_shout_timer: N32,
+  boat_unused2: I32,
+  damage: F32,
+  set_on_fire_entity: I32,
+  skimmer_thing_timer: F32,
+  boat_unused3: Bool,
+  accelerate: F32,
+  brake: F32,
+  steering_left_right: F32,
+  pad_id: N32,
+  boat_unused4: I32,
+  volume_under_water: F32,
+  buoyance_point: Vec3,
+  prev_volume_under_water: F32,
+  delta_volume_under_water: I32,
+  num_wake_points: N32,
+  wake_points: Array[Vec2],
+  wake_point_lifetime: Array[F32],
+  // Explicit deterministic geometry (replaces model-info bbox queries).
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+  buoyancy: Buoyancy,
+  spawned_components: Array[N32],
+});
+
+fn boat_abs(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn boat_min(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn boat_max(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn boat_clamp(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+fn boat_pow(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+fn mat4_transpose_mul_vec(&m: &Mat4, v: Vec3) -> Vec3 {
+  Vec3({
+    x: m.right.x * v.x + m.right.y * v.y + m.right.z * v.z,
+    y: m.forward.x * v.x + m.forward.y * v.y + m.forward.z * v.z,
+    z: m.up.x * v.x + m.up.y * v.y + m.up.z * v.z,
+  })
+}
+
+/// CBoat::CBoat.
+pub fn boat_new(
+  &h: &HandlingData, &bh: &BoatHandlingData, model_id: N32,
+  pos: Vec3, heading: F32, created_by: N32, now_ms: N32,
+) -> Boat {
+  let half_w = h.dimension.x * 0.5;
+  let half_l = h.dimension.y * 0.5;
+  let half_h = h.dimension.z * 0.5;
+  boat_new_geometry(
+    &h, &bh, model_id, pos, heading, created_by, now_ms,
+    vec3(-half_w, -half_l, -half_h), vec3(half_w, half_l, half_h),
+  )
+}
+
+pub fn boat_new_geometry(
+  &h: &HandlingData, &bh: &BoatHandlingData, model_id: N32,
+  pos: Vec3, heading: F32, created_by: N32, now_ms: N32,
+  bbox_min: Vec3, bbox_max: Vec3,
+) -> Boat {
+  let veh = vehicle_new_full(
+    h.identifier as I32, model_id, pos, heading, created_by, VEHICLE_TYPE_BOAT,
+  );
+  veh.mass = h.mass;
+  veh.turn_mass = h.turn_mass * 0.5;
+  veh.centre_of_mass = h.centre_of_mass;
+  veh.air_resistance = if h.mass > 0.0 { h.dimension.x * h.dimension.z / h.mass } else { 0.0 };
+  veh.elasticity = 0.1;
+  veh.buoyancy = h.buoyancy;
+  veh.steer_angle = 0.0;
+  veh.gas_pedal = 0.0;
+  veh.brake_pedal = 0.0;
+  veh.is_in_water = true;
+  veh.touching_water = true;
+  veh.ammo_in_clip = 20;
+  veh.status = STATUS_SIMPLE;
+  veh.uses_collision = true;
+  veh.vehicle_created_by = created_by;
+
+  let nodes: Array[I32] = Array::new(NUM_BOAT_NODES, -1);
+  let boom = door_new();
+  if model_id == BOAT_MODEL_MARQUIS {
+    door_init(&boom, -PI / 10.0, PI / 10.0, +0, +2);
+  } else {
+    door_init(&boom, -PI / 5.0, PI / 5.0, +0, +2);
+  }
+  let points: Array[Vec2] = Array::new(32, vec2(0.0, 0.0));
+  let lifetimes: Array[F32] = Array::new(32, 0.0);
+  let buoy = buoyancy_new();
+
+  Boat({
+    vehicle: veh,
+    boat_handling: bh,
+    moving_rotation: 0.0,
+    moving_speed: 0.0,
+    boat_unused1: +0,
+    boat_nodes: nodes,
+    boom,
+    in_water_flag: true,
+    propeller_in_water: true,
+    is_anchored: true,
+    orientation: BOAT_INVALID_ORIENTATION,
+    police_shout_timer: now_ms,
+    boat_unused2: +0,
+    damage: 0.0,
+    set_on_fire_entity: -1,
+    skimmer_thing_timer: 0.0,
+    boat_unused3: false,
+    accelerate: 0.0,
+    brake: 0.0,
+    steering_left_right: 0.0,
+    pad_id: 0,
+    boat_unused4: +0,
+    volume_under_water: 7.0,
+    buoyance_point: vec3(0.0, 0.0, 0.0),
+    prev_volume_under_water: 7.0,
+    delta_volume_under_water: +0,
+    num_wake_points: 0,
+    wake_points: points,
+    wake_point_lifetime: lifetimes,
+    bbox_min,
+    bbox_max,
+    buoyancy: buoy,
+    spawned_components: Array::empty,
+  })
+}
+
+pub fn boat_set_model_nodes(&b: &Boat, &nodes: &Array[I32]) {
+  let i: N32 = 0;
+  while i < NUM_BOAT_NODES {
+    if i < nodes.len() { b.boat_nodes.at(i).assume().* = nodes.get(i).assume(); }
+    else { b.boat_nodes.at(i).assume().* = -1; }
+    i += 1;
+  }
+}
+
+/// CBoat::ProcessControlInputs.
+pub fn boat_process_control_inputs(
+  &b: &Boat, &h: &HandlingData, &pad: &Pad,
+) {
+  b.pad_id = 0;
+  let brake_in = (pad_get_brake(&pad) as F32) / 255.0;
+  b.brake = b.brake + (brake_in - b.brake) * 0.1;
+  b.brake = boat_clamp(b.brake, 0.0, 1.0);
+  if b.brake < 0.05 {
+    b.brake = 0.0;
+    let accel_in = (pad_get_accelerate(&pad) as F32) / 255.0;
+    b.accelerate = b.accelerate + (accel_in - b.accelerate) * 0.1;
+    b.accelerate = boat_clamp(b.accelerate, 0.0, 1.0);
+  } else {
+    b.accelerate = 0.0 - b.brake * 0.3;
+  }
+  let steer_in = 0.0 - ((pad_get_steering_left_right(&pad) as F32) / 128.0);
+  b.steering_left_right = b.steering_left_right + (steer_in - b.steering_left_right) * 0.2;
+  b.steering_left_right = boat_clamp(b.steering_left_right, -1.0, 1.0);
+  let sq = b.steering_left_right * b.steering_left_right;
+  let steering_sq = if b.steering_left_right < 0.0 { 0.0 - sq } else { sq };
+  b.vehicle.steer_angle = h.steering_lock * DEG_TO_RAD * steering_sq;
+  b.vehicle.gas_pedal = b.accelerate;
+}
+
+/// CBoat::ApplyWaterResistance.
+pub fn boat_apply_water_resistance(
+  &b: &Boat, &h: &HandlingData, &bh: &BoatHandlingData, time_step: F32,
+) {
+  let mut_resistance = 0.001 * h.suspension_force_level
+    * (b.volume_under_water * b.volume_under_water) * h.mass;
+  if b.vehicle.model_id == BOAT_MODEL_SKIMMER {
+    mut_resistance = mut_resistance * BOAT_F_SEAPLANE_WATER_RESISTANCE;
+  }
+  let fwd_speed = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+  let mut_magic = (fwd_speed * fwd_speed + 0.05) * mut_resistance + 1.0;
+  mut_magic = boat_abs(mut_magic);
+  if mut_magic < 0.000001 { mut_magic = 0.000001; }
+  let fx = boat_pow(bh.move_res.x / mut_magic, 0.5 * time_step);
+  let fy = boat_pow(bh.move_res.y / mut_magic, 0.5 * time_step);
+  let fz = boat_pow(bh.move_res.z / mut_magic, 0.5 * time_step);
+
+  let mut_local = mat4_transpose_mul_vec(&b.vehicle.matrix, b.vehicle.velocity);
+  mut_local.x = mut_local.x * fx;
+  mut_local.y = mut_local.y * fy;
+  mut_local.z = mut_local.z * fz;
+  let force = (fy - 1.0) * mut_local.y * h.mass;
+  b.vehicle.velocity = mat4_multiply3x3(&b.vehicle.matrix, mut_local);
+  vehicle_apply_turn_force(
+    &b.vehicle,
+    vec3_scale(b.vehicle.matrix.forward, force),
+    vec3_scale(b.vehicle.matrix.up, -1.0),
+  );
+  if b.vehicle.velocity.z > 0.0 { b.vehicle.velocity.z = b.vehicle.velocity.z * fz; }
+  else { b.vehicle.velocity.z = b.vehicle.velocity.z * ((1.0 - fz) * 0.5 + fz); }
+}
+
+/// CBoat::PruneWakeTrail.
+pub fn boat_prune_wake_trail(&b: &Boat, time_step: F32) {
+  let i = 0;
+  let mut_count: N32 = 0;
+  while i < 32 {
+    let life = b.wake_point_lifetime.get(i).assume();
+    if life <= 0.0 { break; }
+    if life <= time_step {
+      b.wake_point_lifetime.at(i).assume().* = 0.0;
+      break;
+    }
+    b.wake_point_lifetime.at(i).assume().* = life - time_step;
+    i += 1;
+  }
+  b.num_wake_points = i;
+  let _ = mut_count;
+}
+
+/// CBoat::AddWakePoint (preserves reference comparison against wake point[0]).
+pub fn boat_add_wake_point(&b: &Boat, point: Vec3) {
+  let new_point = vec2(point.x, point.y);
+  if b.wake_point_lifetime.get(0).assume() > 0.0 {
+    let p0 = b.wake_points.get(0).assume();
+    let boat2d = vec2(b.vehicle.pos.x, b.vehicle.pos.y);
+    let dx = boat2d.x - p0.x;
+    let dy = boat2d.y - p0.y;
+    if dx * dx + dy * dy < 2.0 * 2.0 {
+      if b.vehicle.status == STATUS_PLAYER {
+        if b.num_wake_points >= 31 { b.num_wake_points = 31; }
+      } else {
+        if b.vehicle.created_by == MISSION_VEHICLE {
+          if b.num_wake_points >= 20 { b.num_wake_points = 20; }
+        } else {
+          if b.num_wake_points >= 15 { b.num_wake_points = 15; }
+        }
+      }
+      let mut_i = b.num_wake_points;
+      while mut_i != 0 {
+        b.wake_points.at(mut_i).assume().* = b.wake_points.get(mut_i - 1).assume();
+        b.wake_point_lifetime.at(mut_i).assume().* = b.wake_point_lifetime.get(mut_i - 1).assume();
+        mut_i -= 1;
+      }
+      b.wake_points.at(0).assume().* = new_point;
+      b.wake_point_lifetime.at(0).assume().* = 150.0;
+      if b.num_wake_points < 32 { b.num_wake_points += 1; }
+    }
+  } else {
+    b.wake_points.at(0).assume().* = new_point;
+    b.wake_point_lifetime.at(0).assume().* = 150.0;
+    b.num_wake_points = 1;
+  }
+}
+
+/// CBoat::IsVertexAffectedByWake (used value helper).
+pub fn boat_is_vertex_affected_by_wake(&b: &Boat, vertex: Vec3) -> F32 {
+  let i: N32 = 0;
+  while i < b.num_wake_points {
+    let life = b.wake_point_lifetime.get(i).assume();
+    let max_dist = (BOAT_WAKE_LIFETIME - life) * 0.05 + (i as F32) * 0.4;
+    let wp = b.wake_points.get(i).assume();
+    let dx = wp.x - vertex.x;
+    let dy = wp.y - vertex.y;
+    let dist = dx * dx + dy * dy;
+    if dist < max_dist * max_dist and max_dist > 0.0 {
+      let f = 1.0 - boat_min(
+        0.6 * (dist / (max_dist * max_dist)).sqrt()
+          + (BOAT_WAKE_LIFETIME - life) * (1.2 / BOAT_WAKE_LIFETIME),
+        1.0,
+      );
+      return f;
+    }
+    i += 1;
+  }
+  0.0
+}
+
+/// CBoat::ProcessControl: player input, collision damage, buoyancy, propeller,
+/// water resistance, wake, splash speed loss, anchor/orientation, movement and
+/// Fire/explosion timers.  Environmental camera/particle/audio hooks omitted.
+pub fn boat_process_control(
+  &b: &Boat, &h: &HandlingData, &bh: &BoatHandlingData, &fh: &FlyingHandlingData,
+  &water: &WaterSurface, &db: &CollisionDB, &w: &CollisionWorld, &pad: &Pad,
+  time_step: F32, now_ms: N32, is_player_vehicle: Bool, progress_100: Bool,
+) {
+  let on_land = b.vehicle.damage_impulse > 0.0 and b.vehicle.damage_normal.z > 0.1;
+  boat_prune_wake_trail(&b, time_step);
+  if b.vehicle.render_scorched { b.vehicle.buoyancy = b.vehicle.buoyancy * 0.99; }
+
+  if b.vehicle.status == STATUS_PLAYER {
+    b.is_anchored = false;
+    b.orientation = BOAT_INVALID_ORIENTATION;
+    boat_process_control_inputs(&b, &h, &pad);
+  } else {
+    if b.vehicle.status == STATUS_ABANDONED or b.vehicle.status == STATUS_WRECKED {
+      b.in_water_flag = true;
+      b.propeller_in_water = true;
+      b.vehicle.is_in_water = true;
+      b.vehicle.steer_angle = 0.0;
+      b.vehicle.handbrake_on = false;
+      b.vehicle.brake_pedal = 0.5;
+      b.vehicle.gas_pedal = 0.0;
+    } else {
+      if b.vehicle.status == STATUS_PHYSICS or b.vehicle.status == STATUS_SIMPLE {
+        b.is_anchored = false;
+        b.orientation = BOAT_INVALID_ORIENTATION;
+      }
+    }
+  }
+
+  // Collision damage calculation (FIX_BUGS branch).
+  let mut_collision_damage = h.collision_damage_multiplier * b.vehicle.damage_impulse;
+  if b.vehicle.status == STATUS_PLAYER and progress_100 { mut_collision_damage = mut_collision_damage * 0.5; }
+  if mut_collision_damage > 25.0 and b.vehicle.status != STATUS_WRECKED and !b.vehicle.collision_proof {
+    let prev_health = b.vehicle.health;
+    if prev_health >= 250.0 {
+      if is_player_vehicle {
+        if b.vehicle.take_less_damage { b.vehicle.health = b.vehicle.health - (mut_collision_damage - 25.0) / 6.0; }
+        else { b.vehicle.health = b.vehicle.health - (mut_collision_damage - 25.0) / 2.0; }
+      } else {
+        if b.vehicle.take_less_damage { b.vehicle.health = b.vehicle.health - (mut_collision_damage - 25.0) / 12.0; }
+        else { b.vehicle.health = b.vehicle.health - (mut_collision_damage - 25.0) / 4.0; }
+      }
+      if b.vehicle.health <= 0.0 and prev_health > 0.0 {
+        b.vehicle.health = 1.0;
+        b.set_on_fire_entity = b.vehicle.damage_entity;
+      }
+    }
+  }
+
+  // Fire damage timer.
+  if b.vehicle.health < 250.0 and b.vehicle.status != STATUS_WRECKED {
+    b.damage = b.damage + time_step * 20.0;
+    if b.damage > 5000.0 {
+      let _ = boat_blow_up_car(&b, b.set_on_fire_entity);
+    }
+  }
+
+  // Gravity + air resistance (CPhysical::ProcessControl base).
+  vehicle_apply_gravity(&b.vehicle, time_step);
+  vehicle_apply_air_resistance(&b.vehicle, time_step);
+
+  // Buoyancy.
+  let no_turn = b.vehicle.has_hit_wall;
+  let mut_impulse = vec3(0.0, 0.0, 0.0);
+  let mut_point = vec3(0.0, 0.0, 0.0);
+  let (applied, bpoint, bimpulse) = buoyancy_process_boat(
+    &b.buoyancy, &water, b.vehicle.model_id as I32, b.bbox_min, b.bbox_max,
+    b.vehicle.pos, b.vehicle.matrix, b.vehicle.velocity, h.suspension_damping_level,
+    h.buoyancy, no_turn, time_step,
+  );
+  mut_point = bpoint;
+  mut_impulse = bimpulse;
+  if applied {
+    if 0.1 * h.mass * GRAVITY * time_step < mut_impulse.z {
+      b.in_water_flag = true;
+      b.vehicle.is_in_water = true;
+      if b.vehicle.matrix.up.z < -0.6 and boat_abs(b.vehicle.velocity.x) < 0.05
+        and boat_abs(b.vehicle.velocity.y) < 0.05 {
+        b.vehicle.is_drowning = true;
+      } else { b.vehicle.is_drowning = false; }
+    } else {
+      b.in_water_flag = false;
+      b.vehicle.is_in_water = false;
+      b.vehicle.is_drowning = false;
+    }
+    b.volume_under_water = b.buoyancy.volume_under_water;
+    b.buoyance_point = bpoint;
+    if b.vehicle.model_id == BOAT_MODEL_SKIMMER and b.vehicle.matrix.up.z < -0.5
+      and boat_abs(b.vehicle.velocity.x) < 0.2 and boat_abs(b.vehicle.velocity.y) < 0.2 {
+      vehicle_apply_move_force(&b.vehicle, vec3_scale(mut_impulse, 0.03));
+    } else {
+      vehicle_apply_move_force(&b.vehicle, mut_impulse);
+    }
+    if no_turn {
+      vehicle_apply_turn_force(&b.vehicle, vec3_scale(mut_impulse, 0.4), bpoint);
+    }
+
+    // Water plane lift/turn (aq plane).
+    if !on_land and b.in_water_flag and b.vehicle.matrix.up.z > 0.0 {
+      let mut_aq_imp = vec3_length_sq(b.vehicle.velocity) * bh.aq_plane_force
+        * mut_impulse.z * time_step * 0.5;
+      if b.vehicle.model_id == BOAT_MODEL_SKIMMER {
+        mut_aq_imp = mut_aq_imp * (1.0 + b.vehicle.gas_pedal);
+      } else {
+        if b.vehicle.gas_pedal > 0.05 { mut_aq_imp = mut_aq_imp * b.vehicle.gas_pedal; }
+        else { mut_aq_imp = 0.0; }
+      }
+      mut_aq_imp = boat_min(
+        mut_aq_imp, GRAVITY * bh.aq_plane_limit * h.mass * time_step,
+      );
+      vehicle_apply_move_force(&b.vehicle, vec3_scale(b.vehicle.matrix.up, mut_aq_imp));
+      let aq_point = vec3_sub(bpoint, vec3_scale(b.vehicle.matrix.forward, bh.aq_plane_offset));
+      vehicle_apply_turn_force(&b.vehicle, vec3_scale(b.vehicle.matrix.up, mut_aq_imp), aq_point);
+    }
+
+    // Forward thrust and steering.
+    let mut_fwd_speed = vec3_length_2d(b.vehicle.velocity);
+    if boat_abs(b.vehicle.gas_pedal) > 0.05 or mut_fwd_speed > 0.01 {
+      if b.in_water_flag and mut_fwd_speed > 0.05 {
+        boat_add_wake_point(&b, b.vehicle.pos);
+      }
+      let mut_steer_factor: F32 = 1.0;
+      if b.vehicle.status == STATUS_PLAYER {
+        let steer_loss = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward) * h.traction_bias;
+        let mut_sl = steer_loss;
+        if pad_get_hand_brake(&pad) != +0 { mut_sl = mut_sl * 0.5; }
+        mut_steer_factor = mut_steer_factor - mut_sl;
+        mut_steer_factor = boat_clamp(mut_steer_factor, 0.0, 1.0);
+      }
+      let bound_min = b.bbox_min;
+      let propeller_local = vec3(
+        0.0,
+        bound_min.y * bh.thrust_y,
+        bound_min.z * bh.thrust_z,
+      );
+      let propeller = mat4_multiply3x3(&b.vehicle.matrix, propeller_local);
+      let propeller_world = vec3_add(b.vehicle.pos, propeller);
+      let steer_sin = sin_f32(0.0 - b.vehicle.steer_angle * mut_steer_factor);
+      let steer_cos = cos_f32(0.0 - b.vehicle.steer_angle * mut_steer_factor);
+      let mut_prop_in_water = false;
+      let water_level: F32 = 0.0;
+      match water_surface_get_level(&water, propeller_world.x, propeller_world.y) {
+        Some(wl) { water_level = wl; }
+        None() { }
+      }
+      if propeller_world.z - 0.5 < water_level {
+        let mut_depth = water_level - (propeller_world.z - 0.5);
+        if mut_depth > 1.0 { mut_depth = 1.0; } else { mut_depth = mut_depth * mut_depth; }
+        mut_prop_in_water = true;
+        let mut_slow_ahead = false;
+        if boat_abs(b.vehicle.gas_pedal) > 0.01 and b.vehicle.model_id != BOAT_MODEL_SKIMMER {
+          if boat_abs(b.vehicle.gas_pedal) < 0.05 { mut_slow_ahead = true; }
+          let force_dir = mat4_multiply3x3(
+            &b.vehicle.matrix, vec3(0.0 - steer_sin, steer_cos, 0.0 - boat_abs(b.vehicle.steer_angle)),
+          );
+          let force = vec3_scale(
+            force_dir,
+            mut_depth * b.vehicle.gas_pedal * 40.0 * h.transmission.engine_acceleration * h.mass,
+          );
+          let mut_force = force;
+          if mut_force.z > 0.2 {
+            let t = 1.2 - mut_force.z;
+            mut_force.z = t * t + 0.2;
+          }
+          if on_land {
+            if b.vehicle.gas_pedal < 0.0 { mut_force.x = mut_force.x * 5.0; mut_force.y = mut_force.y * 5.0; }
+            if mut_force.z < 0.0 { mut_force.z = 0.0; }
+            vehicle_apply_move_force(&b.vehicle, vec3_scale(mut_force, time_step));
+          } else {
+            vehicle_apply_move_force(&b.vehicle, vec3_scale(mut_force, time_step));
+            let app = vec3_sub(propeller, vec3_scale(b.vehicle.matrix.up, bh.thrust_app_z));
+            vehicle_apply_turn_force(&b.vehicle, vec3_scale(mut_force, time_step), app);
+            let right_force = 0.0 - vec3_dot(b.vehicle.matrix.right, mut_force) * h.traction_multiplier;
+            vehicle_apply_turn_force(
+              &b.vehicle, vec3_scale(b.vehicle.matrix.right, right_force * time_step), b.vehicle.matrix.up,
+            );
+          }
+        } else {
+          mut_slow_ahead = true;
+          if !on_land and mut_slow_ahead {
+            let mut_slow_force = h.traction_loss * vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+            mut_slow_force = boat_min(mut_slow_force, 0.01 * h.turn_mass);
+            if b.vehicle.gas_pedal > 0.01 {
+              if b.vehicle.status == STATUS_PLAYER { mut_slow_force = mut_slow_force * (0.55 - boat_abs(b.vehicle.gas_pedal)) * 1.3; }
+              else { mut_slow_force = mut_slow_force * (0.55 - boat_abs(b.vehicle.gas_pedal)) * 2.5; }
+            }
+            if (b.vehicle.gas_pedal < 0.0 and mut_slow_force > 0.0)
+              or (b.vehicle.gas_pedal > 0.0 and mut_slow_force < 0.0) {
+              mut_slow_force = 0.0 - mut_slow_force;
+            }
+            let propeller_force = mat4_multiply3x3(
+              &b.vehicle.matrix, vec3_scale(vec3(0.0 - steer_sin, 0.0, 0.0), mut_depth * mut_slow_force),
+            );
+            vehicle_apply_move_force(&b.vehicle, vec3_scale(propeller_force, time_step));
+            vehicle_apply_turn_force(&b.vehicle, vec3_scale(propeller_force, time_step), propeller);
+            let safe_factor = if mut_steer_factor > 0.001 { mut_steer_factor } else { 0.001 };
+            let right_turn = 0.0 - steer_sin * mut_slow_force * 0.75 / safe_factor
+              * boat_max(time_step, 0.01);
+            vehicle_apply_turn_force(
+              &b.vehicle, vec3_scale(b.vehicle.matrix.right, right_turn), b.vehicle.matrix.up,
+            );
+          }
+        }
+      }
+      b.propeller_in_water = mut_prop_in_water;
+
+      // Suspension bias lateral push.
+      if h.suspension_bias != 0.0 {
+        let right_vec = vec3_cross(b.vehicle.matrix.forward, vec3(0.0, 0.0, 1.0));
+        let right_speed = vec3_dot(b.vehicle.velocity, right_vec);
+        let lat_imp = 0.1 * h.suspension_bias * h.mass * b.volume_under_water
+          * right_speed * time_step;
+        vehicle_apply_move_force(
+          &b.vehicle,
+          vec3_sub(right_vec, vec3_scale(vec3(0.0 - right_vec.y, right_vec.x, 0.0), lat_imp * 0.3)),
+        );
+      }
+      if b.vehicle.status == STATUS_PLAYER and pad_get_hand_brake(&pad) != +0 {
+        let fwd = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+        if fwd > 0.0 {
+          let imp = 0.0 - 0.1 * h.suspension_lower_limit * h.mass
+            * b.volume_under_water * fwd * time_step;
+          vehicle_apply_move_force(&b.vehicle, vec3_scale(b.vehicle.matrix.forward, imp));
+        }
+      }
+    }
+
+    // World bounds dampening.
+    b.vehicle.velocity.x = boat_min(b.vehicle.velocity.x, 0.0 - (b.vehicle.pos.x - (2000.0 - 100.0)) * 0.01);
+    b.vehicle.velocity.x = boat_max(b.vehicle.velocity.x, 0.0 - (b.vehicle.pos.x - (-2000.0 + 100.0)) * 0.01);
+    b.vehicle.velocity.y = boat_min(b.vehicle.velocity.y, 0.0 - (b.vehicle.pos.y - (2000.0 - 100.0)) * 0.01);
+    b.vehicle.velocity.y = boat_max(b.vehicle.velocity.y, 0.0 - (b.vehicle.pos.y - (-2000.0 + 100.0)) * 0.01);
+
+    if !on_land and b.in_water_flag and !no_turn {
+      boat_apply_water_resistance(&b, &h, &bh, time_step);
+    }
+
+    // Turn damping from boat turn_res.
+    if (b.vehicle.model_id != BOAT_MODEL_SKIMMER or b.skimmer_thing_timer == 0.0) and !no_turn {
+      let fx = boat_pow(bh.turn_res.x, time_step);
+      let fy = boat_pow(bh.turn_res.y, time_step);
+      let fz = boat_pow(bh.turn_res.z, time_step);
+      let mut_turn = mat4_transpose_mul_vec(&b.vehicle.matrix, b.vehicle.angular_velocity);
+      let magic = 1.0 / (1000.0 * mut_turn.x * mut_turn.x + 1.0) * fx;
+      mut_turn.y = mut_turn.y * fy;
+      mut_turn.z = mut_turn.z * fz;
+      let force_up = (magic - 1.0) * mut_turn.x * h.turn_mass;
+      b.vehicle.angular_velocity = mat4_multiply3x3(&b.vehicle.matrix, mut_turn);
+      let com = mat4_multiply3x3(&b.vehicle.matrix, h.centre_of_mass);
+      vehicle_apply_turn_force(
+        &b.vehicle, vec3_scale(b.vehicle.matrix.up, force_up),
+        vec3_add(com, b.vehicle.matrix.forward),
+      );
+    }
+
+    b.delta_volume_under_water = ((b.volume_under_water - b.prev_volume_under_water) * 10000.0) as I32;
+
+    // Falling into water splash impulse.
+    if !on_land and b.in_water_flag and b.vehicle.matrix.up.z > 0.0 {
+      if b.delta_volume_under_water > +200 {
+        let mut_speed_up = vec3_length_sq(b.vehicle.velocity)
+          * (b.delta_volume_under_water as F32) * 0.001;
+        if mut_speed_up + b.vehicle.velocity.z > h.brake_deceleration {
+          mut_speed_up = h.brake_deceleration - b.vehicle.velocity.z;
+        }
+        if mut_speed_up < 0.0 { mut_speed_up = 0.0; }
+        let mut_speed_fwd = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+        mut_speed_fwd = mut_speed_fwd * (0.0 - b.delta_volume_under_water as F32) * 0.01 * h.brake_bias;
+        let splash_speed = vec3_add(
+          vec3_scale(b.vehicle.matrix.forward, mut_speed_fwd), vec3(0.0, 0.0, mut_speed_up),
+        );
+        let splash_imp = vec3_scale(splash_speed, h.mass);
+        vehicle_apply_move_force(&b.vehicle, splash_imp);
+        vehicle_apply_turn_force(&b.vehicle, splash_imp, bpoint);
+      }
+    }
+    b.prev_volume_under_water = b.volume_under_water;
+  } else {
+    b.in_water_flag = false;
+    b.vehicle.is_in_water = false;
+    b.vehicle.is_drowning = false;
+  }
+
+  // Seap lane Skimmer rotor behavior.
+  if b.vehicle.model_id == BOAT_MODEL_SKIMMER and time_step > 0.0 {
+    if b.vehicle.status == STATUS_PLAYER {
+      if b.moving_speed < 0.22 { b.moving_speed = b.moving_speed + 0.001 * time_step; }
+      vehicle_flying_control(&b.vehicle, &fh, &pad, FLIGHT_MODEL_SEAPLANE, time_step);
+    } else {
+      if b.moving_speed > 0.0005 * time_step { b.moving_speed = b.moving_speed - 0.0005 * time_step; }
+      else { b.moving_speed = 0.0; }
+    }
+  }
+
+  if b.is_anchored {
+    b.vehicle.velocity = vec3(0.0, b.vehicle.velocity.y, b.vehicle.velocity.z);
+    b.vehicle.velocity.x = 0.0;
+    b.vehicle.velocity.y = 0.0;
+    if b.orientation == BOAT_INVALID_ORIENTATION {
+      b.orientation = atan2_f32(0.0 - b.vehicle.matrix.forward.x, b.vehicle.matrix.forward.y);
+    } else {
+      let heading = atan2_f32(0.0 - b.vehicle.matrix.forward.x, b.vehicle.matrix.forward.y);
+      let delta = b.orientation - heading;
+      let m = b.vehicle.matrix;
+      let c = cos_f32(delta);
+      let s = sin_f32(delta);
+      b.vehicle.matrix = Mat4({
+        right: Vec3({
+          x: m.right.x * c + m.forward.x * s,
+          y: m.right.y * c + m.forward.y * s,
+          z: m.right.z * c + m.forward.z * s,
+        }),
+        forward: Vec3({
+          x: -m.right.x * s + m.forward.x * c,
+          y: -m.right.y * s + m.forward.y * c,
+          z: -m.right.z * s + m.forward.z * c,
+        }),
+        up: m.up,
+        pos: b.vehicle.pos,
+      });
+    }
+  }
+
+  // Integrate velocity/rotation into matrix.
+  let new_pos = vec3_add(b.vehicle.pos, vec3_scale(b.vehicle.velocity, time_step));
+  b.vehicle.pos = new_pos;
+  let turnvec = vec3_scale(b.vehicle.angular_velocity, time_step);
+  let right_raw = vec3_add(b.vehicle.matrix.right, vec3_cross(turnvec, b.vehicle.matrix.right));
+  let fwd_raw = vec3_add(b.vehicle.matrix.forward, vec3_cross(turnvec, b.vehicle.matrix.forward));
+  let up_raw = vec3_add(b.vehicle.matrix.up, vec3_cross(turnvec, b.vehicle.matrix.up));
+  let f = if vec3_length(fwd_raw) > 0.000001 { normalize3(fwd_raw) } else { b.vehicle.matrix.forward };
+  let r_cross = vec3_cross(f, up_raw);
+  let r = if vec3_length(r_cross) > 0.000001 { normalize3(r_cross) } else { normalize3(right_raw) };
+  let u = vec3_cross(r, f);
+  b.vehicle.matrix = Mat4({ right: r, forward: f, up: u, pos: new_pos });
+  b.vehicle.heading = atan2_f32(0.0 - f.x, f.y);
+  b.vehicle.speed = vec3_dot(b.vehicle.velocity, f);
+  b.vehicle.on_ground = b.in_water_flag;
+  b.vehicle.wheel_contact_count = if b.in_water_flag { 4 } else { 0 };
+  b.vehicle.is_in_water = b.in_water_flag;
+  b.vehicle.vehicle_col_processed = false;
+  b.vehicle.audio_changing_gear = false;
+  let _ = is_player_vehicle;
+  let _ = vehicle_process_delayed_explosion(&b.vehicle, time_step);
+  let _ = now_ms;
+}
+
+fn normalize3(v: Vec3) -> Vec3 {
+  let len = vec3_length(v);
+  if len > 0.000001 { vec3_scale(v, 1.0 / len) } else { v }
+}
+
+/// CBoat::BlowUpCar (common state + spawn record; actual explosion/object
+/// spawn and audio/camera hooks deferred).
+pub fn boat_blow_up_car(&b: &Boat, culprit: I32) -> Bool {
+  if !vehicle_blow_up_base(&b.vehicle, culprit) { return false; }
+  b.spawned_components.push_back(0); // BOAT_MOVING component detach hook
+  true
+}
+
+/// CBoat::Teleport (world list remove/add is host-owned).
+pub fn boat_teleport(&b: &Boat, pos: Vec3) {
+  b.vehicle.pos = pos;
+  b.vehicle.matrix = Mat4({
+    right: vec3(1.0, 0.0, 0.0), forward: vec3(0.0, 1.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0), pos,
+  });
+  b.vehicle.velocity = vec3(0.0, 0.0, 0.0);
+  b.vehicle.angular_velocity = vec3(0.0, 0.0, 0.0);
+  b.vehicle.speed = 0.0;
+  b.vehicle.heading = 0.0;
+}
+
+pub fn boat_get_damage(&b: &Boat) -> F32 { b.damage }

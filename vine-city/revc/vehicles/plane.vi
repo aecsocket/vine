@@ -1,0 +1,702 @@
+/// reVC `vehicles/Plane.h` / `Plane.cpp` port.
+///
+/// CPlane composes `Vehicle` with the exact plane fields; all global path
+/// tables, interpolation lines and mission flags become an explicit owned
+/// `PlaneSystem`.  Path file IO is externalized to decoded `Buffer` inputs.
+/// LoadPath, InitPlanes keyframes, UpdatePlanes clock math, ProcessControl
+/// path interpolation/matrix/roll/far-LOD, hit/explosion countdown and
+/// TestRocketCollision are ported.  Explosion/particle/coronas/streaming
+/// object creation remain explicit deferred hooks.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_i32, parse_f32};
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
+  vec3_length, vec3_length_sq, vec3_length_sq_2d, vec3_normalize,
+  mat4_from_pos_rot_z, sin_f32, cos_f32, atan2_f32, PI, HALF_PI,
+};
+use #revc::vehicles::handling_mgr::{HandlingData, FlyingHandlingData};
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_new_full, VEHICLE_TYPE_PLANE, RANDOM_VEHICLE,
+  CARBOMB_NONE, vehicle_blow_up_base,
+};
+use #revc::entities::entity::{
+  STATUS_PLANE, STATUS_ABANDONED, STATUS_PLAYER, STATUS_PLAYER_REMOTE,
+};
+
+pub const CRUISE_SPEED: F32 = 50.0;
+pub const TAXI_SPEED: F32 = 5.0;
+
+pub const CESNA_STATUS_NONE: I32 = +0;
+pub const CESNA_STATUS_FLYING: I32 = +1;
+pub const CESNA_STATUS_DESTROYED: I32 = +2;
+pub const CESNA_STATUS_LANDED: I32 = +3;
+
+pub const PLANE_MODEL_AIRTRAIN: N32 = 180;
+pub const PLANE_MODEL_DEADDODO: N32 = 181;
+pub const PLANE_MODEL_CHOPPER: N32 = 165;
+pub const PLANE_MODEL_DODO: N32 = 0xFFFFFFFE; // -2 stored unsigned
+
+pub const PLANE_WHEEL_FRONT: N32 = 2;
+pub const PLANE_WHEEL_REAR: N32 = 3;
+pub const NUM_PLANE_NODES: N32 = 4;
+
+pub struct* PlaneNode(pub {
+  p: Vec3,
+  t: F32,
+  on_ground: Bool,
+});
+
+pub fn plane_node_new() -> PlaneNode {
+  PlaneNode({ p: vec3(0.0, 0.0, 0.0), t: 0.0, on_ground: false })
+}
+
+pub struct* PlaneInterpolationLine(pub {
+  line_type: N32,
+  time: F32,
+  position: F32,
+  speed: F32,
+  acceleration: F32,
+});
+
+pub fn plane_interp_new() -> PlaneInterpolationLine {
+  PlaneInterpolationLine({
+    line_type: 0, time: 0.0, position: 0.0, speed: 0.0, acceleration: 0.0,
+  })
+}
+
+pub struct* Plane(pub {
+  vehicle: Vehicle,
+  plane_id: I32,
+  is_far_away: I32,
+  cur_path_node: I32,
+  speed: F32,
+  frame_when_hit: N32,
+  has_been_hit: Bool,
+  is_drug_run_cesna: Bool,
+  is_drop_off_cesna: Bool,
+  temp_plane: Bool,
+  rotor_rotation: F32,
+  plane_nodes: Array[I32],
+  remove_from_world: Bool,
+  destroy_next_process: Bool,
+  // Counting events for deferred hooks (explosion/particles/renderer).
+  explosion_events: Array[N32],
+  spawned_components: Array[N32],
+});
+
+/// Replacements for the Plane.cpp file-scope globals.
+pub struct* PlaneSystem(pub {
+  path_nodes: Array[PlaneNode],
+  path2_nodes: Array[PlaneNode],
+  path3_nodes: Array[PlaneNode],
+  path4_nodes: Array[PlaneNode],
+  num_path_nodes: N32,
+  num_path2_nodes: N32,
+  num_path3_nodes: N32,
+  total_length: F32,
+  total_length2: F32,
+  total_length3: F32,
+  total_duration: F32,
+  total_duration2: F32,
+  total_duration3: F32,
+  line_bits: Array[PlaneInterpolationLine],
+  landing_point: F32,
+  takeoff_point: F32,
+  path_position: Array[F32],
+  old_path_position: Array[F32],
+  path_speed: Array[F32],
+  path2_position: Array[F32],
+  path3_position: Array[F32],
+  path2_speed: Array[F32],
+  path3_speed: Array[F32],
+  cesna_mission_status: I32,
+  cesna_mission_start_time: N32,
+  drug_run_cesna: I32,
+  dropoff_mission_status: I32,
+  dropoff_mission_start_time: N32,
+  dropoff_cesna: I32,
+  last_time_in_plane: N32,
+  last_time_not_in_plane: N32,
+  cesnas_activated: Bool,
+  helis_activated: Bool,
+  initialized: Bool,
+});
+
+pub fn plane_system_new() -> PlaneSystem {
+  let lines: Array[PlaneInterpolationLine] = Array::empty;
+  let i = 0;
+  while i < 6 { lines.push_back(plane_interp_new()); i += 1; }
+  PlaneSystem({
+    path_nodes: Array::empty,
+    path2_nodes: Array::empty,
+    path3_nodes: Array::empty,
+    path4_nodes: Array::empty,
+    num_path_nodes: 0,
+    num_path2_nodes: 0,
+    num_path3_nodes: 0,
+    total_length: 0.0,
+    total_length2: 0.0,
+    total_length3: 0.0,
+    total_duration: 0.0,
+    total_duration2: 0.0,
+    total_duration3: 0.0,
+    line_bits: lines,
+    landing_point: -1.0,
+    takeoff_point: -1.0,
+    path_position: Array::new(3, 0.0),
+    old_path_position: Array::new(3, 0.0),
+    path_speed: Array::new(3, 0.0),
+    path2_position: Array::new(5, 0.0),
+    path3_position: Array::new(4, 0.0),
+    path2_speed: Array::new(5, 0.0),
+    path3_speed: Array::new(4, 0.0),
+    cesna_mission_status: CESNA_STATUS_NONE,
+    cesna_mission_start_time: 0,
+    drug_run_cesna: -1,
+    dropoff_mission_status: CESNA_STATUS_NONE,
+    dropoff_mission_start_time: 0,
+    dropoff_cesna: -1,
+    last_time_in_plane: 0,
+    last_time_not_in_plane: 0,
+    cesnas_activated: false,
+    helis_activated: false,
+    initialized: false,
+  })
+}
+
+fn plane_abs(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn plane_clamp(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+/// CPlane::LoadPath over decoded text buffer (first line count, then x y z).
+pub fn plane_load_path(
+  &buf: &Buffer, len: N32, loop_path: Bool,
+) -> (Array[PlaneNode], F32) {
+  let lines = buffer_lines(&buf, len);
+  let nodes: Array[PlaneNode] = Array::empty;
+  let mut_total: F32 = 0.0;
+  if lines.len() == 0 { return (nodes, 0.0); }
+  let first = fields_of_line(lines.get(0).assume().trim());
+  let count = if first.len() > 0 {
+    parse_i32(fields_of_line(lines.get(0).assume().trim()).get(0).assume(), +0)
+  } else { +0 };
+  if count <= +0 { return (nodes, 0.0); }
+  let n = count as N32;
+  let li: N32 = 1;
+  let mut_li = 1;
+  let mut_taken: N32 = 0;
+  while mut_taken < n and mut_li < lines.len() {
+    let f = fields_of_line(lines.get(mut_li).assume().trim());
+    if f.len() >= 3 {
+      let x = parse_f32(f.get(0).assume(), 0.0);
+      let y = parse_f32(f.get(1).assume(), 0.0);
+      let z = parse_f32(f.get(2).assume(), 0.0);
+      nodes.push_back(PlaneNode({
+        p: vec3(x, y, z), t: 0.0, on_ground: false,
+      }));
+      mut_taken += 1;
+    }
+    mut_li += 1;
+  }
+  let _ = li;
+  let real_n = nodes.len();
+  let i: N32 = 0;
+  while i < real_n {
+    let node_i = nodes.get(i).assume();
+    node_i.t = mut_total;
+    nodes.at(i).assume().* = node_i;
+    let next_i = (i + 1) % real_n;
+    let a = nodes.get(i).assume().p;
+    let b = nodes.get(next_i).assume().p;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut_len = (dx * dx + dy * dy).sqrt();
+    if !loop_path and i == real_n - 1 { mut_len = 0.0; }
+    mut_total = mut_total + mut_len;
+    i += 1;
+  }
+  (nodes, mut_total)
+}
+
+/// CPlane::InitPlanes path setup from decoded path buffers (flight.dat,
+/// flight2.dat, flight3.dat).  Builds on-ground flags, landing/takeoff point
+/// and the jumbo interpolation line table.
+pub fn plane_system_init_planes(
+  &sys: &PlaneSystem,
+  &flight1: &Buffer, len1: N32,
+  &flight2: &Buffer, len2: N32,
+  &flight3: &Buffer, len3: N32,
+) {
+  sys.cesna_mission_status = CESNA_STATUS_NONE;
+  if sys.num_path_nodes == 0 {
+    let (nodes, total) = plane_load_path(&flight1, len1, true);
+    sys.path_nodes = nodes;
+    sys.num_path_nodes = nodes.len();
+    sys.total_length = total;
+    let i: N32 = 0;
+    while i < sys.num_path_nodes {
+      let n = sys.path_nodes.get(i).assume();
+      if n.p.z < 14.0 {
+        let np = vec3(n.p.x, n.p.y, 14.0);
+        sys.path_nodes.at(i).assume().* = PlaneNode({ p: np, t: n.t, on_ground: true });
+      } else {
+        sys.path_nodes.at(i).assume().* = PlaneNode({ p: n.p, t: n.t, on_ground: false });
+      }
+      i += 1;
+    }
+    sys.landing_point = -1.0;
+    sys.takeoff_point = -1.0;
+    let mut_last_on_ground = sys.path_nodes.get(sys.num_path_nodes - 1).assume().on_ground;
+    i = 0;
+    while i < sys.num_path_nodes {
+      let cur = sys.path_nodes.get(i).assume();
+      if cur.on_ground and !mut_last_on_ground {
+        sys.landing_point = cur.t;
+      } else {
+        if !cur.on_ground and mut_last_on_ground {
+          sys.takeoff_point = cur.t;
+        }
+      }
+      mut_last_on_ground = cur.on_ground;
+      i += 1;
+    }
+    // aPlaneLineBits keyframes (exact CRUISE/TAXI formulas).
+    let mut_time: F32 = 0.0;
+    let mut_position: F32 = 0.0;
+    let lines = sys.line_bits;
+    sys.line_bits.at(0).assume().* = PlaneInterpolationLine({
+      line_type: 1, time: mut_time, position: mut_position,
+      speed: TAXI_SPEED, acceleration: 0.0,
+    });
+    let dist = (sys.takeoff_point - 500.0) - mut_position;
+    mut_time = mut_time + dist / TAXI_SPEED;
+    mut_position = mut_position + dist;
+    sys.line_bits.at(1).assume().* = PlaneInterpolationLine({
+      line_type: 2, time: mut_time, position: mut_position,
+      speed: TAXI_SPEED, acceleration: 618.75 / 500.0,
+    });
+    mut_time = mut_time + 500.0 / ((CRUISE_SPEED + TAXI_SPEED) / 2.0);
+    mut_position = mut_position + 500.0;
+    sys.line_bits.at(2).assume().* = PlaneInterpolationLine({
+      line_type: 1, time: mut_time, position: mut_position,
+      speed: CRUISE_SPEED, acceleration: 0.0,
+    });
+    let dist2 = sys.landing_point - sys.takeoff_point;
+    mut_time = mut_time + dist2 / CRUISE_SPEED;
+    mut_position = mut_position + dist2;
+    sys.line_bits.at(3).assume().* = PlaneInterpolationLine({
+      line_type: 2, time: mut_time, position: mut_position,
+      speed: CRUISE_SPEED, acceleration: -618.75 / 500.0,
+    });
+    mut_time = mut_time + 500.0 / ((CRUISE_SPEED + TAXI_SPEED) / 2.0);
+    mut_position = mut_position + 500.0;
+    sys.line_bits.at(4).assume().* = PlaneInterpolationLine({
+      line_type: 1, time: mut_time, position: mut_position,
+      speed: TAXI_SPEED, acceleration: 0.0,
+    });
+    mut_time = mut_time + (sys.total_length - mut_position) / TAXI_SPEED;
+    sys.line_bits.at(5).assume().* = PlaneInterpolationLine({
+      line_type: 0, time: mut_time, position: mut_position,
+      speed: 0.0, acceleration: 0.0,
+    });
+    sys.total_duration = mut_time;
+  }
+  if sys.num_path2_nodes == 0 {
+    let (nodes2, total2) = plane_load_path(&flight2, len2, true);
+    sys.path2_nodes = nodes2;
+    sys.num_path2_nodes = nodes2.len();
+    sys.total_length2 = total2;
+    sys.total_duration2 = total2 / CRUISE_SPEED;
+  }
+  if sys.num_path3_nodes == 0 {
+    let (nodes3, total3) = plane_load_path(&flight3, len3, false);
+    sys.path3_nodes = nodes3;
+    sys.num_path3_nodes = nodes3.len();
+    sys.total_length3 = total3;
+    sys.total_duration3 = total3 / CRUISE_SPEED;
+  }
+  sys.initialized = true;
+}
+
+/// CPlane::UpdatePlanes clock math.  `in_plane_or_heli` substitutes
+/// `FindPlayerVehicle()->GetVehicleAppearance()` check for mission spawn
+/// timing.  Returns `(cesnas_wanted, helis_wanted, remove_temp)`.
+pub fn plane_system_update(
+  &sys: &PlaneSystem, now_ms: N32, in_plane_or_heli: Bool,
+) -> (Bool, Bool, Bool) {
+  // Jumbo jets.
+  let mut_time = now_ms;
+  let i: N32 = 0;
+  while i < 3 {
+    let t = sys.total_duration * (((mut_time & 0x7FFFF) as F32) / 524288.0);
+    let mut_j: I32 = +0;
+    while mut_j < +5 and t > sys.line_bits.get((mut_j + +1) as N32).assume().time {
+      mut_j += +1;
+    }
+    let j = mut_j as N32;
+    sys.old_path_position.at(i).assume().* = sys.path_position.get(i).assume();
+    let line = sys.line_bits.get(j).assume();
+    let delta_t = t - line.time;
+    if line.line_type == 0 {
+      sys.path_position.at(i).assume().* = line.position;
+      sys.path_speed.at(i).assume().* = 0.0;
+    } else {
+      if line.line_type == 1 {
+        sys.path_position.at(i).assume().* = line.position + line.speed * delta_t;
+        sys.path_speed.at(i).assume().* =
+          (sys.total_duration * 1000.0 / 524288.0) * line.speed;
+      } else {
+        sys.path_position.at(i).assume().* =
+          line.position + (line.speed + line.acceleration * delta_t) * delta_t;
+        sys.path_speed.at(i).assume().* =
+          (sys.total_duration * 1000.0 / 524288.0) * line.speed
+            + 2.0 * line.acceleration * delta_t;
+      }
+    }
+    mut_time = mut_time + 524288 / 3;
+    i += 1;
+  }
+  // Dodos and choppers.
+  let time = now_ms;
+  let t2 = sys.total_duration2 / 524288.0;
+  let k2: N32 = 0;
+  while k2 < 5 {
+    let offset: N32 = 524288 / 5 * k2;
+    sys.path2_position.at(k2).assume().* =
+      CRUISE_SPEED * (((time + offset) & 0x7FFFF) as F32) * t2;
+    sys.path2_speed.at(k2).assume().* = CRUISE_SPEED * t2;
+    k2 += 1;
+  }
+  let t3 = sys.total_duration3 / 524288.0;
+  let k3: N32 = 0;
+  while k3 < 4 {
+    let offset: N32 = 524288 / 4 * k3;
+    sys.path3_position.at(k3).assume().* =
+      CRUISE_SPEED * (((time + offset) & 0x7FFFF) as F32) * t3;
+    sys.path3_speed.at(k3).assume().* = CRUISE_SPEED * t3;
+    k3 += 1;
+  }
+
+  // Mission temporary plane span timing.
+  if in_plane_or_heli {
+    sys.last_time_in_plane = now_ms;
+  } else {
+    sys.last_time_not_in_plane = now_ms;
+  }
+  let mut_want_cesnas = false;
+  let mut_want_helis = false;
+  let mut_remove = false;
+  if now_ms - sys.last_time_not_in_plane > 10000 {
+    if !sys.cesnas_activated { mut_want_cesnas = true; }
+    if !sys.helis_activated { mut_want_helis = true; }
+  } else {
+    if now_ms - sys.last_time_in_plane > 10000 {
+      if sys.cesnas_activated or sys.helis_activated { mut_remove = true; }
+    }
+  }
+  (mut_want_cesnas, mut_want_helis, mut_remove)
+}
+
+/// CPlane::RemoveTemporaryPlanes state reset (actual pool removal is external).
+pub fn plane_system_reset_temp_flags(&sys: &PlaneSystem) {
+  sys.cesnas_activated = false;
+  sys.helis_activated = false;
+}
+
+/// CPlane::CPlane constructor.
+pub fn plane_new(
+  &h: &HandlingData, model_id: N32, pos: Vec3, heading: F32,
+  created_by: N32, plane_id: I32, cur_path_node: I32,
+) -> Plane {
+  let v = vehicle_new_full(
+    h.identifier as I32, model_id, pos, heading, created_by, VEHICLE_TYPE_PLANE,
+  );
+  v.mass = 100000000.0;
+  v.turn_mass = 100000000.0;
+  v.air_resistance = 0.9994;
+  v.elasticity = 0.05;
+  v.uses_collision = false;
+  v.status = STATUS_PLANE;
+  v.is_big = true;
+  v.vehicle_created_by = created_by;
+  let nodes: Array[I32] = Array::new(NUM_PLANE_NODES, -1);
+  Plane({
+    vehicle: v,
+    plane_id,
+    is_far_away: +0,
+    cur_path_node,
+    speed: 0.0,
+    frame_when_hit: 0,
+    has_been_hit: false,
+    is_drug_run_cesna: false,
+    is_drop_off_cesna: false,
+    temp_plane: false,
+    rotor_rotation: 0.0,
+    plane_nodes: nodes,
+    remove_from_world: false,
+    destroy_next_process: false,
+    explosion_events: Array::empty,
+    spawned_components: Array::empty,
+  })
+}
+
+pub fn plane_set_model_nodes(&p: &Plane, &nodes: &Array[I32]) {
+  let i: N32 = 0;
+  while i < NUM_PLANE_NODES {
+    if i < nodes.len() { p.plane_nodes.at(i).assume().* = nodes.get(i).assume(); }
+    else { p.plane_nodes.at(i).assume().* = -1; }
+    i += 1;
+  }
+}
+
+/// Path-node interpolation helper: returns (pos_at_path, new_cur_node).
+fn plane_sample_segment(
+  &nodes: &Array[PlaneNode], num_nodes: N32, total_length: F32,
+  cur_node_in: I32, path_pos_in: F32,
+) -> (Vec3, I32) {
+  if num_nodes == 0 { return (vec3(0.0, 0.0, 0.0), cur_node_in); }
+  let mut_cur = cur_node_in;
+  if mut_cur < +0 or (mut_cur as N32) >= num_nodes { mut_cur = +0; }
+  let mut_path = path_pos_in;
+  let mut_next = mut_cur + +1;
+  let mut_pos1 = nodes.get(mut_cur as N32).assume().t;
+  let mut_pos2 = if (mut_next as N32) < num_nodes {
+    nodes.get(mut_next as N32).assume().t
+  } else {
+    mut_next = +0;
+    total_length
+  };
+  let guard = 0;
+  while (mut_path < mut_pos1 or mut_path > mut_pos2) and guard < 10000 {
+    mut_cur = ((mut_cur + +1) % (num_nodes as I32));
+    mut_next = mut_cur + +1;
+    mut_pos1 = nodes.get(mut_cur as N32).assume().t;
+    if (mut_next as N32) < num_nodes {
+      mut_pos2 = nodes.get(mut_next as N32).assume().t;
+    } else {
+      mut_next = +0;
+      mut_pos2 = total_length;
+    }
+  }
+  let mut_dist = nodes.get(mut_next as N32).assume().t - nodes.get(mut_cur as N32).assume().t;
+  if mut_dist < 0.0 { mut_dist = mut_dist + total_length; }
+  let f = if mut_dist > 0.0 {
+    (mut_path - nodes.get(mut_cur as N32).assume().t) / mut_dist
+  } else { 0.0 };
+  let a = nodes.get(mut_cur as N32).assume().p;
+  let b = nodes.get(mut_next as N32).assume().p;
+  let p = vec3_add(vec3_scale(a, 1.0 - f), vec3_scale(b, f));
+  (p, mut_cur)
+}
+
+/// CPlane::ProcessControl: hit countdown, path-following matrix/roll/speed,
+/// far-LOD state and status flags.  Explosion/particle/renderer hooks are
+/// recorded in explosion_events/spawned_components and destroy_next_process.
+pub fn plane_process_control(
+  &p: &Plane, &sys: &PlaneSystem, camera_pos: Vec3,
+  now_ms: N32, frame_counter: N32,
+) {
+  let model = p.vehicle.model_id;
+  // Hit countdown (reference frame-based schedule).
+  if p.has_been_hit {
+    let frm = (frame_counter as I32) - (p.frame_when_hit as I32);
+    if model == PLANE_MODEL_AIRTRAIN {
+      if frm == +20 {
+        p.explosion_events.push_back(0); // AddExplosion + debris
+      }
+      if frm >= +40 and frm <= +80 and (frm & +1) != +0 {
+        p.explosion_events.push_back(1);
+      }
+      if frm == +60 { p.vehicle.render_scorched = true; }
+      if frm == +82 {
+        p.destroy_next_process = true;
+        p.remove_from_world = true;
+      }
+    } else {
+      if frm == +20 { p.explosion_events.push_back(0); }
+      if frm >= +40 and frm <= +60 and (frm & +1) != +0 {
+        p.explosion_events.push_back(1);
+      }
+      if frm == +30 { p.vehicle.render_scorched = true; }
+      if frm == +62 {
+        if p.is_drug_run_cesna { p.spawned_components.push_back(0); }
+        if p.is_drop_off_cesna { p.spawned_components.push_back(1); }
+        p.destroy_next_process = true;
+        p.remove_from_world = true;
+      }
+    }
+  }
+
+  // Path update every frame for jumbo, or every 8 frames when far away.
+  if model == PLANE_MODEL_AIRTRAIN or p.is_far_away == +0 or ((frame_counter + (p.vehicle.route_seed as N32)) & 7) == 0 {
+    if model == PLANE_MODEL_AIRTRAIN {
+      if sys.num_path_nodes > 0 and p.plane_id >= +0 and (p.plane_id as N32) < 3 {
+        let pid = p.plane_id as N32;
+        let mut_path_rear = sys.path_position.get(pid).assume() - 30.0;
+        if mut_path_rear < 0.0 { mut_path_rear = mut_path_rear + sys.total_length; }
+        let path_pos = mut_path_rear + 30.0;
+        let mut_pitch: F32 = 0.0;
+        let dist_takeoff = path_pos - sys.takeoff_point;
+        if dist_takeoff <= 0.0 and dist_takeoff > -70.0 {
+          mut_pitch = 1.0 - dist_takeoff / -70.0;
+        } else {
+          if dist_takeoff >= 0.0 and dist_takeoff < 100.0 {
+            mut_pitch = 1.0 - dist_takeoff / 100.0;
+          }
+        }
+        let dist_landing = path_pos - sys.landing_point;
+        if dist_landing <= 0.0 and dist_landing > -200.0 {
+          mut_pitch = 1.0 - dist_landing / -200.0;
+        } else {
+          if dist_landing >= 0.0 and dist_landing < 70.0 {
+            mut_pitch = 1.0 - dist_landing / 70.0;
+          }
+        }
+        let (pos_rear, _c0) = plane_sample_segment(
+          &sys.path_nodes, sys.num_path_nodes, sys.total_length, p.cur_path_node, mut_path_rear,
+        );
+        let mut_front_pos = mut_path_rear + 60.0;
+        if mut_front_pos > sys.total_length { mut_front_pos = mut_front_pos - sys.total_length; }
+        let (pos_front, _c1) = plane_sample_segment(
+          &sys.path_nodes, sys.num_path_nodes, sys.total_length, p.cur_path_node, mut_front_pos,
+        );
+        let mut_front2_pos = mut_front_pos + 60.0;
+        if mut_front2_pos > sys.total_length { mut_front2_pos = mut_front2_pos - sys.total_length; }
+        let (pos_front2, _c2) = plane_sample_segment(
+          &sys.path_nodes, sys.num_path_nodes, sys.total_length, p.cur_path_node, mut_front2_pos,
+        );
+        let mut_fwd = vec3_normalize(vec3_sub(pos_front, pos_rear));
+        if mut_pitch != 0.0 {
+          mut_fwd.z = mut_fwd.z + 0.4 * mut_pitch;
+          mut_fwd = vec3_normalize(mut_fwd);
+        }
+        let fwd2 = vec3_normalize(vec3_sub(pos_front2, pos_rear));
+        let roll = vec3_cross(mut_fwd, fwd2);
+        let mut_right = vec3_cross(mut_fwd, vec3(0.0, 0.0, 1.0));
+        // bothOnGround at current segment; approximate from sample nodes.
+        if p.cur_path_node >= +0 and (p.cur_path_node as N32) < sys.num_path_nodes {
+          let n0 = sys.path_nodes.get(p.cur_path_node as N32).assume();
+          let n1 = sys.path_nodes.get(((p.cur_path_node as N32) + 1) % sys.num_path_nodes).assume();
+          if !(n0.on_ground and n1.on_ground) {
+            mut_right.z = mut_right.z + 3.0 * roll.z;
+          }
+        }
+        mut_right = vec3_normalize(mut_right);
+        let up = vec3_cross(mut_right, mut_fwd);
+        let mut_center = vec3_scale(vec3_add(pos_rear, pos_front), 0.5);
+        mut_center.z = mut_center.z + 4.3;
+        p.vehicle.pos = mut_center;
+        p.vehicle.matrix = Mat4({ right: mut_right, forward: mut_fwd, up, pos: mut_center });
+        let speed = sys.path_speed.get(pid).assume() / 60.0;
+        p.vehicle.speed = speed;
+        p.vehicle.velocity = vec3_scale(mut_fwd, speed);
+        p.vehicle.angular_velocity = vec3(0.0, 0.0, 0.0);
+        p.vehicle.heading = atan2_f32(0.0 - mut_fwd.x, mut_fwd.y);
+        let diff = vec3_sub(pos_front, camera_pos);
+        p.is_far_away = if vec3_length_sq_2d(diff) < 300.0 * 300.0 { +0 } else { +1 };
+      }
+    } else {
+      let use_path3 = model == PLANE_MODEL_CHOPPER;
+      let num_nodes = if use_path3 { sys.num_path3_nodes } else { sys.num_path2_nodes };
+      let total_length = if use_path3 { sys.total_length3 } else { sys.total_length2 };
+      let nodes = if use_path3 { &sys.path3_nodes } else { &sys.path2_nodes };
+      let pid = p.plane_id;
+      let path_pos = if pid >= +0 and (pid as N32) < 5 {
+        if use_path3 { sys.path3_position.get(pid as N32).assume() }
+        else { sys.path2_position.get(pid as N32).assume() }
+      } else { 0.0 };
+      let path_speed = if pid >= +0 and (pid as N32) < 5 {
+        if use_path3 { sys.path3_speed.get(pid as N32).assume() }
+        else { sys.path2_speed.get(pid as N32).assume() }
+      } else { 0.0 };
+      if num_nodes > 0 {
+        let mut_path_rear = path_pos - 10.0;
+        if mut_path_rear < 0.0 { mut_path_rear = mut_path_rear + total_length; }
+        let (pos_rear, _c0) = plane_sample_segment(
+          nodes, num_nodes, total_length, p.cur_path_node, mut_path_rear,
+        );
+        let mut_front_pos = mut_path_rear + 20.0;
+        if mut_front_pos > total_length { mut_front_pos = mut_front_pos - total_length; }
+        let (pos_front, _c1) = plane_sample_segment(
+          nodes, num_nodes, total_length, p.cur_path_node, mut_front_pos,
+        );
+        let mut_front2_pos = mut_front_pos + 30.0;
+        if mut_front2_pos > total_length { mut_front2_pos = mut_front2_pos - total_length; }
+        let (pos_front2, _c2) = plane_sample_segment(
+          nodes, num_nodes, total_length, p.cur_path_node, mut_front2_pos,
+        );
+        let fwd = vec3_normalize(vec3_sub(pos_front, pos_rear));
+        let fwd2 = vec3_normalize(vec3_sub(pos_front2, pos_rear));
+        let roll = vec3_cross(fwd, fwd2);
+        let mut_right = vec3_cross(fwd, vec3(0.0, 0.0, 1.0));
+        mut_right.z = mut_right.z + 3.0 * roll.z;
+        mut_right = vec3_normalize(mut_right);
+        let up = vec3_cross(mut_right, fwd);
+        let mut_center = vec3_scale(vec3_add(pos_rear, pos_front), 0.5);
+        mut_center.z = mut_center.z + 1.0;
+        p.vehicle.matrix = Mat4({ right: mut_right, forward: fwd, up, pos: mut_center });
+        p.vehicle.pos = mut_center;
+        let speed = path_speed / 60.0;
+        p.vehicle.speed = speed;
+        p.vehicle.velocity = vec3_scale(fwd, speed);
+        p.vehicle.angular_velocity = vec3(0.0, 0.0, 0.0);
+        p.vehicle.heading = atan2_f32(0.0 - fwd.x, fwd.y);
+        let diff = vec3_sub(pos_front, camera_pos);
+        p.is_far_away = if vec3_length_sq_2d(diff) < 300.0 * 300.0 { +0 } else { +1 };
+      }
+    }
+  }
+  p.vehicle.vehicle_col_processed = false;
+  let _ = plane_clamp(now_ms as F32, 0.0, 1.0);
+}
+
+/// CPlane::TestRocketCollision: marks hit plane when rocket within 25 units.
+pub fn plane_test_rocket_collision(
+  &planes: &Array[Plane], rocket_pos: Vec3, frame_counter: N32,
+) -> I32 {
+  let i = 0;
+  while i < planes.len() {
+    let p = planes.get(i).assume();
+    if p.vehicle.model_id == PLANE_MODEL_DEADDODO and !p.has_been_hit {
+      let d = vec3_length(vec3_sub(rocket_pos, p.vehicle.pos));
+      if d < 25.0 {
+        p.has_been_hit = true;
+        p.frame_when_hit = frame_counter;
+        planes.at(i).assume().* = p;
+        return i as I32;
+      }
+    }
+    i += 1;
+  }
+  -1
+}
+
+/// CPlane::CreateIncomingCesna/CreateDropOffCesna flags (spawn of actual plane
+/// handled by caller through plane_new).
+pub fn plane_system_set_cesna_mission(
+  &sys: &PlaneSystem, incoming: Bool, plane_handle: I32, now_ms: N32,
+) {
+  if incoming {
+    sys.drug_run_cesna = plane_handle;
+    sys.cesna_mission_status = CESNA_STATUS_FLYING;
+    sys.cesna_mission_start_time = now_ms;
+  } else {
+    sys.dropoff_cesna = plane_handle;
+    sys.dropoff_mission_status = CESNA_STATUS_FLYING;
+    sys.dropoff_mission_start_time = now_ms;
+  }
+}
+
+pub fn plane_has_cesna_landed(&sys: &PlaneSystem) -> Bool {
+  sys.cesna_mission_status == CESNA_STATUS_LANDED
+}
+pub fn plane_has_cesna_been_destroyed(&sys: &PlaneSystem) -> Bool {
+  sys.cesna_mission_status == CESNA_STATUS_DESTROYED
+}
+pub fn plane_has_dropoff_been_shot_down(&sys: &PlaneSystem) -> Bool {
+  sys.dropoff_mission_status == CESNA_STATUS_DESTROYED
+}
