@@ -1,0 +1,357 @@
+/// reVC `audio/AudioCollision.cpp/.h`: collision audio queue, report midpoint,
+/// surface collision ratio tables, looping/one-shot collision sound mapping.
+///
+/// The methods that push into AudioManager's requested queue live in
+/// `audio_manager.vi`/`audio_logic.vi` (called with the collision manager
+/// owned by AudioManager) to keep the Vine module graph acyclic.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_add, vec3_scale, vec3_sub};
+use #revc::core::surface_table::{
+  SURFACE_DEFAULT, SURFACE_TARMAC, SURFACE_GRASS, SURFACE_GRAVEL, SURFACE_MUD_DRY,
+  SURFACE_PAVEMENT, SURFACE_CAR, SURFACE_GLASS, SURFACE_TRANSPARENT_CLOTH,
+  SURFACE_GARAGE_DOOR, SURFACE_CAR_PANEL, SURFACE_THICK_METAL_PLATE,
+  SURFACE_SCAFFOLD_POLE, SURFACE_LAMP_POST, SURFACE_FIRE_HYDRANT, SURFACE_GIRDER,
+  SURFACE_METAL_CHAIN_FENCE, SURFACE_PED, SURFACE_SAND, SURFACE_WATER,
+  SURFACE_WOOD_CRATES, SURFACE_WOOD_BENCH, SURFACE_WOOD_SOLID, SURFACE_RUBBER,
+  SURFACE_PLASTIC, SURFACE_HEDGE, SURFACE_STEEP_CLIFF, SURFACE_CONTAINER,
+  SURFACE_NEWS_VENDOR, SURFACE_WHEELBASE, SURFACE_CARDBOARDBOX,
+  SURFACE_TRANSPARENT_STONE, SURFACE_METAL_GATE, SURFACE_SAND_BEACH,
+  SURFACE_CONCRETE_BEACH,
+};
+use #revc::audio::audio_enums::{
+  NUMAUDIOCOLLISIONS, COLLISION_MAX_DIST, AEHANDLE_NONE,
+};
+use #revc::audio::audio_samples::{
+  SFX_COL_TARMAC_1, SFX_COL_GRASS_1, SFX_COL_GRAVEL_1, SFX_COL_MUD_1, SFX_COL_CAR_1,
+  SFX_COL_SCAFFOLD_POLE_1, SFX_COL_GARAGE_DOOR_1, SFX_COL_CAR_PANEL_1,
+  SFX_COL_THICK_METAL_PLATE_1, SFX_COL_LAMP_POST_1, SFX_COL_HYDRANT_1,
+  SFX_COL_METAL_CHAIN_FENCE_1, SFX_COL_PED_1, SFX_COL_SAND_1, SFX_SPLASH_1,
+  SFX_COL_WOOD_CRATES_1, SFX_COL_WOOD_BENCH_1, SFX_COL_WOOD_SOLID_1, SFX_COL_VEG_1,
+  SFX_COL_CONTAINER_1, SFX_COL_NEWS_VENDOR_1, SFX_TYRE_BUMP, SFX_COL_CARDBOARD_1,
+  SFX_COL_GATE, SFX_RAIN, SFX_BOAT_WATER_LOOP, SFX_GRAVEL_SKID, SFX_SCRAPE_CAR_1,
+};
+
+pub struct* AudioCollision(pub {
+  entity1: I32,
+  entity2: I32,
+  surface1: N32,
+  surface2: N32,
+  intensity1: F32,
+  intensity2: F32,
+  position: Vec3,
+  distance: F32,
+  base_volume: I32,
+});
+
+pub fn audio_collision_new() -> AudioCollision {
+  AudioCollision({
+    entity1: AEHANDLE_NONE,
+    entity2: AEHANDLE_NONE,
+    surface1: 0,
+    surface2: 0,
+    intensity1: 0.0,
+    intensity2: 0.0,
+    position: vec3(0.0, 0.0, 0.0),
+    distance: 0.0,
+    base_volume: +0,
+  })
+}
+
+pub fn audio_collision_copy(&src: &AudioCollision) -> AudioCollision {
+  AudioCollision({
+    entity1: src.entity1,
+    entity2: src.entity2,
+    surface1: src.surface1,
+    surface2: src.surface2,
+    intensity1: src.intensity1,
+    intensity2: src.intensity2,
+    position: src.position,
+    distance: src.distance,
+    base_volume: src.base_volume,
+  })
+}
+
+/// cAudioCollision::Reset (header leaves base_volume untouched; owned value
+/// defaults to 0).
+pub fn audio_collision_reset(&col: &AudioCollision) {
+  col.entity1 = AEHANDLE_NONE;
+  col.entity2 = AEHANDLE_NONE;
+  col.surface1 = 0;
+  col.surface2 = 0;
+  col.intensity1 = 0.0;
+  col.intensity2 = 0.0;
+  col.position = vec3(0.0, 0.0, 0.0);
+  col.distance = 0.0;
+}
+
+pub struct* AudioCollisionManager(pub {
+  collisions1: Array[AudioCollision],
+  collisions2: Array[AudioCollision],
+  indices_table: Array[N32],
+  collisions_in_queue: N32,
+  queue: AudioCollision,
+});
+
+pub fn audio_collision_manager_new() -> AudioCollisionManager {
+  let c1: Array[AudioCollision] = Array::from_fn(NUMAUDIOCOLLISIONS, fn* () { audio_collision_new() });
+  let c2: Array[AudioCollision] = Array::from_fn(NUMAUDIOCOLLISIONS, fn* () { audio_collision_new() });
+  AudioCollisionManager({
+    collisions1: c1,
+    collisions2: c2,
+    indices_table: Array::new(NUMAUDIOCOLLISIONS, NUMAUDIOCOLLISIONS),
+    collisions_in_queue: 0,
+    queue: audio_collision_new(),
+  })
+}
+
+/// cAudioCollisionManager::AddCollisionToRequestedQueue: keep up to 10 queued
+/// collisions sorted by ascending distance (nearest first).
+pub fn audio_collision_manager_add_to_requested_queue(&cm: &AudioCollisionManager) {
+  let collisions_index: N32 = 0;
+  if cm.collisions_in_queue < NUMAUDIOCOLLISIONS {
+    collisions_index = cm.collisions_in_queue;
+    cm.collisions_in_queue += 1;
+  } else {
+    collisions_index = cm.indices_table.get(NUMAUDIOCOLLISIONS - 1).assume();
+    if cm.queue.distance >= cm.collisions1.get(collisions_index).assume().distance {
+      return;
+    }
+  }
+  cm.collisions1.at(collisions_index).assume().* = audio_collision_copy(&cm.queue);
+  let i = 0;
+  if collisions_index != 0 {
+    while cm.collisions1.get(cm.indices_table.get(i).assume()).assume().distance
+      <= cm.collisions1.get(collisions_index).assume().distance {
+      i += 1;
+      if i >= collisions_index {
+        cm.indices_table.at(i).assume().* = collisions_index;
+        return;
+      }
+    }
+    let k = NUMAUDIOCOLLISIONS - 1;
+    while k > i {
+      cm.indices_table.at(k).assume().* = cm.indices_table.get(k - 1).assume();
+      k -= 1;
+    }
+  }
+  cm.indices_table.at(i).assume().* = collisions_index;
+}
+
+/// cAudioManager::GetDistanceSquared (AudioManager.h inline): camera-relative
+/// squared distance with z compressed by 0.2.
+pub fn audio_distance_squared(pos: Vec3, camera_pos: Vec3) -> F32 {
+  let dx = pos.x - camera_pos.x;
+  let dy = pos.y - camera_pos.y;
+  let dz = (pos.z - camera_pos.z) * 0.2;
+  dx * dx + dy * dy + dz * dz
+}
+
+/// ReportCollision preparation: midpoint uses the non-building entity position
+/// when one side is a building; rejects sub-threshold collisions and anything
+/// outside COLLISION_MAX_DIST.  Returns true when queued.
+pub fn audio_collision_report(
+  &cm: &AudioCollisionManager,
+  entity1: I32, is_building1: Bool, pos1: Vec3,
+  entity2: I32, is_building2: Bool, pos2: Vec3,
+  surface1: N32, surface2: N32,
+  collision_power: F32, velocity: F32,
+  camera_pos: Vec3,
+) -> Bool {
+  if velocity < 0.0016 and collision_power < 0.01 { return false; }
+  let v1 = if is_building1 { pos2 } else { pos1 };
+  let v2 = if is_building2 { pos1 } else { pos2 };
+  let pos = vec3_scale(vec3_add(v1, v2), 0.5);
+  let dist_sq = audio_distance_squared(pos, camera_pos);
+  if dist_sq < (COLLISION_MAX_DIST as F32) * (COLLISION_MAX_DIST as F32) {
+    cm.queue.entity1 = entity1;
+    cm.queue.entity2 = entity2;
+    cm.queue.surface1 = surface1;
+    cm.queue.surface2 = surface2;
+    cm.queue.intensity1 = collision_power;
+    cm.queue.intensity2 = velocity;
+    cm.queue.position = pos;
+    cm.queue.distance = dist_sq;
+    audio_collision_manager_add_to_requested_queue(&cm);
+    true
+  } else { false }
+}
+
+pub fn collision_ratio(a: F32, b: F32, c: F32, d: F32) -> F32 {
+  if a <= b { return 0.0; }
+  let e = if c <= a { c } else { a };
+  (e - b) / d
+}
+
+pub fn collision_looping_ratio(a: N32, b: N32, c: F32) -> F32 {
+  let _ = a; let _ = b;
+  collision_ratio(c, 0.0, 0.02, 0.02)
+}
+
+/// cAudioManager::GetCollisionOneShotRatio.
+pub fn collision_one_shot_ratio(surface: N32, value: F32) -> F32 {
+  when {
+    surface == SURFACE_DEFAULT or surface == SURFACE_TARMAC
+      or surface == SURFACE_PAVEMENT or surface == SURFACE_STEEP_CLIFF
+      or surface == SURFACE_TRANSPARENT_STONE or surface == SURFACE_CONCRETE_BEACH {
+      collision_ratio(value, 10.0, 60.0, 50.0)
+    }
+    surface == SURFACE_GRASS or surface == SURFACE_GRAVEL
+      or surface == SURFACE_MUD_DRY or surface == SURFACE_CARDBOARDBOX {
+      collision_ratio(value, 0.0, 2.0, 2.0)
+    }
+    surface == SURFACE_CAR { collision_ratio(value, 6.0, 50.0, 44.0) }
+    surface == SURFACE_GLASS or surface == SURFACE_METAL_CHAIN_FENCE {
+      collision_ratio(value, 0.1, 10.0, 9.9)
+    }
+    surface == SURFACE_TRANSPARENT_CLOTH or surface == SURFACE_THICK_METAL_PLATE {
+      collision_ratio(value, 30.0, 130.0, 100.0)
+    }
+    surface == SURFACE_GARAGE_DOOR { collision_ratio(value, 20.0, 100.0, 80.0) }
+    surface == SURFACE_CAR_PANEL { collision_ratio(value, 0.0, 4.0, 4.0) }
+    surface == SURFACE_SCAFFOLD_POLE or surface == SURFACE_METAL_GATE
+      or surface == SURFACE_LAMP_POST { collision_ratio(value, 1.0, 10.0, 9.0) }
+    surface == SURFACE_FIRE_HYDRANT { collision_ratio(value, 1.0, 15.0, 14.0) }
+    surface == SURFACE_GIRDER { collision_ratio(value, 8.0, 50.0, 42.0) }
+    surface == SURFACE_PED { collision_ratio(value, 0.0, 20.0, 20.0) }
+    surface == SURFACE_SAND or surface == SURFACE_WATER or surface == SURFACE_RUBBER
+      or surface == SURFACE_WHEELBASE or surface == SURFACE_SAND_BEACH {
+      collision_ratio(value, 0.0, 10.0, 10.0)
+    }
+    surface == SURFACE_WOOD_CRATES { collision_ratio(value, 1.0, 4.0, 3.0) }
+    surface == SURFACE_WOOD_BENCH { collision_ratio(value, 0.1, 5.0, 4.9) }
+    surface == SURFACE_WOOD_SOLID { collision_ratio(value, 0.1, 40.0, 39.9) }
+    surface == SURFACE_PLASTIC { collision_ratio(value, 0.1, 4.0, 3.9) }
+    surface == SURFACE_HEDGE { collision_ratio(value, 0.0, 0.5, 0.5) }
+    surface == SURFACE_CONTAINER { collision_ratio(value, 4.0, 40.0, 36.0) }
+    surface == SURFACE_NEWS_VENDOR { collision_ratio(value, 0.0, 5.0, 5.0) }
+    _ { 0.0 }
+  }
+}
+
+/// gOneShotCol[] surface -> sample mapping (AudioCollision.cpp).
+pub fn collision_one_shot_sample(surface: N32) -> N32 {
+  when {
+    surface == SURFACE_DEFAULT { SFX_COL_TARMAC_1 }
+    surface == SURFACE_TARMAC { SFX_COL_TARMAC_1 }
+    surface == SURFACE_GRASS { SFX_COL_GRASS_1 }
+    surface == SURFACE_GRAVEL { SFX_COL_GRAVEL_1 }
+    surface == SURFACE_MUD_DRY { SFX_COL_MUD_1 }
+    surface == SURFACE_PAVEMENT { SFX_COL_TARMAC_1 }
+    surface == SURFACE_CAR { SFX_COL_CAR_1 }
+    surface == SURFACE_GLASS { SFX_COL_GRASS_1 }
+    surface == SURFACE_TRANSPARENT_CLOTH { SFX_COL_SCAFFOLD_POLE_1 }
+    surface == SURFACE_GARAGE_DOOR { SFX_COL_GARAGE_DOOR_1 }
+    surface == SURFACE_CAR_PANEL { SFX_COL_CAR_PANEL_1 }
+    surface == SURFACE_THICK_METAL_PLATE { SFX_COL_THICK_METAL_PLATE_1 }
+    surface == SURFACE_SCAFFOLD_POLE { SFX_COL_SCAFFOLD_POLE_1 }
+    surface == SURFACE_LAMP_POST { SFX_COL_LAMP_POST_1 }
+    surface == SURFACE_FIRE_HYDRANT { SFX_COL_HYDRANT_1 }
+    surface == SURFACE_GIRDER { SFX_COL_HYDRANT_1 }
+    surface == SURFACE_METAL_CHAIN_FENCE { SFX_COL_METAL_CHAIN_FENCE_1 }
+    surface == SURFACE_PED { SFX_COL_PED_1 }
+    surface == SURFACE_SAND { SFX_COL_SAND_1 }
+    surface == SURFACE_WATER { SFX_SPLASH_1 }
+    surface == SURFACE_WOOD_CRATES { SFX_COL_WOOD_CRATES_1 }
+    surface == SURFACE_WOOD_BENCH { SFX_COL_WOOD_BENCH_1 }
+    surface == SURFACE_WOOD_SOLID { SFX_COL_WOOD_SOLID_1 }
+    surface == SURFACE_RUBBER { SFX_COL_GRASS_1 }
+    surface == SURFACE_PLASTIC { SFX_COL_GRASS_1 }
+    surface == SURFACE_HEDGE { SFX_COL_VEG_1 }
+    surface == SURFACE_STEEP_CLIFF { SFX_COL_TARMAC_1 }
+    surface == SURFACE_CONTAINER { SFX_COL_CONTAINER_1 }
+    surface == SURFACE_NEWS_VENDOR { SFX_COL_NEWS_VENDOR_1 }
+    surface == SURFACE_WHEELBASE { SFX_TYRE_BUMP }
+    surface == SURFACE_CARDBOARDBOX { SFX_COL_CARDBOARD_1 }
+    surface == SURFACE_TRANSPARENT_STONE { SFX_COL_TARMAC_1 }
+    surface == SURFACE_METAL_GATE { SFX_COL_GATE }
+    surface == SURFACE_SAND_BEACH { SFX_COL_SAND_1 }
+    surface == SURFACE_CONCRETE_BEACH { SFX_COL_TARMAC_1 }
+    _ { SFX_COL_TARMAC_1 }
+  }
+}
+
+pub struct* CollisionOneShot(pub {
+  valid: Bool,
+  surface: N32,
+  sample: N32,
+  ratio: F32,
+  emitting_volume: N32,
+});
+
+/// One side of SetUpOneShotCollisionSound: ratio adjustment for car/ped and
+/// car panel substitution, emitting volume = 40 * ratio.
+pub fn collision_one_shot_info(surface1: N32, surface2: N32, intensity1: F32) -> CollisionOneShot {
+  let s1 = surface1;
+  let mut_ratio = collision_one_shot_ratio(s1, intensity1);
+  if s1 == SURFACE_CAR and surface2 == SURFACE_PED { mut_ratio /= 4.0; }
+  if s1 == SURFACE_CAR and mut_ratio < 0.6 {
+    s1 = SURFACE_CAR_PANEL;
+    mut_ratio *= 2.0;
+    if mut_ratio > 1.0 { mut_ratio = 1.0; }
+  }
+  let emitting = (40.0 * mut_ratio) as N32;
+  CollisionOneShot({
+    valid: emitting != 0,
+    surface: s1,
+    sample: collision_one_shot_sample(s1),
+    ratio: mut_ratio,
+    emitting_volume: emitting,
+  })
+}
+
+pub struct* CollisionLoopInfo(pub {
+  valid: Bool,
+  sample: N32,
+  frequency: N32,
+  volume: I32,
+});
+
+/// SetLoopingCollisionRequestedSfxFreqAndGetVol: returns sample/frequency/vol
+/// for grass/hedge (rain), water, gravel/mud/sand, ped (silent) or scrape.
+pub fn collision_looping_info(
+  surface1: N32, surface2: N32, intensity2: F32, base_volume: I32,
+) -> CollisionLoopInfo {
+  let mut_sample: N32 = 0;
+  let mut_freq: F32 = 0.0;
+  let mut_vol: I32 = +0;
+  if surface1 == SURFACE_GRASS or surface2 == SURFACE_GRASS
+    or surface1 == SURFACE_HEDGE or surface2 == SURFACE_HEDGE {
+    let ratio = collision_ratio(intensity2, 0.0001, 0.09, 0.0899);
+    mut_sample = SFX_RAIN;
+    mut_freq = 13000.0 * ratio + 35000.0;
+    mut_vol = (50.0 * ratio) as I32;
+  } else {
+    if surface1 == SURFACE_WATER or surface2 == SURFACE_WATER {
+    let ratio = collision_ratio(intensity2, 0.0001, 0.09, 0.0899);
+    mut_sample = SFX_BOAT_WATER_LOOP;
+    mut_freq = 6050.0 * ratio + 16000.0;
+    mut_vol = (30.0 * ratio) as I32;
+  } else {
+    if surface1 == SURFACE_GRAVEL or surface2 == SURFACE_GRAVEL
+    or surface1 == SURFACE_MUD_DRY or surface2 == SURFACE_MUD_DRY
+    or surface1 == SURFACE_SAND or surface2 == SURFACE_SAND
+    or surface1 == SURFACE_SAND_BEACH or surface2 == SURFACE_SAND_BEACH {
+    let ratio = collision_ratio(intensity2, 0.0001, 0.09, 0.0899);
+    mut_sample = SFX_GRAVEL_SKID;
+    mut_freq = 6000.0 * ratio + 10000.0;
+    mut_vol = (50.0 * ratio) as I32;
+  } else {
+    if surface1 == SURFACE_PED or surface2 == SURFACE_PED {
+    return CollisionLoopInfo({ valid: false, sample: 0, frequency: 0, volume: +0 });
+  } else {
+    let ratio = collision_ratio(intensity2, 0.0001, 0.09, 0.0899);
+    mut_sample = SFX_SCRAPE_CAR_1;
+    mut_freq = 10000.0 * ratio + 10000.0;
+    mut_vol = (40.0 * ratio) as I32;
+  }
+  }
+  }
+  }
+  if base_volume < +2 { mut_vol = base_volume * mut_vol / +2; }
+  CollisionLoopInfo({
+    valid: true,
+    sample: mut_sample,
+    frequency: mut_freq as N32,
+    volume: mut_vol,
+  })
+}

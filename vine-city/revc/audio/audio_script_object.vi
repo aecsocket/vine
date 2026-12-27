@@ -1,0 +1,200 @@
+/// reVC `audio/AudioScriptObject.cpp/.h`: scripted sound object record, pool
+/// store, and `AUD\0` save-block load/save codec (20-byte object layout:
+/// int16 AudioId + pad, CVector Posn, int32 AudioEntity).
+///
+/// The global `CPools::GetAudioScriptObjectPool()` is replaced by an explicit
+/// owned `AudioScriptObjectStore`; handles are non-negative and preserve the
+/// reVC slot<<8|id shape for saved blocks.
+use #root::data::Array;
+use #root::data::Map;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3};
+use #revc::audio::audio_enums::{AEHANDLE_NONE};
+use #revc::audio::soundlist::{SCRIPT_SOUND_INVALID};
+
+pub const AUDIO_SCRIPT_OBJECT_SIZE: N32 = 20;
+pub const AUDIO_SAVE_HEADER_SIZE: N32 = 8;
+
+pub struct* AudioScriptObject(pub {
+  audio_id: N32,
+  posn: Vec3,
+  audio_entity: I32,
+});
+
+pub fn audio_script_object_new() -> AudioScriptObject {
+  AudioScriptObject({
+    audio_id: SCRIPT_SOUND_INVALID,
+    posn: vec3(0.0, 0.0, 0.0),
+    audio_entity: AEHANDLE_NONE,
+  })
+}
+
+/// cAudioScriptObject::Reset.
+pub fn audio_script_object_reset(&obj: &AudioScriptObject) {
+  obj.audio_id = SCRIPT_SOUND_INVALID;
+  obj.posn = vec3(0.0, 0.0, 0.0);
+  obj.audio_entity = AEHANDLE_NONE;
+}
+
+pub fn audio_script_object_copy(&src: &AudioScriptObject) -> AudioScriptObject {
+  AudioScriptObject({ audio_id: src.audio_id, posn: src.posn, audio_entity: src.audio_entity })
+}
+
+pub struct* AudioScriptObjectStore(pub {
+  objects: Map[I32, AudioScriptObject],
+  next_slot: N32,
+});
+
+pub fn audio_script_object_store_new() -> AudioScriptObjectStore {
+  AudioScriptObjectStore({ objects: Map::empty, next_slot: 0 })
+}
+
+fn aso_store_contains(&store: &AudioScriptObjectStore, h: I32) -> Bool {
+  match store.objects.get(&h) {
+    Some(_) { true }
+    None() { false }
+  }
+}
+
+/// CPool::New(): allocate a slot+generation handle.
+pub fn audio_script_object_store_alloc(&store: &AudioScriptObjectStore, obj: AudioScriptObject) -> I32 {
+  let slot = store.next_slot;
+  let mut_h: I32 = ((slot << 8) | 1) as I32;
+  let done = false;
+  while !done {
+    mut_h = ((slot << 8) | 1) as I32;
+    if !aso_store_contains(&store, mut_h) {
+      store.next_slot = slot + 1;
+      let _ = store.objects.insert(mut_h, obj);
+      return mut_h;
+    }
+    slot += 1;
+  }
+  mut_h
+}
+
+/// CPool::New(handle) (used by LoadAllAudioScriptObjects).
+pub fn audio_script_object_store_insert(&store: &AudioScriptObjectStore, handle: I32, obj: AudioScriptObject) {
+  let _ = store.objects.insert(handle, obj);
+  let slot = (handle >> 8) as N32;
+  if slot >= store.next_slot {
+    store.next_slot = slot + 1;
+  }
+}
+
+pub fn audio_script_object_store_get(&store: &AudioScriptObjectStore, handle: I32) -> Option[AudioScriptObject] {
+  store.objects.get(&handle)
+}
+
+pub fn audio_script_object_store_at(&store: &AudioScriptObjectStore, handle: I32) -> Option[&AudioScriptObject] {
+  store.objects.at(&handle)
+}
+
+pub fn audio_script_object_store_remove(&store: &AudioScriptObjectStore, handle: I32) -> Bool {
+  match store.objects.remove(&handle) {
+    Some(_) { true }
+    None() { false }
+  }
+}
+
+pub fn audio_script_object_store_count(&store: &AudioScriptObjectStore) -> N32 {
+  store.objects.len()
+}
+
+pub fn audio_script_object_store_set_entity(&store: &AudioScriptObjectStore, handle: I32, entity: I32) {
+  match store.objects.get(&handle) {
+    Some(obj) {
+      let new_obj = audio_script_object_copy(&obj);
+      new_obj.audio_entity = entity;
+      let _ = store.objects.insert(handle, new_obj);
+    }
+    None() { }
+  }
+}
+
+/// cAudioScriptObject::SaveAllAudioScriptObjects: header 'A','U','D',0,
+/// payload byte size, int32 pool_size, then (int32 handle, 20-byte object)
+/// per used slot.  Pure deterministic buffer allocation; returns the Buffer
+/// whose byte_len is the save size.
+pub fn audio_script_object_store_save(&store: &AudioScriptObjectStore) -> Buffer {
+  let n = store.objects.len();
+  let words = 3 + n * 6;
+  let buf = Buffer::alloc(words).assume();
+  let payload_bytes = 4 + n * 24;
+  let header: N32 = 65 | (85 << 8) | (68 << 16); // 'A','U','D',0
+  buf.store_u32(0, header).or_use(());
+  buf.store_u32(1, payload_bytes).or_use(());
+  buf.store_u32(2, n).or_use(());
+  let w = 3;
+  let sorted_handles: Array[I32] = Array::empty;
+  for &(h, _o) in &store.objects {
+    sorted_handles.push_back(h);
+  }
+  // Sort ascending handles for deterministic serialization.
+  let i = 1;
+  while i < sorted_handles.len() {
+    let key = sorted_handles.get(i).assume();
+    let j = i;
+    while j > 0 and sorted_handles.get(j - 1).assume() > key {
+      sorted_handles.at(j).assume().* = sorted_handles.get(j - 1).assume();
+      j -= 1;
+    }
+    sorted_handles.at(j).assume().* = key;
+    i += 1;
+  }
+  let k = 0;
+  while k < sorted_handles.len() {
+    let h = sorted_handles.get(k).assume();
+    let obj = store.objects.get(&h).assume();
+    buf.store_u32(w, h as N32).or_use(());
+    // int16 AudioId in low halfword; upper halfword is C++ padding.
+    buf.store_u32(w + 1, obj.audio_id & 0xFFFF).or_use(());
+    buf.store_u32(w + 2, obj.posn.x.to_bits()).or_use(());
+    buf.store_u32(w + 3, obj.posn.y.to_bits()).or_use(());
+    buf.store_u32(w + 4, obj.posn.z.to_bits()).or_use(());
+    buf.store_u32(w + 5, obj.audio_entity as N32).or_use(());
+    w += 6;
+    k += 1;
+  }
+  buf
+}
+
+/// cAudioScriptObject::LoadAllAudioScriptObjects: validate 'AUD\0' header and
+/// payload size, decode records, insert by saved handle.  AudioEntity handle
+/// assignment is done by DMAudio/CreateLoopingScriptObject afterwards; this
+/// function leaves loaded AudioEntity values intact and returns the handles.
+pub fn audio_script_object_store_load(&store: &AudioScriptObjectStore, &buf: &Buffer) -> Array[I32] {
+  let handles: Array[I32] = Array::empty;
+  if buf.len() < 3 { return handles; }
+  let header = buf.load_u32(0).or_use(0);
+  if (header & 0xFF) != 65 or ((header >> 8) & 0xFF) != 85
+    or ((header >> 16) & 0xFF) != 68 or ((header >> 24) & 0xFF) != 0 {
+    return handles;
+  }
+  let payload_bytes = buf.load_u32(1).or_use(0);
+  let total_bytes = buf.len() * 4;
+  if total_bytes < AUDIO_SAVE_HEADER_SIZE { return handles; }
+  if payload_bytes != (total_bytes - AUDIO_SAVE_HEADER_SIZE) { return handles; }
+  let pool_size = buf.load_u32(2).or_use(0);
+  if pool_size > 4000 { return handles; }
+  let mut_w = 3;
+  let i = 0;
+  while i < pool_size {
+    if mut_w + 6 > buf.len() { return handles; }
+    let h: I32 = buf.load_u32(mut_w).or_use(0) as I32;
+    let obj = AudioScriptObject({
+      audio_id: buf.load_u32(mut_w + 1).or_use(0) & 0xFFFF,
+      posn: vec3(
+        F32::from_bits(buf.load_u32(mut_w + 2).or_use(0)),
+        F32::from_bits(buf.load_u32(mut_w + 3).or_use(0)),
+        F32::from_bits(buf.load_u32(mut_w + 4).or_use(0)),
+      ),
+      audio_entity: buf.load_u32(mut_w + 5).or_use(0) as I32,
+    });
+    audio_script_object_store_insert(&store, h, obj);
+    handles.push_back(h);
+    mut_w += 6;
+    i += 1;
+  }
+  handles
+}

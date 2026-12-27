@@ -1,0 +1,824 @@
+/// reVC `audio/sampman.h`, `sampman_null.cpp`, and game-facing parts of
+/// `sampman_miles.cpp`: sample metadata registry, mixer voice/channel state,
+/// streamed-track state and explicit mixer commands.
+///
+/// Platform device IO (Miles/OpenAL/EAS, audio files, threads) is intentionally
+/// omitted.  Every channel/stream operation updates owned state and appends a
+/// `MixerCommand` to `SampleManager.mixer_commands`; a future hardware audio
+/// capability can drain that queue and consume the state snapshots.  Sample
+/// metadata for the curated bank0/ped ids comes from retail `sfx.SDT` via
+/// `audio_samples.vi`; other ids get the PC cSampleManager::Initialise default
+/// (frequency 22050, size 0, loop [0,-1]) and can be registered explicitly.
+use #root::data::Array;
+use #root::data::Map;
+use #revc::math::{Vec3, vec3};
+use #revc::audio::audio_enums::{
+  NO_SAMPLE, TOTAL_AUDIO_SAMPLES, MAX_VOLUME, DIGITALRATE, MAX_FREQ, MAX_STREAMS,
+  NO_TRACK, TOTAL_STREAMED_SOUNDS, NUM_CHANNELS, CHANNEL_POLICE_RADIO,
+  SFX_BANK_0, SFX_BANK_PED_COMMENTS, MAX_SFX_BANKS, INVALID_SFX_BANK,
+  MISSION_AUDIO_PLAYER_COMMENT, MUSICMODE_CUTSCENE, STREAMED_SOUND_CUTSCENE_FINALE,
+  USERTRACK, MAX_PEDSFX, PED_BLOCKSIZE,
+  LOADING_STATUS_NOT_LOADED, LOADING_STATUS_LOADED,
+};
+use #revc::audio::audio_samples::{
+  SampleMeta, audio_samples_builtin_metadata,
+  SAMPLEBANK_START, SAMPLEBANK_MAX, SAMPLEBANK_PED_START, SAMPLEBANK_PED_END,
+};
+
+pub const MAX_MIXER_COMMANDS: N32 = 512;
+
+pub const MIXCMD_INIT_CHANNEL: N32 = 1;
+pub const MIXCMD_SET_EMITTING_VOLUME: N32 = 2;
+pub const MIXCMD_SET_3D_POSITION: N32 = 3;
+pub const MIXCMD_SET_3D_DISTANCES: N32 = 4;
+pub const MIXCMD_SET_VOLUME: N32 = 5;
+pub const MIXCMD_SET_PAN: N32 = 6;
+pub const MIXCMD_SET_FREQUENCY: N32 = 7;
+pub const MIXCMD_SET_LOOP_POINTS: N32 = 8;
+pub const MIXCMD_SET_LOOP_COUNT: N32 = 9;
+pub const MIXCMD_SET_REVERB: N32 = 10;
+pub const MIXCMD_START_CHANNEL: N32 = 11;
+pub const MIXCMD_STOP_CHANNEL: N32 = 12;
+pub const MIXCMD_PRELOAD_STREAM: N32 = 13;
+pub const MIXCMD_START_STREAM: N32 = 14;
+pub const MIXCMD_START_PRELOADED_STREAM: N32 = 15;
+pub const MIXCMD_STOP_STREAM: N32 = 16;
+pub const MIXCMD_PAUSE_STREAM: N32 = 17;
+pub const MIXCMD_STREAM_VOLUME_PAN: N32 = 18;
+pub const MIXCMD_STREAM_LOOP: N32 = 19;
+pub const MIXCMD_SERVICE: N32 = 20;
+
+pub struct* SampleInfo(pub {
+  offset: N32,
+  size: N32,
+  frequency: N32,
+  loop_start: N32,
+  loop_end: I32,
+});
+
+pub fn sample_info_default() -> SampleInfo {
+  SampleInfo({ offset: 0, size: 0, frequency: 22050, loop_start: 0, loop_end: -1 })
+}
+
+pub struct* MixerCommand(pub {
+  op: N32,
+  channel: N32,
+  sample: N32,
+  bank: N32,
+  volume: N32,
+  pan: N32,
+  frequency: N32,
+  loop_count: N32,
+  loop_start: N32,
+  loop_end: I32,
+  arg: I32,
+  x: F32,
+  y: F32,
+  z: F32,
+  max_distance: F32,
+  min_distance: F32,
+  flag: Bool,
+  audio_type: N32,
+});
+
+pub fn mixer_command_new(op: N32, channel: N32) -> MixerCommand {
+  MixerCommand({
+    op,
+    channel,
+    sample: NO_SAMPLE,
+    bank: INVALID_SFX_BANK,
+    volume: 0,
+    pan: 63,
+    frequency: 0,
+    loop_count: 0,
+    loop_start: 0,
+    loop_end: -1,
+    arg: +0,
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+    max_distance: 0.0,
+    min_distance: 0.0,
+    flag: false,
+    audio_type: 0,
+  })
+}
+
+pub struct* ChannelState(pub {
+  initialised: Bool,
+  started: Bool,
+  paused: Bool,
+  sample_index: N32,
+  bank_index: N32,
+  volume: N32,
+  output_volume: N32,
+  pan: N32,
+  frequency: N32,
+  loop_start: N32,
+  loop_end: I32,
+  loop_count: N32,
+  reverb: Bool,
+  emitting_volume: N32,
+  pos: Vec3,
+  max_distance: F32,
+  min_distance: F32,
+});
+
+pub fn channel_state_new() -> ChannelState {
+  ChannelState({
+    initialised: false,
+    started: false,
+    paused: false,
+    sample_index: NO_SAMPLE,
+    bank_index: INVALID_SFX_BANK,
+    volume: 0,
+    output_volume: 0,
+    pan: 63,
+    frequency: 0,
+    loop_start: 0,
+    loop_end: -1,
+    loop_count: 0,
+    reverb: false,
+    emitting_volume: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    max_distance: 0.0,
+    min_distance: 0.0,
+  })
+}
+
+pub struct* StreamState(pub {
+  active: Bool,
+  playing: Bool,
+  preloaded: Bool,
+  paused: Bool,
+  looped: Bool,
+  track: N32,
+  position: N32,
+  length: N32,
+  volume: N32,
+  pan: N32,
+  effect_flag: Bool,
+});
+
+pub fn stream_state_new() -> StreamState {
+  StreamState({
+    active: false,
+    playing: false,
+    preloaded: false,
+    paused: false,
+    looped: false,
+    track: NO_TRACK,
+    position: 0,
+    length: 0,
+    volume: 100,
+    pan: 63,
+    effect_flag: false,
+  })
+}
+
+pub struct* SampleManager(pub {
+  initialised: Bool,
+  effects_volume: N32,
+  music_volume: N32,
+  mp3_boost_volume: N32,
+  effects_fade_volume: N32,
+  music_fade_volume: N32,
+  mono_mode: Bool,
+  num_mp3s: N32,
+  samples: Map[N32, SampleInfo],
+  banks_loaded: Array[N32],
+  channels: Array[ChannelState],
+  streams: Array[StreamState],
+  stream_lengths: Map[N32, N32],
+  mixer_commands: Array[MixerCommand],
+  // Ped comment circular slots (cSampleManager::nPedSlotSfx).
+  ped_slot_sfx: Array[N32],
+  current_ped_slot: N32,
+  player_talk_sfx: N32,
+  // Proxies for MusicManager queries used by sampman_miles channel/stream volume.
+  music_mode: N32,
+  current_track: N32,
+  radio_in_car: N32,
+  music_interrupted: Bool,
+});
+
+pub fn sampman_new() -> SampleManager {
+  let channels: Array[ChannelState] = Array::from_fn(NUM_CHANNELS, fn* () { channel_state_new() });
+  let streams: Array[StreamState] = Array::from_fn(MAX_STREAMS, fn* () { stream_state_new() });
+  SampleManager({
+    initialised: false,
+    effects_volume: MAX_VOLUME,
+    music_volume: MAX_VOLUME,
+    mp3_boost_volume: 0,
+    effects_fade_volume: MAX_VOLUME,
+    music_fade_volume: MAX_VOLUME,
+    mono_mode: false,
+    num_mp3s: 0,
+    samples: Map::empty,
+    banks_loaded: Array::new(MAX_SFX_BANKS, LOADING_STATUS_NOT_LOADED),
+    channels,
+    streams,
+    stream_lengths: Map::empty,
+    mixer_commands: Array::empty,
+    ped_slot_sfx: Array::new(MAX_PEDSFX, NO_SAMPLE),
+    current_ped_slot: 0,
+    player_talk_sfx: 0xFFFFFFFF,
+    music_mode: 4,
+    current_track: NO_TRACK,
+    radio_in_car: USERTRACK,
+    music_interrupted: false,
+  })
+}
+
+pub fn sampman_push_command(&sm: &SampleManager, cmd: MixerCommand) {
+  if sm.mixer_commands.len() >= MAX_MIXER_COMMANDS {
+    let _ = sm.mixer_commands.pop_front();
+  }
+  sm.mixer_commands.push_back(cmd);
+}
+
+pub fn sampman_drain_commands(&sm: &SampleManager) -> Array[MixerCommand] {
+  let out = sm.mixer_commands;
+  sm.mixer_commands = Array::empty;
+  out
+}
+
+pub fn sampman_set_music_proxies(&sm: &SampleManager, mode: N32, track: N32, radio_in_car: N32, interrupted: Bool) {
+  sm.music_mode = mode;
+  sm.current_track = track;
+  sm.radio_in_car = radio_in_car;
+  sm.music_interrupted = interrupted;
+}
+
+pub fn sampman_register_sample(&sm: &SampleManager, id: N32, info: SampleInfo) {
+  if id < TOTAL_AUDIO_SAMPLES {
+    let _ = sm.samples.insert(id, info);
+  }
+}
+
+pub fn sampman_register_meta(&sm: &SampleManager, meta: SampleMeta) {
+  sampman_register_sample(&sm, meta.id, SampleInfo({
+    offset: meta.offset,
+    size: meta.size,
+    frequency: meta.frequency,
+    loop_start: meta.loop_start,
+    loop_end: meta.loop_end,
+  }));
+}
+
+pub fn sampman_load_builtin_metadata(&sm: &SampleManager) {
+  let metas = audio_samples_builtin_metadata();
+  let i = 0;
+  while i < metas.len() {
+    sampman_register_meta(&sm, metas.get(i).assume());
+    i += 1;
+  }
+  // Deterministic synthetic streamed-track lengths for radio/ambient/cutscene
+  // buckets (asset duration probing is platform/hardware IO, intentionally
+  // external).  Callers can override any track with sampman_set_streamed_length.
+  let t = 0;
+  while t < TOTAL_STREAMED_SOUNDS {
+    let len = if t < 9 { 240000 }
+      else { if t < 25 { 60000 }
+      else { if t < 27 { 15000 }
+      else { if t < 101 { 30000 }
+      else { if t == 101 { 10000 } else { 5000 } } } } };
+    let _ = sm.stream_lengths.insert(t, len);
+    t += 1;
+  }
+}
+
+pub fn sampman_set_streamed_length(&sm: &SampleManager, track: N32, length: N32) {
+  let _ = sm.stream_lengths.insert(track, length);
+}
+
+/// cSampleManager::Initialise: initialise metadata defaults, volumes, banks,
+/// ped slots, channel state, and load SFX_BANK_0.  Device startup is replaced
+/// by pure state initialisation.
+pub fn sampman_initialise(&sm: &SampleManager) -> Bool {
+  if sm.initialised { return true; }
+  let _ = sm.samples.clear();
+  let _ = sm.stream_lengths.clear();
+  sm.effects_volume = MAX_VOLUME;
+  sm.music_volume = MAX_VOLUME;
+  sm.effects_fade_volume = MAX_VOLUME;
+  sm.music_fade_volume = MAX_VOLUME;
+  sm.mp3_boost_volume = 0;
+  sm.mono_mode = false;
+  sm.ped_slot_sfx = Array::new(MAX_PEDSFX, NO_SAMPLE);
+  sm.current_ped_slot = 0;
+  sm.player_talk_sfx = 0xFFFFFFFF;
+  let b = 0;
+  while b < MAX_SFX_BANKS {
+    sm.banks_loaded.at(b).assume().* = LOADING_STATUS_NOT_LOADED;
+    b += 1;
+  }
+  let c = 0;
+  while c < NUM_CHANNELS {
+    sm.channels.at(c).assume().* = channel_state_new();
+    c += 1;
+  }
+  let s = 0;
+  while s < MAX_STREAMS {
+    sm.streams.at(s).assume().* = stream_state_new();
+    s += 1;
+  }
+  sm.mixer_commands = Array::empty;
+  sm.initialised = true;
+  sampman_load_builtin_metadata(&sm);
+  let _ = sampman_load_sample_bank(&sm, SFX_BANK_0);
+  true
+}
+
+pub fn sampman_terminate(&sm: &SampleManager) {
+  if sm.initialised {
+    let c = 0;
+    while c < NUM_CHANNELS {
+      sm.channels.at(c).assume().* = channel_state_new();
+      c += 1;
+    }
+    let s = 0;
+    while s < MAX_STREAMS {
+      sm.streams.at(s).assume().* = stream_state_new();
+      s += 1;
+    }
+    sm.initialised = false;
+  }
+}
+
+pub fn sampman_is_mp3_radio_channel_available(&sm: &SampleManager) -> Bool {
+  sm.num_mp3s != 0
+}
+
+pub fn sampman_set_effects_master_volume(&sm: &SampleManager, vol: N32) {
+  let v = if vol > MAX_VOLUME { MAX_VOLUME } else { vol };
+  sm.effects_volume = v;
+  sampman_update_effects_volume(&sm);
+}
+
+pub fn sampman_set_music_master_volume(&sm: &SampleManager, vol: N32) {
+  sm.music_volume = vol;
+}
+
+pub fn sampman_set_mp3_boost_volume(&sm: &SampleManager, vol: N32) {
+  sm.mp3_boost_volume = vol;
+}
+
+pub fn sampman_set_effects_fade_volume(&sm: &SampleManager, vol: N32) {
+  let v = if vol > MAX_VOLUME { MAX_VOLUME } else { vol };
+  sm.effects_fade_volume = v;
+  sampman_update_effects_volume(&sm);
+}
+
+pub fn sampman_set_music_fade_volume(&sm: &SampleManager, vol: N32) {
+  sm.music_fade_volume = vol;
+}
+
+pub fn sampman_set_mono_mode(&sm: &SampleManager, mode: Bool) {
+  sm.mono_mode = mode;
+}
+
+fn sampman_channel_effective_volume(&sm: &SampleManager, ch: N32, vol: N32) -> N32 {
+  let v = if ch == CHANNEL_POLICE_RADIO or sm.music_mode != MUSICMODE_CUTSCENE {
+    vol
+  } else {
+    if sm.current_track != STREAMED_SOUND_CUTSCENE_FINALE { vol >> 2 } else { vol }
+  };
+  (sm.effects_fade_volume * v * sm.effects_volume) >> 14
+}
+
+pub fn sampman_update_effects_volume(&sm: &SampleManager) {
+  if !sm.initialised { return; }
+  let i = 0;
+  while i < NUM_CHANNELS {
+    let &ch = sm.channels.at(i).assume();
+    if ch.initialised and ch.started and ch.volume != 0 {
+      ch.output_volume = sampman_channel_effective_volume(&sm, i, ch.volume);
+    }
+    i += 1;
+  }
+}
+
+pub fn sampman_load_sample_bank(&sm: &SampleManager, bank: N32) -> Bool {
+  if bank >= MAX_SFX_BANKS { return false; }
+  if sm.music_mode == MUSICMODE_CUTSCENE and bank != SFX_BANK_0 { return false; }
+  sm.banks_loaded.at(bank).assume().* = LOADING_STATUS_LOADED;
+  true
+}
+
+pub fn sampman_unload_sample_bank(&sm: &SampleManager, bank: N32) {
+  if bank < MAX_SFX_BANKS {
+    sm.banks_loaded.at(bank).assume().* = LOADING_STATUS_NOT_LOADED;
+  }
+}
+
+pub fn sampman_is_sample_bank_loaded(&sm: &SampleManager, bank: N32) -> N32 {
+  if bank >= MAX_SFX_BANKS { return LOADING_STATUS_NOT_LOADED; }
+  sm.banks_loaded.get(bank).assume()
+}
+
+pub fn sampman_is_mission_audio_loaded(&sm: &SampleManager, slot: N32, sample: N32) -> N32 {
+  let _ = slot;
+  if sample == sm.player_talk_sfx { LOADING_STATUS_LOADED } else { LOADING_STATUS_NOT_LOADED }
+}
+
+pub fn sampman_load_mission_audio(&sm: &SampleManager, slot: N32, sample: N32) -> Bool {
+  if slot != MISSION_AUDIO_PLAYER_COMMENT or sample >= TOTAL_AUDIO_SAMPLES { return false; }
+  sm.player_talk_sfx = sample;
+  true
+}
+
+pub fn sampman_get_ped_comment_slot(&sm: &SampleManager, comment: N32) -> I32 {
+  let i = 0;
+  while i < 3 {
+    let raw = (sm.current_ped_slot as I32) - (i as I32) - +1;
+    let mut_s: I32 = raw;
+    if mut_s < +0 { mut_s += MAX_PEDSFX as I32; }
+    if sm.ped_slot_sfx.get(mut_s as N32).assume() == comment { return mut_s; }
+    i += 1;
+  }
+  -1
+}
+
+pub fn sampman_is_ped_comment_loaded(&sm: &SampleManager, comment: N32) -> N32 {
+  if sampman_get_ped_comment_slot(&sm, comment) >= +0 { LOADING_STATUS_LOADED }
+  else { LOADING_STATUS_NOT_LOADED }
+}
+
+pub fn sampman_load_ped_comment(&sm: &SampleManager, comment: N32) -> Bool {
+  if comment >= TOTAL_AUDIO_SAMPLES { return false; }
+  if sm.music_mode == MUSICMODE_CUTSCENE { return false; }
+  let slot = sm.current_ped_slot;
+  sm.ped_slot_sfx.at(slot).assume().* = comment;
+  sm.current_ped_slot += 1;
+  if sm.current_ped_slot >= MAX_PEDSFX { sm.current_ped_slot = 0; }
+  true
+}
+
+pub fn sampman_get_bank_containing_sound(&sm: &SampleManager, offset: N32) -> N32 {
+  let _ = sm;
+  if offset >= SAMPLEBANK_PED_START { SFX_BANK_PED_COMMENTS }
+  else { if offset >= SAMPLEBANK_START { SFX_BANK_0 } else { INVALID_SFX_BANK } }
+}
+
+fn sampman_sample_info(&sm: &SampleManager, sample: N32) -> SampleInfo {
+  if sample < TOTAL_AUDIO_SAMPLES {
+    match sm.samples.get(&sample) {
+      Some(info) { return info; }
+      None() { }
+    }
+  }
+  sample_info_default()
+}
+
+pub fn sampman_get_sample_base_frequency(&sm: &SampleManager, sample: N32) -> N32 {
+  sampman_sample_info(&sm, sample).frequency
+}
+
+pub fn sampman_get_sample_loop_start(&sm: &SampleManager, sample: N32) -> N32 {
+  sampman_sample_info(&sm, sample).loop_start
+}
+
+pub fn sampman_get_sample_loop_end(&sm: &SampleManager, sample: N32) -> I32 {
+  sampman_sample_info(&sm, sample).loop_end
+}
+
+pub fn sampman_get_sample_length(&sm: &SampleManager, sample: N32) -> N32 {
+  sampman_sample_info(&sm, sample).size >> 1
+}
+
+pub fn sampman_set_channel_reverb_flag(&sm: &SampleManager, channel: N32, flag: Bool) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.reverb = flag;
+  let cmd = mixer_command_new(MIXCMD_SET_REVERB, channel);
+  cmd.flag = flag;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_initialise_channel(&sm: &SampleManager, channel: N32, sfx: N32, bank: N32) -> Bool {
+  if !sm.initialised or channel >= NUM_CHANNELS or sfx >= TOTAL_AUDIO_SAMPLES { return false; }
+  if sfx < SAMPLEBANK_MAX {
+    if bank >= MAX_SFX_BANKS or sm.banks_loaded.get(bank).assume() != LOADING_STATUS_LOADED {
+      return false;
+    }
+  } else {
+    if sfx >= 8694 and sfx <= 9940 {
+      if sampman_is_mission_audio_loaded(&sm, MISSION_AUDIO_PLAYER_COMMENT, sfx) != LOADING_STATUS_LOADED {
+        return false;
+      }
+    } else {
+      if sampman_get_ped_comment_slot(&sm, sfx) < +0 { return false; }
+    }
+  }
+  let &ch = sm.channels.at(channel).assume();
+  ch.initialised = true;
+  ch.started = false;
+  ch.paused = false;
+  ch.sample_index = sfx;
+  ch.bank_index = bank;
+  ch.volume = 0;
+  ch.output_volume = 0;
+  ch.pan = 63;
+  ch.frequency = sampman_get_sample_base_frequency(&sm, sfx);
+  ch.loop_start = 0;
+  ch.loop_end = -1;
+  ch.loop_count = 0;
+  ch.reverb = false;
+  ch.emitting_volume = 0;
+  let cmd = mixer_command_new(MIXCMD_INIT_CHANNEL, channel);
+  cmd.sample = sfx;
+  cmd.bank = bank;
+  cmd.frequency = ch.frequency;
+  sampman_push_command(&sm, cmd);
+  true
+}
+
+pub fn sampman_set_channel_emitting_volume(&sm: &SampleManager, channel: N32, volume: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let vol = if volume > MAX_VOLUME { MAX_VOLUME } else { volume };
+  let &ch = sm.channels.at(channel).assume();
+  // miles: nChannelVolume=vol; cutscene attenuates unless Finale.
+  let eff = if sm.music_mode == MUSICMODE_CUTSCENE {
+    if sm.current_track == STREAMED_SOUND_CUTSCENE_FINALE { 0 } else { vol >> 2 }
+  } else { vol };
+  ch.emitting_volume = vol;
+  ch.volume = eff;
+  ch.output_volume = (sm.effects_fade_volume * eff * sm.effects_volume) >> 14;
+  let cmd = mixer_command_new(MIXCMD_SET_EMITTING_VOLUME, channel);
+  cmd.volume = vol;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_3d_position(&sm: &SampleManager, channel: N32, x: F32, y: F32, z: F32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.pos = vec3(x, y, z);
+  let cmd = mixer_command_new(MIXCMD_SET_3D_POSITION, channel);
+  cmd.x = x; cmd.y = y; cmd.z = z;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_3d_distances(&sm: &SampleManager, channel: N32, max_d: F32, min_d: F32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.max_distance = max_d;
+  ch.min_distance = min_d;
+  let cmd = mixer_command_new(MIXCMD_SET_3D_DISTANCES, channel);
+  cmd.max_distance = max_d;
+  cmd.min_distance = min_d;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_volume(&sm: &SampleManager, channel: N32, volume: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let vol = if volume > MAX_VOLUME { MAX_VOLUME } else { volume };
+  let &ch = sm.channels.at(channel).assume();
+  ch.volume = vol;
+  ch.output_volume = sampman_channel_effective_volume(&sm, channel, vol);
+  let cmd = mixer_command_new(MIXCMD_SET_VOLUME, channel);
+  cmd.volume = vol;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_pan(&sm: &SampleManager, channel: N32, pan: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.pan = pan;
+  let cmd = mixer_command_new(MIXCMD_SET_PAN, channel);
+  cmd.pan = pan;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_frequency(&sm: &SampleManager, channel: N32, freq: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let f = if freq == 0 { 1 } else { freq };
+  let &ch = sm.channels.at(channel).assume();
+  ch.frequency = f;
+  let cmd = mixer_command_new(MIXCMD_SET_FREQUENCY, channel);
+  cmd.frequency = f;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_loop_points(&sm: &SampleManager, channel: N32, loop_start: N32, loop_end: I32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.loop_start = loop_start;
+  ch.loop_end = loop_end;
+  let cmd = mixer_command_new(MIXCMD_SET_LOOP_POINTS, channel);
+  cmd.loop_start = loop_start;
+  cmd.loop_end = loop_end;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_set_channel_loop_count(&sm: &SampleManager, channel: N32, loop_count: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.loop_count = loop_count;
+  let cmd = mixer_command_new(MIXCMD_SET_LOOP_COUNT, channel);
+  cmd.loop_count = loop_count;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_get_channel_used_flag(&sm: &SampleManager, channel: N32) -> Bool {
+  if !sm.initialised or channel >= NUM_CHANNELS { return false; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.initialised and ch.started
+}
+
+pub fn sampman_start_channel(&sm: &SampleManager, channel: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  if ch.initialised {
+    ch.started = true;
+    ch.paused = false;
+    let cmd = mixer_command_new(MIXCMD_START_CHANNEL, channel);
+    cmd.sample = ch.sample_index;
+    sampman_push_command(&sm, cmd);
+  }
+}
+
+pub fn sampman_stop_channel(&sm: &SampleManager, channel: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.started = false;
+  ch.paused = false;
+  let cmd = mixer_command_new(MIXCMD_STOP_CHANNEL, channel);
+  cmd.sample = ch.sample_index;
+  sampman_push_command(&sm, cmd);
+}
+
+/// Hardware completion callback: mark a voice free after its samples end.
+pub fn sampman_mark_channel_finished(&sm: &SampleManager, channel: N32) {
+  if !sm.initialised or channel >= NUM_CHANNELS { return; }
+  let &ch = sm.channels.at(channel).assume();
+  ch.started = false;
+  ch.paused = false;
+}
+
+fn sampman_stream_length(&sm: &SampleManager, track: N32) -> N32 {
+  if track < TOTAL_STREAMED_SOUNDS {
+    match sm.stream_lengths.get(&track) {
+      Some(v) { return v; }
+      None() { return 1; }
+    }
+  }
+  0
+}
+
+pub fn sampman_preload_streamed_file(&sm: &SampleManager, track: N32, stream: N32) {
+  if !sm.initialised or stream >= MAX_STREAMS or track >= TOTAL_STREAMED_SOUNDS { return; }
+  let &st = sm.streams.at(stream).assume();
+  st.active = true;
+  st.preloaded = true;
+  st.playing = false;
+  st.paused = false;
+  st.track = track;
+  st.position = 0;
+  st.length = sampman_stream_length(&sm, track);
+  let cmd = mixer_command_new(MIXCMD_PRELOAD_STREAM, stream);
+  cmd.sample = track;
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_pause_stream(&sm: &SampleManager, pause: Bool, stream: N32) {
+  if !sm.initialised or stream >= MAX_STREAMS { return; }
+  let &st = sm.streams.at(stream).assume();
+  if st.active {
+    st.paused = pause;
+    let cmd = mixer_command_new(MIXCMD_PAUSE_STREAM, stream);
+    cmd.flag = pause;
+    sampman_push_command(&sm, cmd);
+  }
+}
+
+pub fn sampman_start_preloaded_streamed_file(&sm: &SampleManager, stream: N32) {
+  if !sm.initialised or stream >= MAX_STREAMS { return; }
+  let &st = sm.streams.at(stream).assume();
+  if st.active and st.preloaded {
+    st.preloaded = false;
+    st.playing = true;
+    st.paused = false;
+    let cmd = mixer_command_new(MIXCMD_START_PRELOADED_STREAM, stream);
+    cmd.sample = st.track;
+    sampman_push_command(&sm, cmd);
+  }
+}
+
+pub fn sampman_start_streamed_file(&sm: &SampleManager, track: N32, pos: N32, stream: N32) -> Bool {
+  if !sm.initialised or stream >= MAX_STREAMS or track >= TOTAL_STREAMED_SOUNDS { return false; }
+  let &st = sm.streams.at(stream).assume();
+  st.active = true;
+  st.preloaded = false;
+  st.playing = true;
+  st.paused = false;
+  st.track = track;
+  st.length = sampman_stream_length(&sm, track);
+  st.position = if st.length > 0 and pos > st.length { 0 } else { pos };
+  let cmd = mixer_command_new(MIXCMD_START_STREAM, stream);
+  cmd.sample = track;
+  cmd.arg = st.position as I32;
+  cmd.flag = st.looped;
+  sampman_push_command(&sm, cmd);
+  true
+}
+
+pub fn sampman_stop_streamed_file(&sm: &SampleManager, stream: N32) {
+  if !sm.initialised or stream >= MAX_STREAMS { return; }
+  let &st = sm.streams.at(stream).assume();
+  st.active = false;
+  st.playing = false;
+  st.preloaded = false;
+  st.paused = false;
+  st.track = NO_TRACK;
+  st.position = 0;
+  let cmd = mixer_command_new(MIXCMD_STOP_STREAM, stream);
+  sampman_push_command(&sm, cmd);
+}
+
+pub fn sampman_get_streamed_file_position(&sm: &SampleManager, stream: N32) -> N32 {
+  if !sm.initialised or stream >= MAX_STREAMS { return 0; }
+  let &st = sm.streams.at(stream).assume();
+  if st.active { st.position } else { 0 }
+}
+
+pub fn sampman_set_streamed_volume_and_pan(
+  &sm: &SampleManager,
+  volume: N32,
+  pan: N32,
+  effect_flag: Bool,
+  stream: N32,
+) {
+  if !sm.initialised or stream >= MAX_STREAMS { return; }
+  let vol = if volume > MAX_VOLUME { MAX_VOLUME } else { volume };
+  let &st = sm.streams.at(stream).assume();
+  st.volume = vol;
+  st.pan = pan;
+  st.effect_flag = effect_flag;
+  // Compute effective stream volume like sampman_miles (MP3 boost path).
+  let mut_boost: F32 = 0.0;
+  if sm.radio_in_car == USERTRACK and !sm.music_interrupted {
+    mut_boost = (sm.mp3_boost_volume as F32) / 64.0;
+  }
+  let effective = if effect_flag {
+    if stream == 1 or stream == 2 {
+      (128 * vol * sm.effects_volume) >> 14
+    } else {
+      (sm.effects_fade_volume * vol * sm.effects_volume) >> 14
+    }
+  } else {
+    let mvol = ((sm.music_volume as F32) * mut_boost + (sm.music_volume as F32)) as N32;
+    (sm.music_fade_volume * vol * mvol) >> 14
+  };
+  let cmd = mixer_command_new(MIXCMD_STREAM_VOLUME_PAN, stream);
+  cmd.volume = vol;
+  cmd.pan = pan;
+  cmd.arg = effective as I32;
+  cmd.flag = effect_flag;
+  sampman_push_command(&sm, cmd);
+}
+
+/// Corrected-width variant of cSampleManager::GetStreamedFileLength
+/// (tTrack is uint32 on PC; the reference uint8 parameter truncates ids).
+pub fn sampman_get_streamed_file_length(&sm: &SampleManager, track: N32) -> N32 {
+  if !sm.initialised { return 0; }
+  sampman_stream_length(&sm, track)
+}
+
+pub fn sampman_is_stream_playing(&sm: &SampleManager, stream: N32) -> Bool {
+  if !sm.initialised or stream >= MAX_STREAMS { return false; }
+  let &st = sm.streams.at(stream).assume();
+  st.playing and !st.paused
+}
+
+pub fn sampman_set_streamed_file_loop_flag(&sm: &SampleManager, loop_flag: Bool, stream: N32) {
+  if !sm.initialised or stream >= MAX_STREAMS { return; }
+  let &st = sm.streams.at(stream).assume();
+  st.looped = loop_flag;
+  let cmd = mixer_command_new(MIXCMD_STREAM_LOOP, stream);
+  cmd.flag = loop_flag;
+  sampman_push_command(&sm, cmd);
+}
+
+/// Advance streamed positions/push service tick (no device mixing).
+pub fn sampman_service(&sm: &SampleManager, delta_ms: N32) {
+  if !sm.initialised { return; }
+  let s = 0;
+  while s < MAX_STREAMS {
+    let &st = sm.streams.at(s).assume();
+    if st.active and st.playing and !st.paused {
+      if st.length > 0 {
+        let p = st.position + delta_ms;
+        if st.looped {
+          st.position = p % st.length;
+        } else {
+          if p >= st.length { st.position = st.length; st.playing = false; }
+          else { st.position = p; }
+        }
+      }
+    }
+    s += 1;
+  }
+  let cmd = mixer_command_new(MIXCMD_SERVICE, 0);
+  sampman_push_command(&sm, cmd);
+}
