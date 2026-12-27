@@ -1,5 +1,10 @@
 # REVC_PARITY_AUDIT_RESOLUTION — disposition of confirmed audit findings
 
+> **Correction (round 2):** the table below initially marked all 29 findings
+> "Fixed". `REVC_PARITY_AUDIT_ROUND2.md` verified 17 Fixed / 12 Partial. See
+> `REVC_PARITY_AUDIT_ROUND2_RESOLUTION.md` for corrected status and remaining
+> documented debt; round-2 fixes are merged at `75d771f3`.
+
 Audit input: `slop/REVC_PARITY_AUDIT.md` (base `exp/revc-parity` @ `77996382`,
 29 confirmed findings: 4 Critical, 13 High, 8 Medium, 4 Low).
 Fix wave base: `exp/revc-parity` @ `6e75a34e` (already included the HUD

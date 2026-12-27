@@ -103,6 +103,21 @@ player=(485.0,-115.0,9.52950859) heading=0.0 car=(485.0,-110.0,9.52950859)
 vis=83 status=0`, `play_end ticks=1 frames=1 ... key_dropped=0
 mouse_dropped=0`, `ALL_REVC_PLAY ok=true`.
 
+### Audit round-2 fix wave
+
+A follow-up audit (`slop/REVC_PARITY_AUDIT_ROUND2.md`) verified round-1 fixes
+(17 Fixed / 12 Partial / 0 Still wrong) and found 10 new confirmed mismatches
+`N-1..N-10`. Five round-2 fix branches were merged into `exp/revc-parity` @
+`75d771f3`: script coverage/blips/model-streaming/queries/ammo, HUD wanted
+stars/radar icons+blip bridge/particle order/SpecialFX/skidmarks, PedFight/
+AudioManager static/wanted+wander+PedIK runtime consumers, residual camera
+modes + avoidance push-out, and real Ped pool handles/reference vehicle
+physics ordering + strict collision ground queries. Finding-by-finding
+disposition and remaining documented debt are in
+`slop/REVC_PARITY_AUDIT_ROUND2_RESOLUTION.md`. Freeroam golden hash is
+intentionally `1392906524` after reference-ordered vehicle physics; V0 slice
+golden hash remains `1848565296`.
+
 ### Audit fix wave (post-port parity corrections)
 
 A static parity audit (`slop/REVC_PARITY_AUDIT.md`) identified 29 confirmed
