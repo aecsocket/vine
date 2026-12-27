@@ -1,0 +1,1050 @@
+/// reVC `control/Replay.h/.cpp` (CReplay) faithful core port.
+///
+/// The 8x100000 byte replay buffers are owned `Buffer`s; Record/Playback
+/// `CAddressInReplayBuffer` pointers become slot+offset cursors.  Packet
+/// structs/sizes and the recording/playback state machine are ported
+/// faithfully; world/pool/entity restoration, compressed matrix transforms,
+/// audio/camera/renderer side effects are explicit `ReplayMemoryState` /
+/// `ReplayMemEvents` hooks.  Vehicle/ped matrix packet bodies are recorded
+/// with correct sizes but compressed-matrix encode/decode is deferred (opaque
+/// zeroed bodies) and documented in slop/REVC_PARITY_CONTROL_SCRIPT_GAME.md.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3};
+
+pub const NUM_REPLAYBUFFERS: N32 = 8;
+pub const REPLAYBUFFERSIZE: N32 = 100000;
+
+pub const MODE_RECORD: N32 = 0;
+pub const MODE_PLAYBACK: N32 = 1;
+pub const REPLAYCAMMODE_ASSTORED: N32 = 0;
+pub const REPLAYCAMMODE_TOPDOWN: N32 = 1;
+pub const REPLAYCAMMODE_FIXED: N32 = 2;
+pub const REPLAYPACKET_END: N32 = 0;
+pub const REPLAYPACKET_VEHICLE: N32 = 1;
+pub const REPLAYPACKET_BIKE: N32 = 2;
+pub const REPLAYPACKET_PED_HEADER: N32 = 3;
+pub const REPLAYPACKET_PED_UPDATE: N32 = 4;
+pub const REPLAYPACKET_GENERAL: N32 = 5;
+pub const REPLAYPACKET_CLOCK: N32 = 6;
+pub const REPLAYPACKET_WEATHER: N32 = 7;
+pub const REPLAYPACKET_ENDOFFRAME: N32 = 8;
+pub const REPLAYPACKET_TIMER: N32 = 9;
+pub const REPLAYPACKET_BULLET_TRACES: N32 = 10;
+pub const REPLAYPACKET_PARTICLE: N32 = 11;
+pub const REPLAYPACKET_MISC: N32 = 12;
+pub const REPLAYBUFFER_UNUSED: N32 = 0;
+pub const REPLAYBUFFER_PLAYBACK: N32 = 1;
+pub const REPLAYBUFFER_RECORD: N32 = 2;
+pub const NUM_MAIN_ANIMS_IN_REPLAY: N32 = 3;
+pub const NUM_PARTIAL_ANIMS_IN_REPLAY: N32 = 6;
+
+// Exact packet sizes (ValidateSize / FindSizeOfPacket).
+pub const SIZE_GENERAL_PACKET: N32 = 88;
+pub const SIZE_CLOCK_PACKET: N32 = 4;
+pub const SIZE_WEATHER_PACKET: N32 = 8;
+pub const SIZE_TIMER_PACKET: N32 = 8;
+pub const SIZE_PED_HEADER_PACKET: N32 = 8;
+pub const SIZE_PED_UPDATE_PACKET: N32 = 40;
+pub const SIZE_VEHICLE_UPDATE_PACKET: N32 = 52;
+pub const SIZE_BIKE_UPDATE_PACKET: N32 = 44;
+pub const SIZE_PARTICLE_PACKET: N32 = 20;
+pub const SIZE_MISC_PACKET: N32 = 16;
+pub const SIZE_BULLET_TRACE_PACKET: N32 = 28;
+pub const SIZE_ENDOFFRAME_PACKET: N32 = 4;
+pub const SIZE_END_PACKET: N32 = 4;
+
+// CStoredAnimationState / CStoredDetailedAnimationState (Replay.h)
+pub struct* StoredAnimationState(pub {
+  anim_id: N32,
+  time: N32,
+  speed: N32,
+  group_id: N32,
+  sec_anim_id: N32,
+  sec_time: N32,
+  sec_speed: N32,
+  sec_group_id: N32,
+  blend_amount: N32,
+  part_anim_id: N32,
+  part_anim_time: N32,
+  part_anim_speed: N32,
+  part_blend_amount: N32,
+  part_group_id: N32,
+});
+
+pub fn stored_animation_state_new() -> StoredAnimationState {
+  StoredAnimationState({
+    anim_id: 0, time: 0, speed: 0, group_id: 0, sec_anim_id: 0, sec_time: 0,
+    sec_speed: 0, sec_group_id: 0, blend_amount: 0, part_anim_id: 0,
+    part_anim_time: 0, part_anim_speed: 0, part_blend_amount: 0, part_group_id: 0,
+  })
+}
+
+pub struct* StoredDetailedAnimationState(pub {
+  anim_id: Array[N32],
+  cur_time: Array[N32],
+  speed: Array[N32],
+  blend_amount: Array[N32],
+  blend_delta: Array[I32],
+  function_callback_id: Array[N32],
+  flags: Array[N32],
+  group_id: Array[N32],
+  anim_id2: Array[N32],
+  cur_time2: Array[N32],
+  speed2: Array[N32],
+  blend_amount2: Array[N32],
+  blend_delta2: Array[I32],
+  function_callback_id2: Array[N32],
+  flags2: Array[N32],
+  group_id2: Array[N32],
+});
+
+pub fn stored_detailed_animation_state_new() -> StoredDetailedAnimationState {
+  StoredDetailedAnimationState({
+    anim_id: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    cur_time: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    speed: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    blend_amount: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    blend_delta: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, +0),
+    function_callback_id: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    flags: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    group_id: Array::new(NUM_MAIN_ANIMS_IN_REPLAY, 0),
+    anim_id2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    cur_time2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    speed2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    blend_amount2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    blend_delta2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, +0),
+    function_callback_id2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    flags2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+    group_id2: Array::new(NUM_PARTIAL_ANIMS_IN_REPLAY, 0),
+  })
+}
+
+pub struct* GeneralPacket(pub {
+  in_rcvehicle: Bool,
+  camera_pos: Vec3,   // matrix fields are recorded by caller/opaque in buffer
+  camera_right: Vec3,
+  camera_forward: Vec3,
+  camera_up: Vec3,
+  player_pos: Vec3,
+});
+
+pub struct* ClockPacket(pub { hours: N32, minutes: N32 });
+pub struct* WeatherPacket(pub { old_weather: N32, new_weather: N32, interpolation: F32 });
+pub struct* TimerPacket(pub { timer: N32 });
+pub struct* PedHeaderPacket(pub { index: N32, mi: N32, pedtype: N32 });
+pub struct* BulletTracePacket(pub { frames: N32, lifetime: N32, index: N32, inf: Vec3, sup: Vec3 });
+pub struct* ParticlePacket(pub {
+  particle_type: N32, dir: Vec3, r: N32, g: N32, b: N32, a: N32,
+  pos: Vec3, size: F32,
+});
+pub struct* MiscPacket(pub {
+  cam_shake_start: N32, cam_shake_strength: F32, cur_area: N32,
+  video_cam: Bool, lift_cam: Bool,
+});
+pub struct* EndOfFramePacket(pub { unused: N32 });
+
+pub struct* ReplayMemoryState(pub {
+  time1: N32,
+  time2: N32,
+  time3: N32,
+  time4: N32,
+  frame: N32,
+  clock_hours: N32,
+  clock_minutes: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interpolation: F32,
+  curr_area: N32,
+  time_step_non_clipped: F32,
+  time_step: F32,
+  time_scale: F32,
+  population_civ_male: I32,
+  population_civ_female: I32,
+  population_cop: I32,
+  population_emergency: I32,
+  population_gang1: I32,
+  population_gang2: I32,
+  population_gang3: I32,
+  population_gang4: I32,
+  population_gang5: I32,
+  population_gang6: I32,
+  population_gang7: I32,
+  population_gang8: I32,
+  population_gang9: I32,
+  population_dummy: I32,
+  population_total_civ: I32,
+  population_total_gang: I32,
+  population_total_peds: I32,
+  population_total_mission_peds: I32,
+  num_fires: N32,
+  player_money: I32,
+  player_wanted_level: N32,
+  camera_x: F32,
+  camera_y: F32,
+  camera_z: F32,
+});
+
+pub fn replay_memory_state_new() -> ReplayMemoryState {
+  ReplayMemoryState({
+    time1: 0, time2: 0, time3: 0, time4: 0, frame: 0,
+    clock_hours: 0, clock_minutes: 0, old_weather: 0, new_weather: 0,
+    weather_interpolation: 0.0, curr_area: 0,
+    time_step_non_clipped: 0.0, time_step: 0.0, time_scale: 1.0,
+    population_civ_male: -1, population_civ_female: -1, population_cop: -1,
+    population_emergency: -1, population_gang1: -1, population_gang2: -1,
+    population_gang3: -1, population_gang4: -1, population_gang5: -1,
+    population_gang6: -1, population_gang7: -1, population_gang8: -1,
+    population_gang9: -1, population_dummy: -1, population_total_civ: -1,
+    population_total_gang: -1, population_total_peds: -1,
+    population_total_mission_peds: -1, num_fires: 0,
+    player_money: +0, player_wanted_level: 0,
+    camera_x: 0.0, camera_y: 0.0, camera_z: 0.0,
+  })
+}
+
+pub struct* ReplayMemoryEvents(pub {
+  store_stuff_in_mem: Bool,
+  restore_stuff_from_mem: Bool,
+  empty_peds_and_vehicle_pools: Bool,
+  empty_all_pools: Bool,
+  mark_everything_as_new: Bool,
+  set_effects_fade_vol_127: Bool,
+  set_music_fade_vol_127: Bool,
+  set_effects_fade_vol_0: Bool,
+  set_music_fade_vol_0: Bool,
+  change_music_mode_frontend: Bool,
+  restore_camera_cinematic_zoom: Bool,
+  disable_crosshair: Bool,
+  clear_explosions: Bool,
+  clear_temp_objects: Bool,
+  clear_skidmarks: Bool,
+  load_scene_request: Bool,
+  load_scene_x: F32,
+  load_scene_y: F32,
+  load_scene_z: F32,
+  save_replay_to_hd: Bool,
+  play_replay_from_hd: Bool,
+  finish_playback: Bool,
+  playback_camera_mode: N32,
+  topdown_pos: Vec3,
+  fixed_pos: Vec3,
+  fixed_forward: Vec3,
+  last_timer: N32,
+  set_clock: Bool,
+  clock_hours: N32,
+  clock_minutes: N32,
+  set_weather: Bool,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interpolation: F32,
+  set_timer: Bool,
+  timer: N32,
+  set_general: Bool,
+  general_in_rcvehicle: Bool,
+  general_camera_pos: Vec3,
+  general_camera_right: Vec3,
+  general_camera_forward: Vec3,
+  general_camera_up: Vec3,
+  general_player_pos: Vec3,
+  set_misc: Bool,
+  cam_shake_start: N32,
+  cam_shake_strength: F32,
+  cur_area: N32,
+  video_cam: Bool,
+  lift_cam: Bool,
+  bullet_trace_count: N32,
+  particle_count: N32,
+  last_particle_type: N32,
+  last_particle_pos: Vec3,
+  last_particle_dir: Vec3,
+  last_particle_size: F32,
+  last_particle_r: N32,
+  last_particle_g: N32,
+  last_particle_b: N32,
+  last_particle_a: N32,
+  frame_complete: Bool,
+});
+
+pub fn replay_memory_events_new() -> ReplayMemoryEvents {
+  ReplayMemoryEvents({
+    store_stuff_in_mem: false,
+    restore_stuff_from_mem: false,
+    empty_peds_and_vehicle_pools: false,
+    empty_all_pools: false,
+    mark_everything_as_new: false,
+    set_effects_fade_vol_127: false,
+    set_music_fade_vol_127: false,
+    set_effects_fade_vol_0: false,
+    set_music_fade_vol_0: false,
+    change_music_mode_frontend: false,
+    restore_camera_cinematic_zoom: false,
+    disable_crosshair: false,
+    clear_explosions: false,
+    clear_temp_objects: false,
+    clear_skidmarks: false,
+    load_scene_request: false,
+    load_scene_x: 0.0, load_scene_y: 0.0, load_scene_z: 0.0,
+    save_replay_to_hd: false,
+    play_replay_from_hd: false,
+    finish_playback: false,
+    playback_camera_mode: 0,
+    topdown_pos: vec3(0.0, 0.0, 0.0),
+    fixed_pos: vec3(0.0, 0.0, 0.0),
+    fixed_forward: vec3(0.0, 0.0, 0.0),
+    last_timer: 0,
+    set_clock: false,
+    clock_hours: 0,
+    clock_minutes: 0,
+    set_weather: false,
+    old_weather: 0,
+    new_weather: 0,
+    weather_interpolation: 0.0,
+    set_timer: false,
+    timer: 0,
+    set_general: false,
+    general_in_rcvehicle: false,
+    general_camera_pos: vec3(0.0, 0.0, 0.0),
+    general_camera_right: vec3(0.0, 0.0, 0.0),
+    general_camera_forward: vec3(0.0, 0.0, 0.0),
+    general_camera_up: vec3(0.0, 0.0, 0.0),
+    general_player_pos: vec3(0.0, 0.0, 0.0),
+    set_misc: false,
+    cam_shake_start: 0,
+    cam_shake_strength: 0.0,
+    cur_area: 0,
+    video_cam: false,
+    lift_cam: false,
+    bullet_trace_count: 0,
+    particle_count: 0,
+    last_particle_type: 0,
+    last_particle_pos: vec3(0.0, 0.0, 0.0),
+    last_particle_dir: vec3(0.0, 0.0, 0.0),
+    last_particle_size: 0.0,
+    last_particle_r: 0,
+    last_particle_g: 0,
+    last_particle_b: 0,
+    last_particle_a: 0,
+    frame_complete: false,
+  })
+}
+
+pub struct Replay(pub {
+  mode: N32,
+  record_slot: N32,
+  record_offset: N32,
+  playback_slot: N32,
+  playback_offset: N32,
+  memory: Buffer,
+  buffer_status: Array[N32],
+  playing_back_from_file: Bool,
+  replay_enabled: Bool,
+  slow_motion: N32,
+  frames_active_look_around_cam: N32,
+  do_load_scene_when_done: Bool,
+  time1: N32, time2: N32, time3: N32, time4: N32, frame: N32,
+  clock_hours: N32, clock_minutes: N32,
+  old_weather: N32, new_weather: N32,
+  weather_interpolation_value: F32,
+  time_step_non_clipped: F32, time_step: F32, time_scale: F32,
+  camera_fixed_x: F32, camera_fixed_y: F32, camera_fixed_z: F32,
+  old_radio_station: I32,
+  camera_mode: N32,
+  allow_look_around_cam: Bool,
+  load_scene_x: F32, load_scene_y: F32, load_scene_z: F32,
+  camera_focus_x: F32, camera_focus_y: F32, camera_focus_z: F32,
+  player_in_rc_buggy: Bool,
+  distance_look_around_cam: F32,
+  alpha_angle_look_around_cam: F32,
+  beta_angle_look_around_cam: F32,
+  curr_area: N32,
+  display_time_count: N32,
+  stored: ReplayMemoryState,
+});
+
+pub mod Replay {
+  pub impl : Drop[Replay] {
+    fn drop(self: Replay) {
+      let Replay({
+        mode, record_slot, record_offset, playback_slot, playback_offset,
+        memory, buffer_status, playing_back_from_file, replay_enabled,
+        slow_motion, frames_active_look_around_cam, do_load_scene_when_done,
+        time1, time2, time3, time4, frame, clock_hours, clock_minutes,
+        old_weather, new_weather, weather_interpolation_value,
+        time_step_non_clipped, time_step, time_scale,
+        camera_fixed_x, camera_fixed_y, camera_fixed_z, old_radio_station,
+        camera_mode, allow_look_around_cam, load_scene_x, load_scene_y,
+        load_scene_z, camera_focus_x, camera_focus_y, camera_focus_z,
+        player_in_rc_buggy, distance_look_around_cam,
+        alpha_angle_look_around_cam, beta_angle_look_around_cam, curr_area,
+        display_time_count, stored,
+      }) = self;
+      memory.free().or_use(());
+      let _ = (mode, record_slot, record_offset, playback_slot, playback_offset,
+        buffer_status, playing_back_from_file, replay_enabled, slow_motion,
+        frames_active_look_around_cam, do_load_scene_when_done, time1, time2,
+        time3, time4, frame, clock_hours, clock_minutes, old_weather,
+        new_weather, weather_interpolation_value, time_step_non_clipped,
+        time_step, time_scale, camera_fixed_x, camera_fixed_y, camera_fixed_z,
+        old_radio_station, camera_mode, allow_look_around_cam, load_scene_x,
+        load_scene_y, load_scene_z, camera_focus_x, camera_focus_y,
+        camera_focus_z, player_in_rc_buggy, distance_look_around_cam,
+        alpha_angle_look_around_cam, beta_angle_look_around_cam, curr_area,
+        display_time_count, stored);
+    }
+  }
+}
+
+pub fn replay_new() -> Replay {
+  let memory = Buffer::alloc((NUM_REPLAYBUFFERS * REPLAYBUFFERSIZE + 3) / 4).assume();
+  let status: Array[N32] = Array::new(NUM_REPLAYBUFFERS, REPLAYBUFFER_UNUSED);
+  let r = Replay({
+    mode: MODE_RECORD,
+    record_slot: 0,
+    record_offset: 0,
+    playback_slot: 0,
+    playback_offset: 0,
+    memory,
+    buffer_status: status,
+    playing_back_from_file: false,
+    replay_enabled: true,
+    slow_motion: 1,
+    frames_active_look_around_cam: 0,
+    do_load_scene_when_done: false,
+    time1: 0, time2: 0, time3: 0, time4: 0, frame: 0,
+    clock_hours: 0, clock_minutes: 0,
+    old_weather: 0, new_weather: 0,
+    weather_interpolation_value: 0.0,
+    time_step_non_clipped: 0.0, time_step: 0.0, time_scale: 1.0,
+    camera_fixed_x: 0.0, camera_fixed_y: 0.0, camera_fixed_z: 0.0,
+    old_radio_station: -1,
+    camera_mode: 0,
+    allow_look_around_cam: false,
+    load_scene_x: 0.0, load_scene_y: 0.0, load_scene_z: 0.0,
+    camera_focus_x: 0.0, camera_focus_y: 0.0, camera_focus_z: 0.0,
+    player_in_rc_buggy: false,
+    distance_look_around_cam: 0.0,
+    alpha_angle_look_around_cam: 0.0,
+    beta_angle_look_around_cam: 0.0,
+    curr_area: 0,
+    display_time_count: 0,
+    stored: replay_memory_state_new(),
+  });
+  replay_init(&r);
+  r
+}
+
+fn rb_u8(&b: &Buffer, off: N32) -> N32 { b.load_u8(off).or_use(0) }
+fn rb_u16(&b: &Buffer, off: N32) -> N32 { b.load_u16_le(off).or_use(0) }
+fn rb_u32(&b: &Buffer, off: N32) -> N32 { b.load_u32_le(off).or_use(0) }
+fn rb_f32(&b: &Buffer, off: N32) -> F32 { F32::from_bits(rb_u32(&b, off)) }
+
+fn rb_write_u8(&b: &Buffer, off: N32, v: N32) {
+  let wi = off / 4;
+  let sh = (off % 4) * 8;
+  let old = b.load_u32(wi).or_use(0);
+  let mask = 0xFF << sh;
+  let cleared = old ^ (old & mask);
+  b.store_u32(wi, cleared | ((v & 0xFF) << sh)).or_use(());
+}
+fn rb_write_u16(&b: &Buffer, off: N32, v: N32) {
+  rb_write_u8(&b, off, v & 0xFF);
+  rb_write_u8(&b, off + 1, (v >> 8) & 0xFF);
+}
+fn rb_write_u32(&b: &Buffer, off: N32, v: N32) {
+  rb_write_u16(&b, off, v & 0xFFFF);
+  rb_write_u16(&b, off + 2, (v >> 16) & 0xFFFF);
+}
+fn rb_write_f32(&b: &Buffer, off: N32, v: F32) {
+  rb_write_u32(&b, off, v.to_bits());
+}
+
+fn mark_everything_as_new(&r: &Replay) {
+  // CReplay::MarkEverythingAsNew clears bHasAlreadyBeenRecorded on peds and
+  // validates pointer pools; pool flags are external hooks, so only the
+  // replay-side state reset is represented here.
+  let _ = r.replay_enabled;
+}
+
+/// CReplay::Init.
+pub fn replay_init(&r: &Replay) {
+  r.mode = MODE_RECORD;
+  r.playback_offset = 0;
+  r.playback_slot = 0;
+  r.record_offset = 0;
+  r.record_slot = 0;
+  let i: N32 = 0;
+  while i < NUM_REPLAYBUFFERS {
+    r.buffer_status.at(i).assume().* = REPLAYBUFFER_UNUSED;
+    i += 1;
+  }
+  r.buffer_status.at(0).assume().* = REPLAYBUFFER_RECORD;
+  rb_write_u8(&r.memory, 0, REPLAYPACKET_END);
+  r.playing_back_from_file = false;
+  r.replay_enabled = true;
+  r.slow_motion = 1;
+  r.frames_active_look_around_cam = 0;
+  r.do_load_scene_when_done = false;
+  mark_everything_as_new(&r);
+}
+
+pub fn replay_disable_replays(&r: &Replay) { r.replay_enabled = false; }
+pub fn replay_enable_replays(&r: &Replay) { r.replay_enabled = true; }
+pub fn replay_is_playing_back(&r: &Replay) -> Bool { r.mode == MODE_PLAYBACK }
+pub fn replay_is_playing_back_from_file(&r: &Replay) -> Bool { r.playing_back_from_file }
+pub fn replay_should_standard_camera_be_processed(&r: &Replay) -> Bool {
+  r.mode != MODE_PLAYBACK
+}
+
+/// CReplay::FindSizeOfPacket.
+pub fn replay_find_size_of_packet(packet_type: N32) -> N32 {
+  when {
+    packet_type == REPLAYPACKET_END { SIZE_END_PACKET }
+    packet_type == REPLAYPACKET_VEHICLE { SIZE_VEHICLE_UPDATE_PACKET }
+    packet_type == REPLAYPACKET_BIKE { SIZE_BIKE_UPDATE_PACKET }
+    packet_type == REPLAYPACKET_PED_HEADER { SIZE_PED_HEADER_PACKET }
+    packet_type == REPLAYPACKET_PED_UPDATE { SIZE_PED_UPDATE_PACKET }
+    packet_type == REPLAYPACKET_GENERAL { SIZE_GENERAL_PACKET }
+    packet_type == REPLAYPACKET_CLOCK { SIZE_CLOCK_PACKET }
+    packet_type == REPLAYPACKET_WEATHER { SIZE_WEATHER_PACKET }
+    packet_type == REPLAYPACKET_ENDOFFRAME { SIZE_ENDOFFRAME_PACKET }
+    packet_type == REPLAYPACKET_TIMER { SIZE_TIMER_PACKET }
+    packet_type == REPLAYPACKET_BULLET_TRACES { SIZE_BULLET_TRACE_PACKET }
+    packet_type == REPLAYPACKET_PARTICLE { SIZE_PARTICLE_PACKET }
+    packet_type == REPLAYPACKET_MISC { SIZE_MISC_PACKET }
+    _ { 0 }
+  }
+}
+
+/// CReplay::GoToNextBlock.
+pub fn replay_go_to_next_block(&r: &Replay) {
+  let cur_off = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, cur_off, REPLAYPACKET_END);
+  r.buffer_status.at(r.record_slot).assume().* = REPLAYBUFFER_PLAYBACK;
+  let next = (r.record_slot + 1) % NUM_REPLAYBUFFERS;
+  r.record_slot = next;
+  r.buffer_status.at(next).assume().* = REPLAYBUFFER_RECORD;
+  r.record_offset = 0;
+  let next_off = next * REPLAYBUFFERSIZE;
+  rb_write_u8(&r.memory, next_off, REPLAYPACKET_END);
+  mark_everything_as_new(&r);
+}
+
+/// CReplay::EmptyReplayBuffer.
+pub fn replay_empty_replay_buffer(&r: &Replay) {
+  if r.mode == MODE_PLAYBACK { return; }
+  r.record_offset = 0;
+  let i: N32 = 0;
+  while i < NUM_REPLAYBUFFERS {
+    r.buffer_status.at(i).assume().* = REPLAYBUFFER_UNUSED;
+    i += 1;
+  }
+  r.record_slot = 0;
+  r.buffer_status.at(0).assume().* = REPLAYBUFFER_RECORD;
+  rb_write_u8(&r.memory, 0, REPLAYPACKET_END);
+  mark_everything_as_new(&r);
+}
+
+fn replay_ensure_space(&r: &Replay, required: N32) {
+  if r.record_offset + required > REPLAYBUFFERSIZE - 16 {
+    replay_go_to_next_block(&r);
+  }
+}
+
+/// CReplay::RecordParticle.
+pub fn replay_record_particle(
+  &r: &Replay,
+  particle_type: N32,
+  pos: Vec3,
+  dir: Vec3,
+  size: F32,
+  red: N32, green: N32, blue: N32, alpha: N32,
+) {
+  if r.record_offset > REPLAYBUFFERSIZE - 16 - SIZE_PARTICLE_PACKET {
+    replay_go_to_next_block(&r);
+  }
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_PARTICLE);
+  rb_write_u8(&r.memory, o + 1, particle_type);
+  rb_write_u8(&r.memory, o + 2, (120.0 * clamp_f32(dir.x, -1.0, 1.0)) as I32 as N32);
+  rb_write_u8(&r.memory, o + 3, (120.0 * clamp_f32(dir.y, -1.0, 1.0)) as I32 as N32);
+  rb_write_u8(&r.memory, o + 4, (120.0 * clamp_f32(dir.z, -1.0, 1.0)) as I32 as N32);
+  rb_write_u8(&r.memory, o + 5, red);
+  rb_write_u8(&r.memory, o + 6, green);
+  rb_write_u8(&r.memory, o + 7, blue);
+  rb_write_u8(&r.memory, o + 8, alpha);
+  rb_write_u16(&r.memory, o + 10, (4.0 * pos.x) as I32 as N32);
+  rb_write_u16(&r.memory, o + 12, (4.0 * pos.y) as I32 as N32);
+  rb_write_u16(&r.memory, o + 14, (4.0 * pos.z) as I32 as N32);
+  rb_write_f32(&r.memory, o + 16, size);
+  r.record_offset += SIZE_PARTICLE_PACKET;
+  rb_write_u8(&r.memory, r.record_offset, REPLAYPACKET_END);
+}
+
+fn clamp_f32(v: F32, lo: F32, hi: F32) -> F32 {
+  if v < lo { lo } else { if v > hi { hi } else { v } }
+}
+
+pub fn replay_record_general(
+  &r: &Replay,
+  in_rcvehicle: Bool,
+  camera_pos: Vec3,
+  camera_right: Vec3,
+  camera_forward: Vec3,
+  camera_up: Vec3,
+  player_pos: Vec3,
+) {
+  replay_ensure_space(&r, SIZE_GENERAL_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_GENERAL);
+  rb_write_u8(&r.memory, o + 1, if in_rcvehicle { 1 } else { 0 });
+  // Explicit camera matrix fields at offsets 4..51 (pos/right/forward/up);
+  // remaining matrix padding retained zero. Player pos at 76..87.
+  rb_write_f32(&r.memory, o + 4, camera_pos.x);
+  rb_write_f32(&r.memory, o + 8, camera_pos.y);
+  rb_write_f32(&r.memory, o + 12, camera_pos.z);
+  rb_write_f32(&r.memory, o + 16, camera_right.x);
+  rb_write_f32(&r.memory, o + 20, camera_right.y);
+  rb_write_f32(&r.memory, o + 24, camera_right.z);
+  rb_write_f32(&r.memory, o + 28, camera_forward.x);
+  rb_write_f32(&r.memory, o + 32, camera_forward.y);
+  rb_write_f32(&r.memory, o + 36, camera_forward.z);
+  rb_write_f32(&r.memory, o + 40, camera_up.x);
+  rb_write_f32(&r.memory, o + 44, camera_up.y);
+  rb_write_f32(&r.memory, o + 48, camera_up.z);
+  rb_write_f32(&r.memory, o + 76, player_pos.x);
+  rb_write_f32(&r.memory, o + 80, player_pos.y);
+  rb_write_f32(&r.memory, o + 84, player_pos.z);
+  r.record_offset += SIZE_GENERAL_PACKET;
+}
+
+pub fn replay_record_clock(&r: &Replay, hours: N32, minutes: N32) {
+  replay_ensure_space(&r, SIZE_CLOCK_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_CLOCK);
+  rb_write_u8(&r.memory, o + 1, hours);
+  rb_write_u8(&r.memory, o + 2, minutes);
+  rb_write_u8(&r.memory, o + 3, 0);
+  r.record_offset += SIZE_CLOCK_PACKET;
+}
+
+pub fn replay_record_weather(
+  &r: &Replay, old_weather: N32, new_weather: N32, interpolation: F32,
+) {
+  replay_ensure_space(&r, SIZE_WEATHER_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_WEATHER);
+  rb_write_u8(&r.memory, o + 1, old_weather);
+  rb_write_u8(&r.memory, o + 2, new_weather);
+  rb_write_u8(&r.memory, o + 3, 0);
+  rb_write_f32(&r.memory, o + 4, interpolation);
+  r.record_offset += SIZE_WEATHER_PACKET;
+}
+
+pub fn replay_record_timer(&r: &Replay, timer: N32) {
+  replay_ensure_space(&r, SIZE_TIMER_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_TIMER);
+  rb_write_u8(&r.memory, o + 1, 0);
+  rb_write_u16(&r.memory, o + 2, 0);
+  rb_write_u32(&r.memory, o + 4, timer);
+  r.record_offset += SIZE_TIMER_PACKET;
+}
+
+pub fn replay_record_misc(
+  &r: &Replay, cam_shake_start: N32, cam_shake_strength: F32,
+  cur_area: N32, video_cam: Bool, lift_cam: Bool,
+) {
+  replay_ensure_space(&r, SIZE_MISC_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_MISC);
+  rb_write_u8(&r.memory, o + 1, 0);
+  rb_write_u16(&r.memory, o + 2, 0);
+  rb_write_u32(&r.memory, o + 4, cam_shake_start);
+  rb_write_f32(&r.memory, o + 8, cam_shake_strength);
+  rb_write_u8(&r.memory, o + 12, cur_area);
+  let bits = (if video_cam { 1 } else { 0 }) | (if lift_cam { 2 } else { 0 });
+  rb_write_u8(&r.memory, o + 13, bits);
+  rb_write_u16(&r.memory, o + 14, 0);
+  r.record_offset += SIZE_MISC_PACKET;
+}
+
+pub fn replay_record_bullet_trace(
+  &r: &Replay, frames: N32, lifetime: N32, index: N32, inf: Vec3, sup: Vec3,
+) {
+  replay_ensure_space(&r, SIZE_BULLET_TRACE_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_BULLET_TRACES);
+  rb_write_u8(&r.memory, o + 1, frames);
+  rb_write_u8(&r.memory, o + 2, lifetime);
+  rb_write_u8(&r.memory, o + 3, index);
+  rb_write_f32(&r.memory, o + 4, inf.x);
+  rb_write_f32(&r.memory, o + 8, inf.y);
+  rb_write_f32(&r.memory, o + 12, inf.z);
+  rb_write_f32(&r.memory, o + 16, sup.x);
+  rb_write_f32(&r.memory, o + 20, sup.y);
+  rb_write_f32(&r.memory, o + 24, sup.z);
+  r.record_offset += SIZE_BULLET_TRACE_PACKET;
+}
+
+pub fn replay_record_ped_header(&r: &Replay, index: N32, mi: N32, pedtype: N32) {
+  replay_ensure_space(&r, SIZE_PED_HEADER_PACKET);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_PED_HEADER);
+  rb_write_u8(&r.memory, o + 1, index);
+  rb_write_u16(&r.memory, o + 2, mi);
+  rb_write_u8(&r.memory, o + 4, pedtype);
+  rb_write_u8(&r.memory, o + 5, 0);
+  rb_write_u16(&r.memory, o + 6, 0);
+  r.record_offset += SIZE_PED_HEADER_PACKET;
+}
+
+pub fn replay_record_end_of_frame(&r: &Replay) {
+  replay_ensure_space(&r, SIZE_ENDOFFRAME_PACKET + 1);
+  let o = r.record_slot * REPLAYBUFFERSIZE + r.record_offset;
+  rb_write_u8(&r.memory, o, REPLAYPACKET_ENDOFFRAME);
+  rb_write_u8(&r.memory, o + 1, 0);
+  rb_write_u16(&r.memory, o + 2, 0);
+  r.record_offset += SIZE_ENDOFFRAME_PACKET;
+  rb_write_u8(&r.memory, r.record_offset, REPLAYPACKET_END);
+}
+
+/// CReplay::TriggerPlayback core state transition.
+pub fn replay_trigger_playback(
+  &r: &Replay,
+  &out: &ReplayMemoryEvents,
+  cam_mode: N32,
+  cam_x: F32,
+  cam_y: F32,
+  cam_z: F32,
+  load_scene: Bool,
+  &src: &ReplayMemoryState,
+  old_radio_station: I32,
+  camera_pos: Vec3,
+) -> Bool {
+  if r.mode != MODE_RECORD { return false; }
+  r.camera_fixed_x = cam_x;
+  r.camera_fixed_y = cam_y;
+  r.camera_fixed_z = cam_z;
+  r.mode = MODE_PLAYBACK;
+  r.frames_active_look_around_cam = 0;
+  r.camera_mode = cam_mode;
+  r.allow_look_around_cam = true;
+  r.playing_back_from_file = false;
+  r.old_radio_station = old_radio_station;
+  replay_store_memory(&r, &src);
+  let mut_current: N32 = 0;
+  let mut_found = false;
+  while mut_current < NUM_REPLAYBUFFERS and !mut_found {
+    if r.buffer_status.get(mut_current).assume() == REPLAYBUFFER_RECORD {
+      mut_found = true;
+    } else { mut_current += 1; }
+  }
+  let mut_first = (mut_current + 1) % NUM_REPLAYBUFFERS;
+  let mut_guard: N32 = 0;
+  let mut_got = false;
+  while mut_guard < NUM_REPLAYBUFFERS and !mut_got {
+    let st = r.buffer_status.get(mut_first).assume();
+    if st == REPLAYBUFFER_RECORD or st == REPLAYBUFFER_PLAYBACK {
+      mut_got = true;
+    } else {
+      mut_first = (mut_first + 1) % NUM_REPLAYBUFFERS;
+      mut_guard += 1;
+    }
+  }
+  r.playback_slot = mut_first;
+  r.playback_offset = 0;
+  out.set_effects_fade_vol_0 = true;
+  out.set_music_fade_vol_0 = true;
+  out.change_music_mode_frontend = true;
+  out.clear_temp_objects = true;
+  out.store_stuff_in_mem = true;
+  out.empty_peds_and_vehicle_pools = true;
+  r.slow_motion = 1;
+  out.clear_skidmarks = true;
+  if !load_scene {
+    r.do_load_scene_when_done = true;
+    r.load_scene_x = camera_pos.x;
+    r.load_scene_y = camera_pos.y;
+    r.load_scene_z = camera_pos.z;
+    out.load_scene_request = true;
+    out.load_scene_x = camera_pos.x;
+    out.load_scene_y = camera_pos.y;
+    out.load_scene_z = camera_pos.z;
+  } else {
+    r.do_load_scene_when_done = false;
+  }
+  if cam_mode == REPLAYCAMMODE_ASSTORED {
+    out.restore_camera_cinematic_zoom = true;
+  }
+  out.disable_crosshair = true;
+  out.clear_explosions = true;
+  true
+}
+
+pub fn replay_trigger_playback_last_couple_of_seconds(
+  &r: &Replay,
+  &out: &ReplayMemoryEvents,
+  start: N32,
+  cam_mode: N32,
+  cam_x: F32, cam_y: F32, cam_z: F32,
+  slomo: N32,
+  &src: &ReplayMemoryState,
+  now_ms: N32,
+  old_radio_station: I32,
+  camera_pos: Vec3,
+) {
+  if r.mode != MODE_RECORD { return; }
+  let _ = replay_trigger_playback(&r, &out, cam_mode, cam_x, cam_y, cam_z, true,
+    &src, old_radio_station, camera_pos);
+  r.slow_motion = slomo;
+  r.allow_look_around_cam = false;
+  // FastForwardToTime(now - start): decode packets until timer > start.
+  let target = if now_ms > start { now_ms - start } else { 0 };
+  let mut_timer: N32 = 0;
+  let mut_guard: N32 = 0;
+  while target > mut_timer and mut_guard < 1024 {
+    let finished = replay_step_frame(&r, 1.0, &out);
+    if finished {
+      r.mode = MODE_RECORD;
+      return;
+    }
+    mut_timer = out.last_timer;
+    mut_guard += 1;
+  }
+}
+
+
+fn replay_store_memory(&r: &Replay, &src: &ReplayMemoryState) {
+  r.stored.time1 = src.time1;
+  r.stored.time2 = src.time2;
+  r.stored.time3 = src.time3;
+  r.stored.time4 = src.time4;
+  r.stored.frame = src.frame;
+  r.stored.clock_hours = src.clock_hours;
+  r.stored.clock_minutes = src.clock_minutes;
+  r.stored.old_weather = src.old_weather;
+  r.stored.new_weather = src.new_weather;
+  r.stored.weather_interpolation = src.weather_interpolation;
+  r.stored.curr_area = src.curr_area;
+  r.stored.time_step_non_clipped = src.time_step_non_clipped;
+  r.stored.time_step = src.time_step;
+  r.stored.time_scale = src.time_scale;
+  r.stored.population_civ_male = src.population_civ_male;
+  r.stored.population_civ_female = src.population_civ_female;
+  r.stored.population_cop = src.population_cop;
+  r.stored.population_emergency = src.population_emergency;
+  r.stored.population_gang1 = src.population_gang1;
+  r.stored.population_gang2 = src.population_gang2;
+  r.stored.population_gang3 = src.population_gang3;
+  r.stored.population_gang4 = src.population_gang4;
+  r.stored.population_gang5 = src.population_gang5;
+  r.stored.population_gang6 = src.population_gang6;
+  r.stored.population_gang7 = src.population_gang7;
+  r.stored.population_gang8 = src.population_gang8;
+  r.stored.population_gang9 = src.population_gang9;
+  r.stored.population_dummy = src.population_dummy;
+  r.stored.population_total_civ = src.population_total_civ;
+  r.stored.population_total_gang = src.population_total_gang;
+  r.stored.population_total_peds = src.population_total_peds;
+  r.stored.population_total_mission_peds = src.population_total_mission_peds;
+  r.stored.num_fires = src.num_fires;
+  r.stored.player_money = src.player_money;
+  r.stored.player_wanted_level = src.player_wanted_level;
+}
+
+/// CReplay::FinishPlayback.
+pub fn replay_finish_playback(&r: &Replay, &out: &ReplayMemoryEvents) {
+  if r.mode != MODE_PLAYBACK { return; }
+  out.empty_all_pools = true;
+  out.restore_stuff_from_mem = true;
+  r.mode = MODE_RECORD;
+  if r.do_load_scene_when_done {
+    out.load_scene_request = true;
+    out.load_scene_x = r.load_scene_x;
+    out.load_scene_y = r.load_scene_y;
+    out.load_scene_z = r.load_scene_z;
+  }
+  r.do_load_scene_when_done = false;
+  if r.playing_back_from_file {
+    replay_init(&r);
+    mark_everything_as_new(&r);
+  }
+  out.set_effects_fade_vol_127 = true;
+  out.set_music_fade_vol_127 = true;
+  out.finish_playback = true;
+}
+
+/// Decode one playback frame up to ENDOFFRAME.  Returns true when playback
+/// finished (reached record block END).  Packet bodies are decoded into `out`.
+pub fn replay_step_frame(&r: &Replay, interpolation: F32, &out: &ReplayMemoryEvents) -> Bool {
+  let _ = interpolation;
+  out.frame_complete = false;
+  let mut_guard: N32 = 0;
+  while mut_guard < 4096 {
+    mut_guard += 1;
+    if r.playback_slot >= NUM_REPLAYBUFFERS { return true; }
+    let o = r.playback_slot * REPLAYBUFFERSIZE + r.playback_offset;
+    let ptype = rb_u8(&r.memory, o);
+    when {
+      ptype == REPLAYPACKET_END {
+        if r.buffer_status.get(r.playback_slot).assume() == REPLAYBUFFER_RECORD {
+          replay_finish_playback(&r, &out);
+          return true;
+        }
+        r.playback_slot = (r.playback_slot + 1) % NUM_REPLAYBUFFERS;
+        r.playback_offset = 0;
+      }
+      ptype == REPLAYPACKET_GENERAL {
+        out.set_general = true;
+        out.general_in_rcvehicle = rb_u8(&r.memory, o + 1) != 0;
+        out.general_camera_pos = vec3(
+          rb_f32(&r.memory, o + 4), rb_f32(&r.memory, o + 8), rb_f32(&r.memory, o + 12));
+        out.general_camera_right = vec3(
+          rb_f32(&r.memory, o + 16), rb_f32(&r.memory, o + 20), rb_f32(&r.memory, o + 24));
+        out.general_camera_forward = vec3(
+          rb_f32(&r.memory, o + 28), rb_f32(&r.memory, o + 32), rb_f32(&r.memory, o + 36));
+        out.general_camera_up = vec3(
+          rb_f32(&r.memory, o + 40), rb_f32(&r.memory, o + 44), rb_f32(&r.memory, o + 48));
+        out.general_player_pos = vec3(
+          rb_f32(&r.memory, o + 76), rb_f32(&r.memory, o + 80), rb_f32(&r.memory, o + 84));
+        r.player_in_rc_buggy = out.general_in_rcvehicle;
+        r.camera_focus_x = out.general_player_pos.x;
+        r.camera_focus_y = out.general_player_pos.y;
+        r.camera_focus_z = out.general_player_pos.z;
+        r.playback_offset += SIZE_GENERAL_PACKET;
+      }
+      ptype == REPLAYPACKET_CLOCK {
+        out.set_clock = true;
+        out.clock_hours = rb_u8(&r.memory, o + 1);
+        out.clock_minutes = rb_u8(&r.memory, o + 2);
+        r.playback_offset += SIZE_CLOCK_PACKET;
+      }
+      ptype == REPLAYPACKET_WEATHER {
+        out.set_weather = true;
+        out.old_weather = rb_u8(&r.memory, o + 1);
+        out.new_weather = rb_u8(&r.memory, o + 2);
+        out.weather_interpolation = rb_f32(&r.memory, o + 4);
+        r.playback_offset += SIZE_WEATHER_PACKET;
+      }
+      ptype == REPLAYPACKET_TIMER {
+        out.set_timer = true;
+        out.timer = rb_u32(&r.memory, o + 4);
+        out.last_timer = out.timer;
+        r.playback_offset += SIZE_TIMER_PACKET;
+      }
+      ptype == REPLAYPACKET_BULLET_TRACES {
+        out.bullet_trace_count += 1;
+        r.playback_offset += SIZE_BULLET_TRACE_PACKET;
+      }
+      ptype == REPLAYPACKET_PARTICLE {
+        out.particle_count += 1;
+        out.last_particle_type = rb_u8(&r.memory, o + 1);
+        out.last_particle_dir = vec3(
+          (rb_u8(&r.memory, o + 2) as I32 as F32) / 120.0,
+          (rb_u8(&r.memory, o + 3) as I32 as F32) / 120.0,
+          (rb_u8(&r.memory, o + 4) as I32 as F32) / 120.0);
+        out.last_particle_r = rb_u8(&r.memory, o + 5);
+        out.last_particle_g = rb_u8(&r.memory, o + 6);
+        out.last_particle_b = rb_u8(&r.memory, o + 7);
+        out.last_particle_a = rb_u8(&r.memory, o + 8);
+        out.last_particle_pos = vec3(
+          (rb_u16(&r.memory, o + 10) as I32 as F32) / 4.0,
+          (rb_u16(&r.memory, o + 12) as I32 as F32) / 4.0,
+          (rb_u16(&r.memory, o + 14) as I32 as F32) / 4.0);
+        out.last_particle_size = rb_f32(&r.memory, o + 16);
+        r.playback_offset += SIZE_PARTICLE_PACKET;
+      }
+      ptype == REPLAYPACKET_MISC {
+        out.set_misc = true;
+        out.cam_shake_start = rb_u32(&r.memory, o + 4);
+        out.cam_shake_strength = rb_f32(&r.memory, o + 8);
+        out.cur_area = rb_u8(&r.memory, o + 12);
+        let bits = rb_u8(&r.memory, o + 13);
+        out.video_cam = (bits & 1) != 0;
+        out.lift_cam = (bits & 2) != 0;
+        r.playback_offset += SIZE_MISC_PACKET;
+      }
+      ptype == REPLAYPACKET_ENDOFFRAME {
+        r.playback_offset += SIZE_ENDOFFRAME_PACKET;
+        out.frame_complete = true;
+        return false;
+      }
+      ptype == REPLAYPACKET_PED_HEADER
+        or ptype == REPLAYPACKET_PED_UPDATE
+        or ptype == REPLAYPACKET_VEHICLE
+        or ptype == REPLAYPACKET_BIKE {
+        let sz = replay_find_size_of_packet(ptype);
+        if sz <= 0 { return true; }
+        r.playback_offset += sz;
+      }
+      _ {
+        return true;
+      }
+    }
+  }
+  true
+}
+
+/// CReplay::Update core (cutscene/menu/control gates represented as args).
+pub fn replay_update(
+  &r: &Replay,
+  &out: &ReplayMemoryEvents,
+  blocked_init: Bool,
+  fade_value: N32,
+  f_just_down0: Bool,
+  f_just_down1: Bool,
+  f_just_down2: Bool,
+  &src: &ReplayMemoryState,
+  now_ms: N32,
+  old_radio_station: I32,
+  camera_pos: Vec3,
+) {
+  if blocked_init {
+    replay_init(&r);
+    return;
+  }
+  if r.mode == MODE_RECORD and f_just_down0 {
+    replay_trigger_playback(&r, &out, REPLAYCAMMODE_ASSTORED, 0.0, 0.0, 0.0,
+      false, &src, old_radio_station, camera_pos);
+  } else {
+    if r.mode == MODE_PLAYBACK and f_just_down0 {
+    replay_finish_playback(&r, &out);
+  }
+  }
+  if fade_value == 0 and r.replay_enabled {
+    if r.mode == MODE_RECORD {
+      if f_just_down1 { out.save_replay_to_hd = true; }
+      if f_just_down2 { out.play_replay_from_hd = true; }
+    }
+  }
+}
+
+/// CReplay::Display gate (returns true when REPLAY text should be drawn).
+pub fn replay_display_should_draw(&r: &Replay) -> Bool {
+  if r.mode == MODE_RECORD { return false; }
+  r.display_time_count += 1;
+  if r.display_time_count >= 65535 { r.display_time_count = 0; }
+  (r.display_time_count & 0x20) != 0
+}
+
+/// CReplay::ProcessReplayCamera geometry for topdown/fixed modes.
+pub fn replay_process_replay_camera(&r: &Replay, &out: &ReplayMemoryEvents) {
+  out.playback_camera_mode = r.camera_mode;
+  if r.camera_mode == REPLAYCAMMODE_TOPDOWN {
+    out.topdown_pos = vec3(r.camera_focus_x, r.camera_focus_y, r.camera_focus_z + 15.0);
+  } else {
+    if r.camera_mode == REPLAYCAMMODE_FIXED {
+    out.fixed_pos = vec3(r.camera_fixed_x, r.camera_fixed_y, r.camera_fixed_z);
+    let dx = r.camera_focus_x - r.camera_fixed_x;
+    let dy = r.camera_focus_y - r.camera_fixed_y;
+    let dz = r.camera_focus_z - r.camera_fixed_z;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len > 0.0 {
+      out.fixed_forward = vec3(dx / len, dy / len, dz / len);
+    }
+  }
+  }
+}

@@ -1,0 +1,1578 @@
+/// reVC `control/SceneEdit.h/.cpp` (CSceneEdit movie editor/playback) port.
+///
+/// All static state lives in owned `SceneEdit`; actor/vehicle pointers become
+/// explicit `SceneEditActor`/`SceneEditVehicle` records; camera fields replace
+/// `TheCamera.Cams[ActiveCam]` globals.  Host file IO for `movie.dat` is
+/// replaced by explicit Buffer serialization (`scene_edit_load_movie_from_buffer`
+/// / `scene_edit_save_movie_to_buffer`) with exact 36-byte CMovieCommand
+/// layout.  Renderer drawing (CFont text) and full ped/vehicle AI are not
+/// duplicated; playback emits objective/mission fields directly on records.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_scale, vec3_add,
+};
+use #revc::control::control_defs::{
+  MISSION_NONE, MISSION_GOTOCOORDS, MISSION_GOTOCOORDS_STRAIGHT,
+  OBJECTIVE_ENTER_CAR_AS_DRIVER,
+  OBJECTIVE_LEAVE_CAR, OBJECTIVE_KILL_CHAR_ON_FOOT,
+  OBJECTIVE_FLEE_CHAR_ON_FOOT_ALWAYS, OBJECTIVE_WAIT_ON_FOOT,
+  OBJECTIVE_GOTO_AREA_ON_FOOT, OBJECTIVE_NONE,
+  PED_DEAD,
+};
+use #revc::entities::entity::STATUS_PHYSICS;
+use #revc::weapons::weapon_info::{
+  WEAPONTYPE_UNARMED, WEAPONTYPE_COLT45, WEAPONTYPE_DETONATOR,
+  WEAPONTYPE_BRASSKNUCKLE, WEAPONTYPE_MINIGUN,
+};
+
+pub const MOVIE_DO_NOTHING: N32 = 0;
+pub const MOVIE_NEW_ACTOR: N32 = 1;
+pub const MOVIE_MOVE_ACTOR: N32 = 2;
+pub const MOVIE_SELECT_ACTOR: N32 = 3;
+pub const MOVIE_DELETE_ACTOR: N32 = 4;
+pub const MOVIE_NEW_VEHICLE: N32 = 5;
+pub const MOVIE_MOVE_VEHICLE: N32 = 6;
+pub const MOVIE_SELECT_VEHICLE: N32 = 7;
+pub const MOVIE_DELETE_VEHICLE: N32 = 8;
+pub const MOVIE_GIVE_WEAPON: N32 = 9;
+pub const MOVIE_GOTO: N32 = 10;
+pub const MOVIE_GOTO_WAIT: N32 = 11;
+pub const MOVIE_GET_IN_CAR: N32 = 12;
+pub const MOVIE_GET_OUT_CAR: N32 = 13;
+pub const MOVIE_KILL: N32 = 14;
+pub const MOVIE_FLEE: N32 = 15;
+pub const MOVIE_WAIT: N32 = 16;
+pub const MOVIE_POSITION_CAMERA: N32 = 17;
+pub const MOVIE_SET_CAMERA_TARGET: N32 = 18;
+pub const MOVIE_SELECT_CAMERA_MODE: N32 = 19;
+pub const MOVIE_SAVE_MOVIE: N32 = 20;
+pub const MOVIE_LOAD_MOVIE: N32 = 21;
+pub const MOVIE_PLAY_MOVIE: N32 = 22;
+pub const MOVIE_END: N32 = 23;
+pub const MOVIE_TOTAL_COMMANDS: N32 = 24;
+
+pub const NUM_ACTORS_IN_MOVIE: N32 = 5;
+pub const NUM_VEHICLES_IN_MOVIE: N32 = 5;
+pub const NUM_COMMANDS_IN_MOVIE: N32 = 20;
+pub const NUM_COMMANDS_TO_DRAW: N32 = 9;
+pub const MOVIE_COMMAND_SIZE: N32 = 36;
+pub const MOVIE_FILE_SIZE: N32 = NUM_COMMANDS_IN_MOVIE * MOVIE_COMMAND_SIZE + 2;
+
+pub struct* MovieCommand(pub {
+  command_id: I32,
+  position: Vec3,
+  camera: Vec3,
+  actor_id: I32,
+  actor2_id: I32,
+  vehicle_id: I32,
+  model_index: I32,
+});
+
+pub fn movie_command_new() -> MovieCommand {
+  MovieCommand({
+    command_id: +0,
+    position: vec3(0.0, 0.0, 0.0),
+    camera: vec3(0.0, 0.0, 0.0),
+    actor_id: -1,
+    actor2_id: -1,
+    vehicle_id: -1,
+    model_index: +0,
+  })
+}
+
+pub struct* SceneEditActor(pub {
+  active: Bool,
+  handle: I32,
+  model_index: N32,
+  pos: Vec3,
+  heading: F32,
+  uses_collision: Bool,
+  affected_by_gravity: Bool,
+  in_vehicle: Bool,
+  vehicle_handle: I32,
+  objective: N32,
+  objective_actor: I32,
+  objective_vehicle: I32,
+  objective_pos: Vec3,
+  ped_state: N32,
+  weapon_type: N32,
+  char_created_by: N32,
+});
+
+pub fn scene_edit_actor_new() -> SceneEditActor {
+  SceneEditActor({
+    active: false,
+    handle: -1,
+    model_index: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    uses_collision: false,
+    affected_by_gravity: false,
+    in_vehicle: false,
+    vehicle_handle: -1,
+    objective: OBJECTIVE_NONE,
+    objective_actor: -1,
+    objective_vehicle: -1,
+    objective_pos: vec3(0.0, 0.0, 0.0),
+    ped_state: 1,
+    weapon_type: WEAPONTYPE_UNARMED,
+    char_created_by: 2, // MISSION_CHAR
+  })
+}
+
+pub struct* SceneEditVehicle(pub {
+  active: Bool,
+  handle: I32,
+  model_index: N32,
+  pos: Vec3,
+  heading: F32,
+  uses_collision: Bool,
+  affected_by_gravity: Bool,
+  status: N32,
+  created_by: N32,
+  car_mission: N32,
+  cruise_speed: N32,
+  anti_reverse_timer: N32,
+  engine_on: Bool,
+  auto_added: Bool,
+});
+
+pub fn scene_edit_vehicle_new() -> SceneEditVehicle {
+  SceneEditVehicle({
+    active: false,
+    handle: -1,
+    model_index: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    uses_collision: false,
+    affected_by_gravity: false,
+    status: STATUS_PHYSICS,
+    created_by: 2,
+    car_mission: MISSION_NONE,
+    cruise_speed: 0,
+    anti_reverse_timer: 0,
+    engine_on: false,
+    auto_added: false,
+  })
+}
+
+pub struct* SceneEdit(pub {
+  camera_follow_actor: Bool,
+  current_position: Vec3,
+  cam_heading: Vec3,
+  goto_position: Vec3,
+  n_vehicle: I32,
+  n_vehicle2: I32,
+  n_actor: I32,
+  n_actor2: I32,
+  vehicle_model_id: I32,
+  ped_model_id: I32,
+  current_movie_command: I32,
+  current_command: I32,
+  current_vehicle: I32,
+  current_actor: I32,
+  edit_on: Bool,
+  recording: Bool,
+  command_active: Bool,
+  actor_selected: Bool,
+  actor2_selected: Bool,
+  vehicle_selected: Bool,
+  num_actors: I32,
+  num_vehicles: I32,
+  num_movie_commands: I32,
+  weapon_type: I32,
+  actors: Array[SceneEditActor],
+  vehicles: Array[SceneEditVehicle],
+  draw_goto_arrow: Bool,
+  movie: Array[MovieCommand],
+  // Camera slice replacing TheCamera.Cams[ActiveCam]
+  camera_source: Vec3,
+  camera_front: Vec3,
+  camera_target_actor: I32,
+  camera_reset_statics: Bool,
+});
+
+pub fn scene_edit_new() -> SceneEdit {
+  let actors: Array[SceneEditActor] = Array::empty;
+  let vehicles: Array[SceneEditVehicle] = Array::empty;
+  let i: N32 = 0;
+  while i < NUM_ACTORS_IN_MOVIE {
+    actors.push_back(scene_edit_actor_new());
+    i += 1;
+  }
+  let j: N32 = 0;
+  while j < NUM_VEHICLES_IN_MOVIE {
+    vehicles.push_back(scene_edit_vehicle_new());
+    j += 1;
+  }
+  let movie: Array[MovieCommand] = Array::empty;
+  let k: N32 = 0;
+  while k < NUM_COMMANDS_IN_MOVIE {
+    movie.push_back(movie_command_new());
+    k += 1;
+  }
+  SceneEdit({
+    camera_follow_actor: false,
+    current_position: vec3(0.0, 0.0, 0.0),
+    cam_heading: vec3(0.0, 0.0, 0.0),
+    goto_position: vec3(0.0, 0.0, 0.0),
+    n_vehicle: -1,
+    n_vehicle2: -1,
+    n_actor: -1,
+    n_actor2: -1,
+    vehicle_model_id: +141, // MI_INFERNUS
+    ped_model_id: +7, // MI_MALE01
+    current_movie_command: MOVIE_DO_NOTHING as I32,
+    current_command: MOVIE_NEW_ACTOR as I32,
+    current_vehicle: +0,
+    current_actor: +0,
+    edit_on: false,
+    recording: true,
+    command_active: false,
+    actor_selected: false,
+    actor2_selected: false,
+    vehicle_selected: false,
+    num_actors: +0,
+    num_vehicles: +0,
+    num_movie_commands: +0,
+    weapon_type: WEAPONTYPE_UNARMED as I32,
+    actors,
+    vehicles,
+    draw_goto_arrow: false,
+    movie,
+    camera_source: vec3(0.0, 0.0, 0.0),
+    camera_front: vec3(0.0, 1.0, 0.0),
+    camera_target_actor: -1,
+    camera_reset_statics: false,
+  })
+}
+
+pub fn scene_edit_command_name(id: N32) -> String {
+  when {
+    id == MOVIE_DO_NOTHING { "do-nothing" }
+    id == MOVIE_NEW_ACTOR { "New Actor" }
+    id == MOVIE_MOVE_ACTOR { "Move Actor" }
+    id == MOVIE_SELECT_ACTOR { "Select Actor" }
+    id == MOVIE_DELETE_ACTOR { "Delete Actor" }
+    id == MOVIE_NEW_VEHICLE { "New Vehicle" }
+    id == MOVIE_MOVE_VEHICLE { "Move Vehicle" }
+    id == MOVIE_SELECT_VEHICLE { "Select Vehicle" }
+    id == MOVIE_DELETE_VEHICLE { "Delete Vehicle" }
+    id == MOVIE_GIVE_WEAPON { "Give Weapon" }
+    id == MOVIE_GOTO { "Goto" }
+    id == MOVIE_GOTO_WAIT { "Goto (wait)" }
+    id == MOVIE_GET_IN_CAR { "Get In Car" }
+    id == MOVIE_GET_OUT_CAR { "Get Out Car" }
+    id == MOVIE_KILL { "Kill" }
+    id == MOVIE_FLEE { "Flee" }
+    id == MOVIE_WAIT { "Wait" }
+    id == MOVIE_POSITION_CAMERA { "Position Camera" }
+    id == MOVIE_SET_CAMERA_TARGET { "Set Camera Target" }
+    id == MOVIE_SELECT_CAMERA_MODE { "Select Camera Mode" }
+    id == MOVIE_SAVE_MOVIE { "Save Movie" }
+    id == MOVIE_LOAD_MOVIE { "Load Movie" }
+    id == MOVIE_PLAY_MOVIE { "Play Movie" }
+    id == MOVIE_END { "END" }
+    _ { "" }
+  }
+}
+
+/// CSceneEdit::Initialise.
+pub fn scene_edit_initialise(&se: &SceneEdit) {
+  se.n_actor = -1;
+  se.n_actor2 = -1;
+  se.n_vehicle = -1;
+  se.n_vehicle2 = -1;
+  se.current_command = MOVIE_NEW_ACTOR as I32;
+  se.vehicle_model_id = +141;
+  se.ped_model_id = +7;
+  se.num_vehicles = +0;
+  se.num_actors = +0;
+  se.num_movie_commands = +0;
+  se.command_active = false;
+  se.recording = true;
+  se.edit_on = false;
+  let i: N32 = 0;
+  while i < NUM_ACTORS_IN_MOVIE {
+    se.actors.at(i).assume().* = scene_edit_actor_new();
+    i += 1;
+  }
+  let j: N32 = 0;
+  while j < NUM_VEHICLES_IN_MOVIE {
+    se.vehicles.at(j).assume().* = scene_edit_vehicle_new();
+    j += 1;
+  }
+  se.cam_heading = se.camera_front;
+  se.goto_position = vec3(0.0, 0.0, 0.0);
+  se.camera_follow_actor = false;
+  se.camera_reset_statics = true;
+  se.draw_goto_arrow = false;
+}
+
+/// CSceneEdit::InitPlayback.
+pub fn scene_edit_init_playback(&se: &SceneEdit) {
+  se.vehicle_model_id = +141;
+  se.ped_model_id = +7;
+  se.command_active = false;
+  se.num_actors = +0;
+  se.num_vehicles = +0;
+  se.n_actor = -1;
+  se.n_actor2 = -1;
+  se.n_vehicle = -1;
+  se.n_vehicle2 = -1;
+  se.camera_reset_statics = true;
+  se.cam_heading = se.camera_front;
+  let i: N32 = 0;
+  while i < NUM_ACTORS_IN_MOVIE {
+    if se.actors.get(i).assume().active {
+      se.actors.at(i).assume().* = scene_edit_actor_new();
+    }
+    i += 1;
+  }
+  se.current_actor = +0;
+  let j: N32 = 0;
+  while j < NUM_VEHICLES_IN_MOVIE {
+    if se.vehicles.get(j).assume().active {
+      se.vehicles.at(j).assume().* = scene_edit_vehicle_new();
+    }
+    j += 1;
+  }
+  se.current_vehicle = +0;
+  se.goto_position = vec3(0.0, 0.0, 0.0);
+  se.current_movie_command = MOVIE_DO_NOTHING as I32;
+  se.draw_goto_arrow = false;
+}
+
+/// CSceneEdit::ReInitialise.
+pub fn scene_edit_reinitialise(&se: &SceneEdit) {
+  se.vehicle_model_id = +141;
+  se.ped_model_id = +7;
+  se.current_command = MOVIE_NEW_ACTOR as I32;
+  se.edit_on = true;
+  se.recording = true;
+  se.command_active = false;
+  se.camera_follow_actor = false;
+  se.camera_reset_statics = true;
+  se.n_actor = -1;
+  se.n_actor2 = -1;
+  se.n_vehicle = -1;
+  se.n_vehicle2 = -1;
+  se.num_movie_commands = +0;
+  se.current_movie_command = MOVIE_DO_NOTHING as I32;
+  se.num_actors = +0;
+  se.num_vehicles = +0;
+  let i: N32 = 0;
+  while i < NUM_ACTORS_IN_MOVIE {
+    if se.actors.get(i).assume().active {
+      se.actors.at(i).assume().* = scene_edit_actor_new();
+    }
+    i += 1;
+  }
+  let j: N32 = 0;
+  while j < NUM_VEHICLES_IN_MOVIE {
+    if se.vehicles.get(j).assume().active {
+      se.vehicles.at(j).assume().* = scene_edit_vehicle_new();
+    }
+    j += 1;
+  }
+  let k: N32 = 0;
+  while k < NUM_COMMANDS_IN_MOVIE {
+    let m = movie_command_new();
+    m.command_id = MOVIE_DO_NOTHING as I32;
+    se.movie.at(k).assume().* = m;
+    k += 1;
+  }
+  se.goto_position = vec3(0.0, 0.0, 0.0);
+  se.draw_goto_arrow = false;
+}
+
+pub struct* SceneEditInput(pub {
+  dpad_up: Bool,
+  dpad_down: Bool,
+  triangle: Bool,
+  circle: Bool,
+  left_shoulder1: Bool,
+  right_shoulder1: Bool,
+});
+
+pub fn scene_edit_input_new() -> SceneEditInput {
+  SceneEditInput({
+    dpad_up: false,
+    dpad_down: false,
+    triangle: false,
+    circle: false,
+    left_shoulder1: false,
+    right_shoulder1: false,
+  })
+}
+
+pub struct* SceneEditContext(pub {
+  input: SceneEditInput,
+  time_ms: N32,
+  ped_model_loaded: Bool,
+  vehicle_model_loaded: Bool,
+  player_in_vehicle: Bool,
+});
+
+pub fn scene_edit_context_new() -> SceneEditContext {
+  SceneEditContext({
+    input: scene_edit_input_new(),
+    time_ms: 0,
+    ped_model_loaded: true,
+    vehicle_model_loaded: true,
+    player_in_vehicle: false,
+  })
+}
+
+pub struct* SceneEditEvents(pub {
+  request_ped_model: I32,
+  request_vehicle_model: I32,
+  load_movie_requested: Bool,
+  save_movie_requested: Bool,
+  play_movie_requested: Bool,
+  camera_take_control_actor: I32,
+  camera_take_control_vehicle: I32,
+  camera_mode: N32,
+});
+
+pub fn scene_edit_events_new() -> SceneEditEvents {
+  SceneEditEvents({
+    request_ped_model: -1,
+    request_vehicle_model: -1,
+    load_movie_requested: false,
+    save_movie_requested: false,
+    play_movie_requested: false,
+    camera_take_control_actor: -1,
+    camera_take_control_vehicle: -1,
+    camera_mode: 0,
+  })
+}
+
+/// CSceneEdit::Update.
+pub fn scene_edit_update(
+  &se: &SceneEdit,
+  &ctx: &SceneEditContext,
+  &events: &SceneEditEvents,
+) {
+  if !se.edit_on { return; }
+  if se.recording {
+    scene_edit_process_command(&se, &ctx, &events);
+  } else {
+    if se.camera_follow_actor and se.n_actor >= +0 {
+      let idx = se.n_actor as N32;
+      if idx < se.actors.len() {
+        let a = se.actors.get(idx).assume();
+        if a.in_vehicle and a.vehicle_handle >= +0 {
+          events.camera_take_control_vehicle = a.vehicle_handle;
+          events.camera_mode = 2; // MODE_BEHINDCAR
+        } else {
+          events.camera_take_control_actor = a.handle;
+          events.camera_mode = 1; // MODE_FOLLOWPED
+        }
+      }
+    }
+    scene_edit_playback(&se, &ctx, &events);
+  }
+}
+
+pub fn scene_edit_clear_for_new_command(&se: &SceneEdit) {
+  se.n_actor = -1;
+  se.n_actor2 = -1;
+  se.n_vehicle = -1;
+  se.actor_selected = false;
+  se.actor2_selected = false;
+  se.vehicle_selected = false;
+  se.draw_goto_arrow = false;
+}
+
+/// CSceneEdit::ProcessCommand (editor input + movie recording).
+pub fn scene_edit_process_command(
+  &se: &SceneEdit,
+  &ctx: &SceneEditContext,
+  &events: &SceneEditEvents,
+) {
+  let inp = ctx.input;
+  if !se.command_active {
+    scene_edit_clear_for_new_command(&se);
+    if inp.dpad_up {
+      let mut_c = (se.current_command as I32) - +1;
+      if mut_c == +0 { mut_c = MOVIE_END as I32; }
+      se.current_command = mut_c as I32;
+    }
+    if inp.dpad_down {
+      let mut_c = (se.current_command as I32) + +1;
+      if mut_c == (MOVIE_TOTAL_COMMANDS as I32) { mut_c = MOVIE_NEW_ACTOR as I32; }
+      se.current_command = mut_c as I32;
+    }
+    if inp.triangle {
+      if se.current_command as I32 != MOVIE_DO_NOTHING as I32 {
+        se.command_active = true;
+      }
+    }
+    return;
+  }
+  let cmd = se.current_command as N32;
+  when {
+    cmd == MOVIE_DO_NOTHING {
+      se.command_active = false;
+    }
+    cmd == MOVIE_NEW_ACTOR {
+      if se.n_actor == -1 {
+        if se.num_actors == (NUM_ACTORS_IN_MOVIE as I32) { return; }
+        if !ctx.ped_model_loaded {
+          events.request_ped_model = se.ped_model_id;
+          return;
+        }
+        let mut_i: N32 = 0;
+        let mut_done = false;
+        while mut_i < NUM_ACTORS_IN_MOVIE and !mut_done {
+          if !se.actors.get(mut_i).assume().active {
+            let a = scene_edit_actor_new();
+            a.active = true;
+            a.handle = mut_i as I32;
+            a.model_index = se.ped_model_id as N32;
+            a.pos = se.current_position;
+            a.uses_collision = false;
+            a.affected_by_gravity = false;
+            se.actors.at(mut_i).assume().* = a;
+            se.n_actor = mut_i as I32;
+            mut_done = true;
+          }
+          mut_i += 1;
+        }
+      } else {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.pos = se.current_position;
+        mut_a.heading = 0.0;
+        se.actors.at(idx).assume().* = mut_a;
+        let mut_mi = se.ped_model_id;
+        // Model cycling deferred to external streaming (no shoulder input in
+        // reference except pad check; kept available via explicit shoulder).
+        if inp.left_shoulder1 { mut_mi -= +1; }
+        if inp.right_shoulder1 { mut_mi += +1; }
+        if mut_mi == se.ped_model_id {
+          if inp.triangle {
+            mut_a.uses_collision = true;
+            mut_a.affected_by_gravity = true;
+            se.actors.at(idx).assume().* = mut_a;
+            se.num_actors += +1;
+            let mc = se.movie.get(se.num_movie_commands as N32).assume();
+            mc.command_id = MOVIE_NEW_ACTOR as I32;
+            mc.position = se.current_position;
+            mc.model_index = se.ped_model_id as I32;
+            mc.actor_id = se.n_actor as I32;
+            se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+            se.num_movie_commands += +1;
+            se.n_actor = -1;
+            se.command_active = false;
+          }
+          if inp.circle {
+            se.actors.at(idx).assume().* = scene_edit_actor_new();
+            se.n_actor = -1;
+            se.command_active = false;
+          }
+        } else {
+          se.ped_model_id = mut_mi;
+          se.actors.at(idx).assume().* = scene_edit_actor_new();
+          se.n_actor = -1;
+        }
+      }
+    }
+    cmd == MOVIE_MOVE_ACTOR {
+      scene_edit_select_actor(&se, inp);
+      if se.command_active { return; }
+      let idx = se.n_actor;
+      if idx >= +0 and (idx as N32) < se.actors.len() {
+        let a = se.actors.get(idx as N32).assume();
+        a.pos = se.current_position;
+        se.actors.at(idx as N32).assume().* = a;
+        if inp.triangle {
+          se.command_active = false;
+          scene_edit_select_actor(&se, inp);
+        }
+      } else {
+        se.command_active = false;
+      }
+    }
+    cmd == MOVIE_SELECT_ACTOR {
+      scene_edit_select_actor(&se, inp);
+    }
+    cmd == MOVIE_DELETE_ACTOR {
+      scene_edit_select_actor(&se, inp);
+      if se.actor_selected {
+        let idx = se.n_actor as N32;
+        if se.n_actor >= +0 and idx < se.actors.len() {
+          se.actors.at(idx).assume().* = scene_edit_actor_new();
+        }
+        se.current_actor = +0;
+        se.num_actors -= +1;
+        se.n_actor = -1;
+        scene_edit_select_actor(&se, inp);
+        se.command_active = false;
+      } else {
+        if inp.circle {
+        se.n_actor = -1;
+        se.command_active = false;
+      }
+      }
+    }
+    cmd == MOVIE_NEW_VEHICLE {
+      if se.n_vehicle == -1 {
+        if se.num_vehicles == (NUM_VEHICLES_IN_MOVIE as I32) { return; }
+        if !ctx.vehicle_model_loaded {
+          events.request_vehicle_model = se.vehicle_model_id;
+          return;
+        }
+        let mut_i: N32 = 0;
+        let mut_done = false;
+        while mut_i < NUM_VEHICLES_IN_MOVIE and !mut_done {
+          if !se.vehicles.get(mut_i).assume().active {
+            let v = scene_edit_vehicle_new();
+            v.active = true;
+            v.handle = mut_i as I32;
+            v.model_index = se.vehicle_model_id as N32;
+            v.pos = se.current_position;
+            v.status = STATUS_PHYSICS;
+            v.uses_collision = false;
+            v.affected_by_gravity = false;
+            se.vehicles.at(mut_i).assume().* = v;
+            se.n_vehicle = mut_i as I32;
+            mut_done = true;
+          }
+          mut_i += 1;
+        }
+      } else {
+        let idx = se.n_vehicle as N32;
+        let mut_v = se.vehicles.get(idx).assume();
+        mut_v.pos = se.current_position;
+        mut_v.heading = 0.0;
+        se.vehicles.at(idx).assume().* = mut_v;
+        let mut_mi = se.vehicle_model_id;
+        if inp.left_shoulder1 { mut_mi -= +1; }
+        if inp.right_shoulder1 { mut_mi += +1; }
+        if mut_mi == se.vehicle_model_id {
+          if inp.triangle {
+            mut_v.uses_collision = true;
+            mut_v.affected_by_gravity = true;
+            se.vehicles.at(idx).assume().* = mut_v;
+            se.num_vehicles += +1;
+            let mc = se.movie.get(se.num_movie_commands as N32).assume();
+            mc.command_id = MOVIE_NEW_VEHICLE as I32;
+            mc.position = se.current_position;
+            mc.model_index = se.vehicle_model_id as I32;
+            mc.vehicle_id = se.n_vehicle as I32;
+            se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+            se.num_movie_commands += +1;
+            se.n_vehicle = -1;
+            se.command_active = false;
+          }
+          if inp.circle {
+            se.vehicles.at(idx).assume().* = scene_edit_vehicle_new();
+            se.n_vehicle = -1;
+            se.command_active = false;
+          }
+        } else {
+          se.vehicle_model_id = mut_mi;
+          se.vehicles.at(idx).assume().* = scene_edit_vehicle_new();
+          se.n_vehicle = -1;
+        }
+      }
+    }
+    cmd == MOVIE_MOVE_VEHICLE {
+      scene_edit_select_vehicle(&se, inp);
+      if se.command_active { return; }
+      if se.n_vehicle >= +0 and (se.n_vehicle as N32) < se.vehicles.len() {
+        let idx = se.n_vehicle as N32;
+        let mut_v = se.vehicles.get(idx).assume();
+        mut_v.pos = se.current_position;
+        se.vehicles.at(idx).assume().* = mut_v;
+        if inp.triangle {
+          se.command_active = false;
+          se.n_vehicle = -1;
+        }
+      }
+    }
+    cmd == MOVIE_SELECT_VEHICLE {
+      scene_edit_select_vehicle(&se, inp);
+    }
+    cmd == MOVIE_DELETE_VEHICLE {
+      scene_edit_select_vehicle(&se, inp);
+      if se.vehicle_selected {
+        let idx = se.n_vehicle as N32;
+        if se.n_vehicle >= +0 and idx < se.vehicles.len() {
+          se.vehicles.at(idx).assume().* = scene_edit_vehicle_new();
+        }
+        se.current_vehicle = +0;
+        se.num_vehicles -= +1;
+        se.n_vehicle = -1;
+        scene_edit_select_vehicle(&se, inp);
+        se.command_active = false;
+      } else {
+        if inp.circle {
+        se.n_vehicle = -1;
+        se.command_active = false;
+      }
+      }
+    }
+    cmd == MOVIE_GIVE_WEAPON {
+      if se.actor_selected {
+        if scene_edit_select_weapon(&se, inp) {
+          se.command_active = false;
+          let mc = se.movie.get(se.num_movie_commands as N32).assume();
+          mc.command_id = MOVIE_GIVE_WEAPON as I32;
+          mc.actor_id = se.n_actor as I32;
+          mc.model_index = se.weapon_type;
+          se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+          se.num_movie_commands += +1;
+        }
+      } else {
+        scene_edit_select_actor(&se, inp);
+        se.command_active = true;
+      }
+    }
+    cmd == MOVIE_GOTO or cmd == MOVIE_GOTO_WAIT {
+      if !se.actor_selected {
+        se.draw_goto_arrow = true;
+        scene_edit_select_actor(&se, inp);
+        if se.n_actor == -1 { se.command_active = true; }
+      } else {
+        if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        se.goto_position = se.current_position;
+        if inp.triangle {
+          let mut_a = se.actors.get(idx).assume();
+          if mut_a.in_vehicle and mut_a.vehicle_handle >= +0
+            and (mut_a.vehicle_handle as N32) < se.vehicles.len() {
+            let vidx = mut_a.vehicle_handle as N32;
+            let mut_v = se.vehicles.get(vidx).assume();
+            mut_v.car_mission = MISSION_GOTOCOORDS;
+            mut_v.status = STATUS_PHYSICS;
+            mut_v.engine_on = true;
+            if mut_v.cruise_speed < 16 { mut_v.cruise_speed = 16; }
+            mut_v.anti_reverse_timer = ctx.time_ms;
+            se.vehicles.at(vidx).assume().* = mut_v;
+          } else {
+            mut_a.objective = OBJECTIVE_GOTO_AREA_ON_FOOT;
+            mut_a.objective_pos = se.goto_position;
+            se.actors.at(idx).assume().* = mut_a;
+          }
+          se.draw_goto_arrow = false;
+          let mc = se.movie.get(se.num_movie_commands as N32).assume();
+          mc.command_id = MOVIE_GOTO as I32;
+          mc.actor_id = se.n_actor as I32;
+          mc.position = se.goto_position;
+          se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+          se.num_movie_commands += +1;
+        }
+        if !se.draw_goto_arrow {
+          let a = se.actors.get(idx).assume();
+          let mut_done = false;
+          if a.in_vehicle and a.vehicle_handle >= +0
+            and (a.vehicle_handle as N32) < se.vehicles.len() {
+            let v = se.vehicles.get(a.vehicle_handle as N32).assume();
+            if v.car_mission == MISSION_NONE { mut_done = true; }
+          } else {
+            if a.objective == OBJECTIVE_NONE {
+            mut_done = true;
+          }
+          }
+          if mut_done {
+            se.command_active = false;
+            se.current_position = a.pos;
+            let mut_a = a;
+            mut_a.objective = OBJECTIVE_NONE;
+            se.actors.at(idx).assume().* = mut_a;
+            if a.in_vehicle and a.vehicle_handle >= +0
+              and (a.vehicle_handle as N32) < se.vehicles.len() {
+              let vidx = a.vehicle_handle as N32;
+              let mut_v = se.vehicles.get(vidx).assume();
+              mut_v.car_mission = MISSION_NONE;
+              se.vehicles.at(vidx).assume().* = mut_v;
+            }
+          }
+        }
+        if inp.circle {
+          se.actors.at(idx).assume().* = scene_edit_actor_new();
+          se.n_actor = -1;
+          se.command_active = false;
+        }
+      } else {
+        se.command_active = false;
+      }
+      }
+    }
+    cmd == MOVIE_GET_IN_CAR {
+      if se.actor_selected {
+        scene_edit_select_vehicle(&se, inp);
+      } else {
+        scene_edit_select_actor(&se, inp);
+        if se.n_actor != -1 { se.command_active = true; }
+      }
+      if se.vehicle_selected and se.n_actor >= +0
+        and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.objective = OBJECTIVE_ENTER_CAR_AS_DRIVER;
+        mut_a.objective_vehicle = se.n_vehicle;
+        se.actors.at(idx).assume().* = mut_a;
+        let mc = se.movie.get(se.num_movie_commands as N32).assume();
+        mc.command_id = MOVIE_GET_IN_CAR as I32;
+        mc.actor_id = se.n_actor as I32;
+        mc.vehicle_id = se.n_vehicle as I32;
+        se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+        se.num_movie_commands += +1;
+        se.n_vehicle = -1;
+        se.command_active = false;
+      }
+      if inp.circle {
+        if se.n_vehicle >= +0 and (se.n_vehicle as N32) < se.vehicles.len() {
+          se.vehicles.at(se.n_vehicle as N32).assume().* = scene_edit_vehicle_new();
+        }
+        if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+          se.actors.at(se.n_actor as N32).assume().* = scene_edit_actor_new();
+        }
+        se.n_vehicle = -1;
+        se.n_actor = -1;
+        se.command_active = false;
+      }
+    }
+    cmd == MOVIE_GET_OUT_CAR {
+      scene_edit_select_actor(&se, inp);
+      if se.actor_selected and se.n_actor >= +0
+        and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        if mut_a.in_vehicle {
+          mut_a.objective = OBJECTIVE_LEAVE_CAR;
+          se.actors.at(idx).assume().* = mut_a;
+          let mc = se.movie.get(se.num_movie_commands as N32).assume();
+          mc.command_id = MOVIE_GET_OUT_CAR as I32;
+          mc.actor_id = se.n_actor as I32;
+          se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+          se.num_movie_commands += +1;
+        }
+        se.n_actor = -1;
+        se.command_active = false;
+      }
+      if inp.circle {
+        se.n_actor = -1;
+        se.command_active = false;
+      }
+    }
+    cmd == MOVIE_KILL or cmd == MOVIE_FLEE {
+      if !se.actor_selected {
+        scene_edit_select_actor(&se, inp);
+        se.command_active = true;
+      } else {
+        if !se.actor2_selected {
+        scene_edit_select_actor2(&se, inp);
+        if se.actor_selected and se.actor2_selected
+          and se.n_actor >= +0 and se.n_actor2 >= +0
+          and se.n_actor != se.n_actor2 {
+          let idx = se.n_actor as N32;
+          let i2 = se.n_actor2 as N32;
+          if idx < se.actors.len() and i2 < se.actors.len() {
+            let mut_a = se.actors.get(idx).assume();
+            if cmd == MOVIE_KILL {
+              mut_a.objective = OBJECTIVE_KILL_CHAR_ON_FOOT;
+            } else {
+              mut_a.objective = OBJECTIVE_FLEE_CHAR_ON_FOOT_ALWAYS;
+            }
+            mut_a.objective_actor = se.n_actor2;
+            se.actors.at(idx).assume().* = mut_a;
+            let mc = se.movie.get(se.num_movie_commands as N32).assume();
+            mc.command_id = if cmd == MOVIE_KILL { MOVIE_KILL as I32 } else { MOVIE_FLEE as I32 };
+            mc.actor_id = se.n_actor as I32;
+            mc.actor2_id = se.n_actor2 as I32;
+            se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+            se.num_movie_commands += +1;
+          }
+          se.command_active = false;
+        }
+      }
+      }
+      if inp.circle {
+        if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+          se.actors.at(se.n_actor as N32).assume().* = scene_edit_actor_new();
+        }
+        if se.n_actor2 >= +0 and (se.n_actor2 as N32) < se.actors.len() {
+          se.actors.at(se.n_actor2 as N32).assume().* = scene_edit_actor_new();
+        }
+        se.n_actor = -1;
+        se.n_actor2 = -1;
+        se.command_active = false;
+      }
+    }
+    cmd == MOVIE_WAIT {
+      scene_edit_select_actor(&se, inp);
+      if se.actor_selected and se.n_actor >= +0
+        and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.objective = OBJECTIVE_WAIT_ON_FOOT;
+        se.actors.at(idx).assume().* = mut_a;
+        let mc = se.movie.get(se.num_movie_commands as N32).assume();
+        mc.command_id = MOVIE_WAIT as I32;
+        mc.actor_id = se.n_actor as I32;
+        se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+        se.num_movie_commands += +1;
+      }
+      if inp.circle {
+        if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+          se.actors.at(se.n_actor as N32).assume().* = scene_edit_actor_new();
+        }
+        se.n_actor = -1;
+        se.command_active = false;
+      }
+    }
+    cmd == MOVIE_POSITION_CAMERA {
+      if inp.triangle {
+        let mc = se.movie.get(se.num_movie_commands as N32).assume();
+        mc.command_id = MOVIE_POSITION_CAMERA as I32;
+        mc.position = se.camera_source;
+        mc.camera = se.cam_heading;
+        se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+        se.num_movie_commands += +1;
+        se.command_active = false;
+      }
+      if inp.circle { se.command_active = false; }
+    }
+    cmd == MOVIE_SET_CAMERA_TARGET {
+      if !se.actor_selected {
+        scene_edit_select_actor(&se, inp);
+        se.command_active = true;
+      } else {
+        if se.n_actor >= +0 {
+          se.camera_target_actor = se.n_actor;
+          if inp.triangle {
+            let mc = se.movie.get(se.num_movie_commands as N32).assume();
+            mc.command_id = MOVIE_SET_CAMERA_TARGET as I32;
+            mc.actor_id = se.n_actor as I32;
+            se.movie.at(se.num_movie_commands as N32).assume().* = mc;
+            se.num_movie_commands += +1;
+            se.command_active = false;
+          }
+        } else {
+          se.command_active = false;
+        }
+      }
+    }
+    cmd == MOVIE_SELECT_CAMERA_MODE {
+      se.command_active = false;
+    }
+    cmd == MOVIE_SAVE_MOVIE {
+      events.save_movie_requested = true;
+      se.command_active = false;
+    }
+    cmd == MOVIE_LOAD_MOVIE {
+      events.load_movie_requested = true;
+      se.command_active = false;
+    }
+    cmd == MOVIE_PLAY_MOVIE {
+      events.play_movie_requested = true;
+      scene_edit_init_playback(&se);
+      events.load_movie_requested = true;
+      se.recording = false;
+      se.command_active = false;
+    }
+    cmd == MOVIE_END {
+      se.recording = false;
+      se.command_active = false;
+    }
+    _ { }
+  }
+}
+
+/// CSceneEdit::SelectActor.
+pub fn scene_edit_select_actor(&se: &SceneEdit, inp: SceneEditInput) {
+  se.actor_selected = false;
+  if se.n_actor != -1 {
+    if inp.left_shoulder1 or inp.right_shoulder1 {
+      let mut_idx = se.n_actor;
+      let mut_found = false;
+      let mut_guard: N32 = 0;
+      if inp.left_shoulder1 {
+        while mut_guard < NUM_ACTORS_IN_MOVIE and !mut_found {
+          if mut_idx - +1 < +0 { mut_idx = (NUM_ACTORS_IN_MOVIE as I32) - +1; }
+          else { mut_idx -= +1; }
+          if (mut_idx as N32) < se.actors.len()
+            and se.actors.get(mut_idx as N32).assume().active {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      } else {
+        while mut_guard < NUM_ACTORS_IN_MOVIE and !mut_found {
+          if mut_idx + +1 >= (NUM_ACTORS_IN_MOVIE as I32) { mut_idx = +0; }
+          else { mut_idx += +1; }
+          if (mut_idx as N32) < se.actors.len()
+            and se.actors.get(mut_idx as N32).assume().active {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      }
+      if mut_found {
+        se.n_actor = mut_idx;
+        let idx = mut_idx as N32;
+        let a = se.actors.get(idx).assume();
+        se.camera_source = vec3_sub(a.pos, se.cam_heading);
+      }
+    }
+    if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+      let idx = se.n_actor as N32;
+      se.current_position = se.actors.get(idx).assume().pos;
+      if inp.triangle {
+        se.actor_selected = true;
+        se.command_active = false;
+      } else {
+        if inp.circle {
+          se.n_actor = -1;
+        }
+      }
+    }
+  } else {
+    if se.num_actors != +0 {
+      let mut_i: N32 = 0;
+      let mut_found = false;
+      while mut_i < NUM_ACTORS_IN_MOVIE and !mut_found {
+        if se.actors.get(mut_i).assume().active {
+          se.n_actor = mut_i as I32;
+          mut_found = true;
+        }
+        mut_i += 1;
+      }
+      if mut_found {
+        let a = se.actors.get(se.n_actor as N32).assume();
+        se.camera_source = vec3_sub(a.pos, se.cam_heading);
+        if se.num_actors == +1 {
+          se.actor_selected = true;
+          se.command_active = false;
+        }
+      }
+    } else {
+      se.command_active = false;
+    }
+  }
+}
+
+/// CSceneEdit::SelectActor2.
+pub fn scene_edit_select_actor2(&se: &SceneEdit, inp: SceneEditInput) {
+  se.actor2_selected = false;
+  if se.num_actors <= +1 {
+    se.command_active = false;
+    return;
+  }
+  if se.n_actor2 != -1 {
+    if inp.left_shoulder1 or inp.right_shoulder1 {
+      let mut_idx = se.n_actor2;
+      let mut_found = false;
+      let mut_guard: N32 = 0;
+      if inp.left_shoulder1 {
+        while mut_guard < NUM_ACTORS_IN_MOVIE and !mut_found {
+          if mut_idx - +1 < +0 { mut_idx = (NUM_ACTORS_IN_MOVIE as I32) - +1; }
+          else { mut_idx -= +1; }
+          if (mut_idx as N32) < se.actors.len()
+            and se.actors.get(mut_idx as N32).assume().active
+            and mut_idx != se.n_actor {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      } else {
+        while mut_guard < NUM_ACTORS_IN_MOVIE and !mut_found {
+          if mut_idx + +1 >= (NUM_ACTORS_IN_MOVIE as I32) { mut_idx = +0; }
+          else { mut_idx += +1; }
+          if (mut_idx as N32) < se.actors.len()
+            and se.actors.get(mut_idx as N32).assume().active
+            and mut_idx != se.n_actor {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      }
+      if mut_found {
+        se.n_actor2 = mut_idx;
+        let idx = mut_idx as N32;
+        let a = se.actors.get(idx).assume();
+        se.camera_source = vec3_sub(a.pos, se.cam_heading);
+      }
+    }
+    if se.n_actor2 >= +0 and (se.n_actor2 as N32) < se.actors.len() {
+      let idx = se.n_actor2 as N32;
+      se.current_position = se.actors.get(idx).assume().pos;
+      if inp.triangle {
+        se.actor2_selected = true;
+        se.command_active = false;
+      } else {
+        if inp.circle {
+        se.n_actor2 = -1;
+      }
+      }
+    }
+  } else {
+    let mut_i: N32 = 0;
+    let mut_found = false;
+    while mut_i < NUM_ACTORS_IN_MOVIE and !mut_found {
+      if se.actors.get(mut_i).assume().active and (mut_i as I32) != se.n_actor {
+        se.n_actor2 = mut_i as I32;
+        mut_found = true;
+      }
+      mut_i += 1;
+    }
+    if mut_found {
+      let a = se.actors.get(se.n_actor2 as N32).assume();
+      se.camera_source = vec3_sub(a.pos, se.cam_heading);
+    }
+  }
+}
+
+/// CSceneEdit::SelectVehicle.
+pub fn scene_edit_select_vehicle(&se: &SceneEdit, inp: SceneEditInput) {
+  se.vehicle_selected = false;
+  if se.n_vehicle != -1 {
+    if inp.left_shoulder1 or inp.right_shoulder1 {
+      let mut_idx = se.n_vehicle;
+      let mut_found = false;
+      let mut_guard: N32 = 0;
+      if inp.left_shoulder1 {
+        while mut_guard < NUM_VEHICLES_IN_MOVIE and !mut_found {
+          if mut_idx - +1 < +0 { mut_idx = (NUM_VEHICLES_IN_MOVIE as I32) - +1; }
+          else { mut_idx -= +1; }
+          if (mut_idx as N32) < se.vehicles.len()
+            and se.vehicles.get(mut_idx as N32).assume().active {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      } else {
+        while mut_guard < NUM_VEHICLES_IN_MOVIE and !mut_found {
+          if mut_idx + +1 >= (NUM_VEHICLES_IN_MOVIE as I32) { mut_idx = +0; }
+          else { mut_idx += +1; }
+          if (mut_idx as N32) < se.vehicles.len()
+            and se.vehicles.get(mut_idx as N32).assume().active {
+            mut_found = true;
+          }
+          mut_guard += 1;
+        }
+      }
+      if mut_found {
+        se.n_vehicle = mut_idx;
+        let idx = mut_idx as N32;
+        let v = se.vehicles.get(idx).assume();
+        se.camera_source = vec3_sub(v.pos, se.cam_heading);
+      }
+    }
+    if se.n_vehicle >= +0 and (se.n_vehicle as N32) < se.vehicles.len() {
+      let idx = se.n_vehicle as N32;
+      se.current_position = se.vehicles.get(idx).assume().pos;
+      if inp.triangle {
+        se.vehicle_selected = true;
+        se.command_active = false;
+      } else {
+        if inp.circle {
+        se.n_vehicle = -1;
+      }
+      }
+    }
+  } else {
+    if se.num_vehicles != +0 {
+    let mut_i: N32 = 0;
+    let mut_found = false;
+    while mut_i < NUM_VEHICLES_IN_MOVIE and !mut_found {
+      if se.vehicles.get(mut_i).assume().active {
+        se.n_vehicle = mut_i as I32;
+        mut_found = true;
+      }
+      mut_i += 1;
+    }
+  }
+  }
+}
+
+/// CSceneEdit::SelectWeapon.
+pub fn scene_edit_select_weapon(&se: &SceneEdit, inp: SceneEditInput) -> Bool {
+  if se.weapon_type as N32 == WEAPONTYPE_UNARMED {
+    se.weapon_type = WEAPONTYPE_COLT45 as I32;
+    return false;
+  }
+  if inp.left_shoulder1 {
+    let mut_w = (se.weapon_type as N32) + 1;
+    if mut_w >= WEAPONTYPE_DETONATOR { mut_w = WEAPONTYPE_BRASSKNUCKLE; }
+    se.weapon_type = mut_w as I32;
+    if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+      let idx = se.n_actor as N32;
+      let a = se.actors.get(idx).assume();
+      a.weapon_type = mut_w;
+      se.actors.at(idx).assume().* = a;
+    }
+  } else {
+    if inp.right_shoulder1 {
+    let mut_w: N32 = if (se.weapon_type as N32) <= WEAPONTYPE_UNARMED {
+      WEAPONTYPE_MINIGUN
+    } else { (se.weapon_type as N32) - 1 };
+    se.weapon_type = mut_w as I32;
+    if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+      let idx = se.n_actor as N32;
+      let a = se.actors.get(idx).assume();
+      a.weapon_type = mut_w;
+      se.actors.at(idx).assume().* = a;
+    }
+  }
+  }
+  if inp.triangle {
+    se.command_active = false;
+    return true;
+  }
+  if inp.circle {
+    if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+      let idx = se.n_actor as N32;
+      let a = se.actors.get(idx).assume();
+      a.weapon_type = WEAPONTYPE_UNARMED;
+      se.actors.at(idx).assume().* = a;
+    }
+    se.weapon_type = WEAPONTYPE_UNARMED as I32;
+    se.command_active = false;
+    return false;
+  }
+  false
+}
+
+/// CSceneEdit::PlayBack.
+pub fn scene_edit_playback(
+  &se: &SceneEdit,
+  &ctx: &SceneEditContext,
+  &events: &SceneEditEvents,
+) {
+  let mc = se.movie.get(se.current_movie_command as N32).assume();
+  se.current_command = mc.command_id as I32;
+  if (se.current_movie_command as I32) >= (se.num_movie_commands as I32) {
+    if ctx.input.triangle {
+      se.current_command = MOVIE_DO_NOTHING as I32;
+      se.recording = true;
+      scene_edit_reinitialise(&se);
+    }
+    return;
+  }
+  let cmd = mc.command_id as N32;
+  when {
+    cmd == MOVIE_DO_NOTHING or cmd == MOVIE_MOVE_ACTOR or cmd == MOVIE_SELECT_ACTOR
+      or cmd == MOVIE_DELETE_ACTOR or cmd == MOVIE_MOVE_VEHICLE
+      or cmd == MOVIE_SELECT_VEHICLE or cmd == MOVIE_DELETE_VEHICLE { }
+    cmd == MOVIE_NEW_ACTOR {
+      se.ped_model_id = mc.model_index as I32;
+      se.current_position = mc.position;
+      if !ctx.ped_model_loaded {
+        events.request_ped_model = se.ped_model_id;
+        return;
+      }
+      let mut_i: N32 = 0;
+      let mut_done = false;
+      while mut_i < NUM_ACTORS_IN_MOVIE and !mut_done {
+        if !se.actors.get(mut_i).assume().active {
+          let a = scene_edit_actor_new();
+          a.active = true;
+          a.handle = mut_i as I32;
+          a.model_index = se.ped_model_id as N32;
+          a.pos = se.current_position;
+          se.actors.at(mut_i).assume().* = a;
+          se.n_actor = mut_i as I32;
+          mut_done = true;
+        }
+        mut_i += 1;
+      }
+      se.num_actors += +1;
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_NEW_VEHICLE {
+      se.vehicle_model_id = mc.model_index as I32;
+      se.current_position = mc.position;
+      if !ctx.vehicle_model_loaded {
+        events.request_vehicle_model = se.vehicle_model_id;
+        return;
+      }
+      let mut_i: N32 = 0;
+      let mut_done = false;
+      while mut_i < NUM_VEHICLES_IN_MOVIE and !mut_done {
+        if !se.vehicles.get(mut_i).assume().active {
+          let v = scene_edit_vehicle_new();
+          v.active = true;
+          v.handle = mut_i as I32;
+          v.model_index = se.vehicle_model_id as N32;
+          v.pos = se.current_position;
+          v.status = STATUS_PHYSICS;
+          se.vehicles.at(mut_i).assume().* = v;
+          se.n_vehicle = mut_i as I32;
+          mut_done = true;
+        }
+        mut_i += 1;
+      }
+      se.num_vehicles += +1;
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_GIVE_WEAPON {
+      se.n_actor = mc.actor_id as I32;
+      se.weapon_type = mc.model_index;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let a = se.actors.get(idx).assume();
+        a.weapon_type = se.weapon_type as N32;
+        se.actors.at(idx).assume().* = a;
+      }
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_GOTO or cmd == MOVIE_GOTO_WAIT {
+      se.n_actor = mc.actor_id as I32;
+      se.goto_position = mc.position;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let a = se.actors.get(idx).assume();
+        if a.in_vehicle and a.vehicle_handle >= +0
+          and (a.vehicle_handle as N32) < se.vehicles.len() {
+          let vidx = a.vehicle_handle as N32;
+          let mut_v = se.vehicles.get(vidx).assume();
+          if mut_v.car_mission != MISSION_GOTOCOORDS
+            and mut_v.car_mission != MISSION_GOTOCOORDS_STRAIGHT {
+            let d = vec3_sub(mut_v.pos, se.goto_position);
+            if d.x * d.x + d.y * d.y + d.z * d.z < 25.0 {
+              mut_v.car_mission = MISSION_GOTOCOORDS;
+              mut_v.status = STATUS_PHYSICS;
+              mut_v.engine_on = true;
+              if mut_v.cruise_speed < 16 { mut_v.cruise_speed = 16; }
+              mut_v.anti_reverse_timer = ctx.time_ms;
+              se.vehicles.at(vidx).assume().* = mut_v;
+              if cmd != MOVIE_GOTO_WAIT { se.current_movie_command += +1; }
+            } else {
+              se.current_movie_command += +1;
+            }
+          }
+        } else {
+          if a.objective != OBJECTIVE_GOTO_AREA_ON_FOOT {
+            let mut_a = a;
+            mut_a.objective = OBJECTIVE_GOTO_AREA_ON_FOOT;
+            mut_a.objective_pos = se.goto_position;
+            se.actors.at(idx).assume().* = mut_a;
+            se.current_movie_command += +1;
+          }
+        }
+      }
+    }
+    cmd == MOVIE_GET_IN_CAR {
+      se.n_actor = mc.actor_id as I32;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let a = se.actors.get(idx).assume();
+        if !a.in_vehicle {
+          se.n_vehicle = mc.vehicle_id as I32;
+          let mut_a = a;
+          mut_a.objective = OBJECTIVE_ENTER_CAR_AS_DRIVER;
+          mut_a.objective_vehicle = se.n_vehicle;
+          se.actors.at(idx).assume().* = mut_a;
+        } else {
+          se.current_movie_command += +1;
+        }
+      }
+    }
+    cmd == MOVIE_GET_OUT_CAR {
+      se.n_actor = mc.actor_id as I32;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let a = se.actors.get(idx).assume();
+        if a.in_vehicle {
+          let mut_a = a;
+          mut_a.objective = OBJECTIVE_LEAVE_CAR;
+          se.actors.at(idx).assume().* = mut_a;
+        } else {
+          se.current_movie_command += +1;
+        }
+      }
+    }
+    cmd == MOVIE_KILL {
+      se.n_actor = mc.actor_id as I32;
+      se.n_actor2 = mc.actor2_id as I32;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.objective = OBJECTIVE_KILL_CHAR_ON_FOOT;
+        mut_a.objective_actor = se.n_actor2;
+        se.actors.at(idx).assume().* = mut_a;
+      }
+      if se.n_actor2 >= +0 and (se.n_actor2 as N32) < se.actors.len()
+        and se.actors.get(se.n_actor2 as N32).assume().ped_state == PED_DEAD {
+        se.current_movie_command += +1;
+      }
+    }
+    cmd == MOVIE_FLEE {
+      se.n_actor = mc.actor_id as I32;
+      se.n_actor2 = mc.actor2_id as I32;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.objective = OBJECTIVE_FLEE_CHAR_ON_FOOT_ALWAYS;
+        mut_a.objective_actor = se.n_actor2;
+        se.actors.at(idx).assume().* = mut_a;
+      }
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_WAIT {
+      se.n_actor = mc.actor_id as I32;
+      if se.n_actor >= +0 and (se.n_actor as N32) < se.actors.len() {
+        let idx = se.n_actor as N32;
+        let mut_a = se.actors.get(idx).assume();
+        mut_a.objective = OBJECTIVE_WAIT_ON_FOOT;
+        se.actors.at(idx).assume().* = mut_a;
+      }
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_POSITION_CAMERA {
+      se.camera_source = mc.position;
+      se.cam_heading = mc.camera;
+      se.camera_front = se.cam_heading;
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_SET_CAMERA_TARGET {
+      se.camera_follow_actor = true;
+      se.camera_target_actor = se.movie.get(se.num_movie_commands as N32).assume().actor_id as I32;
+      se.current_movie_command += +1;
+    }
+    cmd == MOVIE_SELECT_CAMERA_MODE {
+      se.command_active = false;
+    }
+    _ { }
+  }
+}
+
+// --- movie.dat buffer serialization (host FileMgr replaced by Buffer) ---
+
+fn mb_u8(&b: &Buffer, off: N32) -> N32 { b.load_u8(off).or_use(0) }
+fn mb_u16(&b: &Buffer, off: N32) -> N32 { b.load_u16_le(off).or_use(0) }
+fn mb_u32(&b: &Buffer, off: N32) -> N32 { b.load_u32_le(off).or_use(0) }
+fn mb_write_u8(&b: &Buffer, off: N32, v: N32) {
+  let wi = off / 4;
+  let sh = (off % 4) * 8;
+  let old = b.load_u32(wi).or_use(0);
+  let mask = 0xFF << sh;
+  let cleared = old ^ (old & mask);
+  b.store_u32(wi, cleared | ((v & 0xFF) << sh)).or_use(());
+}
+fn mb_write_u16(&b: &Buffer, off: N32, v: N32) {
+  mb_write_u8(&b, off, v & 0xFF);
+  mb_write_u8(&b, off + 1, (v >> 8) & 0xFF);
+}
+fn mb_write_u32(&b: &Buffer, off: N32, v: N32) {
+  mb_write_u16(&b, off, v & 0xFFFF);
+  mb_write_u16(&b, off + 2, (v >> 16) & 0xFFFF);
+}
+fn mb_wf(&b: &Buffer, off: N32, v: F32) { mb_write_u32(&b, off, v.to_bits()); }
+fn mb_rf(&b: &Buffer, off: N32) -> F32 { F32::from_bits(mb_u32(&b, off)) }
+fn mb_ri16(&b: &Buffer, off: N32) -> I32 {
+  let v = mb_u16(&b, off);
+  if v >= 0x8000 { (v as I32) - +65536 } else { v as I32 }
+}
+
+/// CSceneEdit::LoadMovie over decoded DATA/movie.dat bytes.
+pub fn scene_edit_load_movie_from_buffer(
+  &se: &SceneEdit,
+  &buf: &Buffer,
+  len: N32,
+) -> Bool {
+  scene_edit_reinitialise(&se);
+  if len < MOVIE_FILE_SIZE or buf.byte_len() < MOVIE_FILE_SIZE {
+    se.command_active = false;
+    return false;
+  }
+  let k: N32 = 0;
+  while k < NUM_COMMANDS_IN_MOVIE {
+    let base = k * MOVIE_COMMAND_SIZE;
+    let m = movie_command_new();
+    m.command_id = mb_u32(&buf, base) as I32;
+    m.position = vec3(mb_rf(&buf, base + 4), mb_rf(&buf, base + 8), mb_rf(&buf, base + 12));
+    m.camera = vec3(mb_rf(&buf, base + 16), mb_rf(&buf, base + 20), mb_rf(&buf, base + 24));
+    m.actor_id = mb_ri16(&buf, base + 28) as I32;
+    m.actor2_id = mb_ri16(&buf, base + 30) as I32;
+    m.vehicle_id = mb_ri16(&buf, base + 32) as I32;
+    m.model_index = mb_ri16(&buf, base + 34) as I32;
+    se.movie.at(k).assume().* = m;
+    k += 1;
+  }
+  se.num_movie_commands = mb_u16(&buf, NUM_COMMANDS_IN_MOVIE * MOVIE_COMMAND_SIZE) as I32;
+  se.command_active = false;
+  true
+}
+
+/// CSceneEdit::SaveMovie into buf (requires >= MOVIE_FILE_SIZE bytes).
+pub fn scene_edit_save_movie_to_buffer(
+  &se: &SceneEdit,
+  &buf: &Buffer,
+  size: N32,
+) -> Bool {
+  if size < MOVIE_FILE_SIZE or buf.byte_len() < MOVIE_FILE_SIZE {
+    se.command_active = false;
+    return false;
+  }
+  let k: N32 = 0;
+  while k < NUM_COMMANDS_IN_MOVIE {
+    let base = k * MOVIE_COMMAND_SIZE;
+    let m = se.movie.get(k).assume();
+    mb_write_u32(&buf, base, m.command_id as N32);
+    mb_wf(&buf, base + 4, m.position.x);
+    mb_wf(&buf, base + 8, m.position.y);
+    mb_wf(&buf, base + 12, m.position.z);
+    mb_wf(&buf, base + 16, m.camera.x);
+    mb_wf(&buf, base + 20, m.camera.y);
+    mb_wf(&buf, base + 24, m.camera.z);
+    mb_write_u16(&buf, base + 28, m.actor_id as N32 & 0xFFFF);
+    mb_write_u16(&buf, base + 30, m.actor2_id as N32 & 0xFFFF);
+    mb_write_u16(&buf, base + 32, m.vehicle_id as N32 & 0xFFFF);
+    mb_write_u16(&buf, base + 34, m.model_index as N32 & 0xFFFF);
+    k += 1;
+  }
+  mb_write_u16(&buf, NUM_COMMANDS_IN_MOVIE * MOVIE_COMMAND_SIZE, se.num_movie_commands as N32 & 0xFFFF);
+  se.command_active = false;
+  true
+}
+
+/// NextValidModelId helper over ModelInfoStore (FIX_BUGS: peds excluding
+/// MI_SPECIAL01..MI_SPECIAL21, vehicles only CAR/BOAT).  Uses model type
+/// predicate passed as `is_valid_model` values via arrays? Keep simple:
+/// caller passes a known set of valid model ids in ascending sorted order and
+/// we cycle by step, wrapping at ends (equivalent search result).
+pub fn scene_edit_next_valid_model_id(
+  &valid_models: &Array[I32],
+  mi: I32,
+  step: I32,
+) -> I32 {
+  if valid_models.len() == 0 { return -1; }
+  let n = valid_models.len();
+  let mut_i: I32 = +0;
+  while mut_i < (n as I32) {
+    if valid_models.get(mut_i as N32).assume() == mi {
+      let mut_next = mut_i + step;
+      while mut_next < +0 { mut_next += n as I32; }
+      while mut_next >= (n as I32) { mut_next -= n as I32; }
+      return valid_models.get(mut_next as N32).assume();
+    }
+    mut_i += +1;
+  }
+  // Not present: linear scan in step direction from mi.
+  let mut_steps: I32 = +0;
+  let mut_cur = mi;
+  while mut_steps < (n as I32) * +2 {
+    mut_cur += step;
+    if mut_cur < +0 or mut_cur > +6500 {
+      // wrap to reverse end
+      mut_cur = if step > +0 { +0 } else { +6500 };
+    }
+    let j: I32 = +0;
+    while j < (n as I32) {
+      if valid_models.get(j as N32).assume() == mut_cur { return mut_cur; }
+      j += +1;
+    }
+    mut_steps += +1;
+  }
+  -1
+}

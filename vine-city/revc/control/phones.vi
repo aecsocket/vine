@@ -1,0 +1,572 @@
+/// reVC `control/Phones.h/.cpp` (CPhone/CPhoneInfo) faithful core port.
+///
+/// `m_pEntity` building pointer becomes an explicit entity handle plus cached
+/// transform fields on `Phone`; animation/ped/camera/audio/message/pad effects
+/// are emitted through `PhoneEvents` and `PhoneUpdateContext` flags.
+/// Save/load (`COMPATIBLE_SAVES` layout) is deferred until save buffers are
+/// ported.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_length, vec3_length_sq, vec3_dot,
+  vec3_normalize, atan_f32, HALF_PI, TWO_PI, PI,
+};
+use #revc::control::control_rng::{Rng, rng_get_number};
+
+pub const NUMPHONES: N32 = 50;
+pub const NUM_PHONE_MESSAGES: N32 = 6;
+
+// PhoneState / Phones.h
+pub const PHONE_STATE_FREE: N32 = 0;
+pub const PHONE_STATE_REPORTING_CRIME: N32 = 1;
+pub const PHONE_STATE_2: N32 = 2;
+pub const PHONE_STATE_MESSAGE_REMOVED: N32 = 3;
+pub const PHONE_STATE_ONETIME_MESSAGE_SET: N32 = 4;
+pub const PHONE_STATE_REPEATED_MESSAGE_SET: N32 = 5;
+pub const PHONE_STATE_REPEATED_MESSAGE_SHOWN_ONCE: N32 = 6;
+pub const PHONE_STATE_ONETIME_MESSAGE_STARTED: N32 = 7;
+pub const PHONE_STATE_REPEATED_MESSAGE_STARTED: N32 = 8;
+pub const PHONE_STATE_9: N32 = 9;
+
+// Retail model id MI_PHONEBOOTH1 (ModelIndices.h); callers using runtime
+// MatchModelString can pass model id from their ModelIndices table.
+pub const MI_PHONEBOOTH1: N32 = 366; // placeholder overridden by caller table
+
+pub struct* Phone(pub {
+  pos: Vec3,
+  messages: Array[String],
+  repeated_message_pickup_start: N32,
+  entity_handle: I32,
+  state: N32,
+  visible_to_cam: Bool,
+  // Cached CBuilding transform fields replacing CEntity*:
+  entity_pos: Vec3,
+  entity_forward: Vec3,
+  entity_up: Vec3,
+  entity_random_seed: N32,
+  entity_up_dirty: Bool,
+});
+
+pub fn phone_new() -> Phone {
+  let msgs: Array[String] = Array::empty;
+  let i: N32 = 0;
+  while i < NUM_PHONE_MESSAGES {
+    msgs.push_back("");
+    i += 1;
+  }
+  Phone({
+    pos: vec3(0.0, 0.0, 0.0),
+    messages: msgs,
+    repeated_message_pickup_start: 0,
+    entity_handle: -1,
+    state: PHONE_STATE_FREE,
+    visible_to_cam: false,
+    entity_pos: vec3(0.0, 0.0, 0.0),
+    entity_forward: vec3(0.0, 1.0, 0.0),
+    entity_up: vec3(0.0, 0.0, 1.0),
+    entity_random_seed: 0,
+    entity_up_dirty: false,
+  })
+}
+
+pub struct* PhoneInfo(pub {
+  m_n_max: N32,
+  m_n_script_phones_max: N32,
+  m_a_phones: Array[Phone],
+  displaying_phone_message: Bool,
+  phone_enable_controls_timer: N32,
+  phone_displaying_messages: I32, // index into m_a_phones, -1 nil
+  picking_up_phone: Bool,
+  callback_ped: I32,
+});
+
+pub fn phone_info_new() -> PhoneInfo {
+  let phones: Array[Phone] = Array::empty;
+  let i: N32 = 0;
+  while i < NUMPHONES {
+    phones.push_back(phone_new());
+    i += 1;
+  }
+  PhoneInfo({
+    m_n_max: 0,
+    m_n_script_phones_max: 0,
+    m_a_phones: phones,
+    displaying_phone_message: false,
+    phone_enable_controls_timer: 0,
+    phone_displaying_messages: -1,
+    picking_up_phone: false,
+    callback_ped: -1,
+  })
+}
+
+pub struct* PhoneBuilding(pub {
+  handle: I32,
+  model_index: N32,
+  pos: Vec3,
+  forward: Vec3,
+  up: Vec3,
+  random_seed: N32,
+});
+
+pub fn phone_building_new() -> PhoneBuilding {
+  PhoneBuilding({
+    handle: -1,
+    model_index: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    forward: vec3(0.0, 1.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    random_seed: 0,
+  })
+}
+
+/// CPhoneInfo::Initialise: scans building pool from last to first for
+/// MI_PHONEBOOTH1, initializing phone positions/entities.
+pub fn phone_info_initialise(
+  &info: &PhoneInfo,
+  &buildings: &Array[PhoneBuilding],
+  phonebooth_model_index: N32,
+) {
+  info.callback_ped = -1;
+  info.displaying_phone_message = false;
+  info.picking_up_phone = false;
+  info.phone_displaying_messages = -1;
+  info.phone_enable_controls_timer = 0;
+  info.m_n_max = 0;
+  info.m_n_script_phones_max = 0;
+  let i: N32 = 0;
+  while i < info.m_a_phones.len() {
+    info.m_a_phones.at(i).assume().* = phone_new();
+    i += 1;
+  }
+  let bi: I32 = (buildings.len() as I32) - +1;
+  while bi >= +0 {
+    let b = buildings.get(bi as N32).assume();
+    if b.model_index == phonebooth_model_index {
+      if info.m_n_max < NUMPHONES {
+        let p = phone_new();
+        p.state = PHONE_STATE_FREE;
+        p.pos = b.pos;
+        p.entity_handle = b.handle;
+        p.entity_pos = b.pos;
+        p.entity_forward = b.forward;
+        p.entity_up = b.up;
+        p.entity_random_seed = b.random_seed;
+        info.m_a_phones.at(info.m_n_max).assume().* = p;
+        info.m_n_max += 1;
+      }
+    }
+    bi -= +1;
+  }
+}
+
+/// CPhoneInfo::Shutdown.
+pub fn phone_info_shutdown(&info: &PhoneInfo) {
+  info.m_n_max = 0;
+  info.m_n_script_phones_max = 0;
+}
+
+/// CPhoneInfo::FindNearestFreePhone: nearest FREE phone within 60 units.
+pub fn phone_info_find_nearest_free_phone(&info: &PhoneInfo, pos: Vec3) -> I32 {
+  let mut_nearest: I32 = -1;
+  let mut_dist: F32 = 60.0;
+  let i: N32 = 0;
+  while i < info.m_n_max and i < info.m_a_phones.len() {
+    let p = info.m_a_phones.get(i).assume();
+    if p.state == PHONE_STATE_FREE {
+      let d = vec3_length(vec3_sub(p.pos, pos));
+      let d2d = ((p.pos.x - pos.x) * (p.pos.x - pos.x)
+        + (p.pos.y - pos.y) * (p.pos.y - pos.y)).sqrt();
+      let _ = d;
+      if d2d < mut_dist {
+        mut_dist = d2d;
+        mut_nearest = i as I32;
+      }
+    }
+    i += 1;
+  }
+  mut_nearest
+}
+
+/// CPhoneInfo::PhoneAtThisPosition exact x/y equality over m_n_max.
+pub fn phone_info_phone_at_this_position(&info: &PhoneInfo, pos: Vec3) -> Bool {
+  let i: N32 = 0;
+  while i < info.m_n_max and i < info.m_a_phones.len() {
+    let p = info.m_a_phones.get(i).assume();
+    if pos.x == p.pos.x and pos.y == p.pos.y {
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CPhoneInfo::HasMessageBeenDisplayed.
+pub fn phone_info_has_message_been_displayed(&info: &PhoneInfo, phone_id: I32) -> Bool {
+  if info.displaying_phone_message { return false; }
+  if phone_id < +0 or (phone_id as N32) >= info.m_a_phones.len() { return false; }
+  let state = info.m_a_phones.get(phone_id as N32).assume().state;
+  state == PHONE_STATE_REPEATED_MESSAGE_SHOWN_ONCE
+    or state == PHONE_STATE_ONETIME_MESSAGE_STARTED
+    or state == PHONE_STATE_REPEATED_MESSAGE_STARTED
+}
+
+/// CPhoneInfo::IsMessageBeingDisplayed.
+pub fn phone_info_is_message_being_displayed(&info: &PhoneInfo, phone_id: I32) -> Bool {
+  info.phone_displaying_messages == phone_id
+}
+
+/// CPhoneInfo::SetPhoneMessage_JustOnce.  `messages` up to 6 entries; if
+/// messages.len()==0 or messages[0]=="" state becomes MESSAGE_REMOVED.
+pub fn phone_info_set_phone_message_just_once(
+  &info: &PhoneInfo,
+  phone_id: N32,
+  messages: Array[String],
+) {
+  if phone_id >= info.m_a_phones.len() { return; }
+  let p = info.m_a_phones.get(phone_id).assume();
+  if messages.len() > 0 and messages.get(0).assume().len() > 0 {
+    let i: N32 = 0;
+    while i < NUM_PHONE_MESSAGES {
+      let m = if i < messages.len() { messages.get(i).assume() } else { "" };
+      p.messages.at(i).assume().* = m;
+      i += 1;
+    }
+    p.state = PHONE_STATE_ONETIME_MESSAGE_SET;
+  } else {
+    p.state = PHONE_STATE_MESSAGE_REMOVED;
+  }
+  info.m_a_phones.at(phone_id).assume().* = p;
+}
+
+/// CPhoneInfo::SetPhoneMessage_Repeatedly.
+pub fn phone_info_set_phone_message_repeatedly(
+  &info: &PhoneInfo,
+  phone_id: N32,
+  messages: Array[String],
+) {
+  if phone_id >= info.m_a_phones.len() { return; }
+  let p = info.m_a_phones.get(phone_id).assume();
+  if messages.len() > 0 and messages.get(0).assume().len() > 0 {
+    let i: N32 = 0;
+    while i < NUM_PHONE_MESSAGES {
+      let m = if i < messages.len() { messages.get(i).assume() } else { "" };
+      p.messages.at(i).assume().* = m;
+      i += 1;
+    }
+    p.state = PHONE_STATE_REPEATED_MESSAGE_SET;
+  } else {
+    p.state = PHONE_STATE_MESSAGE_REMOVED;
+  }
+  info.m_a_phones.at(phone_id).assume().* = p;
+}
+
+/// CPhoneInfo::GrabPhone: allocate nearest script phone and swap into the
+/// script slot range.  Guarded to return -1 when none in range (reference
+/// would index -1 at `m_a_phones[nearestPhoneId]`; safety fix documented).
+pub fn phone_info_grab_phone(&info: &PhoneInfo, x: F32, y: F32) -> I32 {
+  let mut_nearest: I32 = -1;
+  let mut_dist: F32 = 100.0;
+  let pos = vec3(x, y, 0.0);
+  let i = info.m_n_script_phones_max;
+  while i < info.m_n_max and i < info.m_a_phones.len() {
+    let p = info.m_a_phones.get(i).assume();
+    let d = ((p.pos.x - pos.x) * (p.pos.x - pos.x)
+      + (p.pos.y - pos.y) * (p.pos.y - pos.y)).sqrt();
+    if d < mut_dist {
+      mut_dist = d;
+      mut_nearest = i as I32;
+    }
+    i += 1;
+  }
+  if mut_nearest < +0 { return -1; }
+  let nid = mut_nearest as N32;
+  let np = info.m_a_phones.get(nid).assume();
+  np.state = PHONE_STATE_MESSAGE_REMOVED;
+  info.m_a_phones.at(nid).assume().* = np;
+  let first_slot = info.m_n_script_phones_max;
+  let old_first = info.m_a_phones.get(first_slot).assume();
+  info.m_a_phones.at(first_slot).assume().* = np;
+  info.m_a_phones.at(nid).assume().* = old_first;
+  info.m_n_script_phones_max += 1;
+  (info.m_n_script_phones_max as I32) - +1
+}
+
+pub struct* PhoneUpdateContext(pub {
+  time_ms: N32,
+  previous_time_ms: N32,
+  frame_counter: N32,
+  player_pos: Vec3,
+  player_in_vehicle: Bool,
+  player_in_control: Bool,
+  camera_pos: Vec3,
+  talk_anim_active: Bool,
+  random_seed: N32,
+});
+
+pub fn phone_update_context_new() -> PhoneUpdateContext {
+  PhoneUpdateContext({
+    time_ms: 0,
+    previous_time_ms: 0,
+    frame_counter: 0,
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_in_vehicle: false,
+    player_in_control: true,
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    talk_anim_active: false,
+    random_seed: 1,
+  })
+}
+
+pub struct* PhoneMessageEvent(pub {
+  message: String,
+  time_ms: N32,
+});
+
+pub struct* PhoneEvents(pub {
+  make_player_safe_false: Bool,
+  widescreen_off: Bool,
+  widescreen_on: Bool,
+  disable_controls_phone: Bool,
+  enable_controls_phone: Bool,
+  set_ped_idle: Bool,
+  set_ped_make_call: Bool,
+  set_ped_rotation: Bool,
+  ped_rotation: F32,
+  ped_heading: F32,
+  set_move_state_still: Bool,
+  blend_phone_out_requested: Bool,
+  blend_phone_talk_requested: Bool,
+  blend_phone_in_requested: Bool,
+  blend_idle_requested: Bool,
+  on_hold_requested: Bool,
+  ring_sound: Bool,
+  ring_pos: Vec3,
+  messages: Array[PhoneMessageEvent],
+  callback_ped_cleared: Bool,
+});
+
+pub fn phone_events_new() -> PhoneEvents {
+  PhoneEvents({
+    make_player_safe_false: false,
+    widescreen_off: false,
+    widescreen_on: false,
+    disable_controls_phone: false,
+    enable_controls_phone: false,
+    set_ped_idle: false,
+    set_ped_make_call: false,
+    set_ped_rotation: false,
+    ped_rotation: 0.0,
+    ped_heading: 0.0,
+    set_move_state_still: false,
+    blend_phone_out_requested: false,
+    blend_phone_talk_requested: false,
+    blend_phone_in_requested: false,
+    blend_idle_requested: false,
+    on_hold_requested: false,
+    ring_sound: false,
+    ring_pos: vec3(0.0, 0.0, 0.0),
+    messages: Array::empty,
+    callback_ped_cleared: false,
+  })
+}
+
+/// CGeneral::GetATanOfXY exact translation (0..2PI angle convention).
+pub fn general_get_atan_of_xy(x: F32, y: F32) -> F32 {
+  let xabs = abs_f32_local(x);
+  let yabs = abs_f32_local(y);
+  when {
+    x == 0.0 and y == 0.0 { 0.0 }
+    xabs < yabs {
+      when {
+        y > 0.0 {
+          if x > 0.0 { 0.5 * PI - atan_f32(x / y) }
+          else { 0.5 * PI + atan_f32(-x / y) }
+        }
+        _ {
+          if x > 0.0 { 1.5 * PI + atan_f32(x / -y) }
+          else { 1.5 * PI - atan_f32(-x / -y) }
+        }
+      }
+    }
+    _ {
+      when {
+        y > 0.0 {
+          if x > 0.0 { atan_f32(y / x) }
+          else { PI - atan_f32(y / -x) }
+        }
+        _ {
+          if x > 0.0 { 2.0 * PI - atan_f32(-y / x) }
+          else { PI + atan_f32(-y / -x) }
+        }
+      }
+    }
+  }
+}
+
+fn abs_f32_local(v: F32) -> F32 { if v < 0.0 { -v } else { v } }
+
+/// CPhoneInfo::Update.
+pub fn phone_info_update(
+  &info: &PhoneInfo,
+  &ctx: &PhoneUpdateContext,
+  &events: &PhoneEvents,
+  &rng: &Rng,
+) {
+  // End phone call display when control timer elapsed.
+  if info.displaying_phone_message and ctx.time_ms > info.phone_enable_controls_timer {
+    events.make_player_safe_false = true;
+    events.widescreen_off = true;
+    info.phone_displaying_messages = -1;
+    info.displaying_phone_message = false;
+    if ctx.talk_anim_active {
+      events.blend_phone_out_requested = true;
+      events.on_hold_requested = true;
+    } else {
+      events.enable_controls_phone = true;
+      events.set_ped_idle = true;
+    }
+  }
+  let mut_phone_rings = false;
+  let mut_scratch = false;
+  let i: N32 = 0;
+  while i < info.m_n_script_phones_max and i < info.m_n_max and i < info.m_a_phones.len() {
+    let p = info.m_a_phones.get(i).assume();
+    if p.visible_to_cam {
+      when {
+        p.state == PHONE_STATE_ONETIME_MESSAGE_SET
+          or p.state == PHONE_STATE_REPEATED_MESSAGE_SET
+          or p.state == PHONE_STATE_REPEATED_MESSAGE_SHOWN_ONCE {
+          if info.picking_up_phone {
+            mut_scratch = false;
+            mut_phone_rings = false;
+          } else {
+            mut_scratch = ((ctx.time_ms / 1880) % 2) == 1;
+            mut_phone_rings = ((ctx.previous_time_ms / 1880) % 2) == 1;
+          }
+          if mut_scratch {
+            let r = rng_get_number(&rng) % 1024;
+            p.entity_up = vec3(p.entity_up.x, p.entity_up.y, (r as F32) / 16000.0 + 1.0);
+            p.entity_up_dirty = true;
+            if !mut_phone_rings {
+              events.ring_sound = true;
+              events.ring_pos = p.entity_pos;
+            }
+          } else {
+            p.entity_up = vec3(p.entity_up.x, p.entity_up.y, 1.0);
+            p.entity_up_dirty = true;
+          }
+          if !ctx.player_in_vehicle and !info.picking_up_phone and ctx.player_in_control {
+            let dx = ctx.player_pos.x - p.pos.x;
+            let dy = ctx.player_pos.y - p.pos.y;
+            if abs_f32_local(dx) < 1.0 and abs_f32_local(dy) < 1.0 {
+              let dist = ((dx * dx + dy * dy) as F32).sqrt();
+              let fwd_dot = dx * p.entity_forward.x + dy * p.entity_forward.y;
+              if dist > 0.0 and fwd_dot / dist < -0.85 {
+                let ox = ctx.player_pos.x - p.entity_pos.x;
+                let oy = ctx.player_pos.y - p.entity_pos.y;
+                let mut_angle = general_get_atan_of_xy(ox, oy) + HALF_PI;
+                if mut_angle > TWO_PI { mut_angle -= TWO_PI; }
+                events.set_ped_rotation = true;
+                events.ped_rotation = mut_angle;
+                events.ped_heading = mut_angle;
+                events.set_ped_make_call = true;
+                events.disable_controls_phone = true;
+                events.widescreen_on = true;
+                events.make_player_safe_false = false; // player safe true handled separately
+                events.blend_phone_in_requested = true;
+                info.picking_up_phone = true;
+                info.callback_ped = +0;
+              }
+            }
+          }
+        }
+        p.state == PHONE_STATE_REPEATED_MESSAGE_STARTED {
+          if ctx.time_ms - p.repeated_message_pickup_start > 60000 {
+            p.state = PHONE_STATE_REPEATED_MESSAGE_SHOWN_ONCE;
+          }
+        }
+        p.state == PHONE_STATE_9 {
+          mut_scratch = ((ctx.time_ms / 1880) % 2) == 1;
+          mut_phone_rings = ((ctx.previous_time_ms / 1880) % 2) == 1;
+          if mut_scratch {
+            let r = rng_get_number(&rng) % 1024;
+            p.entity_up = vec3(p.entity_up.x, p.entity_up.y, (r as F32) / 16000.0 + 1.0);
+            p.entity_up_dirty = true;
+            if !mut_phone_rings {
+              events.ring_sound = true;
+              events.ring_pos = p.entity_pos;
+            }
+          } else {
+            p.entity_up = vec3(p.entity_up.x, p.entity_up.y, 1.0);
+            p.entity_up_dirty = true;
+          }
+        }
+        _ { }
+      }
+      info.m_a_phones.at(i).assume().* = p;
+      let dist_cam = vec3_length_sq(vec3_sub(ctx.camera_pos, p.pos));
+      if dist_cam > 10000.0 {
+        p.visible_to_cam = false;
+        info.m_a_phones.at(i).assume().* = p;
+      }
+    } else {
+      if ((ctx.frame_counter + p.entity_random_seed) % 16) == 0 {
+        let dist_cam = vec3_length_sq(vec3_sub(ctx.camera_pos, p.pos));
+        if dist_cam < 3600.0 {
+          p.visible_to_cam = true;
+          info.m_a_phones.at(i).assume().* = p;
+        }
+      }
+    }
+    i += 1;
+  }
+}
+
+/// PhonePickUpCB: queue up to 6 messages of 3000ms, set controls timer,
+/// transition state, notify ped animation events.
+pub fn phone_pick_up_cb(
+  &info: &PhoneInfo,
+  phone_index: I32,
+  &events: &PhoneEvents,
+  now_ms: N32,
+) {
+  if phone_index < +0 or (phone_index as N32) >= info.m_a_phones.len() {
+    return;
+  }
+  let idx = phone_index as N32;
+  let p = info.m_a_phones.get(idx).assume();
+  let total: N32 = 0;
+  let i: N32 = 0;
+  while i < NUM_PHONE_MESSAGES {
+    let msg = p.messages.get(i).assume();
+    if msg.len() > 0 {
+      events.messages.push_back(PhoneMessageEvent({ message: msg, time_ms: 3000 }));
+      total += 3000;
+    }
+    i += 1;
+  }
+  info.picking_up_phone = false;
+  info.displaying_phone_message = true;
+  info.phone_displaying_messages = phone_index;
+  info.phone_enable_controls_timer = now_ms + total;
+  if p.state == PHONE_STATE_ONETIME_MESSAGE_SET {
+    p.state = PHONE_STATE_ONETIME_MESSAGE_STARTED;
+  } else {
+    p.state = PHONE_STATE_REPEATED_MESSAGE_STARTED;
+    p.repeated_message_pickup_start = now_ms;
+  }
+  info.m_a_phones.at(idx).assume().* = p;
+  events.set_move_state_still = true;
+  events.blend_idle_requested = true;
+  events.blend_phone_talk_requested = true;
+  info.callback_ped = -1;
+  events.callback_ped_cleared = true;
+}
+
+/// PhonePutDownCB.
+pub fn phone_put_down_cb(phone_index: I32, &events: &PhoneEvents) {
+  let _ = phone_index;
+  events.enable_controls_phone = true;
+  events.set_ped_idle = true;
+}
