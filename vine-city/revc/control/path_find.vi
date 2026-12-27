@@ -1,0 +1,2724 @@
+/// reVC `control/PathFind.cpp` / `PathFind.h` (CPathFind, CPathNode,
+/// CCarPathLink, CPathInfoForObject, flood fill, route search, flags).
+///
+/// Faithful scalar subset with explicit state instead of `ThePaths`/globals:
+///  - paths.ipl text parsing (`CFileLoader::LoadScene` path section /
+///    `ReloadPaths`, `Store*NodeInfo*`, `SwapConnectionsToBeRightWayRound`)
+///  - PreparePathData / PreparePathDataForType connection building, car path
+///    links, lane propagation, dead-end marking, isolated ped removal
+///  - CountFloodFillGroups (linked-list flood fill matching reVC)
+///  - CalcRoadDensity, FindNodeClosestToCoors(+FavourDirection/Pair/Nth),
+///    FindNodeCoorsForScript, orientations, GenerateCarCreationCoors,
+///    DoPathSearch Dijkstra + route traceback, TestCoorsCloseness,
+///    wandering helpers, switch-off/between-level/bridge-light flags,
+///    Save/Load path flag bitsets, TakeWidthIntoAccount helpers.
+///  - `CGeneral.h` deterministic PRNG/angle helpers used by the control ports
+///    live here with explicit `GeneralRand` state (no C globals).
+///
+/// Deferred: CPedPath 40x40 blockade grid (`CalcPedRoute`; needs world
+/// collision bounding boxes), GeneratePedCreationCoors (needs camera LOS /
+/// ground queries), DisplayPathData renderer line output, map object
+/// registration from treadables beyond explicit `MapObject` entries.
+use #root::data::Array;
+use #root::data::Map;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_f32, parse_i32};
+use #revc::math::{
+  Vec3, Vec2, Mat4, vec3, vec2, vec3_sub, vec3_add, vec3_scale, vec3_dot,
+  vec3_length, vec3_length_2d, vec3_normalize, vec2_dot, vec2_length,
+  mat4_identity, mat4_transform_point, vec2_from_vec3,
+  abs_f32, sin_f32, cos_f32, atan2_f32, PI, TWO_PI, HALF_PI,
+};
+
+// ---------------------------------------------------------------------------
+// Config / constants (core/config.h, PathFind.h)
+// ---------------------------------------------------------------------------
+
+pub const NUM_PATHNODES: N32 = 9650;
+pub const NUM_CARPATHLINKS: N32 = 3500;
+pub const NUM_MAPOBJECTS: N32 = 1250;
+pub const NUM_PATHCONNECTIONS: N32 = 20400;
+pub const PATHNODESIZE: N32 = 4500;
+pub const NUM_PATH_NODES_IN_AUTOPILOT: N32 = 8;
+
+pub const LANE_WIDTH: F32 = 5.0;
+pub const WIDTH_TO_PED_NODE_WIDTH: F32 = 31.0 / (500.0 * 8.0);
+pub const MAX_DIST: I32 = +32766; // INT16_MAX - 1
+pub const MIN_PED_ROUTE_DISTANCE: F32 = 23.8;
+
+pub const NODE_TYPE_EXTERN: I32 = +1;
+pub const NODE_TYPE_INTERN: I32 = +2;
+
+pub const PATH_CAR: N32 = 0;
+pub const PATH_PED: N32 = 1;
+
+pub const SWITCH_OFF: N32 = 0;
+pub const SWITCH_ON: N32 = 1;
+
+pub const ROUTE_ADD_BLOCKADE: I32 = +0;
+pub const ROUTE_NO_BLOCKADE: I32 = +1;
+
+pub const NUMTEMPNODES: N32 = 5000;
+pub const NUMDETACHED_CARS: N32 = 1024;
+pub const NUMDETACHED_PEDS: N32 = 1214;
+pub const NUMTEMPEXTERNALNODES: N32 = 4600;
+
+// ---------------------------------------------------------------------------
+// Small exact-width emulation helpers
+// ---------------------------------------------------------------------------
+
+fn i16_wrap(v: I32) -> I32 {
+  let u = v & +65535;
+  if u >= +32768 { u - +65536 } else { u }
+}
+fn i8_wrap(v: I32) -> I32 {
+  let u = v & +255;
+  if u >= +128 { u - +256 } else { u }
+}
+fn u8_wrap(v: I32) -> N32 { (v & +255) as N32 }
+fn lane3_wrap(v: I32) -> I32 {
+  let u = v & +7;
+  if u >= +4 { u - +8 } else { u }
+}
+fn min_i32(a: I32, b: I32) -> I32 { if a < b { a } else { b } }
+fn max_i32(a: I32, b: I32) -> I32 { if a > b { a } else { b } }
+fn min_n32(a: N32, b: N32) -> N32 { if a < b { a } else { b } }
+fn max_n32(a: N32, b: N32) -> N32 { if a > b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn abs_local(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+fn floor_i32(x: F32) -> I32 {
+  let t = x as I32;
+  if (t as F32) > x { t - +1 } else { t }
+}
+
+// ---------------------------------------------------------------------------
+// CGeneral.h (deterministic explicit PRNG state + angle helpers)
+// ---------------------------------------------------------------------------
+
+pub const MYRAND_MAX: N32 = 32767;
+
+pub struct* GeneralRand(pub {
+  seed: N32,
+});
+
+/// reVC `myrand_seed = 1`.
+pub fn general_rand_new() -> GeneralRand { GeneralRand({ seed: 1 }) }
+
+/// reVC `myrand()` (original codewarrior LCG, 32-bit wrap): seed =
+/// seed*1103515245+12345; return (seed >> 16) & 0x7FFF.
+pub fn general_rand_next(&r: &GeneralRand) -> N32 {
+  let s: N64 = (r.seed as N64) * 1103515245[N64] + 12345[N64];
+  let masked = (s & 0xFFFFFFFF[N64]) as N32;
+  r.seed = masked;
+  ((masked >> 16) & 0x7FFF) as N32
+}
+
+/// CGeneral::SetRandomSeed.
+pub fn general_rand_seed(&r: &GeneralRand, seed: I32) {
+  r.seed = (seed as N32) & 0xFFFFFFFF;
+}
+
+/// CGeneral::GetRandomNumber.
+pub fn general_rand_get(&r: &GeneralRand) -> N32 {
+  general_rand_next(&r) & MYRAND_MAX
+}
+
+/// CGeneral::GetRandomTrueFalse.
+pub fn general_rand_true_false(&r: &GeneralRand) -> Bool {
+  general_rand_get(&r) < (MYRAND_MAX / 2)
+}
+
+/// CGeneral::GetRandomNumberInRange(float, float).
+pub fn general_rand_range_f32(&r: &GeneralRand, low: F32, high: F32) -> F32 {
+  low + (high - low) * ((general_rand_get(&r) as F32) / ((MYRAND_MAX + 1) as F32))
+}
+
+/// CGeneral::GetRandomNumberInRange(int32, int32).
+pub fn general_rand_range_i32(&r: &GeneralRand, low: I32, high: I32) -> I32 {
+  low + (high - low) * (general_rand_get(&r) as I32) / ((MYRAND_MAX as I32) + +1)
+}
+
+/// CGeneral::GetATanOfXY.
+pub fn general_get_atan_of_xy(x: F32, y: F32) -> F32 {
+  if x == 0.0 and y == 0.0 { return 0.0; }
+  let xabs = abs_local(x);
+  let yabs = abs_local(y);
+  if xabs < yabs {
+    if y > 0.0 {
+      if x > 0.0 { 0.5 * PI - atan2_f32(x / y, 1.0) } else { 0.5 * PI + atan2_f32(-x / y, 1.0) }
+    } else {
+      if x > 0.0 { 1.5 * PI + atan2_f32(x / -y, 1.0) } else { 1.5 * PI - atan2_f32(-x / -y, 1.0) }
+    }
+  } else {
+    if y > 0.0 {
+      if x > 0.0 { atan2_f32(y / x, 1.0) } else { PI - atan2_f32(y / -x, 1.0) }
+    } else {
+      if x > 0.0 { 2.0 * PI - atan2_f32(-y / x, 1.0) } else { PI + atan2_f32(-y / -x, 1.0) }
+    }
+  }
+}
+
+/// CGeneral::LimitAngle (degrees).
+pub fn general_limit_angle(angle: F32) -> F32 {
+  let result = angle;
+  while result >= 180.0 { result -= 360.0; }
+  while result < -180.0 { result += 360.0; }
+  result
+}
+
+/// CGeneral::LimitRadianAngle (FIX_BUGS / config version clamps to +-25).
+pub fn general_limit_radian_angle(angle: F32) -> F32 {
+  let result = clamp_f32(angle, -25.0, 25.0);
+  while result >= PI { result -= 2.0 * PI; }
+  while result < -PI { result += 2.0 * PI; }
+  result
+}
+
+/// CGeneral::GetRadianAngleBetweenPoints.
+pub fn general_get_radian_angle_between_points(
+  x1: F32, y1: F32, x2: F32, y2: F32,
+) -> F32 {
+  let mut_x = x2 - x1;
+  let mut_y = y2 - y1;
+  if mut_y == 0.0 { mut_y = 0.0001; }
+  if mut_x > 0.0 {
+    if mut_y > 0.0 { PI - atan2_f32(mut_x / mut_y, 1.0) } else { -atan2_f32(mut_x / mut_y, 1.0) }
+  } else {
+    if mut_y > 0.0 { -(PI + atan2_f32(mut_x / mut_y, 1.0)) } else { -atan2_f32(mut_x / mut_y, 1.0) }
+  }
+}
+
+pub fn general_get_angle_between_points(x1: F32, y1: F32, x2: F32, y2: F32) -> F32 {
+  general_get_radian_angle_between_points(x1, y1, x2, y2) * (180.0 / PI)
+}
+
+pub fn general_get_node_heading_from_vector(x: F32, y: F32) -> N32 {
+  let mut_a = general_get_radian_angle_between_points(x, y, 0.0, 0.0);
+  if mut_a < 0.0 { mut_a += TWO_PI; }
+  mut_a = (22.5 * PI / 180.0) + TWO_PI - mut_a;
+  if mut_a >= TWO_PI { mut_a -= TWO_PI; }
+  let step = (45.0 * PI / 180.0);
+  (mut_a / step) as N32
+}
+
+// ---------------------------------------------------------------------------
+// Data structures (PathFind.h)
+// ---------------------------------------------------------------------------
+
+pub struct* PathNode(pub {
+  prev_index: I32,
+  next_index: I32,
+  x: I32, // int16 storage (1/8 units)
+  y: I32,
+  z: I32,
+  distance: I32, // int16
+  first_link: I32,
+  width: N32,
+  group: I32, // int8
+  num_links: N32,
+  b_dead_end: Bool,
+  b_disabled: Bool,
+  b_between_levels: Bool,
+  b_use_in_road_block: Bool,
+  b_water_path: Bool,
+  b_only_small_boats: Bool,
+  b_selected: Bool,
+  speed_limit: N32,
+  spawn_rate: N32,
+  flags_c: N32,
+});
+
+fn empty_path_node() -> PathNode {
+  PathNode({
+    prev_index: -1,
+    next_index: -1,
+    x: +0, y: +0, z: +0,
+    distance: MAX_DIST,
+    first_link: +0,
+    width: 0,
+    group: +0,
+    num_links: 0,
+    b_dead_end: false,
+    b_disabled: false,
+    b_between_levels: false,
+    b_use_in_road_block: false,
+    b_water_path: false,
+    b_only_small_boats: false,
+    b_selected: false,
+    speed_limit: 0,
+    spawn_rate: 0,
+    flags_c: 0,
+  })
+}
+
+/// CPathNode::GetPosition: `(x/8, y/8, z/8)`.
+pub fn path_node_get_position(&n: &PathNode) -> Vec3 {
+  vec3((n.x as F32) / 8.0, (n.y as F32) / 8.0, (n.z as F32) / 8.0)
+}
+/// CPathNode::SetPosition: `x = p.x*8` assigned to int16.
+pub fn path_node_set_position(&n: &PathNode, p: Vec3) {
+  n.x = i16_wrap((p.x * 8.0) as I32);
+  n.y = i16_wrap((p.y * 8.0) as I32);
+  n.z = i16_wrap((p.z * 8.0) as I32);
+}
+pub fn path_node_get_x(&n: &PathNode) -> F32 { (n.x as F32) / 8.0 }
+pub fn path_node_get_y(&n: &PathNode) -> F32 { (n.y as F32) / 8.0 }
+pub fn path_node_get_z(&n: &PathNode) -> F32 { (n.z as F32) / 8.0 }
+pub fn path_node_has_divider(&n: &PathNode) -> Bool { n.width != 0 }
+pub fn path_node_get_divider_width(&n: &PathNode) -> F32 { (n.width as F32) / 16.0 }
+pub fn path_node_get_ped_node_width(&n: &PathNode) -> F32 {
+  (n.width as F32) * WIDTH_TO_PED_NODE_WIDTH
+}
+
+pub struct* CarPathLink(pub {
+  x: I32, // int16 storage (1/8 units)
+  y: I32,
+  path_node_index: I32,
+  dir_x: I32, // int8
+  dir_y: I32,
+  num_left_lanes: I32, // signed 3-bit
+  num_right_lanes: I32,
+  traffic_light_direction: Bool,
+  traffic_light_type: N32, // 2-bit uint8 field in reference
+  b_bridge_lights: Bool,
+  width: N32,
+});
+
+fn empty_car_path_link() -> CarPathLink {
+  CarPathLink({
+    x: +0, y: +0, path_node_index: +0, dir_x: +0, dir_y: +0,
+    num_left_lanes: +0, num_right_lanes: +0,
+    traffic_light_direction: false, traffic_light_type: 0,
+    b_bridge_lights: false, width: 0,
+  })
+}
+
+pub fn car_path_link_get_position(&l: &CarPathLink) -> Vec2 {
+  vec2((l.x as F32) / 8.0, (l.y as F32) / 8.0)
+}
+pub fn car_path_link_get_direction(&l: &CarPathLink) -> Vec2 {
+  vec2((l.dir_x as F32) / 100.0, (l.dir_y as F32) / 100.0)
+}
+pub fn car_path_link_get_x(&l: &CarPathLink) -> F32 { (l.x as F32) / 8.0 }
+pub fn car_path_link_get_y(&l: &CarPathLink) -> F32 { (l.y as F32) / 8.0 }
+pub fn car_path_link_get_dir_x(&l: &CarPathLink) -> F32 { (l.dir_x as F32) / 100.0 }
+pub fn car_path_link_get_dir_y(&l: &CarPathLink) -> F32 { (l.dir_y as F32) / 100.0 }
+pub fn car_path_link_get_lane_offset(&l: &CarPathLink) -> F32 {
+  (l.width as F32) / (2.0 * 8.0 * LANE_WIDTH)
+}
+pub fn car_path_link_one_way_lane_offset(&l: &CarPathLink) -> F32 {
+  if l.num_left_lanes == +0 {
+    0.5 - 0.5 * (l.num_right_lanes as F32)
+  } else {
+    if l.num_right_lanes == +0 {
+      0.5 - 0.5 * (l.num_left_lanes as F32)
+    } else {
+      0.5 + car_path_link_get_lane_offset(&l)
+    }
+  }
+}
+
+pub struct* PathInfoForObject(pub {
+  x: F32,
+  y: F32,
+  z: F32,
+  node_type: I32,
+  next: I32,
+  num_left_lanes: I32,
+  num_right_lanes: I32,
+  speed_limit: I32,
+  width: N32,
+  crossing: Bool,
+  only_small_boats: Bool,
+  road_block: Bool,
+  disabled: Bool,
+  water_path: Bool,
+  between_levels: Bool,
+  spawn_rate: N32,
+});
+
+fn empty_path_info() -> PathInfoForObject {
+  PathInfoForObject({
+    x: 0.0, y: 0.0, z: 0.0,
+    node_type: +0, next: +0,
+    num_left_lanes: +0, num_right_lanes: +0,
+    speed_limit: +0, width: 0,
+    crossing: false, only_small_boats: false,
+    road_block: false, disabled: false,
+    water_path: false, between_levels: false,
+    spawn_rate: 0,
+  })
+}
+
+pub struct* TempNode(pub {
+  pos: Vec3,
+  dir_x: I32, // int8
+  dir_y: I32,
+  link1: I32,
+  link2: I32,
+  num_left_lanes: I32,
+  num_right_lanes: I32,
+  width: N32,
+  is_cross: Bool,
+  link_state: I32,
+});
+
+fn empty_temp_node() -> TempNode {
+  TempNode({
+    pos: vec3(0.0, 0.0, 0.0),
+    dir_x: +0, dir_y: +0,
+    link1: +0, link2: +0,
+    num_left_lanes: +0, num_right_lanes: +0,
+    width: 0,
+    is_cross: false,
+    link_state: +0,
+  })
+}
+
+pub struct* TempNodeExternal(pub {
+  pos: Vec3,
+  next: I32,
+  num_left_lanes: I32,
+  num_right_lanes: I32,
+  width: N32,
+  is_cross: Bool,
+});
+
+fn empty_temp_node_external() -> TempNodeExternal {
+  TempNodeExternal({
+    pos: vec3(0.0, 0.0, 0.0),
+    next: +0, num_left_lanes: +0, num_right_lanes: +0,
+    width: 0, is_cross: false,
+  })
+}
+
+/// CTreadable stand-in: map object model index + world matrix.  Matrix is
+/// identity for paths.ipl detached nodes; tile paths supply the placement
+/// matrix explicitly.
+pub struct* MapObject(pub {
+  model_index: I32,
+  matrix: Mat4,
+});
+
+fn empty_map_object() -> MapObject {
+  MapObject({ model_index: +0, matrix: mat4_identity() })
+}
+
+pub struct* PathFindState(pub {
+  path_nodes: Array[PathNode],
+  car_path_links: Array[CarPathLink],
+  map_objects: Array[MapObject],
+  connections: Array[N32],
+  distances: Array[N32],
+  car_path_connections: Array[I32],
+  num_path_nodes: I32,
+  num_car_path_nodes: I32,
+  num_ped_path_nodes: I32,
+  num_map_objects: I32,
+  num_connections: I32,
+  num_car_path_links: I32,
+  unk: I32,
+  num_groups: Array[N32],
+  search_nodes: Array[PathNode],
+  // temporary loader data (InfoForTileCars/Peds, detached, temp externals)
+  info_for_tile_cars: Array[PathInfoForObject],
+  info_for_tile_peds: Array[PathInfoForObject],
+  detached_info_for_tile_cars: Array[PathInfoForObject],
+  detached_info_for_tile_peds: Array[PathInfoForObject],
+  temp_external_nodes: Array[TempNodeExternal],
+  num_temp_external_nodes: I32,
+  num_detached_ped_node_groups: I32,
+  num_detached_car_node_groups: I32,
+});
+
+fn new_path_node_array(n: N32) -> Array[PathNode] {
+  Array::new(n, empty_path_node())
+}
+fn new_car_link_array(n: N32) -> Array[CarPathLink] {
+  Array::new(n, empty_car_path_link())
+}
+
+/// CPathFind::Init + AllocatePathFindInfoMem.  Owns the fixed-size arrays
+/// replacing reVC's globals/statics; no shared mutable state.
+pub fn path_find_new() -> PathFindState {
+  let pf = PathFindState({
+    path_nodes: new_path_node_array(NUM_PATHNODES),
+    car_path_links: new_car_link_array(NUM_CARPATHLINKS),
+    map_objects: Array::new(NUM_MAPOBJECTS, empty_map_object()),
+    connections: Array::new(NUM_PATHCONNECTIONS, 0),
+    distances: Array::new(NUM_PATHCONNECTIONS, 0),
+    car_path_connections: Array::new(NUM_PATHCONNECTIONS, -1),
+    num_path_nodes: +0,
+    num_car_path_nodes: +0,
+    num_ped_path_nodes: +0,
+    num_map_objects: +0,
+    num_connections: +0,
+    num_car_path_links: +0,
+    unk: +0,
+    num_groups: Array::new(2, 0),
+    search_nodes: new_path_node_array(512),
+    info_for_tile_cars: Array::empty,
+    info_for_tile_peds: Array::empty,
+    detached_info_for_tile_cars: Array::empty,
+    detached_info_for_tile_peds: Array::empty,
+    temp_external_nodes: Array::new(NUMTEMPEXTERNALNODES, empty_temp_node_external()),
+    num_temp_external_nodes: +0,
+    num_detached_ped_node_groups: +0,
+    num_detached_car_node_groups: +0,
+  });
+  path_find_init(&pf);
+  path_find_allocate_path_find_info_mem(&pf, +4500);
+  pf
+}
+
+/// CPathFind::Init.
+pub fn path_find_init(&pf: &PathFindState) {
+  pf.num_path_nodes = +0;
+  pf.num_map_objects = +0;
+  pf.num_connections = +0;
+  pf.num_car_path_links = +0;
+  pf.unk = +0;
+  pf.num_temp_external_nodes = +0;
+  let i: N32 = 0;
+  while i < NUM_PATHNODES {
+    pf.path_nodes.at(i).assume().*.distance = MAX_DIST;
+    i += 1;
+  }
+}
+
+fn ensure_info_len(&arr: &Array[PathInfoForObject], n: N32) {
+  while arr.len() < n {
+    arr.push_back(empty_path_info());
+  }
+}
+
+/// CPathFind::AllocatePathFindInfoMem (paths.ipl hardcodes PATHNODESIZE).
+pub fn path_find_allocate_path_find_info_mem(&pf: &PathFindState, _num_path_groups: I32) {
+  pf.info_for_tile_cars = Array::empty;
+  pf.info_for_tile_peds = Array::empty;
+  pf.detached_info_for_tile_cars = Array::empty;
+  pf.detached_info_for_tile_peds = Array::empty;
+  pf.temp_external_nodes = Array::new(NUMTEMPEXTERNALNODES, empty_temp_node_external());
+  pf.num_temp_external_nodes = +0;
+  pf.num_detached_ped_node_groups = +0;
+  pf.num_detached_car_node_groups = +0;
+  let _ = PATHNODESIZE;
+}
+
+/// CPathFind::RegisterMapObject (explicit CTreadable record).
+pub fn path_find_register_map_object(&pf: &PathFindState, model_index: I32, matrix: Mat4) -> I32 {
+  if pf.num_map_objects >= (NUM_MAPOBJECTS as I32) { return -1; }
+  let idx = pf.num_map_objects;
+  pf.map_objects.at(idx as N32).assume().* = MapObject({ model_index, matrix });
+  pf.num_map_objects += +1;
+  idx
+}
+
+pub fn path_find_reset_loader_data(&pf: &PathFindState) {
+  pf.info_for_tile_cars = Array::empty;
+  pf.info_for_tile_peds = Array::empty;
+  pf.detached_info_for_tile_cars = Array::empty;
+  pf.detached_info_for_tile_peds = Array::empty;
+  pf.num_detached_car_node_groups = +0;
+  pf.num_detached_ped_node_groups = +0;
+  pf.num_temp_external_nodes = +0;
+}
+
+fn swap_connections_at(&arr: &Array[PathInfoForObject], base: N32) {
+  let e: N32 = 0;
+  while e < 12 {
+    let te = arr.get(base + e).assume();
+    if te.node_type == NODE_TYPE_EXTERN and te.next < +0 {
+      let i: N32 = 0;
+      while i < 12 {
+        let ti = arr.get(base + i).assume();
+        if ti.node_type == NODE_TYPE_INTERN and ti.next == (e as I32) {
+          let te2 = arr.get(base + e).assume();
+          let ti2 = arr.get(base + i).assume();
+          te2.next = i as I32;
+          ti2.next = -1;
+          let tmp = te2.crossing;
+          te2.crossing = ti2.crossing;
+          ti2.crossing = tmp;
+          arr.at(base + e).assume().* = te2;
+          arr.at(base + i).assume().* = ti2;
+        }
+        i += 1;
+      }
+    }
+    e += 1;
+  }
+}
+
+/// CPathInfoForObject::SwapConnectionsToBeRightWayRound on one 12-node tile.
+pub fn path_find_swap_connections_to_be_right_way_round(
+  &arr: &Array[PathInfoForObject], base: N32,
+) {
+  swap_connections_at(&arr, base);
+}
+
+/// CPathFind::StoreNodeInfoPed.
+pub fn path_find_store_node_info_ped(
+  &pf: &PathFindState,
+  id: I32, node: I32, node_type: I32, next: I32,
+  x_in: I32, y_in: I32, z_in: I32,
+  width: F32, crossing: Bool, spawn_rate: N32,
+) {
+  if id < +0 or id >= (PATHNODESIZE as I32) or node < +0 or node >= +12 { return; }
+  let i = (id * +12 + node) as N32;
+  ensure_info_len(&pf.info_for_tile_peds, i + 1);
+  let info = empty_path_info();
+  info.node_type = node_type;
+  info.next = next;
+  // C++ passes float x,y,z through int16 parameters before Store divides /16.
+  let xw = i16_wrap(x_in);
+  let yw = i16_wrap(y_in);
+  let zw = i16_wrap(z_in);
+  info.x = (xw as F32) / 16.0;
+  info.y = (yw as F32) / 16.0;
+  info.z = (zw as F32) / 16.0;
+  info.width = u8_wrap((8.0 * min_f32(width, 15.0)) as I32);
+  info.num_left_lanes = +0;
+  info.num_right_lanes = +0;
+  info.crossing = crossing;
+  info.speed_limit = +0;
+  info.road_block = false;
+  info.disabled = false;
+  info.water_path = false;
+  info.only_small_boats = false;
+  info.between_levels = false;
+  info.spawn_rate = min_n32(spawn_rate, 15);
+  pf.info_for_tile_peds.at(i).assume().* = info;
+  if node == +11 {
+    swap_connections_at(&pf.info_for_tile_peds, (id * +12) as N32);
+  }
+}
+
+/// CPathFind::StoreNodeInfoCar (LoadCarPathNode passes width=0 for tiles,
+/// matching the reference).
+pub fn path_find_store_node_info_car(
+  &pf: &PathFindState,
+  id: I32, node: I32, node_type: I32, next: I32,
+  x_in: I32, y_in: I32, z_in: I32,
+  width: F32, num_left: I32, num_right: I32,
+  _disabled: Bool, _between_levels: Bool, _speed_limit: N32,
+  _road_block: Bool, _water_path: Bool, spawn_rate: N32,
+) {
+  if id < +0 or id >= (PATHNODESIZE as I32) or node < +0 or node >= +12 { return; }
+  let i = (id * +12 + node) as N32;
+  ensure_info_len(&pf.info_for_tile_cars, i + 1);
+  let info = empty_path_info();
+  info.node_type = node_type;
+  info.next = next;
+  let xw = i16_wrap(x_in);
+  let yw = i16_wrap(y_in);
+  let zw = i16_wrap(z_in);
+  info.x = (xw as F32) / 16.0;
+  info.y = (yw as F32) / 16.0;
+  info.z = (zw as F32) / 16.0;
+  info.width = u8_wrap((8.0 * min_f32(width, 15.0)) as I32);
+  info.num_left_lanes = num_left;
+  info.num_right_lanes = num_right;
+  info.crossing = false;
+  // Reference StoreNodeInfoCar resets these to 0/false (vanilla VC bug).
+  info.speed_limit = +0;
+  info.road_block = false;
+  info.disabled = false;
+  info.water_path = false;
+  info.only_small_boats = false;
+  info.between_levels = false;
+  info.spawn_rate = min_n32(spawn_rate, 15);
+  pf.info_for_tile_cars.at(i).assume().* = info;
+  if node == +11 {
+    swap_connections_at(&pf.info_for_tile_cars, (id * +12) as N32);
+  }
+}
+
+/// CPathFind::StoreDetachedNodeInfoPed.
+pub fn path_find_store_detached_node_info_ped(
+  &pf: &PathFindState,
+  node: I32, node_type: I32, next: I32,
+  x: F32, y: F32, z: F32, width: F32, crossing: Bool,
+  disabled: Bool, between_levels: Bool, spawn_rate: N32,
+) {
+  if pf.num_detached_ped_node_groups >= (NUMDETACHED_PEDS as I32) { return; }
+  if node < +0 or node >= +12 { return; }
+  let base_group = pf.num_detached_ped_node_groups;
+  let i = (base_group * +12 + node) as N32;
+  ensure_info_len(&pf.detached_info_for_tile_peds, i + 1);
+  let info = empty_path_info();
+  info.node_type = node_type;
+  info.next = next;
+  info.x = x / 16.0;
+  info.y = y / 16.0;
+  info.z = z / 16.0;
+  info.width = u8_wrap((8.0 * min_f32(width, 31.0)) as I32);
+  info.num_left_lanes = +0;
+  info.num_right_lanes = +0;
+  info.crossing = crossing;
+  info.speed_limit = +0;
+  info.road_block = false;
+  info.disabled = disabled;
+  info.water_path = false;
+  info.only_small_boats = false;
+  info.between_levels = between_levels;
+  info.spawn_rate = min_n32(spawn_rate, 15);
+  pf.detached_info_for_tile_peds.at(i).assume().* = info;
+  if node == +11 {
+    swap_connections_at(&pf.detached_info_for_tile_peds, (base_group * +12) as N32);
+    pf.num_detached_ped_node_groups += +1;
+  }
+}
+
+/// CPathFind::StoreDetachedNodeInfoCar.
+pub fn path_find_store_detached_node_info_car(
+  &pf: &PathFindState,
+  node: I32, node_type: I32, next: I32,
+  x: F32, y: F32, z: F32, width: F32,
+  num_left: I32, num_right: I32,
+  disabled: Bool, between_levels: Bool, speed_limit: N32,
+  road_block: Bool, water_path: Bool, spawn_rate: N32,
+  only_small_boats: Bool,
+) {
+  if pf.num_detached_car_node_groups >= (NUMDETACHED_CARS as I32) { return; }
+  if node < +0 or node >= +12 { return; }
+  let base_group = pf.num_detached_car_node_groups;
+  let i = (base_group * +12 + node) as N32;
+  ensure_info_len(&pf.detached_info_for_tile_cars, i + 1);
+  let info = empty_path_info();
+  info.node_type = node_type;
+  info.next = next;
+  info.x = x / 16.0;
+  info.y = y / 16.0;
+  info.z = z / 16.0;
+  info.width = u8_wrap((8.0 * min_f32(width, 15.0)) as I32);
+  info.num_left_lanes = num_left;
+  info.num_right_lanes = num_right;
+  info.crossing = false;
+  info.speed_limit = speed_limit as I32;
+  info.road_block = road_block;
+  info.disabled = disabled;
+  info.water_path = water_path;
+  info.only_small_boats = only_small_boats;
+  info.between_levels = between_levels;
+  info.spawn_rate = min_n32(spawn_rate, 15);
+  pf.detached_info_for_tile_cars.at(i).assume().* = info;
+  if node == +11 {
+    swap_connections_at(&pf.detached_info_for_tile_cars, (base_group * +12) as N32);
+    pf.num_detached_car_node_groups += +1;
+  }
+}
+
+fn field_i(&f: &Array[String], idx: N32, fallback: I32) -> I32 {
+  if idx < f.len() { parse_i32(f.get(idx).assume(), fallback) } else { fallback }
+}
+fn field_f(&f: &Array[String], idx: N32, fallback: F32) -> F32 {
+  if idx < f.len() { parse_f32(f.get(idx).assume(), fallback) } else { fallback }
+}
+
+fn parse_path_node_line(
+  &pf: &PathFindState, line: String, id: I32, path_type: I32, node: I32,
+) {
+  let f = fields_of_line(line);
+  if f.len() == 0 { return; }
+  let node_type = field_i(&f, 0, +0);
+  let next = field_i(&f, 1, +0);
+  let cross = field_i(&f, 2, +0);
+  let x = field_f(&f, 3, 0.0);
+  let y = field_f(&f, 4, 0.0);
+  let z = field_f(&f, 5, 0.0);
+  let width = field_f(&f, 6, 0.0);
+  let num_left = field_i(&f, 7, +0);
+  let num_right = field_i(&f, 8, +0);
+  let speed = field_i(&f, 9, +0);
+  let flags = field_i(&f, 10, +0);
+  let spawn_rate = if f.len() >= 12 { field_f(&f, 11, 1.0) } else { 1.0 };
+  let spawn_q = (spawn_rate * 15.0) as I32;
+
+  if path_type == +0 {
+    if id == -1 {
+      path_find_store_detached_node_info_ped(
+        &pf, node, node_type, next, x, y, z, width, cross != +0,
+        (flags & +1) != +0, (flags & +4) != +0, spawn_q as N32,
+      );
+    } else {
+      path_find_store_node_info_ped(
+        &pf, id, node, node_type, next, x as I32, y as I32, z as I32,
+        width, cross != +0, spawn_q as N32,
+      );
+    }
+  } else {
+    let water_path = path_type == +2;
+    if id == -1 {
+      path_find_store_detached_node_info_car(
+        &pf, node, node_type, next, x, y, z, width, num_left, num_right,
+        (flags & +1) != +0, (flags & +4) != +0, speed as N32,
+        (flags & +2) != +0, water_path, spawn_q as N32, false,
+      );
+    } else {
+      // LoadCarPathNode passes width=0 for regular tile path nodes.
+      path_find_store_node_info_car(
+        &pf, id, node, node_type, next, x as I32, y as I32, z as I32,
+        0.0, num_left, num_right,
+        (flags & +1) != +0, (flags & +4) != +0, speed as N32,
+        (flags & +2) != +0, water_path, spawn_q as N32,
+      );
+    }
+  }
+}
+
+fn pf_byte(&buf: &Buffer, pos: N32) -> N32 {
+  buf.load_u8(pos).or_use(0)
+}
+fn pf_is_sep(b: N32) -> Bool {
+  b == 44 or b == 32 or b == 9 or b == 13 or b == 10
+}
+fn pf_match_word(&buf: &Buffer, start: N32, end: N32, word: String) -> Bool {
+  let wlen = word.len() as N32;
+  if start + wlen > end { return false; }
+  let i: N32 = 0;
+  let ok = true;
+  for wc_c in word {
+    if ok {
+      let wc = wc_c as N32;
+      let b = pf_byte(&buf, start + i);
+      let bl = if b >= 65 and b <= 90 { b + 32 } else { b };
+      let wl = if wc >= 65 and wc <= 90 { wc + 32 } else { wc };
+      if bl != wl { ok = false; }
+      i += 1;
+    }
+  }
+  if !ok { return false; }
+  if start + wlen < end {
+    let after = pf_byte(&buf, start + wlen);
+    if !pf_is_sep(after) { return false; }
+  }
+  true
+}
+fn pf_next_field(&buf: &Buffer, pos_in: N32, line_end: N32) -> (N32, N32, N32) {
+  let pos = pos_in;
+  while pos < line_end and pf_is_sep(pf_byte(&buf, pos)) { pos += 1; }
+  let fs = pos;
+  while pos < line_end and !pf_is_sep(pf_byte(&buf, pos)) { pos += 1; }
+  (fs, pos, pos)
+}
+fn pf_parse_i32(&buf: &Buffer, start: N32, end: N32, fallback: I32) -> I32 {
+  if start >= end { return fallback; }
+  let i = start;
+  let neg = false;
+  let b0 = pf_byte(&buf, i);
+  if b0 == 45 { neg = true; i += 1; }
+  else { if b0 == 43 { i += 1; } }
+  if i >= end { return fallback; }
+  let val: I32 = +0;
+  let digits = 0;
+  while i < end {
+    let b = pf_byte(&buf, i);
+    if b >= 48 and b <= 57 {
+      val = val * +10 + ((b - 48) as I32);
+      digits += 1;
+    } else { break; }
+    i += 1;
+  }
+  if digits == 0 { return fallback; }
+  if neg { -val } else { val }
+}
+fn pf_parse_f32(&buf: &Buffer, start: N32, end: N32, fallback: F32) -> F32 {
+  if start >= end { return fallback; }
+  let i = start;
+  let mut_sign: F32 = 1.0;
+  let b0 = pf_byte(&buf, i);
+  if b0 == 45 { mut_sign = -1.0; i += 1; }
+  else { if b0 == 43 { i += 1; } }
+  let val: F32 = 0.0;
+  let digits = 0;
+  while i < end {
+    let b = pf_byte(&buf, i);
+    if b >= 48 and b <= 57 {
+      val = val * 10.0 + ((b - 48) as F32);
+      digits += 1;
+    } else { break; }
+    i += 1;
+  }
+  if i < end and pf_byte(&buf, i) == 46 {
+    i += 1;
+    let scale: F32 = 1.0;
+    while i < end {
+      let b = pf_byte(&buf, i);
+      if b >= 48 and b <= 57 {
+        scale = scale * 0.1;
+        val = val + ((b - 48) as F32) * scale;
+        digits += 1;
+      } else { break; }
+      i += 1;
+    }
+  }
+  if digits == 0 { return fallback; }
+  let mut_out = val;
+  if i < end and (pf_byte(&buf, i) == 101 or pf_byte(&buf, i) == 69) {
+    i += 1;
+    let eneg = i < end and pf_byte(&buf, i) == 45;
+    if i < end and (pf_byte(&buf, i) == 45 or pf_byte(&buf, i) == 43) { i += 1; }
+    let ev: I32 = +0;
+    while i < end {
+      let b = pf_byte(&buf, i);
+      if b >= 48 and b <= 57 {
+        ev = ev * +10 + ((b - 48) as I32);
+      } else { break; }
+      i += 1;
+    }
+    let mut_p: F32 = 1.0;
+    let k: I32 = +0;
+    while k < ev { mut_p = mut_p * 10.0; k += +1; }
+    if eneg { mut_out = mut_out / mut_p; } else { mut_out = mut_out * mut_p; }
+  }
+  mut_out * mut_sign
+}
+
+/// Parse the `path` section of a decoded IPL buffer (e.g. real `paths.ipl`)
+/// into loader tables via `StoreDetachedNodeInfo*`/`StoreNodeInfo*`.
+/// Mirrors `CFileLoader::LoadScene` PATH handling. Returns number of path
+/// node lines consumed; `PreparePathData` is a separate call.
+pub fn path_find_parse_paths_ipl(
+  &pf: &PathFindState, &buf: &Buffer, len: N32,
+) -> I32 {
+  let section: N32 = 0;
+  let path_index: I32 = -1;
+  let path_type: I32 = +0;
+  let path_id: I32 = -1;
+  let count: I32 = +0;
+  let pos: N32 = 0;
+  while pos < len {
+    let line_start = pos;
+    while pos < len and pf_byte(&buf, pos) != 10 { pos += 1; }
+    let line_end = pos;
+    if pos < len { pos += 1; }
+    let mut_start = line_start;
+    while mut_start < line_end and pf_is_sep(pf_byte(&buf, mut_start)) {
+      mut_start += 1;
+    }
+    if mut_start >= line_end { continue; }
+    if pf_byte(&buf, mut_start) == 35 { continue; }
+    if section == 0 {
+      if pf_match_word(&buf, mut_start, line_end, "path") {
+        section = 1;
+        path_index = -1;
+      }
+    } else {
+      if pf_match_word(&buf, mut_start, line_end, "end") {
+        section = 0;
+        path_index = -1;
+      } else {
+        if path_index == -1 {
+          let (a0, b0, c0) = pf_next_field(&buf, line_start, line_end);
+          let (a1, b1, c1) = pf_next_field(&buf, c0, line_end);
+          if b0 > a0 and b1 > a1 {
+            path_type = pf_parse_i32(&buf, a0, b0, +0);
+            path_id = pf_parse_i32(&buf, a1, b1, -1);
+            path_index = +0;
+          }
+        } else {
+          // Parse 12 fields: type next cross x y z width numLeft numRight
+          // speed flags spawnRate (spawnRate defaults 1.0 when sscanf != 12).
+          let (a0, b0, c0) = pf_next_field(&buf, line_start, line_end);
+          let (a1, b1, c1) = pf_next_field(&buf, c0, line_end);
+          let (a2, b2, c2) = pf_next_field(&buf, c1, line_end);
+          let (a3, b3, c3) = pf_next_field(&buf, c2, line_end);
+          let (a4, b4, c4) = pf_next_field(&buf, c3, line_end);
+          let (a5, b5, c5) = pf_next_field(&buf, c4, line_end);
+          let (a6, b6, c6) = pf_next_field(&buf, c5, line_end);
+          let (a7, b7, c7) = pf_next_field(&buf, c6, line_end);
+          let (a8, b8, c8) = pf_next_field(&buf, c7, line_end);
+          let (a9, b9, c9) = pf_next_field(&buf, c8, line_end);
+          let (a10, b10, c10) = pf_next_field(&buf, c9, line_end);
+          let (a11, b11, c11) = pf_next_field(&buf, c10, line_end);
+          let _ = c11;
+          let node_type = pf_parse_i32(&buf, a0, b0, +0);
+          let next = pf_parse_i32(&buf, a1, b1, +0);
+          let cross = pf_parse_i32(&buf, a2, b2, +0);
+          let x = pf_parse_f32(&buf, a3, b3, 0.0);
+          let y = pf_parse_f32(&buf, a4, b4, 0.0);
+          let z = pf_parse_f32(&buf, a5, b5, 0.0);
+          let width = pf_parse_f32(&buf, a6, b6, 0.0);
+          let num_left = pf_parse_i32(&buf, a7, b7, +0);
+          let num_right = pf_parse_i32(&buf, a8, b8, +0);
+          let speed = pf_parse_i32(&buf, a9, b9, +0);
+          let flags = pf_parse_i32(&buf, a10, b10, +0);
+          let has12 = b11 > a11;
+          let spawn_rate = if has12 { pf_parse_f32(&buf, a11, b11, 1.0) } else { 1.0 };
+          let spawn_q = (spawn_rate * 15.0) as I32;
+          let node = path_index;
+          if path_type == +0 {
+            if path_id == -1 {
+              path_find_store_detached_node_info_ped(
+                &pf, node, node_type, next, x, y, z, width, cross != +0,
+                (flags & +1) != +0, (flags & +4) != +0, spawn_q as N32,
+              );
+            } else {
+              path_find_store_node_info_ped(
+                &pf, path_id, node, node_type, next, x as I32, y as I32, z as I32,
+                width, cross != +0, spawn_q as N32,
+              );
+            }
+          } else {
+            let water_path = path_type == +2;
+            if path_id == -1 {
+              path_find_store_detached_node_info_car(
+                &pf, node, node_type, next, x, y, z, width, num_left, num_right,
+                (flags & +1) != +0, (flags & +4) != +0, speed as N32,
+                (flags & +2) != +0, water_path, spawn_q as N32, false,
+              );
+            } else {
+              path_find_store_node_info_car(
+                &pf, path_id, node, node_type, next, x as I32, y as I32, z as I32,
+                0.0, num_left, num_right,
+                (flags & +1) != +0, (flags & +4) != +0, speed as N32,
+                (flags & +2) != +0, water_path, spawn_q as N32,
+              );
+            }
+          }
+          count += +1;
+          path_index += +1;
+          if path_index == +12 { path_index = -1; }
+        }
+      }
+    }
+  }
+  count
+}
+
+// ---------------------------------------------------------------------------
+// Node prev/next pointer-reference encoding used by reVC (search nodes 0..511,
+/// path nodes 512..; -1 nil).
+// ---------------------------------------------------------------------------
+
+fn ref_of_path(idx: I32) -> I32 { if idx < +0 { -1 } else { idx + +512 } }
+fn path_of_ref(r: I32) -> I32 { if r < +0 { -1 } else { if r < +512 { -1 } else { r - +512 } } }
+
+fn get_next_ref(&pf: &PathFindState, r: I32) -> I32 {
+  if r < +0 { return -1; }
+  if r < +512 { return pf.search_nodes.get(r as N32).assume().next_index; }
+  let pi = r - +512;
+  if pi < +0 or pi >= pf.num_path_nodes { return -1; }
+  pf.path_nodes.get(pi as N32).assume().next_index
+}
+
+fn get_prev_ref(&pf: &PathFindState, r: I32) -> I32 {
+  if r < +0 { return -1; }
+  if r < +512 { return pf.search_nodes.get(r as N32).assume().prev_index; }
+  let pi = r - +512;
+  if pi < +0 or pi >= pf.num_path_nodes { return -1; }
+  pf.path_nodes.get(pi as N32).assume().prev_index
+}
+
+fn set_next_ref(&pf: &PathFindState, r: I32, val: I32) {
+  if r < +0 { return; }
+  if r < +512 {
+    let sni = pf.search_nodes.get(r as N32).assume();
+    sni.next_index = val;
+    pf.search_nodes.at(r as N32).assume().* = sni;
+  } else {
+    let pi = r - +512;
+    if pi >= +0 and pi < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(pi as N32).assume();
+      pn.next_index = val;
+      pf.path_nodes.at(pi as N32).assume().* = pn;
+    }
+  }
+}
+
+fn set_prev_ref(&pf: &PathFindState, r: I32, val: I32) {
+  if r < +0 { return; }
+  if r < +512 {
+    let sni = pf.search_nodes.get(r as N32).assume();
+    sni.prev_index = val;
+    pf.search_nodes.at(r as N32).assume().* = sni;
+  } else {
+    let pi = r - +512;
+    if pi >= +0 and pi < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(pi as N32).assume();
+      pn.prev_index = val;
+      pf.path_nodes.at(pi as N32).assume().* = pn;
+    }
+  }
+}
+
+/// CPathFind::GetNode (exposed as index/ref scheme).
+pub fn path_find_get_node_index(ref_idx: I32) -> I32 {
+  if ref_idx < +0 { -1 } else { if ref_idx < +512 { ref_idx } else { ref_idx - +512 } }
+}
+
+/// CPathFind::ConnectedNode.
+pub fn path_find_connected_node(&pf: &PathFindState, id: I32) -> I32 {
+  (pf.connections.get(id as N32).assume() & 0x3FFF) as I32
+}
+pub fn path_find_connection_crosses_road(&pf: &PathFindState, id: I32) -> Bool {
+  (pf.connections.get(id as N32).assume() & 0x8000) != 0
+}
+pub fn path_find_connection_has_traffic_light(&pf: &PathFindState, id: I32) -> Bool {
+  (pf.connections.get(id as N32).assume() & 0x4000) != 0
+}
+pub fn path_find_connection_set_traffic_light(&pf: &PathFindState, id: I32) {
+  let cur = pf.connections.get(id as N32).assume();
+  pf.connections.at(id as N32).assume().* = cur | 0x4000;
+}
+
+pub fn path_find_get_car_link(&pf: &PathFindState, idx: I32) -> CarPathLink {
+  pf.car_path_links.get(idx as N32).assume()
+}
+
+// ---------------------------------------------------------------------------
+// PreparePathData (PathFind.cpp)
+// ---------------------------------------------------------------------------
+
+fn calc_node_coors(&pf: &PathFindState, x: F32, y: F32, z: F32, id: I32) -> Vec3 {
+  let obj = pf.map_objects.get(id as N32).assume();
+  mat4_transform_point(&obj.matrix, vec3(x, y, z))
+}
+
+fn ensure_path_node_capacity(&pf: &PathFindState) -> Bool {
+  pf.num_path_nodes < (NUM_PATHNODES as I32)
+}
+
+fn tile_info_at(&arr: &Array[PathInfoForObject], base: N32, seg: I32) -> PathInfoForObject {
+  if seg < +0 { return empty_path_info(); }
+  let idx = base + seg as N32;
+  if idx < arr.len() { arr.get(idx).assume() } else { empty_path_info() }
+}
+
+fn car_link_bucket(dir_x: I32, dir_y: I32, x: I32, y: I32) -> I32 {
+  (dir_x * +31 + dir_y * +17 + x * +131 + y * +7) & +4095
+}
+
+/// CPathFind::PreparePathDataForType.
+fn prepare_path_data_for_type(
+  &pf: &PathFindState,
+  path_kind: N32,
+  num_detached: I32,
+) {
+  let &detached = if path_kind == PATH_CAR {
+    &pf.detached_info_for_tile_cars
+  } else {
+    &pf.detached_info_for_tile_peds
+  };
+  let old_num_path_nodes = pf.num_path_nodes;
+  let old_num_links = pf.num_connections;
+  let map_obj_indices = Array::new(NUM_PATHNODES, -1);
+  let tempnodes = Array::new(NUMTEMPNODES, empty_temp_node());
+  let link_buckets = Array::new(4096, -1);
+  let link_next = Array::new(NUM_CARPATHLINKS, -1);
+  pf.num_temp_external_nodes = +0;
+
+  // Internal nodes from registered map objects.
+  let oi = +0;
+  while oi < pf.num_map_objects {
+    let obj = pf.map_objects.get(oi as N32).assume();
+    let tile_start = pf.num_path_nodes;
+    let start = +12 * obj.model_index;
+    let j = +0;
+    while j < +12 {
+      let info = if path_kind == PATH_CAR {
+        if start + j >= +0 and start + j < (pf.info_for_tile_cars.len() as I32) {
+          pf.info_for_tile_cars.get((start + j) as N32).assume()
+        } else { empty_path_info() }
+      } else {
+        if start + j >= +0 and start + j < (pf.info_for_tile_peds.len() as I32) {
+          pf.info_for_tile_peds.get((start + j) as N32).assume()
+        } else { empty_path_info() }
+      };
+      if info.node_type == NODE_TYPE_INTERN and ensure_path_node_capacity(&pf) {
+        let coors = calc_node_coors(&pf, info.x, info.y, info.z, oi);
+        let pn = empty_path_node();
+        path_node_set_position(&pn, coors);
+        pf.path_nodes.at(pf.num_path_nodes as N32).assume().* = pn;
+        map_obj_indices.at(pf.num_path_nodes as N32).assume().* = oi;
+        let pn2 = pf.path_nodes.get(pf.num_path_nodes as N32).assume();
+        pn2.width = info.width;
+        pn2.speed_limit = info.speed_limit as N32;
+        pn2.spawn_rate = info.spawn_rate;
+        pn2.b_use_in_road_block = info.road_block;
+        pn2.b_disabled = info.disabled;
+        pn2.b_water_path = info.water_path;
+        pn2.b_only_small_boats = info.only_small_boats;
+        pn2.b_between_levels = info.between_levels;
+        pf.path_nodes.at(pf.num_path_nodes as N32).assume().* = pn2;
+        pf.num_path_nodes += +1;
+      } else {
+        if info.node_type == NODE_TYPE_EXTERN and pf.num_temp_external_nodes < (NUMTEMPEXTERNALNODES as I32) {
+          let coors = calc_node_coors(&pf, info.x, info.y, info.z, oi);
+          let te = empty_temp_node_external();
+          te.pos = coors;
+          te.next = tile_start + info.next;
+          te.num_left_lanes = info.num_left_lanes;
+          te.num_right_lanes = info.num_right_lanes;
+          te.width = info.width;
+          te.is_cross = info.crossing;
+          pf.temp_external_nodes.at(pf.num_temp_external_nodes as N32).assume().* = te;
+          pf.num_temp_external_nodes += +1;
+        }
+      }
+      j += +1;
+    }
+    oi += +1;
+  }
+
+  // Detached nodes.
+  let di = +0;
+  while di < num_detached {
+    let tile_start = pf.num_path_nodes;
+    let start = +12 * di;
+    let j = +0;
+    while j < +12 {
+      let info = if start + j >= +0 and start + j < (detached.len() as I32) {
+        detached.get((start + j) as N32).assume()
+      } else { empty_path_info() };
+      if info.node_type == NODE_TYPE_INTERN and ensure_path_node_capacity(&pf) {
+        let pos = vec3(info.x, info.y, info.z);
+        let pn = empty_path_node();
+        path_node_set_position(&pn, pos);
+        pf.path_nodes.at(pf.num_path_nodes as N32).assume().* = pn;
+        map_obj_indices.at(pf.num_path_nodes as N32).assume().* = -(di + +1);
+        let pn2 = pf.path_nodes.get(pf.num_path_nodes as N32).assume();
+        pn2.width = info.width;
+        pn2.speed_limit = info.speed_limit as N32;
+        pn2.spawn_rate = info.spawn_rate;
+        pn2.b_use_in_road_block = info.road_block;
+        pn2.b_disabled = info.disabled;
+        pn2.b_water_path = info.water_path;
+        pn2.b_only_small_boats = info.only_small_boats;
+        pn2.b_between_levels = info.between_levels;
+        pf.path_nodes.at(pf.num_path_nodes as N32).assume().* = pn2;
+        pf.num_path_nodes += +1;
+      } else {
+        if info.node_type == NODE_TYPE_EXTERN and pf.num_temp_external_nodes < (NUMTEMPEXTERNALNODES as I32) {
+          let te = empty_temp_node_external();
+          te.pos = vec3(info.x, info.y, info.z);
+          te.next = tile_start + info.next;
+          te.num_left_lanes = info.num_left_lanes;
+          te.num_right_lanes = info.num_right_lanes;
+          te.width = info.width;
+          te.is_cross = info.crossing;
+          pf.temp_external_nodes.at(pf.num_temp_external_nodes as N32).assume().* = te;
+          pf.num_temp_external_nodes += +1;
+        }
+      }
+      j += +1;
+    }
+    di += +1;
+  }
+
+  // Insert external nodes into TempList.  The unconnected-node scan is a
+  // 1.0-unit cell spatial hash that selects the same nearest point (smallest
+  // max(|dx|,|dy|), earliest temp-list index on ties) as the reference linear
+  // scan, avoiding O(external * temp) work on full paths.ipl.
+  let temp_list_length: I32 = +0;
+  let buckets: Map[I32, I32] = Map::empty;
+  let bucket_next: Array[I32] = Array::new(NUMTEMPNODES, -1);
+  let i: I32 = +0;
+  while i < pf.num_temp_external_nodes {
+    let ext = pf.temp_external_nodes.get(i as N32).assume();
+    let ext_x = ext.pos.x;
+    let ext_y = ext.pos.y;
+    let ex_cx = floor_i32(ext_x);
+    let ex_cy = floor_i32(ext_y);
+    let nearest_id: I32 = -1;
+    let nearest_dist = 1.0;
+    let dcx: I32 = -1;
+    while dcx <= +1 {
+      let dcy: I32 = -1;
+      while dcy <= +1 {
+        let cx = ex_cx + dcx;
+        let cy = ex_cy + dcy;
+        let key = (cx + +4096) * +16384 + (cy + +4096);
+        let mut_head: I32 = -1;
+        match buckets.get(&key) {
+          Some(h) { mut_head = h; }
+          None() {}
+        }
+        while mut_head >= +0 {
+          let tnp = tempnodes.at(mut_head as N32).assume();
+          if tnp.*.link_state == +1 {
+            let dx = abs_local(tnp.*.pos.x - ext_x);
+            if dx < nearest_dist {
+              let dy = abs_local(tnp.*.pos.y - ext_y);
+              if dy < nearest_dist {
+                let m = max_f32(dx, dy);
+                if m < nearest_dist or (m == nearest_dist and (nearest_id < +0 or mut_head < nearest_id)) {
+                  nearest_dist = m;
+                  nearest_id = mut_head;
+                }
+              }
+            }
+          }
+          mut_head = bucket_next.get(mut_head as N32).assume();
+        }
+        dcy += +1;
+      }
+      dcx += +1;
+    }
+
+    if nearest_id < +0 {
+      if temp_list_length < (NUMTEMPNODES as I32) {
+        let tn = empty_temp_node();
+        tn.pos = ext.pos;
+        tn.link1 = ext.next;
+        if path_kind == PATH_CAR {
+          tn.num_left_lanes = lane3_wrap(ext.num_left_lanes);
+          tn.num_right_lanes = lane3_wrap(ext.num_right_lanes);
+        }
+        tn.width = ext.width;
+        tn.is_cross = ext.is_cross;
+        tn.link_state = +1;
+        tempnodes.at(temp_list_length as N32).assume().* = tn;
+        let key = (ex_cx + +4096) * +16384 + (ex_cy + +4096);
+        let old_head: I32 = match buckets.get(&key) {
+          Some(h) { h }
+          None() { -1 }
+        };
+        bucket_next.at(temp_list_length as N32).assume().* = old_head;
+        let _ = buckets.insert(key, temp_list_length);
+        temp_list_length += +1;
+      }
+    } else {
+      let tn = tempnodes.get(nearest_id as N32).assume();
+      tn.link2 = ext.next;
+      tn.link_state = +2;
+      let n1 = pf.path_nodes.get(tn.link1 as N32).assume();
+      let n2 = pf.path_nodes.get(tn.link2 as N32).assume();
+      let dx = path_node_get_x(&n1) - path_node_get_x(&n2);
+      let dy = path_node_get_y(&n1) - path_node_get_y(&n2);
+      tn.pos = vec3_scale(vec3_add(tn.pos, ext.pos), 0.5);
+      let mag = (dx * dx + dy * dy).sqrt();
+      if mag != 0.0 {
+        tn.dir_x = i8_wrap((dx / mag * 100.0) as I32);
+        tn.dir_y = i8_wrap((dy / mag * 100.0) as I32);
+      }
+      tn.width = max_f32(tn.width as F32, ext.width as F32) as N32;
+      if ext.is_cross { tn.is_cross = true; }
+      if path_kind == PATH_CAR {
+        if tn.num_left_lanes != +0 and tn.num_right_lanes != +0
+          and (ext.num_left_lanes == +0 or ext.num_right_lanes == +0) {
+          tn.num_left_lanes = lane3_wrap(ext.num_right_lanes);
+          tn.num_right_lanes = lane3_wrap(ext.num_left_lanes);
+        }
+      }
+      tempnodes.at(nearest_id as N32).assume().* = tn;
+    }
+    i += +1;
+  }
+
+  // Build per-node adjacency lists over TempList link entries.  Iterating the
+  // temp list descending while prepending yields ascending temp-list order,
+  // matching the reference linear scan order for each node.
+  let node_adj_head = Array::new(NUM_PATHNODES, -1);
+  let node_adj_next1 = Array::new(NUMTEMPNODES, -1);
+  let node_adj_next2 = Array::new(NUMTEMPNODES, -1);
+  let adj_j = temp_list_length - +1;
+  while adj_j >= +0 {
+    let tn = tempnodes.get(adj_j as N32).assume();
+    if tn.link_state == +2 {
+      let n1 = tn.link1;
+      let n2 = tn.link2;
+      if n1 >= +0 and n1 < pf.num_path_nodes {
+        let oldh = node_adj_head.get(n1 as N32).assume();
+        node_adj_next1.at(adj_j as N32).assume().* = oldh;
+        node_adj_head.at(n1 as N32).assume().* = adj_j;
+      }
+      if n2 >= +0 and n2 < pf.num_path_nodes and n2 != n1 {
+        let oldh2 = node_adj_head.get(n2 as N32).assume();
+        node_adj_next2.at(adj_j as N32).assume().* = oldh2;
+        node_adj_head.at(n2 as N32).assume().* = adj_j;
+      }
+    }
+    adj_j -= +1;
+  }
+
+  // Loop through internal nodes and link them.
+  i = old_num_path_nodes;
+  while i < pf.num_path_nodes {
+    let pni = pf.path_nodes.get(i as N32).assume();
+    pni.num_links = 0;
+    pni.first_link = pf.num_connections;
+    pf.path_nodes.at(i as N32).assume().* = pni;
+
+    let mut_j: I32 = node_adj_head.get(i as N32).assume();
+    while mut_j >= +0 {
+      let j = mut_j;
+      let tn = tempnodes.get(j as N32).assume();
+      if tn.link_state == +2 {
+        if tn.link1 == i {
+          mut_j = node_adj_next1.get(j as N32).assume();
+        } else {
+          mut_j = node_adj_next2.get(j as N32).assume();
+        }
+        let mut_other: I32 = -1;
+        if tn.link1 == i { mut_other = tn.link2; } else { if tn.link2 == i { mut_other = tn.link1; } }
+        if mut_other >= +0 and pf.num_connections < (NUM_PATHCONNECTIONS as I32) {
+          pf.connections.at(pf.num_connections as N32).assume().* = mut_other as N32;
+          let con_node = path_find_connected_node(&pf, pf.num_connections);
+          let np = pf.path_nodes.get(mut_other as N32).assume();
+          let thisp = pf.path_nodes.get(i as N32).assume();
+          let dist = vec3_length(vec3_sub(
+            path_node_get_position(&thisp), path_node_get_position(&np),
+          ));
+          pf.distances.at(pf.num_connections as N32).assume().* =
+            (if dist > 255.0 { 255 } else { dist as N32 });
+          // Reference bug: uses `j` (temp list index) for crossing flag.
+          if tn.is_cross and (j as N32) < NUM_PATHCONNECTIONS {
+            let oldc = pf.connections.get(j as N32).assume();
+            pf.connections.at(j as N32).assume().* = oldc | 0x8000;
+          } else {
+            let _ = con_node;
+          }
+          if path_kind == PATH_CAR {
+            let target_x = i16_wrap((tn.pos.x * 8.0) as I32);
+            let target_y = i16_wrap((tn.pos.y * 8.0) as I32);
+            let dy_stored = i8_wrap(tn.dir_y);
+            let dx_stored = i8_wrap(tn.dir_x);
+            let bk = car_link_bucket(dx_stored, dy_stored, target_x, target_y);
+            let mut_found: I32 = -1;
+            let mut_lk = link_buckets.get(bk as N32).assume();
+            while mut_lk >= +0 and mut_found < +0 {
+              let cl = pf.car_path_links.get(mut_lk as N32).assume();
+              if cl.dir_x == dx_stored and cl.dir_y == dy_stored
+                and cl.x == target_x and cl.y == target_y {
+                mut_found = mut_lk;
+              } else {
+                mut_lk = link_next.get(mut_lk as N32).assume();
+              }
+            }
+            if mut_found >= +0 {
+              pf.car_path_connections.at(pf.num_connections as N32).assume().* = mut_found;
+            } else {
+              if pf.num_car_path_links < (NUM_CARPATHLINKS as I32) {
+                let nl = empty_car_path_link();
+                nl.dir_x = dx_stored;
+                nl.dir_y = dy_stored;
+                nl.x = target_x;
+                nl.y = target_y;
+                nl.traffic_light_direction = false;
+                nl.width = tn.width;
+                nl.path_node_index = i;
+                nl.num_left_lanes = lane3_wrap(tn.num_left_lanes);
+                nl.num_right_lanes = lane3_wrap(tn.num_right_lanes);
+                nl.traffic_light_type = 0;
+                nl.b_bridge_lights = false;
+                let new_idx = pf.num_car_path_links;
+                pf.car_path_links.at(new_idx as N32).assume().* = nl;
+                pf.car_path_connections.at(pf.num_connections as N32).assume().* = new_idx;
+                let old_head = link_buckets.get(bk as N32).assume();
+                link_next.at(new_idx as N32).assume().* = old_head;
+                link_buckets.at(bk as N32).assume().* = new_idx;
+                pf.num_car_path_links += +1;
+              }
+            }
+          }
+          let pni2 = pf.path_nodes.get(i as N32).assume();
+          pni2.num_links += 1;
+          pf.path_nodes.at(i as N32).assume().* = pni2;
+          pf.num_connections += +1;
+        }
+      }
+    }
+
+    // Find tile pointer base.
+    let obj_idx = map_obj_indices.get(i as N32).assume();
+    let is_detached = obj_idx < +0;
+    let tile_base: N32 = if is_detached {
+      if path_kind == PATH_CAR {
+        (+12 * (-1 - obj_idx)) as N32
+      } else {
+        (+12 * (-1 - obj_idx)) as N32
+      }
+    } else {
+      let mo = pf.map_objects.get(obj_idx as N32).assume();
+      (+12 * mo.model_index) as N32
+    };
+    let tile_arr = if path_kind == PATH_CAR {
+      if is_detached { &pf.detached_info_for_tile_cars } else { &pf.info_for_tile_cars }
+    } else {
+      if is_detached { &pf.detached_info_for_tile_peds } else { &pf.info_for_tile_peds }
+    };
+
+    // iseg = number of prior nodes in same path segment
+    let mut_iseg: I32 = +0;
+    let jstart = max_i32(old_num_path_nodes, i - +12);
+    let jj = jstart;
+    while jj < i {
+      if map_obj_indices.get(jj as N32).assume() == map_obj_indices.get(i as N32).assume() {
+        mut_iseg += +1;
+      }
+      jj += +1;
+    }
+    let jend = min_i32(pf.num_path_nodes, i + +12);
+    let j = jstart;
+    while j < jend {
+      if map_obj_indices.get(i as N32).assume() == map_obj_indices.get(j as N32).assume() and i != j {
+        let jseg = j - i + mut_iseg;
+        if jseg >= +0 and jseg < +12 and mut_iseg >= +0 and mut_iseg < +12 {
+          let t_iseg = tile_info_at(tile_arr, tile_base, mut_iseg);
+          let t_jseg = tile_info_at(tile_arr, tile_base, jseg);
+          if t_iseg.next == jseg or t_jseg.next == mut_iseg {
+            if pf.num_connections < (NUM_PATHCONNECTIONS as I32) {
+              pf.connections.at(pf.num_connections as N32).assume().* = j as N32;
+              let np = pf.path_nodes.get(j as N32).assume();
+              let thisp = pf.path_nodes.get(i as N32).assume();
+              let dist = vec3_length(vec3_sub(
+                path_node_get_position(&thisp), path_node_get_position(&np),
+              ));
+              pf.distances.at(pf.num_connections as N32).assume().* =
+                (if dist > 255.0 { 255 } else { dist as N32 });
+
+              if path_kind == PATH_CAR {
+                let posx = (path_node_get_x(&thisp) + path_node_get_x(&np)) * 0.5;
+                let posy = (path_node_get_y(&thisp) + path_node_get_y(&np)) * 0.5;
+                let mut_dx = path_node_get_x(&np) - path_node_get_x(&thisp);
+                let mut_dy = path_node_get_y(&np) - path_node_get_y(&thisp);
+                let mag = (mut_dx * mut_dx + mut_dy * mut_dy).sqrt();
+                if mag != 0.0 {
+                  mut_dx = mut_dx / mag;
+                  mut_dy = mut_dy / mag;
+                }
+                let width = max_n32(thisp.width, np.width);
+                if i < j { mut_dx = -mut_dx; mut_dy = -mut_dy; }
+                let stored_dx = i8_wrap((mut_dx * 100.0) as I32);
+                let stored_dy = i8_wrap((mut_dy * 100.0) as I32);
+                let tx = i16_wrap((posx * 8.0) as I32);
+                let ty = i16_wrap((posy * 8.0) as I32);
+                let bk = car_link_bucket(stored_dx, stored_dy, tx, ty);
+                let mut_found: I32 = -1;
+                let mut_lk = link_buckets.get(bk as N32).assume();
+                while mut_lk >= +0 and mut_found < +0 {
+                  let cl = pf.car_path_links.get(mut_lk as N32).assume();
+                  if cl.dir_x == stored_dx and cl.dir_y == stored_dy
+                    and cl.x == tx and cl.y == ty {
+                    mut_found = mut_lk;
+                  } else {
+                    mut_lk = link_next.get(mut_lk as N32).assume();
+                  }
+                }
+                if mut_found >= +0 {
+                  pf.car_path_connections.at(pf.num_connections as N32).assume().* = mut_found;
+                } else {
+                  if pf.num_car_path_links < (NUM_CARPATHLINKS as I32) {
+                    let nl = empty_car_path_link();
+                    nl.dir_x = stored_dx;
+                    nl.dir_y = stored_dy;
+                    nl.x = tx;
+                    nl.y = ty;
+                    nl.traffic_light_direction = false;
+                    nl.width = width;
+                    nl.path_node_index = i;
+                    nl.num_left_lanes = -1;
+                    nl.num_right_lanes = -1;
+                    nl.traffic_light_type = 0;
+                    nl.b_bridge_lights = false;
+                    let new_idx = pf.num_car_path_links;
+                    pf.car_path_links.at(new_idx as N32).assume().* = nl;
+                    pf.car_path_connections.at(pf.num_connections as N32).assume().* = new_idx;
+                    let old_head = link_buckets.get(bk as N32).assume();
+                    link_next.at(new_idx as N32).assume().* = old_head;
+                    link_buckets.at(bk as N32).assume().* = new_idx;
+                    pf.num_car_path_links += +1;
+                  }
+                }
+              } else {
+                if (t_iseg.next == jseg and t_iseg.crossing)
+                  or (t_jseg.next == mut_iseg and t_jseg.crossing) {
+                  let oldc = pf.connections.get(pf.num_connections as N32).assume();
+                  pf.connections.at(pf.num_connections as N32).assume().* = oldc | 0x8000;
+                }
+              }
+              let pni2 = pf.path_nodes.get(i as N32).assume();
+              pni2.num_links += 1;
+              pf.path_nodes.at(i as N32).assume().* = pni2;
+              pf.num_connections += +1;
+            }
+          }
+        }
+      }
+      j += +1;
+    }
+    i += +1;
+  }
+
+  // Lane propagation for car links.
+  if path_kind == PATH_CAR {
+    let mut_done = false;
+    let k = +0;
+    while !mut_done and k < +12 {
+      mut_done = true;
+      let ii = +0;
+      while ii < pf.num_path_nodes {
+        let pn = pf.path_nodes.get(ii as N32).assume();
+        if pn.num_links == 2 {
+          let l1 = pf.car_path_connections.get(pn.first_link as N32).assume();
+          let l2 = pf.car_path_connections.get((pn.first_link + +1) as N32).assume();
+          let link1 = pf.car_path_links.get(l1 as N32).assume();
+          let link2 = pf.car_path_links.get(l2 as N32).assume();
+          let mut_l1_left = link1.num_left_lanes;
+          let mut_l1_right = link1.num_right_lanes;
+          let mut_l2_left = link2.num_left_lanes;
+          let mut_l2_right = link2.num_right_lanes;
+          let l1_same = link1.path_node_index == ii;
+          let l2_same = link2.path_node_index == ii;
+          // effective pointer values
+          let mut_l1_leftp = if l1_same { mut_l1_left } else { mut_l1_right };
+          let mut_l1_rightp = if l1_same { mut_l1_right } else { mut_l1_left };
+          let mut_l2_leftp = if l2_same { mut_l2_left } else { mut_l2_right };
+          let mut_l2_rightp = if l2_same { mut_l2_right } else { mut_l2_left };
+
+          if mut_l1_leftp == -1 and mut_l2_rightp != -1 {
+            mut_l1_leftp = mut_l2_rightp;
+            mut_done = false;
+          }
+          if mut_l1_rightp == -1 and mut_l2_leftp != -1 {
+            mut_l1_rightp = mut_l2_leftp;
+            mut_done = false;
+          }
+          if mut_l2_leftp == -1 and mut_l1_rightp != -1 {
+            mut_l2_leftp = mut_l1_rightp;
+            mut_done = false;
+          }
+          if mut_l2_rightp == -1 and mut_l1_leftp != -1 {
+            mut_l2_rightp = mut_l1_leftp;
+            mut_done = false;
+          }
+          if mut_l1_leftp == -1 and mut_l2_rightp == -1 { mut_done = false; }
+          if mut_l2_leftp == -1 and mut_l1_rightp == -1 { mut_done = false; }
+
+          if l1_same { mut_l1_left = mut_l1_leftp; mut_l1_right = mut_l1_rightp; } else { mut_l1_right = mut_l1_leftp; mut_l1_left = mut_l1_rightp; }
+          if l2_same { mut_l2_left = mut_l2_leftp; mut_l2_right = mut_l2_rightp; } else { mut_l2_right = mut_l2_leftp; mut_l2_left = mut_l2_rightp; }
+
+          let link1b = pf.car_path_links.get(l1 as N32).assume();
+          link1b.num_left_lanes = mut_l1_left;
+          link1b.num_right_lanes = mut_l1_right;
+          pf.car_path_links.at(l1 as N32).assume().* = link1b;
+          let link2b = pf.car_path_links.get(l2 as N32).assume();
+          link2b.num_left_lanes = mut_l2_left;
+          link2b.num_right_lanes = mut_l2_right;
+          pf.car_path_links.at(l2 as N32).assume().* = link2b;
+        }
+        ii += +1;
+      }
+      k += +1;
+    }
+
+    // Fallback default lanes.
+    let ii = +0;
+    while ii < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(ii as N32).assume();
+      let j = +0;
+      while j < (pn.num_links as I32) {
+        let kk = pf.car_path_connections.get((pn.first_link + j) as N32).assume();
+        let cl = pf.car_path_links.get(kk as N32).assume();
+        if cl.num_left_lanes == -1 { cl.num_left_lanes = +0; }
+        if cl.num_right_lanes == -1 { cl.num_right_lanes = +0; }
+        pf.car_path_links.at(kk as N32).assume().* = cl;
+        j += +1;
+      }
+      ii += +1;
+    }
+
+    // Dead-end marking (same iterative <2-live-neighbour pruning as the
+    // reference fixed-point passes, processed as an exact work queue).
+    let live: Array[I32] = Array::new(pf.num_path_nodes as N32, +0);
+    let queue: Array[I32] = Array::empty;
+    let ii: I32 = +0;
+    while ii < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(ii as N32).assume();
+      live.at(ii as N32).assume().* = pn.num_links as I32;
+      ii += +1;
+    }
+    ii = +0;
+    while ii < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(ii as N32).assume();
+      if !pn.b_dead_end and live.get(ii as N32).assume() < +2 {
+        pn.b_dead_end = true;
+        pf.path_nodes.at(ii as N32).assume().* = pn;
+        queue.push_back(ii);
+      }
+      ii += +1;
+    }
+    let qi: N32 = 0;
+    while qi < queue.len() {
+      let u = queue.get(qi).assume();
+      qi += 1;
+      let up = pf.path_nodes.get(u as N32).assume();
+      let j: I32 = +0;
+      while j < (up.num_links as I32) {
+        let con = path_find_connected_node(&pf, (up.first_link + j) as I32);
+        let cn = pf.path_nodes.get(con as N32).assume();
+        if !cn.b_dead_end {
+          let lv = live.get(con as N32).assume() - +1;
+          live.at(con as N32).assume().* = lv;
+          if lv < +2 {
+            cn.b_dead_end = true;
+            pf.path_nodes.at(con as N32).assume().* = cn;
+            queue.push_back(con);
+          }
+        }
+        j += +1;
+      }
+    }
+  }
+
+  // Remove isolated ped nodes.
+  if path_kind == PATH_PED {
+    let mut_i = old_num_path_nodes;
+    while mut_i < pf.num_path_nodes {
+      let pn = pf.path_nodes.get(mut_i as N32).assume();
+      if pn.num_links == 0 {
+        let j = mut_i;
+        while j < pf.num_path_nodes - +1 {
+          let nextn = pf.path_nodes.get((j + +1) as N32).assume();
+          pf.path_nodes.at(j as N32).assume().* = nextn;
+          j += +1;
+        }
+        let cj = old_num_links;
+        while cj < pf.num_connections {
+          let node = path_find_connected_node(&pf, cj);
+          if node >= mut_i {
+            let oldc = pf.connections.get(cj as N32).assume();
+            pf.connections.at(cj as N32).assume().* = (oldc & 0xC000) | ((node - +1) as N32 & 0x3FFF);
+          }
+          cj += +1;
+        }
+        mut_i -= +1;
+        pf.num_path_nodes -= +1;
+      }
+      mut_i += +1;
+    }
+  }
+}
+
+fn count_flood_fill_groups(&pf: &PathFindState, path_kind: N32) {
+  let start: I32 = if path_kind == PATH_CAR { +0 } else { pf.num_car_path_nodes };
+  let end: I32 = if path_kind == PATH_CAR {
+    pf.num_car_path_nodes
+  } else { pf.num_car_path_nodes + pf.num_ped_path_nodes };
+
+  let i0 = start;
+  let ii = i0;
+  while ii < end {
+    let pn = pf.path_nodes.get(ii as N32).assume();
+    pn.group = +0;
+    pf.path_nodes.at(ii as N32).assume().* = pn;
+    ii += +1;
+  }
+
+  let n: N32 = 0;
+  let mut_continue = true;
+  while mut_continue {
+    n += 1;
+    // Look for unvisited node.
+    let found: I32 = -1;
+    let i = start;
+    let scanning = true;
+    while i < end and scanning {
+      if pf.path_nodes.get(i as N32).assume().group == +0 {
+        found = i;
+        scanning = false;
+      } else {
+        i += +1;
+      }
+    }
+    if found < +0 {
+      mut_continue = false;
+    } else {
+      let mut_node: I32 = found;
+      let firstn = pf.path_nodes.get(mut_node as N32).assume();
+      firstn.next_index = -1; // SetNext(nil)
+      firstn.group = i8_wrap(n as I32);
+      pf.path_nodes.at(mut_node as N32).assume().* = firstn;
+
+      while mut_node >= +0 {
+        let prev_idx = mut_node;
+        let prevn = pf.path_nodes.get(prev_idx as N32).assume();
+        let mut_next_ref = prevn.next_index;
+        let mut_next_path = path_of_ref(mut_next_ref);
+        let l = +0;
+        while l < (prevn.num_links as I32) {
+          let con = path_find_connected_node(&pf, (prevn.first_link + l) as I32);
+          let cn = pf.path_nodes.get(con as N32).assume();
+          if cn.group == +0 {
+            let mut_g = i8_wrap(n as I32);
+            if mut_g == +0 { mut_g = -128; } // INT8_MIN
+            cn.group = mut_g;
+            // SetNext(current node in list)
+            cn.next_index = if mut_next_path < +0 { -1 } else { ref_of_path(mut_next_path) };
+            pf.path_nodes.at(con as N32).assume().* = cn;
+            mut_next_path = con;
+          }
+          l += +1;
+        }
+        mut_node = mut_next_path;
+      }
+    }
+  }
+  pf.num_groups.at(path_kind).assume().* = n - 1;
+}
+
+/// CPathFind::PreparePathData.
+pub fn path_find_prepare_path_data(&pf: &PathFindState) {
+  pf.num_connections = +0;
+  pf.num_path_nodes = +0;
+  pf.num_car_path_links = +0;
+
+  let car_groups = pf.num_detached_car_node_groups;
+  let ped_groups = pf.num_detached_ped_node_groups;
+
+  prepare_path_data_for_type(&pf, PATH_CAR, car_groups);
+  pf.num_car_path_nodes = pf.num_path_nodes;
+  prepare_path_data_for_type(&pf, PATH_PED, ped_groups);
+  pf.num_ped_path_nodes = pf.num_path_nodes - pf.num_car_path_nodes;
+
+  count_flood_fill_groups(&pf, PATH_CAR);
+  count_flood_fill_groups(&pf, PATH_PED);
+
+  pf.info_for_tile_cars = Array::empty;
+  pf.info_for_tile_peds = Array::empty;
+  pf.detached_info_for_tile_cars = Array::empty;
+  pf.detached_info_for_tile_peds = Array::empty;
+  pf.temp_external_nodes = Array::empty;
+}
+
+// ---------------------------------------------------------------------------
+// Queries / flags
+// ---------------------------------------------------------------------------
+
+/// CPathFind::CalcRoadDensity.
+pub fn path_find_calc_road_density(&pf: &PathFindState, x: F32, y: F32) -> F32 {
+  let density: F32 = 0.0;
+  let i: I32 = +0;
+  while i < pf.num_car_path_nodes {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    if abs_local(path_node_get_x(&pn) - x) < 80.0
+      and abs_local(path_node_get_y(&pn) - y) < 80.0
+      and pn.num_links > 0 {
+      let j = +0;
+      while j < (pn.num_links as I32) {
+        let con = path_find_connected_node(&pf, (pn.first_link + j) as I32);
+        let np = pf.path_nodes.get(con as N32).assume();
+        let dist = vec3_length_2d(vec3_sub(
+          path_node_get_position(&pn), path_node_get_position(&np),
+        ));
+        let link = pf.car_path_connections.get((pn.first_link + j) as N32).assume();
+        let cl = pf.car_path_links.get(link as N32).assume();
+        density += (cl.num_left_lanes as F32) * dist;
+        density += (cl.num_right_lanes as F32) * dist;
+        j += +1;
+      }
+    }
+    i += +1;
+  }
+  density / 2500.0
+}
+
+/// CPathFind::TestForPedTrafficLight.
+pub fn path_find_test_for_ped_traffic_light(
+  &pf: &PathFindState, n1_idx: I32, n2_idx: I32,
+) -> Bool {
+  let n1 = pf.path_nodes.get(n1_idx as N32).assume();
+  let i: I32 = +0;
+  while i < (n1.num_links as I32) {
+    let con = path_find_connected_node(&pf, (n1.first_link + i) as I32);
+    if con == n2_idx {
+      return path_find_connection_has_traffic_light(&pf, (n1.first_link + i) as I32);
+    }
+    i += +1;
+  }
+  false
+}
+
+/// CPathFind::TestCrossesRoad.
+pub fn path_find_test_crosses_road(
+  &pf: &PathFindState, n1_idx: I32, n2_idx: I32,
+) -> Bool {
+  let n1 = pf.path_nodes.get(n1_idx as N32).assume();
+  let i: I32 = +0;
+  while i < (n1.num_links as I32) {
+    let con = path_find_connected_node(&pf, (n1.first_link + i) as I32);
+    if con == n2_idx {
+      return path_find_connection_crosses_road(&pf, (n1.first_link + i) as I32);
+    }
+    i += +1;
+  }
+  false
+}
+
+/// CPathFind::RemoveBadStartNode.  Returns the updated node count (reference
+/// mutates `*n` and shifts `nodes[]`).
+pub fn path_find_remove_bad_start_node(
+  &pf: &PathFindState, pos: Vec3, &nodes: &Array[I32], n: I32,
+) -> I32 {
+  if n < +2 { return n; }
+  let b0 = pf.path_nodes.get(nodes.get(0).assume() as N32).assume();
+  let b1 = pf.path_nodes.get(nodes.get(1).assume() as N32).assume();
+  let d1 = vec3_sub(path_node_get_position(&b1), pos);
+  let d0 = vec3_sub(path_node_get_position(&b0), pos);
+  let dp = vec2_dot(vec2_from_vec3(d1), vec2_from_vec3(d0));
+  if dp < 0.0 {
+    let mut_n = n - +1;
+    let i: I32 = +0;
+    while i < mut_n {
+      nodes.at(i as N32).assume().* = nodes.get((i + +1) as N32).assume();
+      i += +1;
+    }
+    mut_n
+  } else { n }
+}
+
+/// CPathFind::SetLinksBridgeLights (GTA_BRIDGE path; explicit flag update).
+pub fn path_find_set_links_bridge_lights(
+  &pf: &PathFindState, x1: F32, x2: F32, y1: F32, y2: F32, enable: Bool,
+) {
+  let i: I32 = +0;
+  while i < pf.num_car_path_links {
+    let cl = pf.car_path_links.get(i as N32).assume();
+    let pos = car_path_link_get_position(&cl);
+    if x1 < pos.x and pos.x < x2 and y1 < pos.y and pos.y < y2 {
+      cl.b_bridge_lights = enable;
+      pf.car_path_links.at(i as N32).assume().* = cl;
+    }
+    i += +1;
+  }
+}
+
+fn path_find_switch_off_node_and_neighbours_rec(
+  &pf: &PathFindState, node_id: I32, disable: Bool, depth: I32,
+) {
+  if depth > +512 { return; }
+  let pn = pf.path_nodes.get(node_id as N32).assume();
+  pn.b_disabled = disable;
+  pf.path_nodes.at(node_id as N32).assume().* = pn;
+  if pn.num_links < 3 {
+    let i: I32 = +0;
+    while i < (pn.num_links as I32) {
+      let next = path_find_connected_node(&pf, (pn.first_link + i) as I32);
+      let nn = pf.path_nodes.get(next as N32).assume();
+      if nn.b_disabled != disable and nn.num_links < 3 {
+        path_find_switch_off_node_and_neighbours_rec(&pf, next, disable, depth + +1);
+      }
+      i += +1;
+    }
+  }
+}
+
+/// CPathFind::SwitchOffNodeAndNeighbours.
+pub fn path_find_switch_off_node_and_neighbours(
+  &pf: &PathFindState, node_id: I32, disable: Bool,
+) {
+  path_find_switch_off_node_and_neighbours_rec(&pf, node_id, disable, +0);
+}
+
+/// CPathFind::SwitchRoadsOffInArea (car nodes).
+pub fn path_find_switch_roads_off_in_area(
+  &pf: &PathFindState,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32, disable: Bool,
+) {
+  let i: I32 = +0;
+  while i < pf.num_car_path_nodes {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let pos = path_node_get_position(&pn);
+    if x1 <= pos.x and pos.x <= x2 and y1 <= pos.y and pos.y <= y2
+      and z1 <= pos.z and pos.z <= z2 and disable != pn.b_disabled {
+      path_find_switch_off_node_and_neighbours(&pf, i, disable);
+    }
+    i += +1;
+  }
+}
+
+/// CPathFind::SwitchPedRoadsOffInArea.
+pub fn path_find_switch_ped_roads_off_in_area(
+  &pf: &PathFindState,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32, disable: Bool,
+) {
+  let i = pf.num_car_path_nodes;
+  while i < pf.num_path_nodes {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let pos = path_node_get_position(&pn);
+    if x1 <= pos.x and pos.x <= x2 and y1 <= pos.y and pos.y <= y2
+      and z1 <= pos.z and pos.z <= z2 and disable != pn.b_disabled {
+      path_find_switch_off_node_and_neighbours(&pf, i, disable);
+    }
+    i += +1;
+  }
+}
+
+/// CPathFind::SwitchRoadsInAngledArea (note reference type!=0 selects car
+/// nodes due to `// this is NOT PATH_CAR` inverted branch; preserved).
+pub fn path_find_switch_roads_in_angled_area(
+  &pf: &PathFindState,
+  x1: F32, y1: F32, z1_in: F32,
+  x2: F32, y2: F32, z2_in: F32,
+  length: F32, area_type: N32, mode: N32,
+) {
+  let first_node: I32;
+  let last_node: I32;
+  if area_type != 0 {
+    first_node = +0;
+    last_node = pf.num_car_path_nodes;
+  } else {
+    first_node = pf.num_car_path_nodes;
+    last_node = pf.num_path_nodes;
+  }
+  let mut_z1 = z1_in;
+  let mut_z2 = z2_in;
+  if mut_z1 > mut_z2 {
+    let tmp = mut_z2;
+    mut_z2 = mut_z1;
+    mut_z1 = tmp;
+  }
+  let mut_angle = general_get_radian_angle_between_points(x1, y1, x2, y2) + HALF_PI;
+  while mut_angle < 0.0 { mut_angle += TWO_PI; }
+  while mut_angle > TWO_PI { mut_angle -= TWO_PI; }
+  let v12 = vec2(x2 - x1, y2 - y1);
+  let len12 = vec2_length(v12);
+  let v12n = vec2(v12.x / len12, v12.y / len12);
+  let v23_raw = vec2(sin_f32(mut_angle) * length, -(cos_f32(mut_angle) * length));
+  let m23 = vec2_length(v23_raw);
+  let v23 = vec2(v23_raw.x / m23, v23_raw.y / m23);
+  let disable = mode == SWITCH_OFF;
+  let i = first_node;
+  while i < last_node {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let pos = path_node_get_position(&pn);
+    if pos.z < mut_z1 or pos.z > mut_z2 {
+      i += +1;
+      continue;
+    }
+    let d = vec2(pos.x - x1, pos.y - y1);
+    let mut_dot = vec2_dot(d, v12n);
+    if !(mut_dot < 0.0 or mut_dot > len12) {
+      mut_dot = vec2_dot(d, v23);
+      if !(mut_dot < 0.0 or mut_dot > length) {
+        if pn.b_disabled != disable {
+          path_find_switch_off_node_and_neighbours(&pf, i, disable);
+        }
+      }
+    }
+    i += +1;
+  }
+}
+
+fn mark_between_levels_rec(&pf: &PathFindState, node_id: I32, depth: I32) {
+  if depth > +512 { return; }
+  let pn = pf.path_nodes.get(node_id as N32).assume();
+  pn.b_between_levels = true;
+  pf.path_nodes.at(node_id as N32).assume().* = pn;
+  if pn.num_links < 3 {
+    let i: I32 = +0;
+    while i < (pn.num_links as I32) {
+      let next = path_find_connected_node(&pf, (pn.first_link + i) as I32);
+      let nn = pf.path_nodes.get(next as N32).assume();
+      if !nn.b_between_levels and nn.num_links < 3 {
+        mark_between_levels_rec(&pf, next, depth + +1);
+      }
+      i += +1;
+    }
+  }
+}
+
+/// CPathFind::MarkRoadsBetweenLevelsNodeAndNeighbours.
+pub fn path_find_mark_roads_between_levels_node_and_neighbours(
+  &pf: &PathFindState, node_id: I32,
+) {
+  mark_between_levels_rec(&pf, node_id, +0);
+}
+
+/// CPathFind::MarkRoadsBetweenLevelsInArea.
+pub fn path_find_mark_roads_between_levels_in_area(
+  &pf: &PathFindState,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32,
+) {
+  let i: I32 = +0;
+  while i < pf.num_path_nodes {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let pos = path_node_get_position(&pn);
+    if x1 < pos.x and pos.x < x2 and y1 < pos.y and pos.y < y2
+      and z1 < pos.z and pos.z < z2 {
+      path_find_mark_roads_between_levels_node_and_neighbours(&pf, i);
+    }
+    i += +1;
+  }
+}
+
+/// CPathFind::PedMarkRoadsBetweenLevelsInArea.
+pub fn path_find_ped_mark_roads_between_levels_in_area(
+  &pf: &PathFindState,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32,
+) {
+  let i = pf.num_car_path_nodes;
+  while i < pf.num_path_nodes {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let pos = path_node_get_position(&pn);
+    if x1 < pos.x and pos.x < x2 and y1 < pos.y and pos.y < y2
+      and z1 < pos.z and pos.z < z2 {
+      path_find_mark_roads_between_levels_node_and_neighbours(&pf, i);
+    }
+    i += +1;
+  }
+}
+
+/// CPathFind::FindNodeClosestToCoors.
+pub fn path_find_find_node_closest_to_coors(
+  &pf: &PathFindState,
+  coors: Vec3, path_kind: N32, dist_limit: F32,
+  ignore_disabled: Bool, ignore_between_levels: Bool,
+  ignore_selected: Bool, water_path: Bool,
+) -> I32 {
+  let first_node: I32 = if path_kind == PATH_CAR { +0 } else { pf.num_car_path_nodes };
+  let last_node: I32 = if path_kind == PATH_CAR { pf.num_car_path_nodes } else { pf.num_path_nodes };
+  let closest_dist: F32 = 10000.0;
+  let closest_node: I32 = +0;
+  let i = first_node;
+  while i < last_node {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    if !(ignore_disabled and pn.b_disabled)
+      and !(ignore_between_levels and pn.b_between_levels)
+      and !(ignore_selected and pn.b_selected)
+      and water_path == pn.b_water_path {
+      let dist = abs_local(path_node_get_x(&pn) - coors.x)
+        + abs_local(path_node_get_y(&pn) - coors.y)
+        + 3.0 * abs_local(path_node_get_z(&pn) - coors.z);
+      if dist < closest_dist {
+        closest_dist = dist;
+        closest_node = i;
+      }
+    }
+    i += +1;
+  }
+  if closest_dist < dist_limit { closest_node } else { -1 }
+}
+
+/// CPathFind::FindNodeClosestToCoorsFavourDirection.
+pub fn path_find_find_node_closest_to_coors_favour_direction(
+  &pf: &PathFindState, coors: Vec3, path_kind: N32, dir_x_in: F32, dir_y_in: F32,
+) -> I32 {
+  let dir_v = vec2(dir_x_in, dir_y_in);
+  let dir_len = vec2_length(dir_v);
+  let dir_x = if dir_len > 0.0 { dir_v.x / dir_len } else { 0.0 };
+  let dir_y = if dir_len > 0.0 { dir_v.y / dir_len } else { 0.0 };
+  let first_node: I32 = if path_kind == PATH_CAR { +0 } else { pf.num_car_path_nodes };
+  let last_node: I32 = if path_kind == PATH_CAR { pf.num_car_path_nodes } else { pf.num_path_nodes };
+  let closest_dist: F32 = 10000.0;
+  let closest_node: I32 = +0;
+  let i = first_node;
+  while i < last_node {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let dx = path_node_get_x(&pn) - coors.x;
+    let dy = path_node_get_y(&pn) - coors.y;
+    let mut_dist = abs_local(dx) + abs_local(dy)
+      + 3.0 * abs_local(path_node_get_z(&pn) - coors.z);
+    if mut_dist < closest_dist {
+      let v = vec2(dx, dy);
+      let len = vec2_length(v);
+      let ndx = if len > 0.0 { v.x / len } else { 0.0 };
+      let ndy = if len > 0.0 { v.y / len } else { 0.0 };
+      mut_dist -= (ndx * dir_x + ndy * dir_y - 1.0) * 20.0;
+      if mut_dist < closest_dist {
+        closest_dist = mut_dist;
+        closest_node = i;
+      }
+    }
+    i += +1;
+  }
+  closest_node
+}
+
+/// CPathFind::FindNodePairClosestToCoors.
+pub fn path_find_find_node_pair_closest_to_coors(
+  &pf: &PathFindState,
+  coors: Vec3, path_kind: N32, min_dist: F32, max_dist: F32,
+  ignore_disabled: Bool, ignore_between_levels: Bool, water_path: Bool,
+) -> (I32, I32, F32) {
+  let first_node: I32 = if path_kind == PATH_CAR { +0 } else { pf.num_car_path_nodes };
+  let last_node: I32 = if path_kind == PATH_CAR { pf.num_car_path_nodes } else { pf.num_path_nodes };
+  let closest_dist: F32 = 10000.0;
+  let closest_node: I32 = +0;
+  let closest_connected_node: I32 = +0;
+  let i = first_node;
+  while i < last_node {
+    let pn = pf.path_nodes.get(i as N32).assume();
+    let skip_i = (ignore_disabled and pn.b_disabled)
+      or (ignore_between_levels and pn.b_between_levels)
+      or (water_path != pn.b_water_path);
+    if !skip_i {
+      let dist = abs_local(path_node_get_x(&pn) - coors.x)
+        + abs_local(path_node_get_y(&pn) - coors.y)
+        + 3.0 * abs_local(path_node_get_z(&pn) - coors.z);
+      if dist < closest_dist {
+        let j = +0;
+        while j < (pn.num_links as I32) {
+          let connected_node = path_find_connected_node(&pf, (pn.first_link + j) as I32);
+          let cn = pf.path_nodes.get(connected_node as N32).assume();
+          let skip_c = (ignore_disabled and cn.b_disabled)
+            or (ignore_between_levels and cn.b_between_levels)
+            or (water_path != cn.b_water_path);
+          if !skip_c {
+            let seg = vec3_sub(path_node_get_position(&cn), path_node_get_position(&pn));
+            if vec3_length(seg) > min_dist {
+              closest_dist = dist;
+              closest_node = i;
+              closest_connected_node = connected_node;
+            }
+          }
+          j += +1;
+        }
+      }
+    }
+    i += +1;
+  }
+  if closest_dist < max_dist {
+    let n1 = pf.path_nodes.get(closest_node as N32).assume();
+    let n2 = pf.path_nodes.get(closest_connected_node as N32).assume();
+    let mut_dir = vec3(
+      path_node_get_x(&n2) - path_node_get_x(&n1),
+      path_node_get_y(&n2) - path_node_get_y(&n1),
+      0.0,
+    );
+    let len = vec3_length(mut_dir);
+    let dx = if len > 0.0 { mut_dir.x / len } else { 0.0 };
+    let dy = if len > 0.0 { mut_dir.y / len } else { 0.0 };
+    let angle = atan2_f32(-dx, dy) * (180.0 / PI);
+    (closest_node, closest_connected_node, angle)
+  } else {
+    (-1, -1, 0.0)
+  }
+}
+
+/// CPathFind::FindNthNodeClosestToCoors.
+pub fn path_find_find_nth_node_closest_to_coors(
+  &pf: &PathFindState,
+  coors: Vec3, path_kind: N32, dist_limit: F32,
+  ignore_disabled: Bool, ignore_between_levels: Bool,
+  n_in: I32, water_path: Bool,
+) -> I32 {
+  let first_node: I32 = if path_kind == PATH_CAR { +0 } else { pf.num_car_path_nodes };
+  let last_node: I32 = if path_kind == PATH_CAR { pf.num_car_path_nodes } else { pf.num_path_nodes };
+  let i0 = first_node;
+  while i0 < last_node {
+    let pn = pf.path_nodes.get(i0 as N32).assume();
+    pn.b_selected = false;
+    pf.path_nodes.at(i0 as N32).assume().* = pn;
+    i0 += +1;
+  }
+  let mut_n = n_in;
+  while mut_n > +0 {
+    let idx = path_find_find_node_closest_to_coors(
+      &pf, coors, path_kind, dist_limit,
+      ignore_disabled, ignore_between_levels, true, water_path,
+    );
+    if idx < +0 { return -1; }
+    let pn = pf.path_nodes.get(idx as N32).assume();
+    pn.b_selected = true;
+    pf.path_nodes.at(idx as N32).assume().* = pn;
+    mut_n -= +1;
+  }
+  path_find_find_node_closest_to_coors(
+    &pf, coors, path_kind, dist_limit,
+    ignore_disabled, ignore_between_levels, true, water_path,
+  )
+}
+
+/// CPathFind::FindNodeCoorsForScript.
+pub fn path_find_find_node_coors_for_script(&pf: &PathFindState, id: I32) -> Vec3 {
+  let pn = pf.path_nodes.get(id as N32).assume();
+  if !path_node_has_divider(&pn) or pn.num_links == 0 {
+    return path_node_get_position(&pn);
+  }
+  let con = path_find_connected_node(&pf, pn.first_link);
+  let cn = pf.path_nodes.get(con as N32).assume();
+  let mut_dir = vec2(
+    path_node_get_x(&cn) - path_node_get_x(&pn),
+    path_node_get_y(&cn) - path_node_get_y(&pn),
+  );
+  let len = vec2_length(mut_dir);
+  let dx = if len > 0.0 { mut_dir.x / len } else { 0.0 };
+  let dy = if len > 0.0 { mut_dir.y / len } else { 0.0 };
+  let fx = if dx < 0.0 { -dx } else { dx };
+  let fy = if dx < 0.0 { -dy } else { dy };
+  let off = LANE_WIDTH / 2.0 + path_node_get_divider_width(&pn);
+  vec3(
+    path_node_get_x(&pn) + (-fy) * off,
+    path_node_get_y(&pn) + fx * off,
+    path_node_get_z(&pn),
+  )
+}
+
+/// CPathFind::FindNodeOrientationForCarPlacement (degrees).
+pub fn path_find_find_node_orientation_for_car_placement(
+  &pf: &PathFindState, node_id: I32,
+) -> F32 {
+  let pn = pf.path_nodes.get(node_id as N32).assume();
+  if pn.num_links == 0 { return 0.0; }
+  let con = path_find_connected_node(&pf, pn.first_link);
+  let cn = pf.path_nodes.get(con as N32).assume();
+  let mut_dir = vec3_sub(path_node_get_position(&cn), path_node_get_position(&pn));
+  mut_dir.z = 0.0;
+  let len = vec3_length(mut_dir);
+  let dx = if len > 0.0 { mut_dir.x / len } else { 0.0 };
+  let dy = if len > 0.0 { mut_dir.y / len } else { 0.0 };
+  atan2_f32(-dx, dy) * (180.0 / PI)
+}
+
+/// CPathFind::FindNodeOrientationForCarPlacementFacingDestination (degrees).
+pub fn path_find_find_node_orientation_for_car_placement_facing_destination(
+  &pf: &PathFindState, node_id: I32, x: F32, y: F32, towards: Bool,
+) -> F32 {
+  let pn = pf.path_nodes.get(node_id as N32).assume();
+  let target_raw = vec3(x - path_node_get_x(&pn), y - path_node_get_y(&pn), 0.0);
+  let tlen = vec3_length(target_raw);
+  let target_dir = vec3(
+    if tlen > 0.0 { target_raw.x / tlen } else { 0.0 },
+    if tlen > 0.0 { target_raw.y / tlen } else { 0.0 },
+    0.0,
+  );
+  if pn.num_links == 0 { return 0.0; }
+  let mut_best_node = path_find_connected_node(&pf, pn.first_link);
+  let mut_best_dot: F32 = if towards { -2.0 } else { 2.0 };
+  let i: I32 = +0;
+  while i < (pn.num_links as I32) {
+    let con = path_find_connected_node(&pf, (pn.first_link + i) as I32);
+    let cn = pf.path_nodes.get(con as N32).assume();
+    let mut_dir = vec3_sub(path_node_get_position(&cn), path_node_get_position(&pn));
+    mut_dir.z = 0.0;
+    let len = vec3_length(mut_dir);
+    let dx = if len > 0.0 { mut_dir.x / len } else { 0.0 };
+    let dy = if len > 0.0 { mut_dir.y / len } else { 0.0 };
+    let angle = dx * target_dir.x + dy * target_dir.y;
+    if towards {
+      if angle > mut_best_dot {
+        mut_best_dot = angle;
+        mut_best_node = con;
+      }
+    } else {
+      if angle < mut_best_dot {
+        mut_best_dot = angle;
+        mut_best_node = con;
+      }
+    }
+    i += +1;
+  }
+  let best = pf.path_nodes.get(mut_best_node as N32).assume();
+  let mut_dir = vec3_sub(path_node_get_position(&best), path_node_get_position(&pn));
+  mut_dir.z = 0.0;
+  let len = vec3_length(mut_dir);
+  let dx = if len > 0.0 { mut_dir.x / len } else { 0.0 };
+  let dy = if len > 0.0 { mut_dir.y / len } else { 0.0 };
+  atan2_f32(-dx, dy) * (180.0 / PI)
+}
+
+/// CPathFind::GenerateCarCreationCoors (explicit GeneralRand state).
+pub fn path_find_generate_car_creation_coors(
+  &pf: &PathFindState,
+  &rand: &GeneralRand,
+  x: F32, y: F32, dir_x: F32, dir_y: F32,
+  spawn_dist: F32, angle_limit: F32, forward: Bool,
+  ignore_disabled: Bool,
+) -> Option[(Vec3, I32, I32, F32)] {
+  if pf.num_car_path_nodes == +0 { return None(); }
+  let i: I32 = +0;
+  while i < +500 {
+    let node1 = ((general_rand_get(&rand) >> 3) % (pf.num_car_path_nodes as N32)) as I32;
+    let n1 = pf.path_nodes.get(node1 as N32).assume();
+    let skip1 = n1.b_disabled and !ignore_disabled;
+    let p1 = path_node_get_position(&n1);
+    let ddx = p1.x - x;
+    let ddy = p1.y - y;
+    let dist1 = (ddx * ddx + ddy * ddy).sqrt();
+    let limit1 = max_f32(spawn_dist + 70.0, spawn_dist * 1.7);
+    if !skip1 and dist1 < limit1 {
+      let d1 = if n1.b_water_path { dist1 - spawn_dist * 1.5 } else { dist1 - spawn_dist };
+      let j = +0;
+      while j < (n1.num_links as I32) {
+        let node2 = path_find_connected_node(&pf, (n1.first_link + j) as I32);
+        let n2 = pf.path_nodes.get(node2 as N32).assume();
+        let skip2 = n2.b_disabled and !ignore_disabled;
+        if !skip2 {
+          let p2 = path_node_get_position(&n2);
+          let d2x = p2.x - x;
+          let d2y = p2.y - y;
+          let dist2 = (d2x * d2x + d2y * d2y).sqrt();
+          let d2 = if n2.b_water_path { dist2 - spawn_dist * 1.5 } else { dist2 - spawn_dist };
+          if d1 * d2 < 0.0 {
+            let f2 = abs_local(d1) / (abs_local(d1) + abs_local(d2));
+            let f1 = 1.0 - f2;
+            let pos = vec3(
+              p1.x * f1 + p2.x * f2,
+              p1.y * f1 + p2.y * f2,
+              p1.z * f1 + p2.z * f2,
+            );
+            let mut_dx = pos.x - x;
+            let mut_dy = pos.y - y;
+            let mlen = (mut_dx * mut_dx + mut_dy * mut_dy).sqrt();
+            if mlen > 0.0 {
+              mut_dx = mut_dx / mlen;
+              mut_dy = mut_dy / mlen;
+            }
+            let dot = mut_dx * dir_x + mut_dy * dir_y;
+            if (forward and dot > angle_limit) or (!forward and dot <= angle_limit) {
+              return Some((pos, node1, node2, f2));
+            }
+          }
+        }
+        j += +1;
+      }
+    }
+    i += +1;
+  }
+  None()
+}
+
+/// CPathFind::FindNextNodeWandering.  `los_check` supplies the world
+/// line-of-sight test (`CWorld::GetIsLineOfSightClear`) explicitly; pass
+/// `true` for all-clear in pure path tests.  Returns
+/// `(next_node_index, next_dir, used_node_index)`; `next_node_index == -1`
+/// falls back to `node` as in the reference (`*nextNode = 0` then `node`).
+pub fn path_find_find_next_node_wandering(
+  &pf: &PathFindState,
+  path_kind: N32, coors: Vec3, last_node: I32,
+  cur_dir: N32, los_clear: Bool,
+) -> (I32, N32) {
+  let mut_node = last_node;
+  if last_node < +0 {
+    mut_node = path_find_find_node_closest_to_coors(
+      &pf, coors, path_kind, 999999.88, false, false, false, false,
+    );
+  } else {
+    let ln = pf.path_nodes.get(last_node as N32).assume();
+    let diff = vec3_sub(coors, path_node_get_position(&ln));
+    if (diff.x * diff.x + diff.y * diff.y + diff.z * diff.z) > 7.0 {
+      mut_node = path_find_find_node_closest_to_coors(
+        &pf, coors, path_kind, 999999.88, false, false, false, false,
+      );
+    }
+  }
+  if mut_node < +0 { return (-1, 0); }
+  let node = pf.path_nodes.get(mut_node as N32).assume();
+  let vcur = vec2(
+    sin_f32((cur_dir as F32) * PI / 4.0),
+    cos_f32((cur_dir as F32) * PI / 4.0),
+  );
+  let mut_next: I32 = -1;
+  let mut_dir_out: N32 = 0;
+  let mut_best_dot: F32 = -999999.0;
+  let i: I32 = +0;
+  while i < (node.num_links as I32) {
+    let next = path_find_connected_node(&pf, (node.first_link + i) as I32);
+    let nn = pf.path_nodes.get(next as N32).assume();
+    let skip = (!node.b_disabled and nn.b_disabled) or !los_clear;
+    if !skip {
+      let mut_nd = vec3_sub(path_node_get_position(&nn), path_node_get_position(&node));
+      let len = vec3_length(mut_nd);
+      let nx = if len > 0.0 { mut_nd.x / len } else { 0.0 };
+      let ny = if len > 0.0 { mut_nd.y / len } else { 0.0 };
+      let dot = nx * vcur.x + ny * vcur.y;
+      if dot >= mut_best_dot {
+        mut_best_dot = dot;
+        mut_next = next;
+        // direction is 0,2,4,6 for north,east,south,west (plus diagonals)
+        if nx < 0.0 {
+          if 2.0 * abs_local(ny) < -nx { mut_dir_out = 6; } else { if -2.0 * nx < ny { mut_dir_out = 0; } else { if 2.0 * nx > ny { mut_dir_out = 4; } else { if ny > 0.0 { mut_dir_out = 7; } else { mut_dir_out = 5; } } } }
+        } else {
+          if 2.0 * abs_local(ny) < nx { mut_dir_out = 2; } else { if 2.0 * nx < ny { mut_dir_out = 0; } else { if -2.0 * nx > ny { mut_dir_out = 4; } else { if ny > 0.0 { mut_dir_out = 1; } else { mut_dir_out = 3; } } } }
+        }
+      }
+    }
+    i += +1;
+  }
+  if mut_next < +0 {
+    (mut_node, 0)
+  } else {
+    (mut_next, mut_dir_out)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DoPathSearch / TestCoorsCloseness
+// ---------------------------------------------------------------------------
+
+fn search_add_node_to_list(&pf: &PathFindState, path_idx: I32, list_id: I32) {
+  let bucket = (list_id & +0x1FF) as N32;
+  let head = pf.search_nodes.get(bucket).assume();
+  let head_next = head.next_index;
+  let pn = pf.path_nodes.get(path_idx as N32).assume();
+  pn.next_index = head_next;
+  pn.prev_index = bucket as I32;
+  pf.path_nodes.at(path_idx as N32).assume().* = pn;
+  if head_next >= +0 {
+    // head_next is ref encoding (path node +512)
+    let next_path = path_of_ref(head_next);
+    if next_path >= +0 {
+      let np = pf.path_nodes.get(next_path as N32).assume();
+      np.prev_index = ref_of_path(path_idx);
+      pf.path_nodes.at(next_path as N32).assume().* = np;
+    }
+  }
+  let mut_head = pf.search_nodes.get(bucket).assume();
+  mut_head.next_index = ref_of_path(path_idx);
+  pf.search_nodes.at(bucket).assume().* = mut_head;
+  let pn2 = pf.path_nodes.get(path_idx as N32).assume();
+  pn2.distance = list_id;
+  pf.path_nodes.at(path_idx as N32).assume().* = pn2;
+}
+
+fn search_remove_node_from_list(&pf: &PathFindState, path_idx: I32) {
+  let pn = pf.path_nodes.get(path_idx as N32).assume();
+  let prev_ref = pn.prev_index;
+  let next_ref = pn.next_index;
+  // prev->SetNext(next)
+  if prev_ref >= +0 {
+    if prev_ref < +512 {
+      let head = pf.search_nodes.get(prev_ref as N32).assume();
+      head.next_index = next_ref;
+      pf.search_nodes.at(prev_ref as N32).assume().* = head;
+    } else {
+      let pi = prev_ref - +512;
+      let pp = pf.path_nodes.get(pi as N32).assume();
+      pp.next_index = next_ref;
+      pf.path_nodes.at(pi as N32).assume().* = pp;
+    }
+  }
+  if next_ref >= +0 {
+    let np_idx = path_of_ref(next_ref);
+    if np_idx >= +0 {
+      let np = pf.path_nodes.get(np_idx as N32).assume();
+      np.prev_index = prev_ref;
+      pf.path_nodes.at(np_idx as N32).assume().* = np;
+    }
+  }
+}
+
+pub struct* PathSearchResult(pub {
+  num_nodes: I32,
+  dist: F32,
+  nodes: Array[I32],
+});
+
+/// CPathFind::DoPathSearch.  `nodes` is returned in `PathSearchResult` as
+/// path-node indices (reVC writes CPathNode* into caller array). Returns
+/// count and distance (pDist = 100000.0 when unreachable, 0 when same node).
+pub fn path_find_do_path_search(
+  &pf: &PathFindState,
+  path_kind: N32,
+  start: Vec3, start_node_id_in: I32,
+  target: Vec3, max_num_nodes: I32,
+  dist_limit: F32, target_node_id_in: I32,
+) -> PathSearchResult {
+  let out: Array[I32] = Array::empty;
+  let mut_target_id = target_node_id_in;
+  if mut_target_id < +0 {
+    mut_target_id = path_find_find_node_closest_to_coors(
+      &pf, target, path_kind, dist_limit, false, false, false, false,
+    );
+  }
+  if mut_target_id < +0 {
+    return PathSearchResult({ num_nodes: +0, dist: 100000.0, nodes: out });
+  }
+  let mut_start_id = start_node_id_in;
+  if mut_start_id < +0 {
+    mut_start_id = path_find_find_node_closest_to_coors(
+      &pf, start, path_kind, 999999.88, false, false, false, false,
+    );
+  }
+  if mut_start_id < +0 {
+    return PathSearchResult({ num_nodes: +0, dist: 100000.0, nodes: out });
+  }
+  if mut_start_id == mut_target_id {
+    return PathSearchResult({ num_nodes: +0, dist: 0.0, nodes: out });
+  }
+  let sn = pf.path_nodes.get(mut_start_id as N32).assume();
+  let tn = pf.path_nodes.get(mut_target_id as N32).assume();
+  if sn.group != tn.group {
+    return PathSearchResult({ num_nodes: +0, dist: 100000.0, nodes: out });
+  }
+
+  let si = +0;
+  while si < +512 {
+    let h = pf.search_nodes.get(si as N32).assume();
+    h.next_index = -1;
+    pf.search_nodes.at(si as N32).assume().* = h;
+    si += +1;
+  }
+  search_add_node_to_list(&pf, mut_target_id, +0);
+  let nodes_to_clear: Array[I32] = Array::empty;
+  nodes_to_clear.push_back(mut_target_id);
+
+  let num_paths_found: I32 = +0;
+  let i: N32 = 0;
+  let mut_guard = +0;
+  while num_paths_found == +0 and mut_guard < +1000000 {
+    mut_guard += +1;
+    // iterate nodes in bucket i
+    let mut_ref = pf.search_nodes.get(i).assume().next_index;
+    while mut_ref >= +0 {
+      let node_idx = path_of_ref(mut_ref);
+      if node_idx < +0 { mut_ref = -1; } else {
+        let node = pf.path_nodes.get(node_idx as N32).assume();
+        if node_idx == mut_start_id { num_paths_found = +1; }
+        let j: I32 = +0;
+        while j < (node.num_links as I32) {
+          let next = path_find_connected_node(&pf, (node.first_link + j) as I32);
+          let ndist = node.distance + (pf.distances.get((node.first_link + j) as N32).assume() as I32);
+          let nn = pf.path_nodes.get(next as N32).assume();
+          if ndist < nn.distance {
+            if nn.distance != MAX_DIST {
+              search_remove_node_from_list(&pf, next);
+            }
+            if nn.distance == MAX_DIST {
+              nodes_to_clear.push_back(next);
+            }
+            search_add_node_to_list(&pf, next, ndist);
+          }
+          j += +1;
+        }
+        // Remove node from list; next ref changes via node.next
+        let next_ref_after = pf.path_nodes.get(node_idx as N32).assume().next_index;
+        search_remove_node_from_list(&pf, node_idx);
+        mut_ref = next_ref_after;
+      }
+    }
+    i = (i + 1) & 0x1FF;
+  }
+
+  let mut_cur = mut_start_id;
+  let start_dist = pf.path_nodes.get(mut_start_id as N32).assume().distance as F32;
+  out.push_back(mut_cur);
+  let trace_guard = +0;
+  while out.len() < (max_num_nodes as N32) and mut_cur != mut_target_id and trace_guard < +100000 {
+    let cur_node = pf.path_nodes.get(mut_cur as N32).assume();
+    let found_next: I32 = -1;
+    let i2 = +0;
+    while i2 < (cur_node.num_links as I32) and found_next < +0 {
+      let next = path_find_connected_node(&pf, (cur_node.first_link + i2) as I32);
+      let d = pf.distances.get((cur_node.first_link + i2) as N32).assume() as I32;
+      let nn = pf.path_nodes.get(next as N32).assume();
+      if cur_node.distance - d == nn.distance {
+        found_next = next;
+      }
+      i2 += +1;
+    }
+    if found_next < +0 { break; }
+    mut_cur = found_next;
+    out.push_back(mut_cur);
+  }
+
+  let ci = +0;
+  while ci < (nodes_to_clear.len() as I32) {
+    let idx = nodes_to_clear.get(ci as N32).assume();
+    let pn = pf.path_nodes.get(idx as N32).assume();
+    pn.distance = MAX_DIST;
+    pf.path_nodes.at(idx as N32).assume().* = pn;
+    ci += +1;
+  }
+  PathSearchResult({ num_nodes: out.len() as I32, dist: start_dist, nodes: out })
+}
+
+/// CPathFind::TestCoorsCloseness (FIX_BUGS generation multiplier = 1.0;
+/// callers with camera scale multiply the threshold externally or pass
+/// `generation_dist_multiplier` in `test_coors_closeness_scaled`).
+pub fn path_find_test_coors_closeness(
+  &pf: &PathFindState,
+  target: Vec3, path_kind: N32, start: Vec3, generation_dist_multiplier: F32,
+) -> Bool {
+  let res = if path_kind == PATH_CAR {
+    path_find_do_path_search(&pf, path_kind, start, -1, target, +32, 999999.88, -1)
+  } else {
+    path_find_do_path_search(&pf, path_kind, start, -1, target, +0, 50.0, -1)
+  };
+  if path_kind == PATH_CAR {
+    res.dist < 150.0 * generation_dist_multiplier
+  } else {
+    res.dist < 100.0 * generation_dist_multiplier
+  }
+}
+
+fn buf_read_u8(&buf: &Buffer, off: N32) -> N32 {
+  let word = buf.load_u32(off / 4).or_use(0);
+  (word >> ((off & 3) * 8)) & 0xFF
+}
+fn buf_write_u8(&buf: &Buffer, off: N32, val: N32) {
+  let wi = off / 4;
+  let shift = (off & 3) * 8;
+  let word = buf.load_u32(wi).or_use(0);
+  let mask = (0xFF as N32) << shift;
+  let nw = (word & (0xFFFFFFFF ^ mask)) | ((val & 0xFF) << shift);
+  let _ = buf.store_u32(wi, nw);
+}
+
+/// CPathFind::Save (writes disabled and between-levels bitsets into buf at
+/// offset 0; returns byte size = 2*n).  `buf` must have at least 2*n bytes.
+pub fn path_find_save(&pf: &PathFindState, &buf: &Buffer) -> N32 {
+  let n = (pf.num_path_nodes as N32) / 8 + 1;
+  let i: N32 = 0;
+  let count = pf.num_path_nodes as N32;
+  while i < count {
+    let off = i / 8;
+    let bit = (1 << (i & 7)) as N32;
+    let cur = buf_read_u8(&buf, off);
+    let pn = pf.path_nodes.get(i).assume();
+    let val = if pn.b_disabled { cur | bit } else { cur & (0xFF ^ bit) };
+    buf_write_u8(&buf, off, val);
+    i += 1;
+  }
+  let i2: N32 = 0;
+  while i2 < count {
+    let off = (i2 / 8) + n;
+    let bit = (1 << (i2 & 7)) as N32;
+    let cur = buf_read_u8(&buf, off);
+    let pn = pf.path_nodes.get(i2).assume();
+    let val = if pn.b_between_levels { cur | bit } else { cur & (0xFF ^ bit) };
+    buf_write_u8(&buf, off, val);
+    i2 += 1;
+  }
+  n * 2
+}
+
+/// CPathFind::Load.
+pub fn path_find_load(&pf: &PathFindState, &buf: &Buffer, _size: N32) {
+  let n = (pf.num_path_nodes as N32) / 8 + 1;
+  let count = pf.num_path_nodes as N32;
+  let i: N32 = 0;
+  while i < count {
+    let v = buf_read_u8(&buf, i / 8);
+    let pn = pf.path_nodes.get(i).assume();
+    pn.b_disabled = (v & (1 << (i & 7))) != 0;
+    pf.path_nodes.at(i).assume().* = pn;
+    i += 1;
+  }
+  let i2: N32 = 0;
+  while i2 < count {
+    let v = buf_read_u8(&buf, (i2 / 8) + n);
+    let pn = pf.path_nodes.get(i2).assume();
+    pn.b_between_levels = (v & (1 << (i2 & 7))) != 0;
+    pf.path_nodes.at(i2).assume().* = pn;
+    i2 += 1;
+  }
+}
+
+/// CPathFind::TakeWidthIntoAccountForWandering.
+pub fn path_find_take_width_into_account_for_wandering(
+  &next_node: &PathNode, random: N32,
+) -> Vec3 {
+  let pos = path_node_get_position(&next_node);
+  let new_x = path_node_get_ped_node_width(&next_node) * (((random % 16) as F32) - 7.0) + pos.x;
+  let new_y = path_node_get_ped_node_width(&next_node)
+    * ((((random / 16) % 16) as F32) - 7.0) + pos.y;
+  vec3(new_x, new_y, pos.z)
+}
+
+/// CPathFind::TakeWidthIntoAccountForCoors.
+pub fn path_find_take_width_into_account_for_coors(
+  &node1: &PathNode, &node2: &PathNode, random: N32, x: F32, y: F32,
+) -> (F32, F32) {
+  let w = (min_n32(node1.width, node2.width) as F32) * WIDTH_TO_PED_NODE_WIDTH;
+  let nx = x + w * (((random % 16) as F32) - 7.0);
+  let ny = y + w * ((((random / 16) % 16) as F32) - 7.0);
+  (nx, ny)
+}

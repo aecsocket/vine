@@ -1,0 +1,499 @@
+/// reVC `control/TrafficLights.cpp` / `TrafficLights.h`.
+///
+/// Timing/cycle state is explicit via `time_ms` arguments (no CTimer/Weather
+/// globals); `bGreenLightsCheat` and `CWeather::Wind` are explicit parameters.
+/// Traffic-light entity→path link scanning uses explicit `TrafficLightRef`
+/// records (position/orientation/model index) instead of CWorld sector walks.
+/// Visual light rendering (`DisplayActualLight` corona/shadow/point-light
+/// hooks) is split into a pure display-state helper; renderer registration
+/// hooks remain deferred (no Corona/Shadow subsystems yet).
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Vec2, Mat4, vec2, vec3, vec3_sub, vec2_dot, vec3_length_sq_2d,
+  mat4_transform_point, abs_f32,
+};
+use #revc::entities::entity::STATUS_PHYSICS;
+use #revc::control::path_find::{
+  PathFindState, PATH_CAR, PATH_PED, PATHNODESIZE,
+  path_find_connected_node, path_find_connection_crosses_road,
+  path_find_connection_set_traffic_light, general_get_atan_of_xy,
+  car_path_link_get_position, car_path_link_get_direction,
+  path_node_get_x, path_node_get_y, path_node_get_z, path_node_get_position,
+};
+use #revc::control::auto_pilot::{
+  AutoPilot, auto_pilot_new,
+};
+
+// ---------------------------------------------------------------------------
+// Enums (TrafficLights.h)
+// ---------------------------------------------------------------------------
+
+pub const PED_LIGHTS_WALK: N32 = 0;
+pub const PED_LIGHTS_WALK_BLINK: N32 = 1;
+pub const PED_LIGHTS_DONT_WALK: N32 = 2;
+
+pub const CAR_LIGHTS_GREEN: N32 = 0;
+pub const CAR_LIGHTS_YELLOW: N32 = 1;
+pub const CAR_LIGHTS_RED: N32 = 2;
+pub const CAR_LIGHTS_NONE: N32 = 3;
+
+// Traffic light model kinds (matching CModelInfo model indices).
+pub const TRAFFIC_MODEL_NONE: N32 = 0;
+pub const TRAFFIC_MODEL_STANDARD: N32 = 1;
+pub const TRAFFIC_MODEL_VERTICAL: N32 = 2;
+pub const TRAFFIC_MODEL_MIAMI: N32 = 3;
+pub const TRAFFIC_MODEL_TWOVERTICAL: N32 = 4;
+
+/// Model-index handles used by the traffic-light helpers (reVC MI_* globals).
+pub struct* TrafficLightModelIds(pub {
+  trafficlights: I32,
+  trafficlights_vertical: I32,
+  trafficlights_miami: I32,
+  trafficlights_twovertical: I32,
+});
+
+pub fn traffic_light_model_ids_new() -> TrafficLightModelIds {
+  TrafficLightModelIds({
+    trafficlights: -1,
+    trafficlights_vertical: -1,
+    trafficlights_miami: -1,
+    trafficlights_twovertical: -1,
+  })
+}
+
+fn traffic_light_kind(model_index: I32, &ids: &TrafficLightModelIds) -> N32 {
+  if model_index == ids.trafficlights { TRAFFIC_MODEL_STANDARD } else { if model_index == ids.trafficlights_vertical { TRAFFIC_MODEL_VERTICAL } else { if model_index == ids.trafficlights_miami { TRAFFIC_MODEL_MIAMI } else { if model_index == ids.trafficlights_twovertical { TRAFFIC_MODEL_TWOVERTICAL } else { TRAFFIC_MODEL_NONE } } } }
+}
+
+/// ModelIndices.h `IsTrafficLight`.
+pub fn is_traffic_light_model(model_index: I32, &ids: &TrafficLightModelIds) -> Bool {
+  traffic_light_kind(model_index, &ids) != TRAFFIC_MODEL_NONE
+}
+
+/// CEntity reference subset needed by traffic-light map scan.
+pub struct* TrafficLightRef(pub {
+  model_index: I32,
+  pos: Vec3,
+  right: Vec3,
+  forward: Vec3,
+  up: Vec3,
+});
+
+// ---------------------------------------------------------------------------
+// Timing/cycle state functions (explicit time_ms / wind / cheat)
+// ---------------------------------------------------------------------------
+
+/// CTrafficLights::LightForPeds (period 16384 ms).
+pub fn traffic_lights_light_for_peds(time_ms: N32) -> N32 {
+  let period = time_ms % 16384;
+  if period < 12000 { PED_LIGHTS_DONT_WALK } else { if period < 16384 - 1000 { PED_LIGHTS_WALK } else { PED_LIGHTS_WALK_BLINK } }
+}
+
+/// CTrafficLights::LightForCars1.
+pub fn traffic_lights_light_for_cars1(
+  time_ms: N32, wind: F32, green_lights_cheat: Bool,
+) -> N32 {
+  if wind > 1.1 { return CAR_LIGHTS_GREEN; }
+  if green_lights_cheat { return CAR_LIGHTS_GREEN; }
+  let period = time_ms % 16384;
+  if period < 5000 { CAR_LIGHTS_GREEN } else { if period < 5000 + 1000 { CAR_LIGHTS_YELLOW } else { CAR_LIGHTS_RED } }
+}
+
+/// CTrafficLights::LightForCars2.
+pub fn traffic_lights_light_for_cars2(
+  time_ms: N32, wind: F32, green_lights_cheat: Bool,
+) -> N32 {
+  if wind > 1.1 { return CAR_LIGHTS_GREEN; }
+  if green_lights_cheat { return CAR_LIGHTS_GREEN; }
+  let period = time_ms % 16384;
+  if period < 6000 { CAR_LIGHTS_RED } else { if period < 12000 - 1000 { CAR_LIGHTS_GREEN } else { if period < 12000 { CAR_LIGHTS_YELLOW } else { CAR_LIGHTS_RED } } }
+}
+
+/// CTrafficLights::LightForCars1_Visual.
+pub fn traffic_lights_light_for_cars1_visual(
+  time_ms: N32, wind: F32, green_lights_cheat: Bool,
+) -> N32 {
+  if wind <= 1.1 {
+    traffic_lights_light_for_cars1(time_ms, wind, green_lights_cheat)
+  } else {
+    if (time_ms & 0x400) != 0 { CAR_LIGHTS_NONE } else { CAR_LIGHTS_YELLOW }
+  }
+}
+
+/// CTrafficLights::LightForCars2_Visual.
+pub fn traffic_lights_light_for_cars2_visual(
+  time_ms: N32, wind: F32, green_lights_cheat: Bool,
+) -> N32 {
+  if wind <= 1.1 {
+    traffic_lights_light_for_cars2(time_ms, wind, green_lights_cheat)
+  } else {
+    if (time_ms & 0x400) != 0 { CAR_LIGHTS_NONE } else { CAR_LIGHTS_YELLOW }
+  }
+}
+
+/// CTrafficLights::FindTrafficLightType (1/2 from forward orientation).
+pub fn traffic_lights_find_traffic_light_type(forward_x: F32, forward_y: F32) -> N32 {
+  let orientation = general_get_atan_of_xy(forward_x, forward_y) * (180.0 / 3.141592653589793);
+  if (orientation > 60.0 and orientation < 60.0 + 90.0)
+    or (orientation > 240.0 and orientation < 240.0 + 90.0) {
+    1
+  } else {
+    2
+  }
+}
+
+/// DoesLineSegmentIntersect (TrafficLights.cpp free function).
+pub fn traffic_lights_does_line_segment_intersect(
+  l1x1: F32, l1y1: F32, l1x2: F32, l1y2: F32,
+  l2x1: F32, l2y1: F32, l2x2: F32, l2y2: F32,
+) -> Bool {
+  let a = ((l2y2 - l1y1) * (l1x2 - l1x1) + (l1x1 - l2x2) * (l1y2 - l1y1))
+    * ((l2y1 - l1y1) * (l1x2 - l1x1) + (l1x1 - l2x1) * (l1y2 - l1y1));
+  let b = ((l1y2 - l2y1) * (l2x2 - l2x1) + (l2y2 - l2y1) * (l2x1 - l1x2))
+    * ((l1y1 - l2y1) * (l2x2 - l2x1) + (l2y2 - l2y1) * (l2x1 - l1x1));
+  a <= 0.0 and b <= 0.0
+}
+
+// ---------------------------------------------------------------------------
+// CTrafficLights::ScanForLightsOnMap (explicit light list + PathFindState)
+// ---------------------------------------------------------------------------
+
+pub fn traffic_lights_scan_for_lights_on_map(
+  &pf: &PathFindState,
+  &lights: &Array[TrafficLightRef],
+  &ids: &TrafficLightModelIds,
+) {
+  let li = 0;
+  while li < lights.len() {
+    let light = lights.get(li).assume();
+    if is_traffic_light_model(light.model_index, &ids) {
+      let pos1 = cv_transform_m33(&light, 17.0, 0.0, 0.0);
+      let pos2 = cv_transform_m33(&light, -15.0, 0.0, 0.0);
+      let light_type = traffic_lights_find_traffic_light_type(light.forward.x, light.forward.y);
+
+      // Check cars
+      let i: I32 = +0;
+      while i < pf.num_car_path_nodes {
+        let ni = pf.path_nodes.get(i as N32).assume();
+        let ni_pos = path_node_get_position(&ni);
+        let d = vec3_sub(ni_pos, pos1);
+        if vec3_length_sq_2d(d) < 100.0 * 100.0 {
+          let j: I32 = +0;
+          while j < (ni.num_links as I32) {
+            let mut_con = path_find_connected_node(&pf, (ni.first_link + j) as I32);
+            if i < mut_con {
+              let con_node = pf.path_nodes.get(mut_con as N32).assume();
+              let con_pos = path_node_get_position(&con_node);
+              if abs_f32(pos1.z - (ni_pos.z + con_pos.z) / 2.0) < 10.0
+                and traffic_lights_does_line_segment_intersect(
+                  pos1.x, pos1.y, pos2.x, pos2.y,
+                  ni_pos.x, ni_pos.y, con_pos.x, con_pos.y,
+                ) {
+                let link = pf.car_path_connections
+                  .get((ni.first_link + j) as N32).assume();
+                let links_idx: N32 = (ni.first_link + j) as N32;
+                // NOTE: reference uses link = m_carPathConnections[firstLink+j].
+                let _ = links_idx;
+                let cl = pf.car_path_links.get(link as N32).assume();
+                cl.traffic_light_type = light_type;
+                if ni.num_links > con_node.num_links {
+                  mut_con = i;
+                }
+                if cl.path_node_index != mut_con {
+                  cl.traffic_light_direction = true;
+                }
+                pf.car_path_links.at(link as N32).assume().* = cl;
+              }
+            }
+            j += +1;
+          }
+        }
+        i += +1;
+      }
+
+      // Check peds
+      let pi = pf.num_car_path_nodes;
+      while pi < pf.num_path_nodes {
+        let pn = pf.path_nodes.get(pi as N32).assume();
+        let dist1 = abs_f32(path_node_get_x(&pn) - light.pos.x)
+          + abs_f32(path_node_get_y(&pn) - light.pos.y);
+        if dist1 < 50.0 {
+          let l: I32 = +0;
+          while l < (pn.num_links as I32) {
+            let j = pn.first_link + l;
+            if path_find_connection_crosses_road(&pf, j) {
+              let k = path_find_connected_node(&pf, j);
+              let kn = pf.path_nodes.get(k as N32).assume();
+              let dist2 = abs_f32(path_node_get_x(&kn) - light.pos.x)
+                + abs_f32(path_node_get_y(&kn) - light.pos.y);
+              if dist1 < 15.0 or dist2 < 15.0 {
+                path_find_connection_set_traffic_light(&pf, j);
+              }
+            }
+            l += +1;
+          }
+        }
+        pi += +1;
+      }
+    }
+    li += 1;
+  }
+}
+
+fn cv_transform_m33(&l: &TrafficLightRef, x: F32, y: F32, z: F32) -> Vec3 {
+  vec3(
+    l.pos.x + l.right.x * x + l.forward.x * y + l.up.x * z,
+    l.pos.y + l.right.y * x + l.forward.y * y + l.up.y * z,
+    l.pos.z + l.right.z * x + l.forward.z * y + l.up.z * z,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// ShouldCarStopForLight / ShouldCarStopForBridge
+// ---------------------------------------------------------------------------
+
+fn car_stop_link_check(
+  &pf: &PathFindState,
+  &ap: &AutoPilot,
+  pos: Vec3,
+  link_idx: N32,
+  route_node: I32,
+  direction: I32,
+  distance_limit: F32,
+  time_ms: N32,
+  wind: F32,
+  green_lights_cheat: Bool,
+  always_stop: Bool,
+) -> Bool {
+  if link_idx as N32 >= 3500 { return false; }
+  let cl = pf.car_path_links.get(link_idx).assume();
+  let link_type = cl.traffic_light_type;
+  let light_dir = cl.traffic_light_direction;
+  if link_type != 0 {
+    let dir_ok = (light_dir or cl.path_node_index == route_node)
+      and (!light_dir or cl.path_node_index != route_node);
+    if dir_ok {
+      let should = always_stop
+        or (link_type == 1 and traffic_lights_light_for_cars1(time_ms, wind, green_lights_cheat) != CAR_LIGHTS_GREEN)
+        or (link_type == 2 and traffic_lights_light_for_cars2(time_ms, wind, green_lights_cheat) != CAR_LIGHTS_GREEN);
+      if should {
+        let link_pos = car_path_link_get_position(&cl);
+        let link_dir = car_path_link_get_direction(&cl);
+        let dist = vec2_dot(
+          vec2(pos.x - link_pos.x, pos.y - link_pos.y), link_dir,
+        );
+        if direction == -1 {
+          if dist > 0.0 and dist < distance_limit { return true; }
+        } else {
+          if dist < 0.0 and dist > -distance_limit { return true; }
+        }
+      }
+    }
+  }
+  false
+}
+
+/// CTrafficLights::ShouldCarStopForLight.
+pub fn traffic_lights_should_car_stop_for_light(
+  &pf: &PathFindState,
+  &ap: &AutoPilot,
+  pos: Vec3,
+  status: N32,
+  time_ms: N32,
+  wind: F32,
+  green_lights_cheat: Bool,
+  always_stop: Bool,
+) -> Bool {
+  if car_stop_link_check(
+    &pf, &ap, pos, ap.next_path_node_info, ap.next_route_node, ap.next_direction,
+    8.0, time_ms, wind, green_lights_cheat, always_stop,
+  ) { return true; }
+  if car_stop_link_check(
+    &pf, &ap, pos, ap.current_path_node_info, ap.current_route_node, ap.current_direction,
+    8.0, time_ms, wind, green_lights_cheat, always_stop,
+  ) { return true; }
+  if status == STATUS_PHYSICS {
+    if car_stop_link_check(
+      &pf, &ap, pos, ap.previous_path_node_info, ap.prev_route_node, ap.previous_direction,
+      6.0, time_ms, wind, green_lights_cheat, always_stop,
+    ) { return true; }
+  }
+  false
+}
+
+/// CTrafficLights::ShouldCarStopForBridge (GTA_BRIDGE branch of reference).
+pub fn traffic_lights_should_car_stop_for_bridge(
+  &pf: &PathFindState, &ap: &AutoPilot,
+) -> Bool {
+  let next_info = ap.next_path_node_info;
+  let cur_info = ap.current_path_node_info;
+  if next_info >= 3500 or cur_info >= 3500 { return false; }
+  let next_l = pf.car_path_links.get(next_info).assume();
+  let cur_l = pf.car_path_links.get(cur_info).assume();
+  next_l.b_bridge_lights and !cur_l.b_bridge_lights
+}
+
+// ---------------------------------------------------------------------------
+// Pure display-state computation (DisplayActualLight positioning/colours).
+// ---------------------------------------------------------------------------
+
+pub struct* TrafficLightDisplay(pub {
+  r: N32,
+  g: N32,
+  pos1: Vec3,
+  pos2: Vec3,
+  id: I32,
+  has_pos2: Bool,
+});
+
+/// Compute the visible light colour and world-space corona position(s) for a
+/// traffic-light entity from its model kind, 2d-effect positions, matrix and
+/// visual phase.  Mirrors the model/variant switch in `DisplayActualLight`
+/// without the renderer registration calls.
+pub fn traffic_lights_compute_display(
+  model_kind: N32,
+  phase: N32,
+  &effects: &Array[Vec3],
+  transform: Mat4,
+) -> TrafficLightDisplay {
+  if model_kind == TRAFFIC_MODEL_STANDARD {
+    if effects.len() < 6 {
+      return TrafficLightDisplay({
+        r: 0, g: 0, pos1: vec3(0.0, 0.0, 0.0), pos2: vec3(0.0, 0.0, 0.0),
+        id: -1, has_pos2: true,
+      });
+    }
+    let e0 = effects.get(0).assume();
+    let x = e0.x;
+    let mut_ymin = e0.y;
+    let mut_ymax = e0.y;
+    let mut_zmin = e0.z;
+    let mut_zmax = e0.z;
+    let i = 1;
+    while i < 6 {
+      let e = effects.get(i as N32).assume();
+      if e.y < mut_ymin { mut_ymin = e.y; }
+      if e.y > mut_ymax { mut_ymax = e.y; }
+      if e.z < mut_zmin { mut_zmin = e.z; }
+      if e.z > mut_zmax { mut_zmax = e.z; }
+      i += 1;
+    }
+    let r: N32;
+    let g: N32;
+    let pos1: Vec3;
+    let pos2: Vec3;
+    let id: I32;
+    if phase == CAR_LIGHTS_GREEN {
+      r = 0; g = 255; id = +0;
+      pos1 = mat4_transform_point(&transform, vec3(x, mut_ymax, mut_zmin));
+      pos2 = mat4_transform_point(&transform, vec3(x, mut_ymin, mut_zmin));
+    } else {
+if phase == CAR_LIGHTS_YELLOW {
+      r = 255; g = 128; id = +1;
+      let zmid = (mut_zmin + mut_zmax) / 2.0;
+      pos1 = mat4_transform_point(&transform, vec3(x, mut_ymax, zmid));
+      pos2 = mat4_transform_point(&transform, vec3(x, mut_ymin, zmid));
+    } else {
+if phase == CAR_LIGHTS_RED {
+      r = 255; g = 0; id = +2;
+      pos1 = mat4_transform_point(&transform, vec3(x, mut_ymax, mut_zmax));
+      pos2 = mat4_transform_point(&transform, vec3(x, mut_ymin, mut_zmax));
+    } else {
+      r = 0; g = 0; id = -1;
+      let zmid = (mut_zmin + mut_zmax) / 2.0;
+      pos1 = mat4_transform_point(&transform, vec3(x, mut_ymax, zmid));
+      pos2 = mat4_transform_point(&transform, vec3(x, mut_ymin, zmid));
+    }
+}
+}
+    return TrafficLightDisplay({ r, g, pos1, pos2, id, has_pos2: true });
+  }
+  if model_kind == TRAFFIC_MODEL_VERTICAL {
+    if effects.len() < 6 {
+      return TrafficLightDisplay({
+        r: 0, g: 0, pos1: vec3(0.0, 0.0, 0.0), pos2: vec3(0.0, 0.0, 0.0),
+        id: -1, has_pos2: false,
+      });
+    }
+    let r: N32;
+    let g: N32;
+    let pos1: Vec3;
+    let id: I32;
+    if phase == CAR_LIGHTS_GREEN {
+      r = 0; g = 255; id = +0;
+      pos1 = mat4_transform_point(&transform, effects.get(2).assume());
+    } else {
+if phase == CAR_LIGHTS_YELLOW {
+      r = 255; g = 128; id = +1;
+      pos1 = mat4_transform_point(&transform, effects.get(1).assume());
+    } else {
+if phase == CAR_LIGHTS_RED {
+      r = 255; g = 0; id = +2;
+      pos1 = mat4_transform_point(&transform, effects.get(0).assume());
+    } else {
+      r = 0; g = 0; id = -1;
+      pos1 = mat4_transform_point(&transform, effects.get(1).assume());
+    }
+}
+}
+    return TrafficLightDisplay({ r, g, pos1, pos2: vec3(0.0, 0.0, 0.0), id, has_pos2: false });
+  }
+  if model_kind == TRAFFIC_MODEL_MIAMI or model_kind == TRAFFIC_MODEL_TWOVERTICAL {
+    if effects.len() < 6 {
+      return TrafficLightDisplay({
+        r: 0, g: 0, pos1: vec3(0.0, 0.0, 0.0), pos2: vec3(0.0, 0.0, 0.0),
+        id: -1, has_pos2: true,
+      });
+    }
+    let r: N32;
+    let g: N32;
+    let p1i: N32;
+    let p2i: N32;
+    let id: I32;
+    if model_kind == TRAFFIC_MODEL_MIAMI {
+      if phase == CAR_LIGHTS_GREEN {
+        r = 0; g = 255; p1i = 4; p2i = 5; id = +0;
+      } else {
+if phase == CAR_LIGHTS_YELLOW {
+        r = 255; g = 128; p1i = 2; p2i = 3; id = +1;
+      } else {
+if phase == CAR_LIGHTS_RED {
+        r = 255; g = 0; p1i = 0; p2i = 1; id = +2;
+      } else {
+        r = 0; g = 0; p1i = 2; p2i = 3; id = -1;
+      }
+}
+}
+    } else {
+      if phase == CAR_LIGHTS_GREEN {
+        r = 0; g = 255; p1i = 2; p2i = 5; id = +0;
+      } else {
+if phase == CAR_LIGHTS_YELLOW {
+        r = 255; g = 128; p1i = 1; p2i = 4; id = +1;
+      } else {
+if phase == CAR_LIGHTS_RED {
+        r = 255; g = 0; p1i = 0; p2i = 3; id = +2;
+      } else {
+        r = 0; g = 0; p1i = 1; p2i = 4; id = -1;
+      }
+}
+}
+    }
+    let pos1 = mat4_transform_point(&transform, effects.get(p1i).assume());
+    let pos2 = mat4_transform_point(&transform, effects.get(p2i).assume());
+    return TrafficLightDisplay({ r, g, pos1, pos2, id, has_pos2: true });
+  }
+  TrafficLightDisplay({
+    r: 0, g: 0, pos1: vec3(0.0, 0.0, 0.0), pos2: vec3(0.0, 0.0, 0.0),
+    id: -1, has_pos2: false,
+  })
+}
+
+// Silence unused imports retained for API parity/reference.
+pub fn _traffic_lights_api_refs(&a: &AutoPilot) -> N32 {
+  let _ = PATH_CAR;
+  let _ = PATH_PED;
+  let _ = PATHNODESIZE;
+  let _ = auto_pilot_new(0);
+  a.next_path_node_info
+}
