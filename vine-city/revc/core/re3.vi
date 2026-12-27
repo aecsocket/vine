@@ -1,0 +1,779 @@
+/// reVC `core/re3.cpp` portable logic: RNG, INI settings codec, controller
+/// binding INI codec, language callbacks, debug/assert formatting.
+///
+/// Host INI file IO (`mINI::INIFile`) and debug menu registration are
+/// platform boundaries; the pure parsing/formatting/application logic is
+/// ported here over explicit `Re3Ini` / `Re3Settings` / `ControllerConfig`
+/// values.  `re3_assert`/`re3_usererror` host abort/message-box effects are
+/// returned as explicit error info instead of terminating the process.
+use #root::data::Array;
+use #revc::core::controller_config::{
+  ControllerConfig, controller_config_get_key, controller_config_set_key,
+  controller_config_clear_settings, controller_config_get_set_order,
+  MAX_CONTROLLERACTIONS, MAX_CONTROLLERTYPES,
+  CONTROLLER_KEYBOARD, CONTROLLER_OPTIONAL_EXTRA, CONTROLLER_MOUSE, CONTROLLER_JOYSTICK,
+  SETORDER_1, MAX_SETORDERS, RS_NULL,
+};
+
+// ---------------------------------------------------------------------------
+// RNG (re3.cpp myrand/mysrand)
+// ---------------------------------------------------------------------------
+pub struct* Re3Rng(pub { seed: N32 });
+
+pub fn re3_rng_new() -> Re3Rng { Re3Rng({ seed: 1 }) }
+pub fn re3_mysrand(&r: &Re3Rng, seed: N32) { r.seed = seed; }
+
+/// Codewarrior rand used on non-PS2: seed = seed * 1103515245 + 12345
+/// (32-bit unsigned wrap), result = (seed >> 16) & 0x7FFF.
+pub fn re3_myrand(&r: &Re3Rng) -> N32 {
+  r.seed = r.seed * 1103515245 + 12345;
+  (r.seed >> 16) & 0x7fff
+}
+
+// ---------------------------------------------------------------------------
+// INI store (mINI replacement)
+// ---------------------------------------------------------------------------
+pub struct* Re3IniEntry(pub { section: String, key: String, value: String });
+
+pub struct* Re3Ini(pub { entries: Array[Re3IniEntry] });
+
+pub fn re3_ini_new() -> Re3Ini { Re3Ini({ entries: Array::empty }) }
+
+fn chars_to_string(&c: &List[Char]) -> String { c as String }
+
+fn trim_ws(s: String) -> String {
+  let chars = s as List[Char];
+  let n = chars.len();
+  let a: N32 = 0;
+  while a < n {
+    let c = chars.get(a).assume();
+    if c == ' ' or c == '\t' or c == '\r' or c == '\n' { a += 1; } else { break; }
+  }
+  let b = n;
+  while b > a {
+    let c = chars.get(b - 1).assume();
+    if c == ' ' or c == '\t' or c == '\r' or c == '\n' { b -= 1; } else { break; }
+  }
+  let out: List[Char] = [];
+  let i = a;
+  while i < b { out.push_back(chars.get(i).assume()); i += 1; }
+  out as String
+}
+
+/// Parse INI text `[Section]` / `key=value` lines; comments `;`/`#` and blank
+/// lines skipped.  Duplicate keys keep the last value (mINI semantics).
+pub fn re3_ini_parse(text: String) -> Re3Ini {
+  let ini = re3_ini_new();
+  let chars = text as List[Char];
+  let n = chars.len();
+  let line: List[Char] = [];
+  let i: N32 = 0;
+  let section = "";
+  while i <= n {
+    let at_end = i == n;
+    let c: Char = if at_end { '\n' } else { chars.get(i).assume() };
+    if c == '\n' or c == '\r' {
+      if line.len() > 0 {
+        let raw = chars_to_string(&line);
+        line = [];
+        let t = trim_ws(raw);
+        if t.len() > 0 {
+          let tchars = t as List[Char];
+          let first = tchars.get(0).assume();
+          if first == ';' or first == '#' {
+            // comment
+          } else { if first == '[' {
+            // section header: strip '[' and ']'
+            let end = t.len();
+            let inner: List[Char] = [];
+            let j: N32 = 1;
+            while j < end {
+              let ch = tchars.get(j).assume();
+              if ch == ']' { j = end; } else { inner.push_back(ch); j += 1; }
+            }
+            section = trim_ws(inner as String);
+          } else {
+            // key=value
+            let eq: I32 = -1;
+            let j: N32 = 0;
+            while j < t.len() {
+              if tchars.get(j).assume() == '=' { eq = j as I32; j = t.len(); } else { j += 1; }
+            }
+            if eq >= +0 {
+              let kb: List[Char] = [];
+              j = 0;
+              while j < (eq as N32) { kb.push_back(tchars.get(j).assume()); j += 1; }
+              let vb: List[Char] = [];
+              j = (eq as N32) + 1;
+              while j < t.len() { vb.push_back(tchars.get(j).assume()); j += 1; }
+              let key = trim_ws(kb as String);
+              let val = trim_ws(vb as String);
+              re3_ini_put(&ini, section, key, val);
+            }
+          } }
+        }
+      }
+    } else {
+      line.push_back(c);
+    }
+    i += 1;
+  }
+  ini
+}
+
+pub fn re3_ini_put(&ini: &Re3Ini, section: String, key: String, value: String) {
+  let i: N32 = 0;
+  let found = false;
+  while i < ini.entries.len() and !found {
+    let e = ini.entries.get(i).assume();
+    if e.section == section and e.key == key {
+      e.value = value;
+      ini.entries.at(i).assume().* = e;
+      found = true;
+    }
+    i += 1;
+  }
+  if !found {
+    ini.entries.push_back(Re3IniEntry({ section, key, value }));
+  }
+}
+
+/// `ReadIniIfExists` lookup; returns Bool found.
+pub fn re3_ini_get(&ini: &Re3Ini, section: String, key: String) -> Option[String] {
+  let i: N32 = 0;
+  let found = false;
+  let out = "";
+  while i < ini.entries.len() and !found {
+    let e = ini.entries.get(i).assume();
+    if e.section == section and e.key == key { out = e.value; found = true; }
+    i += 1;
+  }
+  if found { Some(out) } else { None() }
+}
+
+pub fn re3_ini_has(&ini: &Re3Ini, section: String, key: String) -> Bool {
+  match re3_ini_get(&ini, section, key) { Some(_) { true } None() { false } }
+}
+
+pub fn re3_ini_get_or(&ini: &Re3Ini, section: String, key: String, fallback: String) -> String {
+  match re3_ini_get(&ini, section, key) { Some(v) { v } None() { fallback } }
+}
+
+fn parse_int_i32(s: String) -> I32 {
+  let chars = s as List[Char];
+  let n = chars.len();
+  let i: N32 = 0;
+  let neg = false;
+  if i < n and chars.get(i).assume() == '-' { neg = true; i += 1; }
+  let v: N32 = 0;
+  while i < n {
+    let c = chars.get(i).assume() as N32;
+    if c >= 48 and c <= 57 {
+      v = v * 10 + (c - 48);
+      i += 1;
+    } else { i = n; }
+  }
+  if neg { -(v as I32) } else { v as I32 }
+}
+
+fn parse_float_f64(s: String) -> F64 {
+  let chars = s as List[Char];
+  let n = chars.len();
+  let i: N32 = 0;
+  let neg = false;
+  if i < n and chars.get(i).assume() == '-' { neg = true; i += 1; }
+  let v: F64 = 0.0[F64];
+  let frac: F64 = 1.0[F64];
+  let in_frac = false;
+  while i < n {
+    let c = chars.get(i).assume() as N32;
+    if c >= 48 and c <= 57 {
+      let d = ((c - 48) as F64);
+      if !in_frac { v = v * 10.0[F64] + d; }
+      else { frac = frac * 10.0[F64]; v = v + d / frac; }
+      i += 1;
+    } else { if c == 46 and !in_frac {
+      in_frac = true; frac = 1.0[F64]; i += 1;
+    } else { i = n; } }
+  }
+  if neg { -v } else { v }
+}
+
+pub fn re3_ini_get_int(&ini: &Re3Ini, section: String, key: String, fallback: I32) -> (Bool, I32) {
+  match re3_ini_get(&ini, section, key) {
+    Some(v) { (true, parse_int_i32(v) as I32) }
+    None() { (false, fallback) }
+  }
+}
+
+pub fn re3_ini_get_float(&ini: &Re3Ini, section: String, key: String, fallback: F32) -> (Bool, F32) {
+  match re3_ini_get(&ini, section, key) {
+    Some(v) { (true, parse_float_f64(v) as F32) }
+    None() { (false, fallback) }
+  }
+}
+
+pub fn re3_ini_get_bool(&ini: &Re3Ini, section: String, key: String, fallback: Bool) -> (Bool, Bool) {
+  match re3_ini_get(&ini, section, key) {
+    Some(v) {
+      let n = parse_int_i32(v);
+      (true, n != +0)
+    }
+    None() { (false, fallback) }
+  }
+}
+
+/// Serialize INI preserving insertion order and sections.
+pub fn re3_ini_to_string(&ini: &Re3Ini) -> String {
+  let out: List[Char] = [];
+  let last_section = "";
+  let have_section = false;
+  let i: N32 = 0;
+  while i < ini.entries.len() {
+    let e = ini.entries.get(i).assume();
+    if !have_section or e.section != last_section {
+      if i > 0 { out.push_back('\n'); }
+      out.push_back('[');
+      for c in e.section { out.push_back(c); }
+      out.push_back(']');
+      out.push_back('\n');
+      last_section = e.section;
+      have_section = true;
+    }
+    for c in e.key { out.push_back(c); }
+    out.push_back('=');
+    for c in e.value { out.push_back(c); }
+    out.push_back('\n');
+    i += 1;
+  }
+  out as String
+}
+
+// ---------------------------------------------------------------------------
+// Re3 settings (LoadINISettings / SaveINISettings fields)
+// ---------------------------------------------------------------------------
+pub struct* Re3Settings(pub {
+  // VideoMode/Graphics
+  video_mode: N32,
+  width: N32,
+  height: N32,
+  depth: N32,
+  subsystem: N32,
+  windowed: Bool,
+  aspect_ratio: N32,
+  frame_limiter: Bool,
+  vsync_disp: Bool,
+  trails: Bool,
+  // Controller
+  head_bob: Bool,
+  horizontal_mouse_sens: F32,
+  invert_mouse_vertically: Bool,
+  disable_mouse_steering: Bool,
+  vibration: Bool,
+  control_method: N32,
+  // Audio
+  sfx_volume: N32,
+  music_volume: N32,
+  mp3_boost: N32,
+  radio: N32,
+  speaker_type: N32,
+  audio_provider: I32,
+  dynamic_acoustics: Bool,
+  // Display/General
+  brightness: N32,
+  draw_distance: F32,
+  subtitles: Bool,
+  show_hud: Bool,
+  radar_mode: N32,
+  show_legends: Bool,
+  skin_file: String,
+  language: N32,
+  // Rendering/custom options
+  postfx_intensity: F32,
+  vehicle_shininess: F32,
+  vehicle_specularity: F32,
+  rimlight_mult: F32,
+  lightmap_mult: F32,
+  gloss_mult: F32,
+  backface_culling: Bool,
+  new_renderer: Bool,
+  proper_scaling: Bool,
+  fix_radar: Bool,
+  fix_sprites: Bool,
+});
+
+pub fn re3_settings_new() -> Re3Settings {
+  Re3Settings({
+    video_mode: 0,
+    width: 640, height: 480, depth: 32, subsystem: 0, windowed: true,
+    aspect_ratio: 0,
+    frame_limiter: true,
+    vsync_disp: true,
+    trails: false,
+    head_bob: false,
+    horizontal_mouse_sens: 0.0025,
+    invert_mouse_vertically: true,
+    disable_mouse_steering: true,
+    vibration: false,
+    control_method: 0,
+    sfx_volume: 49,
+    music_volume: 49,
+    mp3_boost: 0,
+    radio: 0,
+    speaker_type: 0,
+    audio_provider: -1,
+    dynamic_acoustics: true,
+    brightness: 256,
+    draw_distance: 1.2,
+    subtitles: false,
+    show_hud: true,
+    radar_mode: 0,
+    show_legends: true,
+    skin_file: "DEFAULT",
+    language: 0,
+    postfx_intensity: 1.0,
+    vehicle_shininess: 1.0,
+    vehicle_specularity: 1.0,
+    rimlight_mult: 1.0,
+    lightmap_mult: 1.0,
+    gloss_mult: 1.0,
+    backface_culling: true,
+    new_renderer: true,
+    proper_scaling: true,
+    fix_radar: true,
+    fix_sprites: true,
+  })
+}
+
+/// Apply `LoadINISettings` reads onto settings.
+pub fn re3_settings_load_ini(&s: &Re3Settings, &ini: &Re3Ini) -> Bool {
+  let any = false;
+  let (__found, __v) = re3_ini_get_int(&ini, "VideoMode", "Width", (s.width as I32)); if __found { s.width = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "VideoMode", "Height", (s.height as I32)); if __found { s.height = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "VideoMode", "Depth", (s.depth as I32)); if __found { s.depth = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "VideoMode", "Subsystem", (s.subsystem as I32)); if __found { s.subsystem = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Controller", "HeadBob1stPerson", s.head_bob); if __found { s.head_bob = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "Controller", "HorizantalMouseSens", s.horizontal_mouse_sens); if __found { s.horizontal_mouse_sens = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Controller", "InvertMouseVertically", s.invert_mouse_vertically); if __found { s.invert_mouse_vertically = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Controller", "DisableMouseSteering", s.disable_mouse_steering); if __found { s.disable_mouse_steering = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Controller", "Vibration", s.vibration); if __found { s.vibration = __v; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "SfxVolume", (s.sfx_volume as I32)); if __found { s.sfx_volume = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "MusicVolume", (s.music_volume as I32)); if __found { s.music_volume = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "MP3BoostVolume", (s.mp3_boost as I32)); if __found { s.mp3_boost = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "Radio", (s.radio as I32)); if __found { s.radio = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "SpeakerType", (s.speaker_type as I32)); if __found { s.speaker_type = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Audio", "Provider", s.audio_provider); if __found { s.audio_provider = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Audio", "DynamicAcoustics", s.dynamic_acoustics); if __found { s.dynamic_acoustics = __v; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Display", "Brightness", (s.brightness as I32)); if __found { s.brightness = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "Display", "DrawDistance", s.draw_distance); if __found { s.draw_distance = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Display", "Subtitles", s.subtitles); if __found { s.subtitles = __v; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Graphics", "AspectRatio", (s.aspect_ratio as I32)); if __found { s.aspect_ratio = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Graphics", "FrameLimiter", s.frame_limiter); if __found { s.frame_limiter = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Graphics", "VSync", s.vsync_disp); if __found { s.vsync_disp = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Graphics", "Trails", s.trails); if __found { s.trails = __v; any = true; }
+  match re3_ini_get(&ini, "General", "SkinFile") { Some(v) { s.skin_file = v; any = true; } None() { } }
+  let (__found, __v) = re3_ini_get_int(&ini, "Controller", "Method", (s.control_method as I32)); if __found { s.control_method = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "General", "Language", (s.language as I32)); if __found { s.language = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Display", "ShowHud", s.show_hud); if __found { s.show_hud = __v; any = true; }
+  let (__found, __v) = re3_ini_get_int(&ini, "Display", "RadarMode", (s.radar_mode as I32)); if __found { s.radar_mode = __v as N32; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Display", "ShowLegends", s.show_legends); if __found { s.show_legends = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "PostFXIntensity", s.postfx_intensity); if __found { s.postfx_intensity = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "NeoVehicleShininess", s.vehicle_shininess); if __found { s.vehicle_shininess = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "NeoVehicleSpecularity", s.vehicle_specularity); if __found { s.vehicle_specularity = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "RimlightMult", s.rimlight_mult); if __found { s.rimlight_mult = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "LightmapMult", s.lightmap_mult); if __found { s.lightmap_mult = __v; any = true; }
+  let (__found, __v) = re3_ini_get_float(&ini, "CustomPipesValues", "GlossMult", s.gloss_mult); if __found { s.gloss_mult = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Rendering", "BackfaceCulling", s.backface_culling); if __found { s.backface_culling = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Rendering", "NewRenderer", s.new_renderer); if __found { s.new_renderer = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Draw", "ProperScaling", s.proper_scaling); if __found { s.proper_scaling = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Draw", "FixRadar", s.fix_radar); if __found { s.fix_radar = __v; any = true; }
+  let (__found, __v) = re3_ini_get_bool(&ini, "Draw", "FixSprites", s.fix_sprites); if __found { s.fix_sprites = __v; any = true; }
+  any
+}
+
+fn i32_to_string(v: I32) -> String {
+  if v == +0 { return "0"; }
+  let neg = v < +0;
+  let x = if neg { (-v) as N32 } else { v as N32 };
+  let rev: List[Char] = [];
+  let mut_x = x;
+  while mut_x > 0 {
+    let d = mut_x % 10;
+    rev.push_back((48 + d) as Char);
+    mut_x = mut_x / 10;
+  }
+  let out: List[Char] = [];
+  if neg { out.push_back('-'); }
+  let i = rev.len();
+  while i > 0 {
+    out.push_back(rev.get(i - 1).assume());
+    i -= 1;
+  }
+  out as String
+}
+
+fn f32_to_ini_string(v: F32) -> String {
+  // decimal with enough precision for round-trip tests; reference sprintf("%f")
+  let neg = v < 0.0;
+  let x = if neg { -v } else { v };
+  let whole = x as I32;
+  let rem = x - (whole as F32);
+  let frac = (rem * 1000000.0 + 0.5) as I32;
+  let mut_frac = frac;
+  if mut_frac >= +1000000 { mut_frac = +999999; }
+  let sign = if neg { "-" } else { "" };
+  let w = i32_to_string(whole);
+  let fs = i32_to_string(mut_frac);
+  // zero-pad to 6 digits
+  let pad = 6 - fs.len();
+  let out: List[Char] = [];
+  for c in sign { out.push_back(c); }
+  for c in w { out.push_back(c); }
+  out.push_back('.');
+  let p: N32 = 0;
+  while p < pad { out.push_back('0'); p += 1; }
+  for c in fs { out.push_back(c); }
+  out as String
+}
+
+/// Apply `SaveINISettings` stores into ini.
+pub fn re3_settings_store_ini(&s: &Re3Settings, &ini: &Re3Ini) {
+  re3_ini_put(&ini, "VideoMode", "Width", i32_to_string(s.width as I32));
+  re3_ini_put(&ini, "VideoMode", "Height", i32_to_string(s.height as I32));
+  re3_ini_put(&ini, "VideoMode", "Depth", i32_to_string(s.depth as I32));
+  re3_ini_put(&ini, "VideoMode", "Subsystem", i32_to_string(s.subsystem as I32));
+  re3_ini_put(&ini, "Controller", "HeadBob1stPerson", if s.head_bob { "1" } else { "0" });
+  re3_ini_put(&ini, "Controller", "HorizantalMouseSens", f32_to_ini_string(s.horizontal_mouse_sens));
+  re3_ini_put(&ini, "Controller", "InvertMouseVertically", if s.invert_mouse_vertically { "1" } else { "0" });
+  re3_ini_put(&ini, "Controller", "DisableMouseSteering", if s.disable_mouse_steering { "1" } else { "0" });
+  re3_ini_put(&ini, "Controller", "Vibration", if s.vibration { "1" } else { "0" });
+  re3_ini_put(&ini, "Audio", "SfxVolume", i32_to_string(s.sfx_volume as I32));
+  re3_ini_put(&ini, "Audio", "MusicVolume", i32_to_string(s.music_volume as I32));
+  re3_ini_put(&ini, "Audio", "MP3BoostVolume", i32_to_string(s.mp3_boost as I32));
+  re3_ini_put(&ini, "Audio", "Radio", i32_to_string(s.radio as I32));
+  re3_ini_put(&ini, "Audio", "SpeakerType", i32_to_string(s.speaker_type as I32));
+  re3_ini_put(&ini, "Audio", "Provider", i32_to_string(s.audio_provider as I32));
+  re3_ini_put(&ini, "Audio", "DynamicAcoustics", if s.dynamic_acoustics { "1" } else { "0" });
+  re3_ini_put(&ini, "Display", "Brightness", i32_to_string(s.brightness as I32));
+  re3_ini_put(&ini, "Display", "DrawDistance", f32_to_ini_string(s.draw_distance));
+  re3_ini_put(&ini, "Display", "Subtitles", if s.subtitles { "1" } else { "0" });
+  re3_ini_put(&ini, "Graphics", "AspectRatio", i32_to_string(s.aspect_ratio as I32));
+  re3_ini_put(&ini, "Graphics", "VSync", if s.vsync_disp { "1" } else { "0" });
+  re3_ini_put(&ini, "Graphics", "Trails", if s.trails { "1" } else { "0" });
+  re3_ini_put(&ini, "Graphics", "FrameLimiter", if s.frame_limiter { "1" } else { "0" });
+  re3_ini_put(&ini, "General", "SkinFile", s.skin_file);
+  re3_ini_put(&ini, "Controller", "Method", i32_to_string(s.control_method as I32));
+  re3_ini_put(&ini, "General", "Language", i32_to_string(s.language as I32));
+  re3_ini_put(&ini, "Display", "ShowHud", if s.show_hud { "1" } else { "0" });
+  re3_ini_put(&ini, "Display", "RadarMode", i32_to_string(s.radar_mode as I32));
+  re3_ini_put(&ini, "Display", "ShowLegends", if s.show_legends { "1" } else { "0" });
+  re3_ini_put(&ini, "CustomPipesValues", "PostFXIntensity", f32_to_ini_string(s.postfx_intensity));
+  re3_ini_put(&ini, "CustomPipesValues", "NeoVehicleShininess", f32_to_ini_string(s.vehicle_shininess));
+  re3_ini_put(&ini, "CustomPipesValues", "NeoVehicleSpecularity", f32_to_ini_string(s.vehicle_specularity));
+  re3_ini_put(&ini, "CustomPipesValues", "RimlightMult", f32_to_ini_string(s.rimlight_mult));
+  re3_ini_put(&ini, "CustomPipesValues", "LightmapMult", f32_to_ini_string(s.lightmap_mult));
+  re3_ini_put(&ini, "CustomPipesValues", "GlossMult", f32_to_ini_string(s.gloss_mult));
+  re3_ini_put(&ini, "Rendering", "BackfaceCulling", if s.backface_culling { "1" } else { "0" });
+  re3_ini_put(&ini, "Rendering", "NewRenderer", if s.new_renderer { "1" } else { "0" });
+  re3_ini_put(&ini, "Draw", "ProperScaling", if s.proper_scaling { "1" } else { "0" });
+  re3_ini_put(&ini, "Draw", "FixRadar", if s.fix_radar { "1" } else { "0" });
+  re3_ini_put(&ini, "Draw", "FixSprites", if s.fix_sprites { "1" } else { "0" });
+}
+
+// ---------------------------------------------------------------------------
+// Controller binding INI codec (LoadINIControllerSettings / SaveINIControllerSettings)
+// ---------------------------------------------------------------------------
+pub const RE3_INI_CONTROLLER_ACTIONS: List[String] = [
+  "PED_FIREWEAPON", "PED_CYCLE_WEAPON_RIGHT", "PED_CYCLE_WEAPON_LEFT", "GO_FORWARD",
+  "GO_BACK", "GO_LEFT", "GO_RIGHT", "PED_SNIPER_ZOOM_IN", "PED_SNIPER_ZOOM_OUT",
+  "VEHICLE_ENTER_EXIT", "CAMERA_CHANGE_VIEW_ALL_SITUATIONS", "PED_JUMPING",
+  "PED_SPRINT", "PED_LOOKBEHIND", "PED_DUCK", "PED_ANSWER_PHONE",
+  "VEHICLE_FIREWEAPON", "VEHICLE_ACCELERATE", "VEHICLE_BRAKE",
+  "VEHICLE_CHANGE_RADIO_STATION", "VEHICLE_HORN", "TOGGLE_SUBMISSIONS",
+  "VEHICLE_HANDBRAKE", "PED_1RST_PERSON_LOOK_LEFT", "PED_1RST_PERSON_LOOK_RIGHT",
+  "VEHICLE_LOOKLEFT", "VEHICLE_LOOKRIGHT", "VEHICLE_LOOKBEHIND",
+  "VEHICLE_TURRETLEFT", "VEHICLE_TURRETRIGHT", "VEHICLE_TURRETUP",
+  "VEHICLE_TURRETDOWN", "PED_CYCLE_TARGET_LEFT", "PED_CYCLE_TARGET_RIGHT",
+  "PED_CENTER_CAMERA_BEHIND_PLAYER", "PED_LOCK_TARGET", "NETWORK_TALK",
+  "PED_1RST_PERSON_LOOK_UP", "PED_1RST_PERSON_LOOK_DOWN", "_CONTROLLERACTION_36",
+  "TOGGLE_DPAD", "SWITCH_DEBUG_CAM_ON", "TAKE_SCREEN_SHOT",
+  "SHOW_MOUSE_POINTER_TOGGLE", "UNKNOWN_ACTION",
+];
+
+pub const RE3_INI_CONTROLLER_TYPES: List[String] = ["kbd:", "2ndKbd:", "mouse:", "joy:"];
+pub const RE3_INI_MOUSE_BUTTONS: List[String] = ["LEFT", "MIDDLE", "RIGHT", "WHLUP", "WHLDOWN", "X1", "X2"];
+pub const RE3_INI_KEYBOARD_BUTTONS: List[String] = [
+  "ESC", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+  "INS", "DEL", "HOME", "END", "PGUP", "PGDN", "UP", "DOWN", "LEFT", "RIGHT",
+  "DIVIDE", "TIMES", "PLUS", "MINUS", "PADDEL", "PADEND", "PADDOWN", "PADPGDN",
+  "PADLEFT", "PAD5", "NUMLOCK", "PADRIGHT", "PADHOME", "PADUP", "PADPGUP",
+  "PADINS", "PADENTER", "SCROLL", "PAUSE", "BACKSP", "TAB", "CAPSLK", "ENTER",
+  "LSHIFT", "RSHIFT", "SHIFT", "LCTRL", "RCTRL", "LALT", "RALT", "LWIN", "RWIN",
+  "APPS", "NULL",
+];
+
+fn str_eq(a: String, b: String) -> Bool {
+  let ca = a as List[Char];
+  let cb = b as List[Char];
+  if ca.len() != cb.len() { return false; }
+  let i: N32 = 0;
+  while i < ca.len() {
+    if ca.get(i).assume() != cb.get(i).assume() { return false; }
+    i += 1;
+  }
+  true
+}
+
+fn str_starts_with(a: String, prefix: String) -> Bool {
+  let ca = a as List[Char];
+  let cp = prefix as List[Char];
+  if cp.len() > ca.len() { return false; }
+  let i: N32 = 0;
+  while i < cp.len() {
+    if ca.get(i).assume() != cp.get(i).assume() { return false; }
+    i += 1;
+  }
+  true
+}
+
+fn substring_chars(&chars: &List[Char], start: N32, end: N32) -> String {
+  let out: List[Char] = [];
+  let i = start;
+  while i < end and i < chars.len() { out.push_back(chars.get(i).assume()); i += 1; }
+  out as String
+}
+
+/// Parse one binding token (`kbd:ENTER`, `2ndKbd:F`, `mouse:LEFT`, `joy:0`).
+/// Returns (cont_type, key, valid).
+pub fn re3_parse_binding_token(token: String) -> (N32, N32, Bool) {
+  let chars = token as List[Char];
+  let n = chars.len();
+  let t: N32 = 0;
+  let prefix_len: N32 = 0;
+  let found = false;
+  while t < 4 and !found {
+    let p = RE3_INI_CONTROLLER_TYPES.get(t).assume();
+    if str_starts_with(token, p) {
+      prefix_len = (p as List[Char]).len();
+      found = true;
+    } else { t += 1; }
+  }
+  if !found { return (0, 0, false); }
+  let rest = substring_chars(&chars, prefix_len, n);
+  if t == CONTROLLER_JOYSTICK {
+    return (t, parse_int_i32(rest) as N32, true);
+  }
+  if t == CONTROLLER_MOUSE {
+    let k: N32 = 0;
+    let m: N32 = 0;
+    let hit = false;
+    while m < RE3_INI_MOUSE_BUTTONS.len() and !hit {
+      if str_eq(rest, RE3_INI_MOUSE_BUTTONS.get(m).assume()) { k = m + 1; hit = true; }
+      m += 1;
+    }
+    if hit { return (t, k, true); }
+    return (t, 0, false);
+  }
+  // keyboard / optional extra
+  if rest.len() == 1 {
+    let c = (rest as List[Char]).get(0).assume() as N32;
+    return (t, c, true);
+  }
+  if str_eq(rest, "SPC") { return (t, ' ' as N32, true); }
+  if str_eq(rest, "NULL") { return (t, RS_NULL, true); }
+  let j: N32 = 0;
+  let hit = false;
+  let key: N32 = 0;
+  while j < RE3_INI_KEYBOARD_BUTTONS.len() and !hit {
+    if str_eq(rest, RE3_INI_KEYBOARD_BUTTONS.get(j).assume()) {
+      if j == RE3_INI_KEYBOARD_BUTTONS.len() - 1 {
+        key = RS_NULL;
+      } else {
+        key = 1000 + j;
+      }
+      hit = true;
+    } else { j += 1; }
+  }
+  (t, key, hit)
+}
+
+fn split_binding_tokens(value: String) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let chars = value as List[Char];
+  let n = chars.len();
+  let start: N32 = 0;
+  let i: N32 = 0;
+  while i <= n {
+    let c: Char = if i == n { ',' } else { chars.get(i).assume() };
+    if c == ',' or c == ' ' {
+      if i > start {
+        let tok = substring_chars(&chars, start, i);
+        if tok.len() > 0 { out.push_back(tok); }
+      }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  out
+}
+
+/// Parse `Bindings` entries from INI into controller config, matching
+/// LoadINIControllerSettings: cleared action then tokens set in order.
+pub fn re3_ini_load_controller_bindings(&cfg: &ControllerConfig, &ini: &Re3Ini) {
+  let i: N32 = 0;
+  while i < MAX_CONTROLLERACTIONS and i < RE3_INI_CONTROLLER_ACTIONS.len() {
+    let aname = RE3_INI_CONTROLLER_ACTIONS.get(i).assume();
+    match re3_ini_get(&ini, "Bindings", aname) {
+      Some(value) {
+        let t: N32 = 0;
+        while t < MAX_CONTROLLERTYPES {
+          controller_config_clear_settings(&cfg, i, t);
+          t += 1;
+        }
+        let tokens = split_binding_tokens(value);
+        let k: N32 = 0;
+        while k < tokens.len() {
+          let tok = tokens.get(k).assume();
+          let (ct, key, ok) = re3_parse_binding_token(tok);
+          if ok { controller_config_set_key(&cfg, i, key, ct); }
+          k += 1;
+        }
+      }
+      None() { }
+    }
+    i += 1;
+  }
+}
+
+fn binding_token_for(cont_type: N32, key: N32) -> String {
+  let p = RE3_INI_CONTROLLER_TYPES.get(cont_type).assume();
+  if cont_type == CONTROLLER_JOYSTICK {
+    "{p}{key}"
+  } else { if cont_type == CONTROLLER_MOUSE {
+    if key >= 1 and key <= RE3_INI_MOUSE_BUTTONS.len() {
+      "{p}{RE3_INI_MOUSE_BUTTONS.get(key - 1).assume()}"
+    } else { "{p}" }
+  } else {
+    if key == (' ' as N32) {
+      "{p}SPC"
+    } else { if key >= 0 and key < 256 {
+      let c = key as Char;
+      "{p}{c}"
+    } else { if key == RS_NULL {
+      "{p}NULL"
+    } else { if key >= 1000 and key - 1000 < RE3_INI_KEYBOARD_BUTTONS.len() {
+      "{p}{RE3_INI_KEYBOARD_BUTTONS.get(key - 1000).assume()}"
+    } else {
+      // fallback numeric keyboard key
+      "{p}{key}"
+    } } } }
+  } }
+}
+
+/// Format action bindings in set-order order joined with commas, matching
+/// SaveINIControllerSettings.
+pub fn re3_ini_format_controller_action(&cfg: &ControllerConfig, action: N32) -> String {
+  let out: List[Char] = [];
+  let first = true;
+  let j: N32 = SETORDER_1;
+  while j < MAX_SETORDERS {
+    let k: N32 = 0;
+    let done = false;
+    while k < MAX_CONTROLLERTYPES and !done {
+      if controller_config_get_set_order(&cfg, action, k) == j {
+        let tok = binding_token_for(k, controller_config_get_key(&cfg, action, k));
+        if !first { out.push_back(','); }
+        for c in tok { out.push_back(c); }
+        first = false;
+        done = true;
+      }
+      k += 1;
+    }
+    j += 1;
+  }
+  out as String
+}
+
+/// Save all bindings into INI (`SaveINIControllerSettings`).
+pub fn re3_ini_store_controller_bindings(&cfg: &ControllerConfig, &ini: &Re3Ini) {
+  let i: N32 = 0;
+  while i < MAX_CONTROLLERACTIONS and i < RE3_INI_CONTROLLER_ACTIONS.len() {
+    let aname = RE3_INI_CONTROLLER_ACTIONS.get(i).assume();
+    let value = re3_ini_format_controller_action(&cfg, i);
+    re3_ini_put(&ini, "Bindings", aname, value);
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Language callbacks (MORE_LANGUAGES)
+// ---------------------------------------------------------------------------
+pub const LANG_SELECT_POLISH: N32 = 0;
+pub const LANG_SELECT_RUSSIAN: N32 = 1;
+pub const LANG_SELECT_JAPANESE: N32 = 2;
+
+/// Returns (new_language, reload_obr_txt_gxt, save_settings) when action is
+/// FEOPTION_ACTION_SELECT (=2); otherwise no change.
+pub struct* Re3LangResult(pub {
+  changed: Bool,
+  language: N32,
+  reload_flags: Bool,
+  save_settings: Bool,
+});
+
+pub fn re3_lang_select(which: N32, action: N32) -> Re3LangResult {
+  if action != 2 {
+    Re3LangResult({ changed: false, language: 0, reload_flags: false, save_settings: false })
+  } else {
+    let lang = when {
+      which == LANG_SELECT_POLISH { 5 }
+      which == LANG_SELECT_RUSSIAN { 6 }
+      which == LANG_SELECT_JAPANESE { 7 }
+      _ { 0 }
+    };
+    Re3LangResult({ changed: true, language: lang, reload_flags: true, save_settings: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Debug / assert formatting
+// ---------------------------------------------------------------------------
+pub struct* Re3Log(pub { messages: Array[String] });
+
+pub fn re3_log_new() -> Re3Log { Re3Log({ messages: Array::empty }) }
+
+pub fn re3_debug(&log: &Re3Log, message: String) -> N32 {
+  log.messages.push_back(message);
+  log.messages.len()
+}
+
+/// `re3_trace` format: "[filename.func:lineno]: message".
+pub fn re3_trace_format(filename: String, func: String, lineno: N32, message: String) -> String {
+  "[{filename}.{func}:{lineno}]: {message}"
+}
+
+pub fn re3_trace(&log: &Re3Log, filename: String, lineno: N32, func: String, message: String) -> String {
+  let s = re3_trace_format(filename, func, lineno, message);
+  log.messages.push_back(s);
+  s
+}
+
+/// `re3_assert` data; host abort/dialog is a platform boundary (caller decides).
+pub struct* Re3AssertInfo(pub {
+  expression: String,
+  filename: String,
+  lineno: N32,
+  func: String,
+});
+
+pub fn re3_assert_format(expr: String, filename: String, lineno: N32, func: String) -> String {
+  "reVC ASSERT FAILED\n\tFile: {filename}\n\tLine: {lineno}\n\tFunction: {func}\n\tExpression: {expr}"
+}
+
+pub fn re3_assert_info(expr: String, filename: String, lineno: N32, func: String) -> Re3AssertInfo {
+  Re3AssertInfo({ expression: expr, filename, lineno, func })
+}
+
+pub fn re3_usererror_format(message: String) -> String {
+  "reVC Error!\n\t{message}"
+}
