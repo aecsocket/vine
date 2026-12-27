@@ -1,33 +1,77 @@
-/// Free-roam HUD tests for the reVC Vine port.
+/// Reference-derived HUD/radar/motion-blur parity tests for the reVC Vine port.
 ///
-/// Loads the real loose Vice City `models/hud.txd` + `models/fonts.txd`,
-/// renders the HUD through `#librw` immediate mode at 640x360 and 480x270
-/// (plus 1280x720 layout check), exports PPM evidence under
-/// `vine-city/experiments/revc-slice/out/`, and verifies every HUD element
-/// region, clock changes, hidden radar/HUD behavior, unarmed fist icon,
-/// crosshair policy, render-state restoration and deterministic rendering.
+/// Loads the real loose Vice City `models/hud.txd` + `models/fonts.txd` and
+/// verifies against reVC `renderer/Hud.cpp`, `core/Radar.cpp` and
+/// `renderer/MBlur.cpp`:
+///  - ammo formatting/gating, health/armour flash/gating, fade state machine
+///  - crosshair camera-mode/weapon decision matrix
+///  - radar transforms/clipping/tile map drawing with synthetic tiles + blips
+///  - real sight sprites, explicit per-weapon icon (nothing when absent), no
+///    energy bars, no invented rectangle crosshair, no fallback weapon box
+///  - MBlur radar/top-right exclusion scaling at 640x480/1280x720/800x600
 ///
 /// Run:
 ///   ./target/release/hivm vine-city/experiments/revc-slice/tests_hud.vi \
 ///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --headless
-use #hivm::buffer::Buffer;
+use #root::data::Array;
+use #hivm::buffer::{Buffer, Blob};
 use #librw::render;
+use #librw::render::backend::RenderBackend;
 use #revc::renderer::hud::{
-  HudAssets, HudState, HudRect,
-  hud_assets_load_from_buffers,
-  hud_state_default,
-  hud_draw,
-  hud_format_clock,
-  hud_format_money,
-  hud_screen_scale,
-  hud_radar_rect,
-  hud_weapon_icon_rect,
+  HudAssets, HudState, HudRect, HudExtraState, HudAimState, HudFade,
+  hud_assets_load_from_buffers, hud_assets_set_weapon_icon,
+  hud_assets_clear_weapon_icon, hud_state_default, hud_extra_default,
+  hud_aim_default, hud_draw, hud_draw_ex,
+  hud_format_clock, hud_format_money, hud_format_health, hud_format_armour,
+  hud_format_ammo_text, hud_ammo_draw_allowed, hud_weapon_ammo_amount,
+  hud_weapon_slot, hud_weapon_is_melee,
+  hud_health_visible, hud_health_icon_visible,
+  hud_armour_visible, hud_armour_icon_visible, hud_radar_visible,
+  hud_fade_new, hud_fade_draw_state, hud_crosshair_decision,
+  hud_screen_scale, hud_radar_rect, hud_weapon_icon_rect,
+  ITEM_NONE, ITEM_HEALTH, ITEM_ARMOUR, ITEM_RADAR,
+  FADED_OUT, START_FADE_OUT, FADING_IN, FADING_OUT, FADE_DISABLED,
+  HUD_WT_UNARMED, HUD_WT_COLT45, HUD_WT_PYTHON, HUD_WT_M4, HUD_WT_RUGER,
+  HUD_WT_SNIPERRIFLE, HUD_WT_LASERSCOPE, HUD_WT_FLAMETHROWER, HUD_WT_M60,
+  HUD_WT_MINIGUN, HUD_WT_DETONATOR, HUD_WT_CAMERA, HUD_WT_ROCKETLAUNCHER,
+  HUD_WT_HELICANNON,
+  HUD_CROSSHAIR_NONE, HUD_CROSSHAIR_M16_MOUSE, HUD_CROSSHAIR_M16_CENTER,
+  HUD_CROSSHAIR_M16_1STPERSON_RUNABOUT, HUD_CROSSHAIR_ROCKET,
+  HUD_CROSSHAIR_SIGHT, HUD_CROSSHAIR_SIGHT_LASER, HUD_CROSSHAIR_VIEWFINDER,
+};
+use #revc::core::camera::{
+  MODE_FOLLOWPED, MODE_SNIPER, MODE_ROCKETLAUNCHER, MODE_1STPERSON,
+  MODE_M16_1STPERSON, MODE_SNIPER_RUNABOUT, MODE_ROCKETLAUNCHER_RUNABOUT,
+  MODE_1STPERSON_RUNABOUT, MODE_M16_1STPERSON_RUNABOUT,
+  MODE_HELICANNON_1STPERSON, MODE_CAMERA,
+};
+use #revc::renderer::radar::{
+  RadarTiles, RadarState, radar_tiles_new, radar_tiles_set, radar_tiles_count,
+  radar_tiles_get, radar_state_new, radar_blip_new, radar_blip_default,
+  draw_radar_ex,
+  RadarPoint, radar_point,
+  radar_transform_world_to_radar, radar_transform_radar_to_world,
+  radar_transform_radar_to_screen, radar_limit_point, radar_calculate_blip_alpha,
+  radar_get_texture_corners, radar_tile_texcoord, radar_clip_polygon,
+  radar_origin_tile_indices, radar_range_for_speed, radar_trace_colour,
+  RADAR_TRACE_RED, RADAR_TRACE_GREEN, RADAR_TRACE_LIGHT_BLUE, RADAR_TRACE_GRAY,
+  RADAR_SPRITE_NONE, RADAR_SPRITE_MAP_HERE, BLIP_COORD, BLIP_DISPLAY_BLIP_ONLY,
+  BLIP_DISPLAY_BOTH,
+};
+use #revc::renderer::m_blur::{
+  blur_new, blur_pos_inside, blur_add_render_fx, blur_screen_scale_x,
+  blur_screen_scale_y, blur_screen_scale_from_bottom, BlurRect,
+  FXTYPE_WATER1, FXTYPE_HEATHAZE,
 };
 
 const OUT: String = "vine-city/experiments/revc-slice/out/";
 const HUD_TXD: String = "vine-city/references/gtavc/models/hud.txd";
 const FONTS_TXD: String = "vine-city/references/gtavc/models/fonts.txd";
-const CLEAR_RGBA: N32 = 0x121822; // render::rgba(18,24,34,255); RGB888 target word
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
 
 fn bg_word() -> N32 {
   render::rgba_to_rgb888(render::rgba(18, 24, 34, 255))
@@ -59,13 +103,31 @@ fn sample_state() -> HudState {
   })
 }
 
+fn legacy_radar_for_state(&state: &HudState) -> RadarState {
+  let radar = radar_state_new();
+  radar.origin_x = 0.0;
+  radar.origin_y = 0.0;
+  radar.range = 1.0;
+  radar.heading = state.radar_heading;
+  radar.player_heading = state.radar_heading;
+  radar.camera_forward_heading = state.radar_heading;
+  radar.show_map = false;
+  if state.show_blip {
+    let b = radar_blip_new(
+      BLIP_COORD, state.radar_x, state.radar_y, 0.0, 0.0, RADAR_TRACE_LIGHT_BLUE,
+    );
+    b.sprite = RADAR_SPRITE_MAP_HERE;
+    b.display = BLIP_DISPLAY_BLIP_ONLY;
+    radar.blips.push_back(b);
+  }
+  radar
+}
+
 fn render_frame(&assets: &HudAssets, &state: &HudState, w: N32, h: N32) -> Buffer {
   let color = Buffer::alloc(w * h).assume();
   let depth = Buffer::alloc(w * h).assume();
   let stencil = Buffer::alloc(w * h).assume();
   let dev = render::Device::new(w, h);
-  // Deliberately start from a scene-like state; hud_draw must configure its
-  // own states and restore these on exit.
   dev.set_scissor(0, 0, w, h);
   dev.set_render_state(render::RS_CULLMODE, render::CULL_BACK);
   dev.set_render_state(render::RS_ZTESTENABLE, 1);
@@ -78,6 +140,80 @@ fn render_frame(&assets: &HudAssets, &state: &HudState, w: N32, h: N32) -> Buffe
     render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
   );
   hud_draw(&dev, &color, &depth, &stencil, &assets, &state, w, h);
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  color
+}
+
+fn render_frame_ex(
+  &assets: &HudAssets,
+  &state: &HudState,
+  &extra: &HudExtraState,
+  &aim: &HudAimState,
+  &radar: &RadarState,
+  &tiles: &RadarTiles,
+  w: N32,
+  h: N32,
+) -> Buffer {
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  dev.set_scissor(0, 0, w, h);
+  dev.set_render_state(render::RS_CULLMODE, render::CULL_BACK);
+  dev.set_render_state(render::RS_ZTESTENABLE, 1);
+  dev.set_render_state(render::RS_ZWRITEENABLE, 1);
+  dev.set_render_state(render::RS_FOGENABLE, 1);
+  dev.set_render_state(render::RS_BLENDENABLE, 0);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(18, 24, 34, 255),
+    render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+  );
+  hud_draw_ex(
+    &dev, &color, &depth, &stencil, &assets, &state,
+    &extra, &aim, &radar, &tiles, w, h,
+  );
+  depth.free().or_use(());
+  stencil.free().or_use(());
+  color
+}
+
+fn render_radar_only(
+  &assets: &HudAssets,
+  &state: &HudState,
+  &radar: &RadarState,
+  &tiles: &RadarTiles,
+  has_disc: Bool, has_centre: Bool, has_north: Bool, has_arrow: Bool,
+  w: N32, h: N32,
+) -> Buffer {
+  let color = Buffer::alloc(w * h).assume();
+  let depth = Buffer::alloc(w * h).assume();
+  let stencil = Buffer::alloc(w * h).assume();
+  let dev = render::Device::new(w, h);
+  dev.set_scissor(0, 0, w, h);
+  dev.clear(
+    &color, &depth, &stencil,
+    render::rgba(18, 24, 34, 255),
+    render::CLEAR_IMAGE | render::CLEAR_Z | render::CLEAR_STENCIL,
+  );
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_CULLMODE, render::CULL_NONE);
+  dev.backend_set_render_state(render::RS_FOGENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_BLENDENABLE, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  draw_radar_ex(
+    &dev, &color, &depth, &stencil, &tiles,
+    has_disc, &assets.radar_disc,
+    has_centre, &assets.radar_centre,
+    has_north, &assets.radar_north,
+    has_arrow, &assets.arrow,
+    &radar, w, h, 0,
+  );
+  let _ = state;
   depth.free().or_use(());
   stencil.free().or_use(());
   color
@@ -100,11 +236,6 @@ fn pg(p: N32) -> N32 { (p >> 8) & 0xFF }
 fn pb(p: N32) -> N32 { p & 0xFF }
 fn abs_n32(a: N32, b: N32) -> N32 { if a > b { a - b } else { b - a } }
 
-fn px_at(&buf: &Buffer, w: N32, x: N32, y: N32) -> N32 {
-  buf.load_u32(y * w + x).or_use(0)
-}
-
-// kinds: 1 green, 2 pink, 3 blue, 4 gray, 5 white, 6 non-background, 7 bright
 fn is_kind(p: N32, kind: N32, bg: N32) -> Bool {
   let r = pr(p);
   let g = pg(p);
@@ -120,6 +251,8 @@ fn is_kind(p: N32, kind: N32, bg: N32) -> Bool {
     kind == 5 { r > 230 and g > 230 and b > 230 }
     kind == 6 { p != bg }
     kind == 7 { r > 150 or g > 150 or b > 150 }
+    kind == 8 { r > 200 and g < 100 and b > 200 }
+    kind == 9 { r > 100 and g < 100 and b < 100 }
     _ { false }
   }
 }
@@ -169,21 +302,6 @@ fn count_rect_kind(
   )
 }
 
-fn hash_frame(&buf: &Buffer, w: N32, h: N32, step: N32) -> N64 {
-  let hval: N64 = 1469598103934665603[N64];
-  let y = 0;
-  while y < h {
-    let x = 0;
-    while x < w {
-      let p = buf.load_u32(y * w + x).or_use(0) as N64;
-      hval = (hval ^ p) * 1099511628211[N64];
-      x += step;
-    }
-    y += step;
-  }
-  hval
-}
-
 fn hash_region(&buf: &Buffer, w: N32, x0: N32, y0: N32, x1: N32, y1: N32, step: N32) -> N64 {
   let hval: N64 = 1469598103934665603[N64];
   let y = y0;
@@ -199,9 +317,473 @@ fn hash_region(&buf: &Buffer, w: N32, x0: N32, y0: N32, x1: N32, y1: N32, step: 
   hval
 }
 
+fn hash_frame(&buf: &Buffer, w: N32, h: N32, step: N32) -> N64 {
+  hash_region(&buf, w, 0, 0, w, h, step)
+}
+
+fn solid_texture(w: N32, h: N32, rgba_word: N32) -> render::Texture {
+  let buf = Buffer::alloc(w * h).assume();
+  let i = 0;
+  while i < w * h {
+    buf.store_u32(i, rgba_word).or_use(());
+    i += 1;
+  }
+  let blob = Blob::freeze(buf).assume();
+  render::Texture::from_rgba_blob(w, h, blob, false)
+    .with_filter(render::FILTER_LINEAR)
+    .with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP)
+}
+
 // ---------------------------------------------------------------------------
-// Per-resolution region verification (mirrors hud.vi layout anchors)
+// Pure reference-derived formula tests
 // ---------------------------------------------------------------------------
+
+fn test_formatting(&io: &IO) -> Bool {
+  let ok = true;
+  ok = check(&io, "format.money_clock",
+    hud_format_money(+12345) == "$00012345"
+    and hud_format_money(+0) == "$00000000"
+    and hud_format_money(-123) == "$-0000123"
+    and hud_format_clock(12, 34) == "12:34"
+    and hud_format_clock(3, 7) == "03:07"
+    and hud_format_clock(25, 70) == "01:10") and ok;
+  ok = check(&io, "format.health_armour_rounding",
+    hud_format_health(9.4) == "009"
+    and hud_format_health(9.5) == "010"
+    and hud_format_health(87.5) == "088"
+    and hud_format_health(100.0) == "100"
+    and hud_format_health(0.0) == "000"
+    and hud_format_health(99.6) == "100"
+    and hud_format_armour(62.4) == "062"
+    and hud_format_armour(1.6) == "002") and ok;
+  ok
+}
+
+fn test_ammo(&io: &IO) -> Bool {
+  let ok = true;
+  ok = check(&io, "ammo.format_and_gate",
+    hud_format_ammo_text(HUD_WT_COLT45, +12, +132, +17) == "120-12"
+    and hud_ammo_draw_allowed(HUD_WT_COLT45, +12, +132, false, 3)
+    and hud_format_ammo_text(HUD_WT_COLT45, +5, +5, +17) == "0-5"
+    and hud_ammo_draw_allowed(HUD_WT_COLT45, +5, +5, false, 3)) and ok;
+  // AmmoAmount <= 1 prints TotalAmmo only; AmmoAmount >= 1000 same format.
+  ok = check(&io, "ammo.capacity_le1_ge1000",
+    hud_format_ammo_text(19, +1, +150, +1) == "150"
+    and hud_ammo_draw_allowed(19, +1, +150, false, 4)
+    and hud_format_ammo_text(HUD_WT_UNARMED, +0, +123, +1000) == "123"
+    and !hud_ammo_draw_allowed(HUD_WT_UNARMED, +0, +123, false, 0)) and ok;
+  ok = check(&io, "ammo.flamethrower_divide10",
+    hud_format_ammo_text(HUD_WT_FLAMETHROWER, +250, +350, +500) == "10-25"
+    and hud_ammo_draw_allowed(HUD_WT_FLAMETHROWER, +250, +350, false, 7)) and ok;
+  ok = check(&io, "ammo.clamp_9999",
+    hud_format_ammo_text(HUD_WT_COLT45, +5, +20000, +17) == "9999-5"
+    and !hud_ammo_draw_allowed(HUD_WT_COLT45, +5, +20000, false, 3)
+    and hud_format_ammo_text(HUD_WT_COLT45, +5, +10004, +17) == "9999-5"
+    and !hud_ammo_draw_allowed(HUD_WT_COLT45, +5, +10004, false, 3)
+    and hud_format_ammo_text(HUD_WT_COLT45, +5, +10003, +17) == "9998-5"
+    and hud_ammo_draw_allowed(HUD_WT_COLT45, +5, +10003, false, 3)) and ok;
+  ok = check(&io, "ammo.suppress_frenzy_slots_detonator",
+    !hud_ammo_draw_allowed(HUD_WT_COLT45, +12, +132, true, 3)
+    and !hud_ammo_draw_allowed(HUD_WT_COLT45, +12, +132, false, 0)
+    and !hud_ammo_draw_allowed(HUD_WT_COLT45, +12, +132, false, 1)
+    and hud_format_ammo_text(HUD_WT_DETONATOR, +1, +3, +1) == "3"
+    and !hud_ammo_draw_allowed(HUD_WT_DETONATOR, +1, +3, false, 9)
+    and hud_format_ammo_text(13, +1, +3, +1) == "3"
+    and hud_ammo_draw_allowed(13, +1, +3, false, 2)) and ok;
+  ok = check(&io, "ammo.weapon_table",
+    hud_weapon_ammo_amount(HUD_WT_COLT45) == +17
+    and hud_weapon_slot(HUD_WT_COLT45) == 3
+    and hud_weapon_ammo_amount(HUD_WT_M4) == +30
+    and hud_weapon_slot(HUD_WT_M4) == 6
+    and hud_weapon_ammo_amount(HUD_WT_FLAMETHROWER) == +500
+    and hud_weapon_slot(HUD_WT_FLAMETHROWER) == 7
+    and hud_weapon_ammo_amount(HUD_WT_DETONATOR) == +1
+    and hud_weapon_slot(HUD_WT_DETONATOR) == 9
+    and hud_weapon_is_melee(0) and hud_weapon_is_melee(11)
+    and !hud_weapon_is_melee(12) and !hud_weapon_is_melee(17)) and ok;
+  ok
+}
+
+fn test_health_armor(&io: &IO) -> Bool {
+  let ok = true;
+  // FRAMECOUNTER & 8 visible windows and low-health flash.
+  ok = check(&io, "health.visible_matrix",
+    hud_health_visible(87.0, ITEM_NONE, 0)
+    and !hud_health_visible(5.0, ITEM_NONE, 0)
+    and hud_health_visible(5.0, ITEM_NONE, 8)
+    and !hud_health_visible(87.0, ITEM_HEALTH, 0)
+    and hud_health_visible(87.0, ITEM_HEALTH, 8)
+    and !hud_health_visible(5.0, ITEM_HEALTH, 0)
+    and hud_health_visible(5.0, ITEM_HEALTH, 8)) and ok;
+  ok = check(&io, "health.icon_blink",
+    hud_health_icon_visible(87.0, ITEM_NONE, 0, 0, 0)
+    and !hud_health_icon_visible(87.0, ITEM_NONE, 0, 500, 1000)
+    and !hud_health_icon_visible(87.0, ITEM_NONE, 0, 1500, 1000)
+    and !hud_health_icon_visible(87.0, ITEM_NONE, 0, 3000, 1000)
+    and hud_health_icon_visible(87.0, ITEM_NONE, 0, 3001, 1000)
+    and hud_health_icon_visible(87.0, ITEM_NONE, 4, 1500, 1000)
+    and !hud_health_icon_visible(5.0, ITEM_NONE, 0, 1500, 1000)
+    and !hud_health_icon_visible(5.0, ITEM_NONE, 8, 1500, 1000)
+    and hud_health_icon_visible(5.0, ITEM_NONE, 12, 1500, 1000)) and ok;
+  ok = check(&io, "armour.gate_and_blink",
+    !hud_armour_visible(1.0, ITEM_NONE, 0)
+    and hud_armour_visible(1.01, ITEM_NONE, 0)
+    and !hud_armour_visible(62.0, ITEM_ARMOUR, 0)
+    and hud_armour_visible(62.0, ITEM_ARMOUR, 8)
+    and hud_armour_icon_visible(62.0, ITEM_NONE, 0, 0, 0)
+    and !hud_armour_icon_visible(62.0, ITEM_NONE, 0, 1500, 1000)
+    and hud_armour_icon_visible(62.0, ITEM_NONE, 4, 1500, 1000)
+    and hud_armour_icon_visible(62.0, ITEM_NONE, 0, 3001, 1000)
+    and !hud_armour_icon_visible(1.0, ITEM_NONE, 8, 0, 0)) and ok;
+  ok = check(&io, "radar.flash_gate",
+    hud_radar_visible(ITEM_NONE, 0)
+    and !hud_radar_visible(ITEM_RADAR, 0)
+    and hud_radar_visible(ITEM_RADAR, 8)) and ok;
+  // HudFade state machine (Hud.cpp:1979-2085).
+  let f = hud_fade_new();
+  let a0 = hud_fade_draw_state(&f, false, 20.0);
+  ok = check(&io, "fade.disabled_default",
+    f.operation == FADE_DISABLED and approx(a0, 255.0, 0.001)) and ok;
+  let f1 = HudFade({ fade_timer: +0, operation: START_FADE_OUT, timer: 0 });
+  let a1 = hud_fade_draw_state(&f1, false, 20.0);
+  ok = check(&io, "fade.start",
+    approx(a1, 255.0, 0.001) and f1.fade_timer == +1000 and f1.timer == 20) and ok;
+  let f2 = HudFade({ fade_timer: +0, operation: START_FADE_OUT, timer: 10001 });
+  let a2 = hud_fade_draw_state(&f2, false, 20.0);
+  ok = check(&io, "fade.start_to_fade_out",
+    approx(a2, 255.0, 0.001) and f2.fade_timer == +3000
+    and f2.operation == FADING_OUT) and ok;
+  let f3 = HudFade({ fade_timer: +100, operation: FADING_OUT, timer: 0 });
+  let a3 = hud_fade_draw_state(&f3, false, 20.0);
+  ok = check(&io, "fade.fading_out",
+    f3.fade_timer == +80 and approx(a3, 20.4, 0.1)
+    and f3.operation == FADING_OUT) and ok;
+  let f4 = HudFade({ fade_timer: +10, operation: FADING_OUT, timer: 0 });
+  let a4 = hud_fade_draw_state(&f4, false, 20.0);
+  ok = check(&io, "fade.fade_out_done",
+    f4.fade_timer == +0 and f4.operation == FADED_OUT and approx(a4, 0.0, 0.001)) and ok;
+  let f5 = HudFade({ fade_timer: +0, operation: FADED_OUT, timer: 0 });
+  let a5 = hud_fade_draw_state(&f5, true, 20.0);
+  ok = check(&io, "fade.force_fading_in",
+    f5.operation == FADING_IN and f5.timer == 25 and f5.fade_timer == +20
+    and approx(a5, 5.1, 0.1)) and ok;
+  let f6 = HudFade({ fade_timer: +500, operation: FADING_IN, timer: 0 });
+  let a6 = hud_fade_draw_state(&f6, false, 600.0);
+  ok = check(&io, "fade.fade_in_to_start",
+    f6.operation == START_FADE_OUT and f6.fade_timer == +1000
+    and approx(a6, 255.0, 0.001)) and ok;
+  ok
+}
+
+fn test_crosshair_matrix(&io: &IO) -> Bool {
+  let ok = true;
+  let a = hud_aim_default();
+  let d0 = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  ok = check(&io, "crosshair.followped_default_none",
+    !d0.active and d0.kind == HUD_CROSSHAIR_NONE) and ok;
+
+  // 3rd-person mouse camera weapon gating.
+  a.using_third_person_mouse_cam = true;
+  let dm_colt = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  let dm_m4 = hud_crosshair_decision(HUD_WT_M4, &a);
+  let dm_m60 = hud_crosshair_decision(HUD_WT_M60, &a);
+  let dm_mini = hud_crosshair_decision(HUD_WT_MINIGUN, &a);
+  let dm_flame = hud_crosshair_decision(HUD_WT_FLAMETHROWER, &a);
+  let dm_melee = hud_crosshair_decision(5, &a);
+  let dm_sniper = hud_crosshair_decision(HUD_WT_SNIPERRIFLE, &a);
+  ok = check(&io, "crosshair.3rd_mouse_weapon_gate",
+    dm_colt.active and dm_colt.kind == HUD_CROSSHAIR_M16_MOUSE
+    and dm_m4.kind == HUD_CROSSHAIR_M16_MOUSE
+    and dm_m60.kind == HUD_CROSSHAIR_M16_MOUSE
+    and dm_mini.kind == HUD_CROSSHAIR_M16_MOUSE
+    and dm_flame.kind == HUD_CROSSHAIR_M16_MOUSE
+    and !dm_melee.active and !dm_sniper.active) and ok;
+  a.look_behind = true;
+  let d_behind = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  a.player_in_garage = true;
+  let d_garage = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  a.player_in_garage = false;
+  a.look_behind = false;
+  a.entering_car = true;
+  let d_enter = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  a.entering_car = false;
+  a.player_present = false;
+  let d_no_player = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  a.player_present = true;
+  ok = check(&io, "crosshair.3rd_mouse_conditions",
+    !d_behind.active and d_garage.active
+    and d_garage.kind == HUD_CROSSHAIR_M16_MOUSE
+    and !d_enter.active and !d_no_player.active) and ok;
+  a.using_third_person_mouse_cam = false;
+
+  // Sniper / rocket / first-person modes.
+  a.camera_mode = MODE_SNIPER;
+  let d_sniper = hud_crosshair_decision(HUD_WT_SNIPERRIFLE, &a);
+  let d_sniper_melee = hud_crosshair_decision(7, &a);
+  let d_laser = hud_crosshair_decision(HUD_WT_LASERSCOPE, &a);
+  let d_cam = hud_crosshair_decision(HUD_WT_CAMERA, &a);
+  let d_sniper_colt = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  ok = check(&io, "crosshair.sniper_mode",
+    d_sniper.active and d_sniper.kind == HUD_CROSSHAIR_SIGHT
+    and !d_sniper.hides_hud
+    and !d_sniper_melee.active
+    and d_laser.active and d_laser.kind == HUD_CROSSHAIR_SIGHT_LASER
+    and d_cam.active and d_cam.kind == HUD_CROSSHAIR_VIEWFINDER
+    and d_cam.hides_hud
+    and d_sniper_colt.active and d_sniper_colt.kind == HUD_CROSSHAIR_SIGHT) and ok;
+
+  a.camera_mode = MODE_ROCKETLAUNCHER;
+  let d_rocket = hud_crosshair_decision(HUD_WT_ROCKETLAUNCHER, &a);
+  let d_rocket_melee = hud_crosshair_decision(5, &a);
+  ok = check(&io, "crosshair.rocket_mode",
+    d_rocket.active and d_rocket.kind == HUD_CROSSHAIR_ROCKET
+    and !d_rocket_melee.active) and ok;
+
+  a.camera_mode = MODE_M16_1STPERSON;
+  let d_m16 = hud_crosshair_decision(HUD_WT_M4, &a);
+  let d_m16_melee = hud_crosshair_decision(5, &a);
+  a.camera_mode = MODE_HELICANNON_1STPERSON;
+  let d_heli = hud_crosshair_decision(HUD_WT_HELICANNON, &a);
+  a.camera_mode = MODE_CAMERA;
+  let d_camera = hud_crosshair_decision(HUD_WT_CAMERA, &a);
+  ok = check(&io, "crosshair.m16_heli_camera_modes",
+    d_m16.active and d_m16.kind == HUD_CROSSHAIR_M16_CENTER
+    and !d_m16_melee.active
+    and d_heli.active and d_heli.kind == HUD_CROSSHAIR_M16_CENTER
+    and d_camera.active and d_camera.kind == HUD_CROSSHAIR_VIEWFINDER
+    and d_camera.hides_hud) and ok;
+
+  a.camera_mode = MODE_1STPERSON;
+  let d_1p = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  a.camera_mode = MODE_1STPERSON_RUNABOUT;
+  let d_1p_rb = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  let d_1p_rb_melee = hud_crosshair_decision(5, &a);
+  let d_1p_rb_sniper = hud_crosshair_decision(HUD_WT_SNIPERRIFLE, &a);
+  ok = check(&io, "crosshair.1stperson_modes",
+    !d_1p.active
+    and d_1p_rb.active
+    and d_1p_rb.kind == HUD_CROSSHAIR_M16_1STPERSON_RUNABOUT
+    and !d_1p_rb_melee.active
+    and !d_1p_rb_sniper.active) and ok;
+
+  a.camera_mode = MODE_M16_1STPERSON_RUNABOUT;
+  let d_m16_rb = hud_crosshair_decision(5, &a);
+  a.camera_mode = MODE_SNIPER_RUNABOUT;
+  let d_sn_rb = hud_crosshair_decision(5, &a);
+  a.camera_mode = MODE_ROCKETLAUNCHER_RUNABOUT;
+  let d_rk_rb = hud_crosshair_decision(HUD_WT_COLT45, &a);
+  ok = check(&io, "crosshair.runabout_modes",
+    d_m16_rb.active and d_m16_rb.kind == HUD_CROSSHAIR_M16_CENTER
+    and d_sn_rb.active and d_sn_rb.kind == HUD_CROSSHAIR_SIGHT
+    and d_rk_rb.active and d_rk_rb.kind == HUD_CROSSHAIR_ROCKET) and ok;
+  ok
+}
+
+fn test_radar_math(&io: &IO) -> Bool {
+  let ok = true;
+  let p_e = radar_transform_world_to_radar(0.0, 0.0, 120.0, 0.0, 120.0, 0.0);
+  let p_n = radar_transform_world_to_radar(0.0, 0.0, 120.0, 0.0, 0.0, 120.0);
+  let p_s = radar_transform_world_to_radar(0.0, 0.0, 120.0, 0.0, 0.0, -120.0);
+  let p_w = radar_transform_world_to_radar(0.0, 0.0, 120.0, 0.0, -120.0, 0.0);
+  let p_n90 = radar_transform_world_to_radar(0.0, 0.0, 120.0, 1.5707963267948966, 0.0, 120.0);
+  let p_world = radar_transform_world_to_radar(100.0, -200.0, 120.0, 0.6, 150.0, -80.0);
+  let p_back = radar_transform_radar_to_world(100.0, -200.0, 120.0, 0.6, p_world.x, p_world.y);
+  ok = check(&io, "radar.transform_world_radar",
+    approx(p_e.x, 1.0, 0.0001) and approx(p_e.y, 0.0, 0.0001)
+    and approx(p_n.x, 0.0, 0.0001) and approx(p_n.y, 1.0, 0.0001)
+    and approx(p_s.x, 0.0, 0.0001) and approx(p_s.y, -1.0, 0.0001)
+    and approx(p_w.x, -1.0, 0.0001) and approx(p_w.y, 0.0, 0.0001)
+    and approx(p_n90.x, 1.0, 0.0001) and approx(p_n90.y, 0.0, 0.0001)
+    and approx(p_back.x, 150.0, 0.01) and approx(p_back.y, -80.0, 0.01)) and ok;
+
+  let scr_c = radar_transform_radar_to_screen(0.0, 0.0, 640, 480);
+  let scr_tr = radar_transform_radar_to_screen(1.0, 1.0, 640, 480);
+  let scr_br = radar_transform_radar_to_screen(-1.0, -1.0, 640, 480);
+  ok = check(&io, "radar.transform_screen",
+    approx(scr_c.x, 81.0, 0.001) and approx(scr_c.y, 399.0, 0.001)
+    and approx(scr_tr.x, 122.0, 0.001) and approx(scr_tr.y, 358.0, 0.001)
+    and approx(scr_br.x, 40.0, 0.001) and approx(scr_br.y, 440.0, 0.001)) and ok;
+
+  let lim = radar_limit_point(2.0, 0.0);
+  let lim_in = radar_limit_point(0.6, 0.8);
+  let lim_zero = radar_limit_point(0.0, 0.0);
+  ok = check(&io, "radar.limit_point",
+    approx(lim.0, 2.0, 0.0001) and approx(lim.1.x, 1.0, 0.0001)
+    and approx(lim.1.y, 0.0, 0.0001)
+    and approx(lim_in.0, 1.0, 0.0001) and approx(lim_in.1.x, 0.6, 0.0001)
+    and approx(lim_in.1.y, 0.8, 0.0001)
+    and approx(lim_zero.0, 0.0, 0.0001)) and ok;
+
+  ok = check(&io, "radar.blip_alpha",
+    radar_calculate_blip_alpha(0.5) == 255
+    and radar_calculate_blip_alpha(1.0) == 255
+    and radar_calculate_blip_alpha(10.0) == 128
+    and radar_calculate_blip_alpha(10.1) == 128
+    and radar_calculate_blip_alpha(5.5) == 191) and ok;
+
+  ok = check(&io, "radar.range_speed",
+    approx(radar_range_for_speed(false, 5.0), 120.0, 0.001)
+    and approx(radar_range_for_speed(true, 0.2), 120.0, 0.001)
+    and approx(radar_range_for_speed(true, 0.3), 120.0, 0.001)
+    and approx(radar_range_for_speed(true, 0.6), 235.0, 0.001)
+    and approx(radar_range_for_speed(true, 0.9), 350.0, 0.001)
+    and approx(radar_range_for_speed(true, 2.0), 350.0, 0.001)) and ok;
+
+  let c00 = radar_get_texture_corners(0, 0);
+  let c77 = radar_get_texture_corners(7, 7);
+  ok = check(&io, "radar.texture_corners",
+    approx(c00.get(0).assume().x, -2000.0, 0.001)
+    and approx(c00.get(0).assume().y, 1500.0, 0.001)
+    and approx(c00.get(1).assume().x, -1500.0, 0.001)
+    and approx(c00.get(2).assume().y, 2000.0, 0.001)
+    and approx(c00.get(3).assume().x, -2000.0, 0.001)
+    and approx(c77.get(0).assume().x, 1500.0, 0.001)
+    and approx(c77.get(0).assume().y, -2000.0, 0.001)
+    and approx(c77.get(2).assume().y, -1500.0, 0.001)) and ok;
+
+  let tc_a = radar_tile_texcoord(-2000.0, 2000.0, 0, 0);
+  let tc_b = radar_tile_texcoord(-1500.0, 1500.0, 0, 0);
+  let tc_c = radar_tile_texcoord(0.0, 500.0, 4, 3);
+  let tc_d = radar_tile_texcoord(500.0, 0.0, 4, 3);
+  ok = check(&io, "radar.tile_texcoord",
+    approx(tc_a.x, 0.0, 0.0001) and approx(tc_a.y, 0.0, 0.0001)
+    and approx(tc_b.x, 1.0, 0.0001) and approx(tc_b.y, 1.0, 0.0001)
+    and approx(tc_c.x, 0.0, 0.0001) and approx(tc_c.y, 0.0, 0.0001)
+    and approx(tc_d.x, 1.0, 0.0001) and approx(tc_d.y, 1.0, 0.0001)) and ok;
+
+  let i_a = radar_origin_tile_indices(250.0, 250.0);
+  let i_b = radar_origin_tile_indices(0.0, 0.0);
+  let i_c = radar_origin_tile_indices(500.0, 500.0);
+  ok = check(&io, "radar.origin_tile_indices",
+    i_a.0 == +4 and i_a.1 == +3
+    and i_b.0 == +4 and i_b.1 == +3
+    and i_c.0 == +5 and i_c.1 == +2) and ok;
+
+  // Clip a small inside quad (4 verts), outside quad (0), and a quad that
+  // covers the whole radar square (clipped to 4 corners).
+  let small: Array[RadarPoint] = Array::empty;
+  small.push_back(radar_point(-0.5, -0.5));
+  small.push_back(radar_point(0.5, -0.5));
+  small.push_back(radar_point(0.5, 0.5));
+  small.push_back(radar_point(-0.5, 0.5));
+  let small_clip = radar_clip_polygon(&small);
+  let far: Array[RadarPoint] = Array::empty;
+  far.push_back(radar_point(2.0, 2.0));
+  far.push_back(radar_point(3.0, 2.0));
+  far.push_back(radar_point(3.0, 3.0));
+  far.push_back(radar_point(2.0, 3.0));
+  let far_clip = radar_clip_polygon(&far);
+  let big: Array[RadarPoint] = Array::empty;
+  big.push_back(radar_point(-2.0, -2.0));
+  big.push_back(radar_point(2.0, -2.0));
+  big.push_back(radar_point(2.0, 2.0));
+  big.push_back(radar_point(-2.0, 2.0));
+  let big_clip = radar_clip_polygon(&big);
+  ok = check(&io, "radar.clip_polygon",
+    small_clip.len() == 4 and far_clip.len() == 0 and big_clip.len() == 4) and ok;
+  let mut_inside = true;
+  let bi = 0;
+  while bi < big_clip.len() {
+    let p = big_clip.get(bi).assume();
+    if p.x < -1.1 or p.x > 1.1 or p.y < -1.1 or p.y > 1.1 {
+      mut_inside = false;
+    }
+    bi += 1;
+  }
+  ok = check(&io, "radar.clip_polygon_bounds", mut_inside) and ok;
+
+  ok = check(&io, "radar.trace_colour",
+    radar_trace_colour(RADAR_TRACE_RED, true) == render::rgba(0x71, 0x2B, 0x49, 255)
+    and radar_trace_colour(RADAR_TRACE_RED, false) == render::rgba(0x7F, 0, 0, 255)
+    and radar_trace_colour(RADAR_TRACE_GREEN, true) == render::rgba(0x5F, 0xA0, 0x6A, 255)
+    and radar_trace_colour(RADAR_TRACE_LIGHT_BLUE, false) == render::rgba(0, 0, 0x7F, 255)
+    and radar_trace_colour(RADAR_TRACE_GRAY, true) == render::rgba(0xE1, 0xE1, 0xE1, 255)) and ok;
+  ok
+}
+
+fn test_m_blur_masks(&io: &IO) -> Bool {
+  let ok = true;
+  ok = check(&io, "mblur.scale_helpers",
+    approx(blur_screen_scale_x(94.0, 640.0, 480.0), 94.0, 0.001)
+    and approx(blur_screen_scale_from_bottom(116.0, 480.0), 364.0, 0.001)
+    and approx(blur_screen_scale_from_bottom(40.0, 480.0), 440.0, 0.001)
+    and approx(blur_screen_scale_x(94.0, 1280.0, 720.0), 141.0, 0.001)
+    and approx(blur_screen_scale_from_bottom(116.0, 720.0), 546.0, 0.001)
+    and approx(blur_screen_scale_from_bottom(40.0, 720.0), 660.0, 0.001)
+    and approx(blur_screen_scale_x(94.0, 800.0, 600.0), 117.5, 0.001)
+    and approx(blur_screen_scale_from_bottom(116.0, 600.0), 455.0, 0.001)
+    and approx(blur_screen_scale_from_bottom(40.0, 600.0), 550.0, 0.001)
+    and approx(blur_screen_scale_y(90.0, 720.0), 135.0, 0.001)) and ok;
+
+  // Helper to test one AddRenderFx call on a fresh queue.
+  // AddRenderFx rects are {x1,y1,x2,y2}; test 1px probe boxes (x<w,y<h).
+  // 640x480: radar and HUD regions coincide with raw thresholds.
+  let b1 = blur_new();
+  let (a1, _r1) = blur_add_render_fx(&b1, BlurRect({ x: 100.0, y: 380.0, w: 101.0, h: 381.0 }),
+    0.5, FXTYPE_WATER1, 640.0, 480.0, false, false);
+  let b2 = blur_new();
+  let (a2, _r2) = blur_add_render_fx(&b2, BlurRect({ x: 500.0, y: 20.0, w: 501.0, h: 21.0 }),
+    0.5, FXTYPE_HEATHAZE, 640.0, 480.0, false, false);
+  ok = check(&io, "mblur.640x480_masks", !a1 and !a2) and ok;
+
+  // 1280x720: raw radar x1=40 (old 60), raw top-right x1=400 (old 600),
+  // raw top-right y2=90 (old 135).
+  let b3 = blur_new();
+  let (a3, _r3) = blur_add_render_fx(&b3, BlurRect({ x: 45.0, y: 600.0, w: 46.0, h: 601.0 }),
+    0.5, FXTYPE_WATER1, 1280.0, 720.0, false, false);
+  let b4 = blur_new();
+  let (a4, _r4) = blur_add_render_fx(&b4, BlurRect({ x: 450.0, y: 20.0, w: 451.0, h: 21.0 }),
+    0.5, FXTYPE_WATER1, 1280.0, 720.0, false, false);
+  let b5 = blur_new();
+  let (a5, _r5) = blur_add_render_fx(&b5, BlurRect({ x: 800.0, y: 105.0, w: 801.0, h: 106.0 }),
+    0.5, FXTYPE_WATER1, 1280.0, 720.0, false, false);
+  ok = check(&io, "mblur.1280x720_masks", !a3 and !a4 and a5) and ok;
+
+  // 800x600: raw radar x1=40 (old 50), raw top-right y2=90 (old 112.5),
+  // raw vehicle/zone y1=350 (old 437.5).
+  let b6 = blur_new();
+  let (a6, _r6) = blur_add_render_fx(&b6, BlurRect({ x: 35.0, y: 500.0, w: 36.0, h: 501.0 }),
+    0.5, FXTYPE_WATER1, 800.0, 600.0, false, false);
+  let b7 = blur_new();
+  let (a7, _r7) = blur_add_render_fx(&b7, BlurRect({ x: 600.0, y: 101.0, w: 601.0, h: 102.0 }),
+    0.5, FXTYPE_WATER1, 800.0, 600.0, false, false);
+  let b8 = blur_new();
+  let (a8, _r8) = blur_add_render_fx(&b8, BlurRect({ x: 500.0, y: 360.0, w: 501.0, h: 361.0 }),
+    0.5, FXTYPE_WATER1, 800.0, 600.0, true, false);
+  let b9 = blur_new();
+  let (a9, _r9) = blur_add_render_fx(&b9, BlurRect({ x: 500.0, y: 360.0, w: 501.0, h: 361.0 }),
+    0.5, FXTYPE_WATER1, 800.0, 600.0, false, true);
+  ok = check(&io, "mblur.800x600_masks",
+    !a6 and a7 and !a8 and !a9) and ok;
+  let _ = blur_pos_inside;
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Asset and rendering tests
+// ---------------------------------------------------------------------------
+
+fn test_assets(&io: &IO, &assets: &HudAssets) -> Bool {
+  let ok = true;
+  io.println("HUD assets hud_count={assets.hud_count} fonts_count={assets.fonts_count} loaded_ok={assets.loaded_ok}");
+  io.println("HUD assets sight flags sniper={assets.has_sight_sniper} m16={assets.has_sight_m16} laser={assets.has_sight_laser} rocket={assets.has_sight_rocket} dot={assets.has_laser_dot} viewfinder={assets.has_viewfinder}");
+  ok = check(&io, "assets.counts",
+    assets.hud_count >= 7 and assets.fonts_count == 2) and ok;
+  ok = check(&io, "assets.loaded_all",
+    assets.loaded_ok and assets.has_radar_disc and assets.has_radar_centre
+    and assets.has_radar_north and assets.has_arrow and assets.has_fist
+    and assets.has_font1 and assets.has_font2) and ok;
+  ok = check(&io, "assets.sights_real",
+    assets.has_sight_sniper and assets.has_sight_m16 and assets.has_sight_laser
+    and assets.has_sight_rocket and assets.has_laser_dot and assets.has_viewfinder) and ok;
+  ok = check(&io, "assets.real_dims",
+    assets.radar_disc.width == 128 and assets.radar_disc.height == 128
+    and assets.font1.width == 512 and assets.font1.height == 512
+    and assets.font2.width == 512 and assets.font2.height == 512
+    and assets.fist.width == 64 and assets.fist.height == 64) and ok;
+  ok = check(&io, "assets.no_weapon_icon_by_default", !assets.has_weapon_icon) and ok;
+  ok
+}
 
 fn check_frame_regions(&io: &IO, tag: String, &buf: &Buffer, w: N32, h: N32) -> Bool {
   let ok = true;
@@ -209,7 +791,8 @@ fn check_frame_regions(&io: &IO, tag: String, &buf: &Buffer, w: N32, h: N32) -> 
   let s = hud_screen_scale(h);
   let wf = w as F32;
 
-  // Radar disc bottom-left: dark disc + real radardisc ring + blips.
+  // Radar ring/centre/north/blip (legacy no-tile frame still draws real
+  // radardisc + cardinals, never a dark procedural disc/grid).
   let rr = hud_radar_rect(w, h);
   let radar_region_nonbg = count_rect_kind(
     &buf, w, h, rr.x - 10.0 * s, rr.y - 10.0 * s, rr.w + 20.0 * s, rr.h + 20.0 * s,
@@ -218,34 +801,24 @@ fn check_frame_regions(&io: &IO, tag: String, &buf: &Buffer, w: N32, h: N32) -> 
   let radar_ring_pink = count_rect_kind(
     &buf, w, h, rr.x, rr.y, rr.w, rr.h, 2, bg,
   );
-  let radar_center_bright = count_rect_kind(
-    &buf, w, h,
-    rr.x + rr.w * 0.5 - 12.0 * s, rr.y + rr.h * 0.5 - 12.0 * s,
-    24.0 * s, 24.0 * s, 7, bg,
-  );
   ok = check(&io, "{tag}.radar_disc_region",
-    radar_region_nonbg > 120 and radar_ring_pink > 20 and radar_center_bright > 2
+    radar_region_nonbg > 120 and radar_ring_pink > 20
     and radar_region_nonbg < (w * h) / 3) and ok;
 
-  // Clock HH:MM top-right (blue) around right-111, y=22.
+  // Clock / money / health / armor / wanted.
   let clock_x0 = wf - 225.0 * s;
   let clock_x1 = wf - 80.0 * s;
   let clock_blue = count_rect_kind(
     &buf, w, h, clock_x0, 14.0 * s, clock_x1 - clock_x0, 34.0 * s, 3, bg,
   );
   ok = check(&io, "{tag}.clock_text_blue", clock_blue > 12) and ok;
-
-  // Money $00012345 (green) around right-110, y=43.
   let money_green = count_rect_kind(
     &buf, w, h, wf - 230.0 * s, 30.0 * s, 180.0 * s, 34.0 * s, 1, bg,
   );
   ok = check(&io, "{tag}.money_text_green", money_green > 15) and ok;
-
-  // Health numeric + heart icon (pink).
   let health_pink = count_rect_kind(
     &buf, w, h, wf - 290.0 * s, 52.0 * s, 210.0 * s, 58.0 * s, 2, bg,
   );
-  // Armor numeric + shield icon (gray).
   let armor_gray = count_rect_kind(
     &buf, w, h, wf - 294.0 * s, 52.0 * s, 140.0 * s, 58.0 * s, 4, bg,
   );
@@ -258,50 +831,40 @@ fn check_frame_regions(&io: &IO, tag: String, &buf: &Buffer, w: N32, h: N32) -> 
   );
   ok = check(&io, "{tag}.no_energy_bars", bar_region == 0) and ok;
 
-  // Wanted stars (3 active cyan, 3 dark blue) at y=87.
   let wanted_blue = count_rect_kind(
     &buf, w, h, wf - 290.0 * s, 80.0 * s, 215.0 * s, 32.0 * s, 3, bg,
   );
   ok = check(&io, "{tag}.wanted_stars", wanted_blue > 10) and ok;
 
-  // Weapon fallback icon (armed state): brighter/warm pixels inside icon box.
+  // No invented weapon fallback icon/label when no per-weapon texture is
+  // supplied (sample weapon is COLT45; loose hud.txd has no icon).
   let wr = hud_weapon_icon_rect(w, h);
-  let weapon_bright = count_rect_kind(
-    &buf, w, h, wr.x, wr.y, wr.w, wr.h, 7, bg,
+  let weapon_icon_nonbg = count_rect_kind(
+    &buf, w, h, wr.x, wr.y, wr.w, wr.h * 0.75, 6, bg,
   );
-  let weapon_pink = count_rect_kind(
-    &buf, w, h, wr.x, wr.y, wr.w, wr.h, 2, bg,
-  );
-  ok = check(&io, "{tag}.weapon_icon", weapon_bright > 15 and weapon_pink > 4) and ok;
+  ok = check(&io, "{tag}.no_fallback_weapon_icon", weapon_icon_nonbg == 0) and ok;
 
-  // Ammo text (pink) below icon, centered on icon.
-  let ammo_region_x = wr.x - 2.0 * s;
-  let ammo_region_y = wr.y + wr.h + 1.0 * s;
+  // Ammo text (pink) drawn at reference center right-66, y=90.
   let ammo_pink = count_rect_kind(
-    &buf, w, h, ammo_region_x, ammo_region_y, wr.w + 4.0 * s, 24.0 * s, 2, bg,
+    &buf, w, h, wf - 120.0 * s, 88.0 * s, 110.0 * s, 24.0 * s, 2, bg,
   );
   ok = check(&io, "{tag}.ammo_text", ammo_pink > 8) and ok;
 
-  // Crosshair white pixels at screen center.
+  // Default follow-ped aim snapshot draws no invented white rectangle
+  // crosshair even when the legacy `aiming` flag is true.
   let cx = (w as F32) * 0.5;
   let cy = (h as F32) * 0.5;
-  let white_arm = count_rect_kind(
-    &buf, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 5, bg,
+  let center_nonbg = count_rect_kind(
+    &buf, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 6, bg,
   );
-  ok = check(&io, "{tag}.crosshair_center_white", white_arm > 8) and ok;
+  ok = check(&io, "{tag}.no_invented_crosshair", center_nonbg == 0) and ok;
 
-  // Top-left untouched background (no stray HUD pixels).
   let stray = count_rect_kind(
     &buf, w, h, 0.0, 0.0, wf * 0.45, 14.0 * s, 6, bg,
   );
   ok = check(&io, "{tag}.corner_clean", stray == 0) and ok;
-
   ok
 }
-
-// ---------------------------------------------------------------------------
-// Individual behavior checks
-// ---------------------------------------------------------------------------
 
 fn test_state_restore(&io: &IO, &assets: &HudAssets) -> Bool {
   let w = 96;
@@ -339,29 +902,260 @@ fn test_state_restore(&io: &IO, &assets: &HudAssets) -> Bool {
   check(&io, "draw.restores_device_state", ok)
 }
 
-fn test_assets(&io: &IO, &assets: &HudAssets) -> Bool {
+fn test_hud_states(&io: &IO, &assets: &HudAssets) -> Bool {
   let ok = true;
-  io.println("HUD assets hud_count={assets.hud_count} fonts_count={assets.fonts_count} loaded_ok={assets.loaded_ok}");
-  io.println("HUD assets flags radar_disc={assets.has_radar_disc} radar_centre={assets.has_radar_centre} radar_north={assets.has_radar_north} arrow={assets.has_arrow} fist={assets.has_fist} font1={assets.has_font1} font2={assets.has_font2}");
-  ok = check(&io, "assets.counts",
-    assets.hud_count > 0 and assets.fonts_count == 2) and ok;
-  ok = check(&io, "assets.loaded_all",
-    assets.loaded_ok and assets.has_radar_disc and assets.has_radar_centre
-    and assets.has_radar_north and assets.has_arrow and assets.has_fist
-    and assets.has_font1 and assets.has_font2) and ok;
-  ok = check(&io, "assets.real_dims",
-    assets.radar_disc.width == 128 and assets.radar_disc.height == 128
-    and assets.font1.width == 512 and assets.font1.height == 512
-    and assets.font2.width == 512 and assets.font2.height == 512
-    and assets.fist.width == 64 and assets.fist.height == 64) and ok;
-  // String formatting oracles: reVC `%08d` / `%02d:%02d`.
-  ok = check(&io, "format.money_clock",
-    hud_format_money(+12345) == "$00012345"
-    and hud_format_money(+0) == "$00000000"
-    and hud_format_money(-123) == "$-0000123"
-    and hud_format_clock(12, 34) == "12:34"
-    and hud_format_clock(3, 7) == "03:07"
-    and hud_format_clock(25, 70) == "01:10") and ok;
+  let w = 640;
+  let h = 360;
+  let s = hud_screen_scale(h);
+  let bg = bg_word();
+  let wf = w as F32;
+
+  // Health flash/low-health and armour >1.0 pixel gates.
+  let low = sample_state();
+  low.health = 5.0;
+  low.armor = 1.0;
+  let extra0 = hud_extra_default();
+  let aim0 = hud_aim_default();
+  let radar0 = legacy_radar_for_state(&low);
+  let tiles0 = radar_tiles_new();
+  let f0 = render_frame_ex(&assets, &low, &extra0, &aim0, &radar0, &tiles0, w, h);
+  let hp_f0 = count_rect_kind(
+    &f0, w, h, wf - 190.0 * s, 55.0 * s, 85.0 * s, 35.0 * s, 2, bg,
+  );
+  let ar_f0 = count_rect_kind(
+    &f0, w, h, wf - 255.0 * s, 55.0 * s, 80.0 * s, 35.0 * s, 4, bg,
+  );
+  ok = check(&io, "render.flash_frame0_hides_low_health_and_armour",
+    hp_f0 == 0 and ar_f0 == 0) and ok;
+  f0.free().or_use(());
+
+  let extra8 = hud_extra_default();
+  extra8.frame_counter = 8;
+  let radar8 = legacy_radar_for_state(&low);
+  let f8 = render_frame_ex(&assets, &low, &extra8, &aim0, &radar8, &tiles0, w, h);
+  let hp_f8 = count_rect_kind(
+    &f8, w, h, wf - 190.0 * s, 55.0 * s, 85.0 * s, 35.0 * s, 2, bg,
+  );
+  let ar_f8 = count_rect_kind(
+    &f8, w, h, wf - 255.0 * s, 55.0 * s, 80.0 * s, 35.0 * s, 4, bg,
+  );
+  ok = check(&io, "render.flash_frame8_shows_health_but_not_armour_1",
+    hp_f8 > 20 and ar_f8 == 0) and ok;
+  f8.free().or_use(());
+
+  let ar2 = low;
+  ar2.armor = 2.0;
+  let extra8b = hud_extra_default();
+  extra8b.frame_counter = 8;
+  let radarb = legacy_radar_for_state(&ar2);
+  let f8b = render_frame_ex(&assets, &ar2, &extra8b, &aim0, &radarb, &tiles0, w, h);
+  let ar_f8b = count_rect_kind(
+    &f8b, w, h, wf - 255.0 * s, 55.0 * s, 80.0 * s, 35.0 * s, 4, bg,
+  );
+  ok = check(&io, "render.armour_above_1_visible", ar_f8b > 20) and ok;
+  f8b.free().or_use(());
+
+  // Item-to-flash health hides health at frame 0 while armour stays.
+  let flash_health = hud_extra_default();
+  flash_health.item_to_flash = ITEM_HEALTH;
+  let st_fh = sample_state();
+  let radar_fh = legacy_radar_for_state(&st_fh);
+  let ffh = render_frame_ex(&assets, &st_fh, &flash_health, &aim0, &radar_fh, &tiles0, w, h);
+  let hp_fh = count_rect_kind(
+    &ffh, w, h, wf - 190.0 * s, 55.0 * s, 85.0 * s, 35.0 * s, 2, bg,
+  );
+  let ar_fh = count_rect_kind(
+    &ffh, w, h, wf - 255.0 * s, 55.0 * s, 80.0 * s, 35.0 * s, 4, bg,
+  );
+  ok = check(&io, "render.item_flash_health_frame0",
+    hp_fh == 0 and ar_fh > 20) and ok;
+  ffh.free().or_use(());
+
+  // Supplied per-weapon texture draws in the icon rect; without it nothing.
+  let magenta = render::rgba(255, 0, 255, 255);
+  let icon_tex = solid_texture(16, 16, magenta);
+  let st_w = sample_state();
+  hud_assets_set_weapon_icon(&assets, HUD_WT_COLT45, icon_tex);
+  let radar_w = legacy_radar_for_state(&st_w);
+  let fw = render_frame(&assets, &st_w, w, h);
+  let wr = hud_weapon_icon_rect(w, h);
+  let icon_mag = count_rect_kind(
+    &fw, w, h, wr.x, wr.y, wr.w, wr.h * 0.75, 8, bg,
+  );
+  ok = check(&io, "render.weapon_icon_from_supplied_texture", icon_mag > 50) and ok;
+  fw.free().or_use(());
+
+  // Registered icon is per-weapon: state with another weapon draws nothing.
+  let st_other = sample_state();
+  st_other.weapon_type = HUD_WT_PYTHON;
+  let fw_other = render_frame(&assets, &st_other, w, h);
+  let icon_wrong_type = count_rect_kind(
+    &fw_other, w, h, wr.x, wr.y, wr.w, wr.h * 0.75, 6, bg,
+  );
+  ok = check(&io, "render.weapon_icon_matches_weapon_type",
+    icon_wrong_type == 0) and ok;
+  fw_other.free().or_use(());
+
+  hud_assets_clear_weapon_icon(&assets);
+  let fw2 = render_frame(&assets, &st_w, w, h);
+  let icon_none = count_rect_kind(
+    &fw2, w, h, wr.x, wr.y, wr.w, wr.h * 0.75, 6, bg,
+  );
+  ok = check(&io, "render.weapon_icon_absent_draws_nothing", icon_none == 0) and ok;
+  fw2.free().or_use(());
+  let _ = radar_w;
+
+  // Textured crosshair sight (sniper camera) and viewfinder hides HUD.
+  let aim_sniper = hud_aim_default();
+  aim_sniper.camera_mode = MODE_SNIPER;
+  let st_sn = sample_state();
+  st_sn.weapon_type = HUD_WT_SNIPERRIFLE;
+  let extra_sn = hud_extra_default();
+  let radar_sn = legacy_radar_for_state(&st_sn);
+  let fsn = render_frame_ex(&assets, &st_sn, &extra_sn, &aim_sniper, &radar_sn, &tiles0, w, h);
+  let cx = (w as F32) * 0.5;
+  let cy = (h as F32) * 0.5;
+  let sight_pixels = count_rect_kind(
+    &fsn, w, h, cx - 40.0 * s, cy - 40.0 * s, 80.0 * s, 80.0 * s, 6, bg,
+  );
+  ok = check(&io, "render.sniper_textured_sight", sight_pixels > 50) and ok;
+  fsn.free().or_use(());
+
+  let aim_vf = hud_aim_default();
+  aim_vf.camera_mode = MODE_CAMERA;
+  let st_vf = sample_state();
+  st_vf.weapon_type = HUD_WT_CAMERA;
+  let extra_vf = hud_extra_default();
+  let radar_vf = legacy_radar_for_state(&st_vf);
+  let fvf = render_frame_ex(&assets, &st_vf, &extra_vf, &aim_vf, &radar_vf, &tiles0, w, h);
+  let hud_text = count_rect_kind(
+    &fvf, w, h, wf - 230.0 * s, 30.0 * s, 180.0 * s, 34.0 * s, 1, bg,
+  );
+  let vf_center = count_rect_kind(
+    &fvf, w, h, cx - 60.0 * s, cy - 60.0 * s, 120.0 * s, 120.0 * s, 6, bg,
+  );
+  ok = check(&io, "render.viewfinder_hides_hud",
+    hud_text == 0 and vf_center > 50) and ok;
+  fvf.free().or_use(());
+  ok
+}
+
+fn test_radar_draw(&io: &IO, &assets: &HudAssets) -> Bool {
+  let ok = true;
+  let w = 640;
+  let h = 360;
+  let s = hud_screen_scale(h);
+  let bg = bg_word();
+
+  // Synthetic 4-quadrant map around origin (500,500) heading 0: tile (4,3)
+  // red SW, (5,3) green SE, (4,2) blue NW, (5,2) yellow NE.
+  let tiles = radar_tiles_new();
+  radar_tiles_set(&tiles, 4, 3, solid_texture(8, 8, render::rgba(255, 0, 0, 255)));
+  radar_tiles_set(&tiles, 5, 3, solid_texture(8, 8, render::rgba(0, 255, 0, 255)));
+  radar_tiles_set(&tiles, 4, 2, solid_texture(8, 8, render::rgba(0, 0, 255, 255)));
+  radar_tiles_set(&tiles, 5, 2, solid_texture(8, 8, render::rgba(255, 255, 0, 255)));
+  ok = check(&io, "radar.tiles_register_count", radar_tiles_count(&tiles) == 4) and ok;
+  let missing_ok = match radar_tiles_get(&tiles, 0, 0) {
+    Some(_) { false }
+    None() { true }
+  };
+  ok = check(&io, "radar.tiles_missing_none", missing_ok) and ok;
+
+  let st = sample_state();
+  let radar = radar_state_new();
+  radar.origin_x = 500.0;
+  radar.origin_y = 500.0;
+  radar.range = 120.0;
+  radar.heading = 0.0;
+  radar.player_heading = 0.0;
+  radar.camera_forward_heading = 0.0;
+  radar.show_map = true;
+  radar.show_centre = false;
+  radar.show_north = false;
+  radar.show_blips = false;
+
+  let frame = render_radar_only(&assets, &st, &radar, &tiles, true, false, false, false, w, h);
+  save_ppm(&io, &frame, w, h, "radar_tiles_640x360");
+  let rr = hud_radar_rect(w, h);
+  let cx = rr.x + rr.w * 0.5;
+  let cy = rr.y + rr.h * 0.5;
+  let off = 12.0 * s;
+  let p_sw = frame.load_u32(
+    rect_i(cy + off) * w + rect_i(cx - off),
+  ).or_use(0);
+  let p_se = frame.load_u32(
+    rect_i(cy + off) * w + rect_i(cx + off),
+  ).or_use(0);
+  let p_nw = frame.load_u32(
+    rect_i(cy - off) * w + rect_i(cx - off),
+  ).or_use(0);
+  let p_ne = frame.load_u32(
+    rect_i(cy - off) * w + rect_i(cx + off),
+  ).or_use(0);
+  ok = check(&io, "radar.tile_quadrants",
+    pr(p_sw) > 180 and pg(p_sw) < 80 and pb(p_sw) < 80
+    and pg(p_se) > 180 and pr(p_se) < 80 and pb(p_se) < 80
+    and pb(p_nw) > 180 and pr(p_nw) < 80 and pg(p_nw) < 80
+    and pr(p_ne) > 180 and pg(p_ne) > 180 and pb(p_ne) < 80) and ok;
+  frame.free().or_use(());
+
+  // No tiles + no disc/blips: reference pipeline draws nothing (no invented
+  // dark disc or grid).
+  let empty_tiles = radar_tiles_new();
+  let empty_radar = radar_state_new();
+  empty_radar.show_centre = false;
+  empty_radar.show_north = false;
+  empty_radar.show_blips = false;
+  let blank = render_radar_only(&assets, &st, &empty_radar, &empty_tiles, false, false, false, false, w, h);
+  let blank_nonbg = count_kind(&blank, w, h, 0, 0, w, h, 6, bg);
+  ok = check(&io, "radar.no_invented_disc_or_grid_without_tiles", blank_nonbg == 0) and ok;
+  blank.free().or_use(());
+
+  // Blip transform + draw pixel test: target east of origin at (560,500),
+  // radar x=0.5, square red marker at the transformed screen point.
+  let blip_radar = radar_state_new();
+  blip_radar.origin_x = 500.0;
+  blip_radar.origin_y = 500.0;
+  blip_radar.range = 120.0;
+  blip_radar.heading = 0.0;
+  blip_radar.show_map = true;
+  blip_radar.show_centre = false;
+  blip_radar.show_north = false;
+  blip_radar.show_blips = true;
+  let b = radar_blip_new(BLIP_COORD, 560.0, 500.0, 0.0, 0.0, RADAR_TRACE_RED);
+  b.display = BLIP_DISPLAY_BLIP_ONLY;
+  blip_radar.blips.push_back(b);
+  let exp_radar = radar_transform_world_to_radar(500.0, 500.0, 120.0, 0.0, 560.0, 500.0);
+  let exp_scr = radar_transform_radar_to_screen(exp_radar.x, exp_radar.y, w, h);
+  let f_on = render_radar_only(&assets, &st, &blip_radar, &tiles, true, false, false, true, w, h);
+  let f_off_state = radar_state_new();
+  f_off_state.origin_x = 500.0;
+  f_off_state.origin_y = 500.0;
+  f_off_state.range = 120.0;
+  f_off_state.show_map = true;
+  f_off_state.show_centre = false;
+  f_off_state.show_north = false;
+  f_off_state.show_blips = false;
+  let f_off = render_radar_only(&assets, &st, &f_off_state, &tiles, true, false, false, true, w, h);
+  let red_at_blip = count_rect_kind(
+    &f_on, w, h,
+    exp_scr.x - 8.0 * s, exp_scr.y - 8.0 * s, 16.0 * s, 16.0 * s, 6, bg,
+  );
+  let red_ish = count_rect_kind(
+    &f_on, w, h,
+    exp_scr.x - 8.0 * s, exp_scr.y - 8.0 * s, 16.0 * s, 16.0 * s, 9, bg,
+  );
+  let x0 = rect_i(rr.x);
+  let y0 = rect_i(rr.y);
+  let x1 = rect_i(rr.x + rr.w);
+  let y1 = rect_i(rr.y + rr.h);
+  let h_on = hash_region(&f_on, w, x0, y0, x1, y1, 1);
+  let h_off = hash_region(&f_off, w, x0, y0, x1, y1, 1);
+  ok = check(&io, "radar.blip_transform_draw",
+    red_at_blip > 0 and red_ish > 0 and h_on != h_off) and ok;
+  let _ = red_ish;
+  f_on.free().or_use(());
+  f_off.free().or_use(());
   ok
 }
 
@@ -371,54 +1165,21 @@ fn test_hidden_and_toggles(&io: &IO, &assets: &HudAssets, &state: &HudState) -> 
   let h = 360;
   let bg = bg_word();
 
-  // show_hud=false leaves every sampled pixel untouched.
-  let hidden_state = HudState({
-    health: state.health,
-    armor: state.armor,
-    money: state.money,
-    hours: state.hours,
-    minutes: state.minutes,
-    weapon_type: state.weapon_type,
-    ammo_clip: state.ammo_clip,
-    ammo_reserve: state.ammo_reserve,
-    wanted: state.wanted,
-    radar_x: state.radar_x,
-    radar_y: state.radar_y,
-    radar_heading: state.radar_heading,
-    aiming: state.aiming,
-    show_radar: state.show_radar,
-    show_blip: state.show_blip,
-    show_hud: false,
-  });
+  let hidden_state = sample_state();
+  hidden_state.show_hud = false;
   let hidden = render_frame(&assets, &hidden_state, w, h);
   save_ppm(&io, &hidden, w, h, "hidden_640x360");
   let hidden_nonbg = count_kind(&hidden, w, h, 0, 0, w, h, 6, bg);
   ok = check(&io, "hidden.no_pixels", hidden_nonbg == 0) and ok;
   hidden.free().or_use(());
 
-  // show_radar=false removes radar region pixels only.
-  let no_radar_state = HudState({
-    health: state.health,
-    armor: state.armor,
-    money: state.money,
-    hours: state.hours,
-    minutes: state.minutes,
-    weapon_type: state.weapon_type,
-    ammo_clip: state.ammo_clip,
-    ammo_reserve: state.ammo_reserve,
-    wanted: state.wanted,
-    radar_x: state.radar_x,
-    radar_y: state.radar_y,
-    radar_heading: state.radar_heading,
-    aiming: state.aiming,
-    show_radar: false,
-    show_blip: state.show_blip,
-    show_hud: true,
-  });
+  let no_radar_state = sample_state();
+  no_radar_state.show_radar = false;
   let no_radar = render_frame(&assets, &no_radar_state, w, h);
   let rr = hud_radar_rect(w, h);
   let radar_nonbg = count_rect_kind(
-    &no_radar, w, h, rr.x - 10.0, rr.y - 10.0, rr.w + 20.0, rr.h + 20.0, 6, bg,
+    &no_radar, w, h, rr.x - 10.0 * 0.75, rr.y - 10.0 * 0.75,
+    rr.w + 20.0 * 0.75, rr.h + 20.0 * 0.75, 6, bg,
   );
   let wf = w as F32;
   let text_green = count_rect_kind(
@@ -427,25 +1188,9 @@ fn test_hidden_and_toggles(&io: &IO, &assets: &HudAssets, &state: &HudState) -> 
   ok = check(&io, "show_radar_false", radar_nonbg == 0 and text_green > 10) and ok;
   no_radar.free().or_use(());
 
-  // show_blip=false changes radar region but keeps disc/ring.
-  let no_blip_state = HudState({
-    health: state.health,
-    armor: state.armor,
-    money: state.money,
-    hours: state.hours,
-    minutes: state.minutes,
-    weapon_type: state.weapon_type,
-    ammo_clip: state.ammo_clip,
-    ammo_reserve: state.ammo_reserve,
-    wanted: state.wanted,
-    radar_x: state.radar_x,
-    radar_y: state.radar_y,
-    radar_heading: state.radar_heading,
-    aiming: state.aiming,
-    show_radar: true,
-    show_blip: false,
-    show_hud: true,
-  });
+  // Blip toggle changes the radar region while the disc ring remains.
+  let no_blip_state = sample_state();
+  no_blip_state.show_blip = false;
   let blip_on = render_frame(&assets, &state, w, h);
   let blip_off = render_frame(&assets, &no_blip_state, w, h);
   let x0 = rect_i(rr.x);
@@ -461,36 +1206,28 @@ fn test_hidden_and_toggles(&io: &IO, &assets: &HudAssets, &state: &HudState) -> 
   ok
 }
 
-fn test_unarmed_and_clock(
-  &io: &IO,
-  &assets: &HudAssets,
-  &state: &HudState,
-) -> Bool {
+fn test_unarmed_and_clock(&io: &IO, &assets: &HudAssets, &state: &HudState) -> Bool {
   let ok = true;
   let w = 640;
   let h = 360;
   let s = hud_screen_scale(h);
   let bg = bg_word();
 
-  // Unarmed state: real `fist` texture icon, no crosshair, no ammo.
-  let unarmed = HudState({
-    health: 100.0,
-    armor: 100.0,
-    money: +0,
-    hours: 9,
-    minutes: 5,
-    weapon_type: 0,
-    ammo_clip: 0,
-    ammo_reserve: 0,
-    wanted: 0,
-    radar_x: 0.0,
-    radar_y: 0.0,
-    radar_heading: -1.2,
-    aiming: true, // aiming flag alone must not draw a crosshair for unarmed
-    show_radar: true,
-    show_blip: false,
-    show_hud: true,
-  });
+  let unarmed = sample_state();
+  unarmed.health = 100.0;
+  unarmed.armor = 100.0;
+  unarmed.money = +0;
+  unarmed.hours = 9;
+  unarmed.minutes = 5;
+  unarmed.weapon_type = 0;
+  unarmed.ammo_clip = 0;
+  unarmed.ammo_reserve = 0;
+  unarmed.wanted = 0;
+  unarmed.radar_x = 0.0;
+  unarmed.radar_y = 0.0;
+  unarmed.radar_heading = -1.2;
+  unarmed.aiming = true; // no follow-ped crosshair
+  unarmed.show_blip = false;
   let uframe = render_frame(&assets, &unarmed, w, h);
   save_ppm(&io, &uframe, w, h, "unarmed_640x360");
   let wr = hud_weapon_icon_rect(w, h);
@@ -502,38 +1239,21 @@ fn test_unarmed_and_clock(
   );
   let cx = (w as F32) * 0.5;
   let cy = (h as F32) * 0.5;
-  let cross_white = count_rect_kind(
-    &uframe, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 5, bg,
+  let cross_nonbg = count_rect_kind(
+    &uframe, w, h, cx - 18.0 * s, cy - 18.0 * s, 36.0 * s, 36.0 * s, 6, bg,
   );
   let ammo_pink = count_rect_kind(
     &uframe, w, h,
     wr.x - 2.0 * s, wr.y + wr.h + 1.0 * s, wr.w + 4.0 * s, 24.0 * s, 2, bg,
   );
   ok = check(&io, "unarmed.fist_icon_real", fist_pink_cyan > 15 and fist_bright > 30) and ok;
-  ok = check(&io, "unarmed.no_crosshair", cross_white == 0) and ok;
+  ok = check(&io, "unarmed.no_crosshair", cross_nonbg == 0) and ok;
   ok = check(&io, "unarmed.no_ammo", ammo_pink == 0) and ok;
   uframe.free().or_use(());
 
-  // Clock change: 12:34 vs 03:07 must alter clock pixels (and only that text
-  // region when everything else is equal).
-  let clock2 = HudState({
-    health: state.health,
-    armor: state.armor,
-    money: state.money,
-    hours: 3,
-    minutes: 7,
-    weapon_type: state.weapon_type,
-    ammo_clip: state.ammo_clip,
-    ammo_reserve: state.ammo_reserve,
-    wanted: state.wanted,
-    radar_x: state.radar_x,
-    radar_y: state.radar_y,
-    radar_heading: state.radar_heading,
-    aiming: state.aiming,
-    show_radar: true,
-    show_blip: state.show_blip,
-    show_hud: true,
-  });
+  let clock2 = sample_state();
+  clock2.hours = 3;
+  clock2.minutes = 7;
   let base = render_frame(&assets, &state, w, h);
   let c2 = render_frame(&assets, &clock2, w, h);
   save_ppm(&io, &c2, w, h, "clock2_640x360");
@@ -543,7 +1263,6 @@ fn test_unarmed_and_clock(
   let clock_y1 = rect_i(48.0 * s);
   let hc1 = hash_region(&base, w, clock_x0, clock_y0, clock_x1, clock_y1, 1);
   let hc2 = hash_region(&c2, w, clock_x0, clock_y0, clock_x1, clock_y1, 1);
-  // Radar region must be identical between the two states.
   let rr = hud_radar_rect(w, h);
   let hr1 = hash_region(&base, w, rect_i(rr.x), rect_i(rr.y), rect_i(rr.x + rr.w), rect_i(rr.y + rr.h), 1);
   let hr2 = hash_region(&c2, w, rect_i(rr.x), rect_i(rr.y), rect_i(rr.x + rr.w), rect_i(rr.y + rr.h), 1);
@@ -594,9 +1313,14 @@ pub fn main(&io: &IO) {
   fonts_txd.free().or_use(());
 
   if !test_assets(&io, &assets) { all_ok = false; }
-  let state = sample_state();
+  if !test_formatting(&io) { all_ok = false; }
+  if !test_ammo(&io) { all_ok = false; }
+  if !test_health_armor(&io) { all_ok = false; }
+  if !test_crosshair_matrix(&io) { all_ok = false; }
+  if !test_radar_math(&io) { all_ok = false; }
+  if !test_m_blur_masks(&io) { all_ok = false; }
 
-  // 640x360 evidence + regions.
+  let state = sample_state();
   let f640 = render_frame(&assets, &state, 640, 360);
   save_ppm(&io, &f640, 640, 360, "640x360");
   if !check_frame_regions(&io, "640x360", &f640, 640, 360) { all_ok = false; }
@@ -604,7 +1328,6 @@ pub fn main(&io: &IO) {
   io.println("HUD frame 640x360 hash={h640}");
   f640.free().or_use(());
 
-  // 480x270 evidence + regions (smallest target).
   let f480 = render_frame(&assets, &state, 480, 270);
   save_ppm(&io, &f480, 480, 270, "480x270");
   if !check_frame_regions(&io, "480x270", &f480, 480, 270) { all_ok = false; }
@@ -612,7 +1335,6 @@ pub fn main(&io: &IO) {
   io.println("HUD frame 480x270 hash={h480}");
   f480.free().or_use(());
 
-  // 1280x720 layout/readability evidence.
   let f1280 = render_frame(&assets, &state, 1280, 720);
   save_ppm(&io, &f1280, 1280, 720, "1280x720");
   if !check_frame_regions(&io, "1280x720", &f1280, 1280, 720) { all_ok = false; }
@@ -621,6 +1343,8 @@ pub fn main(&io: &IO) {
   f1280.free().or_use(());
 
   if !test_state_restore(&io, &assets) { all_ok = false; }
+  if !test_hud_states(&io, &assets) { all_ok = false; }
+  if !test_radar_draw(&io, &assets) { all_ok = false; }
   if !test_hidden_and_toggles(&io, &assets, &state) { all_ok = false; }
   if !test_unarmed_and_clock(&io, &assets, &state) { all_ok = false; }
   if !test_determinism(&io, &assets, &state) { all_ok = false; }

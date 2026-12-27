@@ -1,33 +1,104 @@
-/// Free-roam HUD for the reVC Vine port (V0): `renderer/Hud.cpp` subset.
+/// reVC HUD (`renderer/Hud.cpp`) port for the Vine reVC runtime.
 ///
 /// Real Vice City `models/hud.txd` + `models/fonts.txd` assets are decoded by
-/// `#librw::scene::load_txd_textures` into `render::Texture`s and drawn with
-/// the `#librw::immediate` screen-space renderer.  Layout follows reVC
-/// `CHud::Draw()` at a virtual 640x480 canvas with uniform scaling.
-/// Text/glyph rendering lives in `font.vi`, 2D primitives in `draw.vi`, and
-/// radar layout/drawing in `radar.vi`.
+/// `#librw::scene::load_txd_textures_selected` into `render::Texture`s and
+/// drawn with the `#librw::immediate` screen-space renderer.  Layout follows
+/// reVC `CHud::Draw()` at a virtual 640x480 canvas with `PROPER_SCALING`.
+///
+/// Authentic behavior implemented here:
+/// - No energy bars; health/armour are glyph+number pairs.
+/// - Health/armour FRAMECOUNTER flash windows, low-health flash, icon blink
+///   after damage (`m_ItemToFlash`, `m_nTimeLastHealthLoss`/ArmourLoss), and
+///   armour only when `m_fArmour > 1.0`.
+/// - Ammo string `"{Ammo}-{Clip}"` with VC clamps/flamethrower division,
+///   AmmoAmount<=1/>=1000 formatting, and frenzy/slot/detonator suppression.
+/// - Weapon icon drawn only from an explicitly supplied per-weapon texture
+///   (or the real `fist` HUD sprite for unarmed); no fallback silhouette.
+/// - Camera-mode/weapon-gated textured sight sprites and PC mouse crosshair.
+/// - Radar tile map/disc/north/centre/blips via `radar.vi`.
+///
+/// Pure library code: no host IO/globals.
 use #root::data::Array;
 use #hivm::buffer::{Buffer, Blob};
 use #librw::render;
 use #librw::render::backend::RenderBackend;
-use #librw::scene::{TextureSet, load_txd_textures, load_txd_textures_selected};
-use #revc::renderer::draw::{
-  draw_filled_circle, draw_sprite, draw_sprite_rotated, fill_rect,
+use #librw::immediate::{im2d, Im2DVertex};
+use #librw::scene::{TextureSet, load_txd_textures_selected};
+use #revc::core::camera::{
+  MODE_FOLLOWPED, MODE_SNIPER, MODE_ROCKETLAUNCHER, MODE_1STPERSON,
+  MODE_M16_1STPERSON, MODE_SNIPER_RUNABOUT, MODE_ROCKETLAUNCHER_RUNABOUT,
+  MODE_1STPERSON_RUNABOUT, MODE_M16_1STPERSON_RUNABOUT,
+  MODE_HELICANNON_1STPERSON, MODE_CAMERA,
 };
+use #revc::renderer::draw::draw_sprite;
 use #revc::renderer::font::{
-  draw_glyph, draw_heading_right, draw_std_text_center, std_text_width_units,
+  draw_glyph, draw_heading_right, draw_std_text_center,
 };
-use #revc::renderer::radar::draw_radar;
+use #revc::renderer::radar::{
+  RadarState, RadarTiles, radar_state_new, radar_blip_new, radar_tiles_new,
+  draw_radar_ex,
+  BLIP_COORD, BLIP_DISPLAY_BLIP_ONLY, RADAR_SPRITE_MAP_HERE,
+  RADAR_TRACE_LIGHT_BLUE,
+};
 
-pub use #revc::renderer::radar::{HudRect, hud_radar_rect};
+pub use #revc::renderer::radar::{HudRect, hud_radar_rect, radar_disc_rect};
+
+// ---------------------------------------------------------------------------
+// Public constants (exact reVC enums)
+// ---------------------------------------------------------------------------
+
+pub const ITEM_NONE: I32 = -1;
+pub const ITEM_ARMOUR: I32 = +3;
+pub const ITEM_HEALTH: I32 = +4;
+pub const ITEM_RADAR: I32 = +8;
+
+pub const FADED_OUT: N32 = 0;
+pub const START_FADE_OUT: N32 = 1;
+pub const FADING_IN: N32 = 2;
+pub const FADING_OUT: N32 = 3;
+pub const FADE_DISABLED: N32 = 5;
+
+// eWeaponType values used by HUD gating.
+pub const HUD_WT_UNARMED: N32 = 0;
+pub const HUD_WT_COLT45: N32 = 17;
+pub const HUD_WT_PYTHON: N32 = 18;
+pub const HUD_WT_SHOTGUN: N32 = 19;
+pub const HUD_WT_SPAS12: N32 = 20;
+pub const HUD_WT_STUBBY: N32 = 21;
+pub const HUD_WT_TEC9: N32 = 22;
+pub const HUD_WT_UZI: N32 = 23;
+pub const HUD_WT_SILENCED_INGRAM: N32 = 24;
+pub const HUD_WT_MP5: N32 = 25;
+pub const HUD_WT_M4: N32 = 26;
+pub const HUD_WT_RUGER: N32 = 27;
+pub const HUD_WT_SNIPERRIFLE: N32 = 28;
+pub const HUD_WT_LASERSCOPE: N32 = 29;
+pub const HUD_WT_ROCKETLAUNCHER: N32 = 30;
+pub const HUD_WT_FLAMETHROWER: N32 = 31;
+pub const HUD_WT_M60: N32 = 32;
+pub const HUD_WT_MINIGUN: N32 = 33;
+pub const HUD_WT_DETONATOR: N32 = 34;
+pub const HUD_WT_HELICANNON: N32 = 35;
+pub const HUD_WT_CAMERA: N32 = 36;
+
+pub const HUD_CROSSHAIR_NONE: N32 = 0;
+pub const HUD_CROSSHAIR_M16_MOUSE: N32 = 1;
+pub const HUD_CROSSHAIR_M16_CENTER: N32 = 2;
+pub const HUD_CROSSHAIR_M16_1STPERSON_RUNABOUT: N32 = 3;
+pub const HUD_CROSSHAIR_ROCKET: N32 = 4;
+pub const HUD_CROSSHAIR_SIGHT: N32 = 5;
+pub const HUD_CROSSHAIR_SIGHT_LASER: N32 = 6;
+pub const HUD_CROSSHAIR_VIEWFINDER: N32 = 7;
 
 // ---------------------------------------------------------------------------
 // Public data contracts
 // ---------------------------------------------------------------------------
 
 /// Decoded HUD + font assets.  Full TextureSets are retained for inspection
-/// (counts/names/metas) and the handful of real sprites/fonts are cached with
-/// clamp addressing + HUD-appropriate filtering.
+/// (counts/names/metas) and the real sprites/fonts are cached with clamp
+/// addressing + HUD-appropriate filtering.  Optional per-weapon icons are
+/// installed by the caller through `hud_assets_set_weapon_icon` (they live in
+/// per-model TXDs inside `gta3.img`, not in loose `hud.txd`).
 pub struct* HudAssets(pub {
   hud: TextureSet,
   fonts: TextureSet,
@@ -48,6 +119,22 @@ pub struct* HudAssets(pub {
   fist: render::Texture,
   font1: render::Texture,
   font2: render::Texture,
+  has_sight_sniper: Bool,
+  has_sight_m16: Bool,
+  has_sight_laser: Bool,
+  has_sight_rocket: Bool,
+  has_laser_dot: Bool,
+  has_viewfinder: Bool,
+  sight_sniper: render::Texture,
+  sight_m16: render::Texture,
+  sight_laser: render::Texture,
+  sight_rocket: render::Texture,
+  laser_dot: render::Texture,
+  viewfinder: render::Texture,
+  has_weapon_icon: Bool,
+  weapon_icon_type: I32,
+  weapon_icon: render::Texture,
+  weapon_icons: Array[Option[render::Texture]],
 });
 
 /// Plain HUD state.  Integration adapters map reVC `CPlayerPed`, `CWeapon`,
@@ -55,20 +142,20 @@ pub struct* HudAssets(pub {
 /// depend on concurrent ped/weapon modules.
 ///
 /// Field semantics:
-/// - `health`, `armor`: 0..100; out-of-range values are clamped for text.
+/// - `health`, `armor`: player values; formatted `%03d` with `+0.5`
+///   rounding, armour drawn only when `> 1.0`.
 /// - `money`: signed score; formatted like reVC `$%08d`.
 /// - `hours`, `minutes`: game clock; formatted `HH:MM`.
 /// - `weapon_type`: reVC `eWeaponType` numeric value (0 = unarmed; 17 = pistol,
-///   29 = M4, ...).  Used for the fist icon, fallback weapon icon/label,
-///   ammo visibility and crosshair policy (firearm range 17..38).
-/// - `ammo_clip`, `ammo_reserve`: drawn as `clip-reserve` under the icon.
-/// - `wanted`: 0..6; six stars are always laid out VC-style, active ones lit.
-/// - `radar_x`, `radar_y`: target/waypoint blip world-space delta from the
-///   player in radar-range units (x east, y north); rotated by `radar_heading`
-///   and clamped to the radar rim.  Only drawn when `show_blip` is true.
-/// - `radar_heading`: player heading in radians (0 = north/up, positive turns
-///   left/counter-clockwise as in reVC `CPlaceable` heading).
-/// - `aiming`: aiming flag; crosshair is shown only for firearms (17..38).
+///   26 = M4, ...).  Used for weapon icon, ammo policy and crosshair gating.
+/// - `ammo_clip`, `ammo_reserve`: AmmoInClip and reserve ammo; the HUD
+///   computes `TotalAmmo = clip + reserve` and displays `"{Ammo}-{Clip}"`.
+/// - `wanted`: 0..6; six stars are laid out VC-style, active ones lit.
+/// - `radar_x`, `radar_y`: legacy target/waypoint blip delta in radar-range
+///   units (x east, y north); used by the compatibility `hud_draw` entry.
+/// - `radar_heading`: player/radar rotation heading in radians.
+/// - `aiming`: legacy flag; reference crosshair gating uses `HudAimState`
+///   camera mode/weapon state instead of this boolean.
 /// - `show_radar`, `show_hud`: independent visibility toggles.
 pub struct* HudState(pub {
   health: F32,
@@ -88,7 +175,6 @@ pub struct* HudState(pub {
   show_blip: Bool,
   show_hud: Bool,
 });
-
 
 /// Default state: healthy unarmed player at noon, zero wanted level, radar on.
 pub fn hud_state_default() -> HudState {
@@ -110,6 +196,115 @@ pub fn hud_state_default() -> HudState {
     show_blip: false,
     show_hud: true,
   })
+}
+
+/// One reVC `CHud::DrawFadeState` instance (`m_*FadeTimer`, `m_*State`,
+/// `m_*Timer`).  Default operation `FADE_DISABLED` matches reVC when
+/// `HUD_AUTO_FADE` is not compiled in.
+pub struct* HudFade(pub {
+  fade_timer: I32,
+  operation: N32,
+  timer: N32,
+});
+
+pub fn hud_fade_new() -> HudFade {
+  HudFade({ fade_timer: +0, operation: FADE_DISABLED, timer: 0 })
+}
+
+/// Reference HUD flash/fade/gating inputs (CHud/Hud.cpp state + CTimer).
+pub struct* HudExtraState(pub {
+  frame_counter: N32,
+  time_ms: N32,
+  time_step_ms: N32,
+  item_to_flash: I32,
+  time_last_health_loss: N32,
+  time_last_armour_loss: N32,
+  last_time_energy_lost: N32,
+  last_display_score: I32,
+  last_weapon_type: N32,
+  last_wanted: N32,
+  energy_fade: HudFade,
+  score_fade: HudFade,
+  weapon_fade: HudFade,
+  wanted_fade: HudFade,
+  show_hud_pref: Bool,
+  ammo_amount: I32,
+  weapon_slot: I32,
+  frenzy: Bool,
+  hide_radar: Bool,
+  radar_mode: N32,
+  sprite_brightness: I32,
+});
+
+pub fn hud_extra_default() -> HudExtraState {
+  HudExtraState({
+    frame_counter: 0,
+    time_ms: 0,
+    time_step_ms: 0,
+    item_to_flash: ITEM_NONE,
+    time_last_health_loss: 0,
+    time_last_armour_loss: 0,
+    last_time_energy_lost: 0,
+    last_display_score: +0,
+    last_weapon_type: 0,
+    last_wanted: 0,
+    energy_fade: hud_fade_new(),
+    score_fade: hud_fade_new(),
+    weapon_fade: hud_fade_new(),
+    wanted_fade: hud_fade_new(),
+    show_hud_pref: true,
+    ammo_amount: -1,
+    weapon_slot: -1,
+    frenzy: false,
+    hide_radar: false,
+    radar_mode: 0,
+    sprite_brightness: +0,
+  })
+}
+
+/// Reference camera/aim inputs for CHud::Draw crosshair gating.
+pub struct* HudAimState(pub {
+  camera_mode: N32,
+  using_third_person_mouse_cam: Bool,
+  look_behind: Bool,
+  player_in_garage: Bool,
+  player_present: Bool,
+  entering_car: Bool,
+  chair_mult_x: F32,
+  chair_mult_y: F32,
+  laser_dot_active: Bool,
+  laser_dot_x: F32,
+  laser_dot_y: F32,
+  laser_dot_size: F32,
+  laser_dot_intensity: N32,
+});
+
+pub fn hud_aim_default() -> HudAimState {
+  HudAimState({
+    camera_mode: MODE_FOLLOWPED,
+    using_third_person_mouse_cam: false,
+    look_behind: false,
+    player_in_garage: false,
+    player_present: true,
+    entering_car: false,
+    chair_mult_x: 0.53,
+    chair_mult_y: 0.4,
+    laser_dot_active: false,
+    laser_dot_x: 0.0,
+    laser_dot_y: 0.0,
+    laser_dot_size: 25.0,
+    laser_dot_intensity: 0,
+  })
+}
+
+pub struct* HudCrosshairDecision(pub {
+  active: Bool,
+  kind: N32,
+  hides_hud: Bool,
+});
+
+pub fn hud_crosshair_none() -> HudCrosshairDecision {
+  HudCrosshairDecision({ active: false, kind: HUD_CROSSHAIR_NONE, hides_hud: false })
 }
 
 /// Uniform HUD scale from virtual 640x480 (reVC `PROPER_SCALING`).
@@ -167,7 +362,8 @@ fn pick_texture(&set: &TextureSet, name: String, filter: N32) -> (render::Textur
 
 /// Build `HudAssets` from already-decoded TextureSets (consumes them).
 /// Required real names: `radardisc`, `radar_centre`, `radar_north`, `arrow`,
-/// `fist` from hud.txd and `font1`, `font2` from fonts.txd.
+/// `fist` from hud.txd and `font1`, `font2` from fonts.txd.  Sights are
+/// optional HUD sprites loaded from the same TXD.
 pub fn hud_assets_from_sets(hud: TextureSet, fonts: TextureSet) -> HudAssets {
   let (radar_disc, has_radar_disc) = pick_texture(&hud, "radardisc", render::FILTER_NEAREST);
   let (radar_centre, has_radar_centre) = pick_texture(&hud, "radar_centre", render::FILTER_LINEAR);
@@ -176,6 +372,15 @@ pub fn hud_assets_from_sets(hud: TextureSet, fonts: TextureSet) -> HudAssets {
   let (fist, has_fist) = pick_texture(&hud, "fist", render::FILTER_LINEAR);
   let (font1, has_font1) = pick_texture(&fonts, "font1", render::FILTER_NEAREST);
   let (font2, has_font2) = pick_texture(&fonts, "font2", render::FILTER_NEAREST);
+  let (sight_sniper, has_sight_sniper) = pick_texture(&hud, "sitesniper", render::FILTER_LINEAR);
+  let (sight_m16, has_sight_m16) = pick_texture(&hud, "siteM16", render::FILTER_LINEAR);
+  let (sight_laser, has_sight_laser) = pick_texture(&hud, "sitelaser", render::FILTER_LINEAR);
+  let (sight_rocket, has_sight_rocket) = pick_texture(&hud, "siterocket", render::FILTER_LINEAR);
+  let (laser_dot, has_laser_dot) = pick_texture(&hud, "laserdot", render::FILTER_LINEAR);
+  let (viewfinder, has_viewfinder) = pick_texture(&hud, "viewfinder_128", render::FILTER_LINEAR);
+  let weapon_icon = placeholder_texture();
+  let none_tex: Option[render::Texture] = None();
+  let weapon_icons: Array[Option[render::Texture]] = Array::new(37, none_tex);
   let loaded_ok = has_radar_disc and has_radar_centre and has_radar_north
     and has_arrow and has_fist and has_font1 and has_font2;
   HudAssets({
@@ -198,16 +403,26 @@ pub fn hud_assets_from_sets(hud: TextureSet, fonts: TextureSet) -> HudAssets {
     fist,
     font1,
     font2,
+    has_sight_sniper,
+    has_sight_m16,
+    has_sight_laser,
+    has_sight_rocket,
+    has_laser_dot,
+    has_viewfinder,
+    sight_sniper,
+    sight_m16,
+    sight_laser,
+    sight_rocket,
+    laser_dot,
+    viewfinder,
+    has_weapon_icon: false,
+    weapon_icon_type: -1,
+    weapon_icon,
+    weapon_icons,
   })
 }
 
-/// Decode the real loose `hud.txd` + `fonts.txd` buffers and pick HUD sprites.
-/// `hud_len`/`fonts_len` are byte lengths of the TXD streams.
-///
-/// Only the seven textures drawn by the free-roam HUD are decoded
-/// (`radardisc`, `radar_centre`, `radar_north`, `arrow`, `fist` from hud.txd
-/// and `font1`, `font2` from fonts.txd); the other 43 hud.txd textures are
-/// metadata only, avoiding their decode graphs and retained Blobs.
+/// Decode the real loose `hud.txd` + `fonts.txd` buffers and pick sprites.
 pub fn hud_assets_load_from_buffers(
   &hud_txd: &Buffer,
   hud_len: N32,
@@ -220,6 +435,12 @@ pub fn hud_assets_load_from_buffers(
   hud_wanted.push_back("radar_north");
   hud_wanted.push_back("arrow");
   hud_wanted.push_back("fist");
+  hud_wanted.push_back("siterocket");
+  hud_wanted.push_back("sitesniper");
+  hud_wanted.push_back("siteM16");
+  hud_wanted.push_back("sitelaser");
+  hud_wanted.push_back("laserdot");
+  hud_wanted.push_back("viewfinder_128");
   let font_wanted: Array[String] = Array::empty;
   font_wanted.push_back("font1");
   font_wanted.push_back("font2");
@@ -228,6 +449,55 @@ pub fn hud_assets_load_from_buffers(
   hud_assets_from_sets(hud, fonts)
 }
 
+/// Install a real per-weapon model TXD texture (e.g. `colt45` from
+/// `colt45.txd`) as the active weapon HUD icon.  Draws only for matching
+/// `weapon_type`; without one, non-fist weapons draw no icon (matching
+/// reVC's `weaponTxd/weaponIcon` nil path).
+pub fn hud_assets_set_weapon_icon(
+  &assets: &HudAssets,
+  weapon_type: N32,
+  tex: render::Texture,
+) {
+  let out = tex.with_filter(render::FILTER_LINEAR)
+    .with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP);
+  if weapon_type < assets.weapon_icons.len() {
+    assets.weapon_icons.at(weapon_type).assume().* = Some(out);
+  }
+  assets.weapon_icon = out;
+  assets.weapon_icon_type = weapon_type as I32;
+  assets.has_weapon_icon = true;
+}
+
+pub fn hud_assets_clear_weapon_icon(&assets: &HudAssets) {
+  let none_tex: Option[render::Texture] = None();
+  let i = 0;
+  while i < assets.weapon_icons.len() {
+    assets.weapon_icons.at(i).assume().* = none_tex;
+    i += 1;
+  }
+  assets.has_weapon_icon = false;
+  assets.weapon_icon_type = -1;
+  assets.weapon_icon = placeholder_texture();
+}
+
+fn hud_assets_weapon_icon(
+  &assets: &HudAssets,
+  weapon_type: N32,
+) -> Option[render::Texture] {
+  if weapon_type < assets.weapon_icons.len() {
+    match assets.weapon_icons.get(weapon_type).assume() {
+      Some(tex) { return Some(tex); }
+      None() {}
+    }
+  }
+  if assets.has_weapon_icon and assets.weapon_icon_type == (weapon_type as I32) {
+    return Some(assets.weapon_icon);
+  }
+  if weapon_type == HUD_WT_UNARMED and assets.has_fist {
+    return Some(assets.fist);
+  }
+  None()
+}
 
 // ---------------------------------------------------------------------------
 // Small math / string helpers
@@ -241,12 +511,25 @@ fn clamp_f32_local(v: F32, lo: F32, hi: F32) -> F32 {
 }
 fn abs_f32_local(v: F32) -> F32 { if v < 0.0 { -v } else { v } }
 
+fn min_i32(a: I32, b: I32) -> I32 { if a < b { a } else { b } }
+fn max_i32(a: I32, b: I32) -> I32 { if a > b { a } else { b } }
+
 fn pad_digits(value: N32, width: N32) -> String {
   let s = value as String;
   while s.len() < width {
     s = "0" ++ s;
   }
   s
+}
+
+fn pad_i32_3(value: I32) -> String {
+  if value < +0 {
+    let mag = (-value) as N32;
+    let digits = if mag < 10 { "0" ++ (mag as String) } else { mag as String };
+    "-" ++ digits
+  } else {
+    pad_digits(value as N32, 3)
+  }
 }
 
 pub fn hud_format_clock(hours: N32, minutes: N32) -> String {
@@ -264,54 +547,298 @@ pub fn hud_format_money(money: I32) -> String {
   }
 }
 
-fn weapon_is_firearm(wt: N32) -> Bool {
-  wt >= 17 and wt <= 38
+/// reVC `sprintf("%03d", int32(m_fHealth + 0.5f))`.
+pub fn hud_format_health(health: F32) -> String {
+  pad_i32_3((health + 0.5) as I32)
 }
 
-fn weapon_short_name(wt: N32) -> String {
+/// reVC `sprintf("%03d", int32(m_fArmour + 0.5f))`.
+pub fn hud_format_armour(armour: F32) -> String {
+  pad_i32_3((armour + 0.5) as I32)
+}
+
+/// reVC `CWeapon::IsTypeMelee`: weapon.dat fire type MELEE holds for types
+/// 0..11 (unarmed through chainsaw).
+pub fn hud_weapon_is_melee(weapon_type: N32) -> Bool {
+  weapon_type <= 11
+}
+
+/// `CWeaponInfo::m_nAmountofAmmunition` defaults from Vice City `weapon.dat`.
+pub fn hud_weapon_ammo_amount(weapon_type: N32) -> I32 {
   when {
-    wt == 0 { "FIST" }
-    wt == 1 { "KNUCK" }
-    wt == 2 { "SCREW" }
-    wt == 3 { "GOLF" }
-    wt == 4 { "NIGHT" }
-    wt == 5 { "KNIFE" }
-    wt == 6 { "BAT" }
-    wt == 7 { "HAMMER" }
-    wt == 8 { "CLEAVE" }
-    wt == 9 { "MACHET" }
-    wt == 10 { "KATANA" }
-    wt == 11 { "SAW" }
-    wt == 12 { "GREN" }
-    wt == 13 { "GREN" }
-    wt == 14 { "TEAR" }
-    wt == 15 { "MOLO" }
-    wt == 16 { "ROCKET" }
-    wt == 17 { "PISTOL" }
-    wt == 19 { "PYTHON" }
-    wt == 20 { "SHOT" }
-    wt == 21 { "SPAS" }
-    wt == 22 { "STUB" }
-    wt == 23 { "TEC9" }
-    wt == 24 { "UZI" }
-    wt == 25 { "UZI" }
-    wt == 26 { "MP5" }
-    wt == 29 { "M4" }
-    wt == 30 { "RUGER" }
-    wt == 31 { "SNIPER" }
-    wt == 32 { "LASER" }
-    wt == 34 { "ROCKET" }
-    wt == 35 { "FLAME" }
-    wt == 36 { "M60" }
-    wt == 37 { "MINI" }
-    wt == 38 { "BOMB" }
-    wt == 40 { "CAMERA" }
-    _ { "WEAPON" }
+    weapon_type == HUD_WT_COLT45 { +17 }
+    weapon_type == HUD_WT_PYTHON { +6 }
+    weapon_type == HUD_WT_SHOTGUN { +1 }
+    weapon_type == HUD_WT_SPAS12 { +7 }
+    weapon_type == HUD_WT_STUBBY { +1 }
+    weapon_type == HUD_WT_TEC9 { +50 }
+    weapon_type == HUD_WT_UZI { +30 }
+    weapon_type == HUD_WT_SILENCED_INGRAM { +30 }
+    weapon_type == HUD_WT_MP5 { +30 }
+    weapon_type == HUD_WT_M4 { +30 }
+    weapon_type == HUD_WT_RUGER { +30 }
+    weapon_type == HUD_WT_SNIPERRIFLE { +1 }
+    weapon_type == HUD_WT_LASERSCOPE { +7 }
+    weapon_type == HUD_WT_ROCKETLAUNCHER { +1 }
+    weapon_type == HUD_WT_FLAMETHROWER { +500 }
+    weapon_type == HUD_WT_M60 { +100 }
+    weapon_type == HUD_WT_MINIGUN { +500 }
+    weapon_type == HUD_WT_DETONATOR { +1 }
+    weapon_type == HUD_WT_HELICANNON { +150 }
+    weapon_type == HUD_WT_CAMERA { +36 }
+    weapon_type == 12 or weapon_type == 13 or weapon_type == 14
+      or weapon_type == 15 or weapon_type == 16 { +1 }
+    _ { +1000 }
   }
 }
 
-/// reVC `CFont::FindNewCharacter` (Font.cpp, FIX_BUGS) for the Pricedown
-/// half-texture (font1 lower glyph bank used by FONT_HEADING).
+/// `CWeaponInfo::m_nWeaponSlot` defaults from Vice City `weapon.dat`.
+pub fn hud_weapon_slot(weapon_type: N32) -> N32 {
+  when {
+    weapon_type == HUD_WT_UNARMED { 0 }
+    weapon_type == 1 { 0 }
+    weapon_type <= 11 { 1 }
+    weapon_type <= 16 { 2 }
+    weapon_type == HUD_WT_COLT45 or weapon_type == HUD_WT_PYTHON { 3 }
+    weapon_type == HUD_WT_SHOTGUN or weapon_type == HUD_WT_SPAS12
+      or weapon_type == HUD_WT_STUBBY { 4 }
+    weapon_type == HUD_WT_TEC9 or weapon_type == HUD_WT_UZI
+      or weapon_type == HUD_WT_SILENCED_INGRAM or weapon_type == HUD_WT_MP5 { 5 }
+    weapon_type == HUD_WT_M4 or weapon_type == HUD_WT_RUGER { 6 }
+    weapon_type == HUD_WT_SNIPERRIFLE or weapon_type == HUD_WT_LASERSCOPE { 8 }
+    weapon_type == HUD_WT_ROCKETLAUNCHER or weapon_type == HUD_WT_FLAMETHROWER
+      or weapon_type == HUD_WT_M60 or weapon_type == HUD_WT_MINIGUN
+      or weapon_type == HUD_WT_HELICANNON { 7 }
+    weapon_type == HUD_WT_DETONATOR or weapon_type == HUD_WT_CAMERA { 9 }
+    _ { 0 }
+  }
+}
+
+/// reVC Hud.cpp ammo string (`sTemp`):
+/// AmmoAmount <= 1 || >= 1000 -> `"%d"` TotalAmmo; flamethrower divides clip
+/// and reserve by 10; otherwise `Ammo = Min(TotalAmmo-AmmoInClip, 9999)`,
+/// `Clip = AmmoInClip`, formatted `"{Ammo}-{Clip}"`.
+pub fn hud_format_ammo_text(
+  weapon_type: N32,
+  ammo_in_clip: I32,
+  ammo_total: I32,
+  ammo_amount: I32,
+) -> String {
+  if ammo_amount <= +1 or ammo_amount >= +1000 {
+    return ammo_total as String;
+  }
+  let mut_clip = ammo_in_clip;
+  let mut_ammo = ammo_total - ammo_in_clip;
+  if weapon_type == HUD_WT_FLAMETHROWER {
+    mut_clip = ammo_in_clip / +10;
+    mut_ammo = (ammo_total - ammo_in_clip) / +10;
+  }
+  mut_ammo = min_i32(mut_ammo, +9999);
+  (mut_ammo as String) ++ "-" ++ (mut_clip as String)
+}
+
+/// Reference ammo draw gate: Min(9999, TotalAmmo-AmmoInClip) != 9999 &&
+/// !FrenzyOnGoing() && weaponSlot > 1 && weaponType != DETONATOR.
+pub fn hud_ammo_draw_allowed(
+  weapon_type: N32,
+  ammo_in_clip: I32,
+  ammo_total: I32,
+  frenzy: Bool,
+  weapon_slot: N32,
+) -> Bool {
+  let pooled = min_i32(ammo_total - ammo_in_clip, +9999);
+  pooled != +9999 and !frenzy and weapon_slot > 1
+    and weapon_type != HUD_WT_DETONATOR
+}
+
+/// Health number visibility (Hud.cpp:568-578):
+/// `(item==HEALTH && frame&8) || item!=HEALTH || (health<10 && frame&8)`
+/// combined with outer/inner conditions; equivalent to
+/// `(frame & 8) || (item != HEALTH && health >= 10)`.
+pub fn hud_health_visible(
+  health: F32,
+  item_to_flash: I32,
+  frame_counter: N32,
+) -> Bool {
+  let f8 = (frame_counter & 8) != 0;
+  f8 or (item_to_flash != ITEM_HEALTH and health >= 10.0)
+}
+
+/// Health heart icon visibility (number window + loss blink).
+pub fn hud_health_icon_visible(
+  health: F32,
+  item_to_flash: I32,
+  frame_counter: N32,
+  time_ms: N32,
+  time_last_health_loss: N32,
+) -> Bool {
+  let num = hud_health_visible(health, item_to_flash, frame_counter);
+  let no_loss = time_last_health_loss == 0;
+  let expired = time_ms > time_last_health_loss + 2000;
+  let blink = (frame_counter & 4) != 0;
+  num and (no_loss or expired or blink)
+}
+
+/// Armour visibility: `(item!=ARMOUR || frame&8) && armour > 1.0`.
+pub fn hud_armour_visible(
+  armour: F32,
+  item_to_flash: I32,
+  frame_counter: N32,
+) -> Bool {
+  let f8 = (frame_counter & 8) != 0;
+  let flash_ok = item_to_flash != ITEM_ARMOUR or f8;
+  flash_ok and armour > 1.0
+}
+
+/// Armour shield icon visibility (number window + loss blink).
+pub fn hud_armour_icon_visible(
+  armour: F32,
+  item_to_flash: I32,
+  frame_counter: N32,
+  time_ms: N32,
+  time_last_armour_loss: N32,
+) -> Bool {
+  let num = hud_armour_visible(armour, item_to_flash, frame_counter);
+  let no_loss = time_last_armour_loss == 0;
+  let expired = time_ms > time_last_armour_loss + 2000;
+  let blink = (frame_counter & 4) != 0;
+  num and (no_loss or expired or blink)
+}
+
+/// Radar flash gate (Hud.cpp:1062-1063).
+pub fn hud_radar_visible(item_to_flash: I32, frame_counter: N32) -> Bool {
+  if item_to_flash == ITEM_RADAR {
+    (frame_counter & 8) != 0
+  } else {
+    true
+  }
+}
+
+/// reVC `CHud::DrawFadeState` state machine (mutates `fade`).
+pub fn hud_fade_draw_state(
+  &fade: &HudFade,
+  force_fading_in: Bool,
+  time_step_ms: F32,
+) -> F32 {
+  let mut_alpha = 255.0;
+  let mut_fade_timer = fade.fade_timer;
+  let mut_operation = fade.operation;
+  let mut_timer = fade.timer;
+  if force_fading_in {
+    if mut_operation == FADED_OUT or mut_operation == START_FADE_OUT
+      or mut_operation == FADING_OUT
+    {
+      if mut_operation == FADED_OUT {
+        mut_fade_timer = +0;
+      }
+      mut_timer = 5;
+      mut_operation = FADING_IN;
+    }
+  }
+  if mut_operation != FADED_OUT and mut_operation != FADE_DISABLED {
+    when {
+      mut_operation == START_FADE_OUT {
+        mut_fade_timer = +1000;
+        mut_alpha = 255.0;
+        if mut_timer > 10000 {
+          mut_fade_timer = +3000;
+          mut_operation = FADING_OUT;
+        }
+      }
+      mut_operation == FADING_IN {
+        mut_fade_timer += time_step_ms as I32;
+        if (mut_fade_timer as F32) > 1000.0 {
+          mut_operation = START_FADE_OUT;
+          mut_fade_timer = +1000;
+        }
+        mut_alpha = (mut_fade_timer as F32) / 1000.0 * 255.0;
+      }
+      mut_operation == FADING_OUT {
+        mut_fade_timer -= time_step_ms as I32;
+        if mut_fade_timer < +0 {
+          mut_fade_timer = +0;
+          mut_operation = FADED_OUT;
+        }
+        mut_alpha = (mut_fade_timer as F32) / 1000.0 * 255.0;
+      }
+      _ {}
+    }
+    mut_timer += time_step_ms as N32;
+  }
+  fade.fade_timer = mut_fade_timer;
+  fade.operation = mut_operation;
+  fade.timer = mut_timer;
+  clamp_f32_local(mut_alpha, 0.0, 255.0)
+}
+
+/// Reference CHud::Draw crosshair decision matrix (Hud.cpp:219-405).
+/// Pure function of weapon type + camera/aim snapshot.
+pub fn hud_crosshair_decision(
+  weapon_type: N32,
+  &aim: &HudAimState,
+) -> HudCrosshairDecision {
+  let mode = aim.camera_mode;
+  let draw_crosshair = (mode == MODE_SNIPER
+    or mode == MODE_ROCKETLAUNCHER
+    or mode == MODE_M16_1STPERSON
+    or mode == MODE_HELICANNON_1STPERSON
+    or mode == MODE_CAMERA)
+    and aim.player_present
+    and !hud_weapon_is_melee(weapon_type);
+  let mut_draw_pc = mode == MODE_M16_1STPERSON_RUNABOUT
+    or mode == MODE_ROCKETLAUNCHER_RUNABOUT
+    or mode == MODE_SNIPER_RUNABOUT;
+  let mouse_cond = (aim.using_third_person_mouse_cam
+      and (!aim.look_behind or aim.player_in_garage))
+    or mode == MODE_1STPERSON_RUNABOUT;
+  if mouse_cond and aim.player_present and !aim.entering_car {
+    let pc_weapon = (weapon_type >= HUD_WT_COLT45 and weapon_type <= HUD_WT_RUGER)
+      or weapon_type == HUD_WT_M60
+      or weapon_type == HUD_WT_MINIGUN
+      or weapon_type == HUD_WT_FLAMETHROWER;
+    if pc_weapon {
+      mut_draw_pc = true;
+    }
+  }
+  if !draw_crosshair and !mut_draw_pc {
+    return hud_crosshair_none();
+  }
+  if mut_draw_pc and aim.using_third_person_mouse_cam {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_M16_MOUSE, hides_hud: false,
+    });
+  }
+  if mode == MODE_M16_1STPERSON or mode == MODE_M16_1STPERSON_RUNABOUT
+    or mode == MODE_HELICANNON_1STPERSON
+  {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_M16_CENTER, hides_hud: false,
+    });
+  }
+  if mode == MODE_1STPERSON_RUNABOUT {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_M16_1STPERSON_RUNABOUT, hides_hud: false,
+    });
+  }
+  if mode == MODE_ROCKETLAUNCHER or mode == MODE_ROCKETLAUNCHER_RUNABOUT {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_ROCKET, hides_hud: false,
+    });
+  }
+  if weapon_type == HUD_WT_LASERSCOPE {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_SIGHT_LASER, hides_hud: false,
+    });
+  }
+  if weapon_type == HUD_WT_CAMERA {
+    return HudCrosshairDecision({
+      active: true, kind: HUD_CROSSHAIR_VIEWFINDER, hides_hud: true,
+    });
+  }
+  HudCrosshairDecision({
+    active: true, kind: HUD_CROSSHAIR_SIGHT, hides_hud: false,
+  })
+}
 
 // ---------------------------------------------------------------------------
 // HUD element drawers
@@ -338,61 +865,171 @@ fn hud_color(kind: N32, alpha: N32) -> N32 {
   }
 }
 
-fn draw_weapon_fallback_icon[B; RenderBackend[B]](
+fn draw_sight_quad_uv[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  left: F32, top: F32, right: F32, bottom: F32,
+  u_tl: F32, v_tl: F32,
+  u_tr: F32, v_tr: F32,
+  u_br: F32, v_br: F32,
+  u_bl: F32, v_bl: F32,
+  rgba_color: N32,
+) {
+  let verts: Array[Im2DVertex] = Array::empty;
+  verts.push_back(Im2DVertex::at(left, top, rgba_color).with_uv(u_tl, v_tl));
+  verts.push_back(Im2DVertex::at(right, top, rgba_color).with_uv(u_tr, v_tr));
+  verts.push_back(Im2DVertex::at(right, bottom, rgba_color).with_uv(u_br, v_br));
+  verts.push_back(Im2DVertex::at(left, bottom, rgba_color).with_uv(u_bl, v_bl));
+  let _ = im2d::render_primitive_textured(
+    &dev, &color, &depth, &stencil, &tex, render::PRIM_TRIFAN, &verts,
+  );
+}
+
+fn draw_crosshair_plan[B; RenderBackend[B]](
   &dev: &B,
   &color: &Buffer,
   &depth: &Buffer,
   &stencil: &Buffer,
   &assets: &HudAssets,
-  &state: &HudState,
+  &extra: &HudExtraState,
+  &aim: &HudAimState,
+  weapon_type: N32,
+  &plan: &HudCrosshairDecision,
   width: N32,
   height: N32,
-  s: F32,
 ) {
-  let wr = hud_weapon_icon_rect(width, height);
-  let x = wr.x;
-  let y = wr.y;
-  let w = wr.w;
-  let h = wr.h;
-  let accent = if weapon_is_firearm(state.weapon_type) {
-    render::rgba(255, 150, 225, 255)
-  } else {
-    render::rgba(220, 190, 120, 255)
-  };
-  fill_rect(&dev, &color, &depth, &stencil, x, y, w, h, render::rgba(12, 18, 28, 200));
-  let border = max_f32(1.0, 2.0 * s);
-  fill_rect(&dev, &color, &depth, &stencil, x, y, w, border, accent);
-  fill_rect(&dev, &color, &depth, &stencil, x, y + h - border, w, border, accent);
-  fill_rect(&dev, &color, &depth, &stencil, x, y, border, h, accent);
-  fill_rect(&dev, &color, &depth, &stencil, x + w - border, y, border, h, accent);
-
-  // Simple gun silhouette (barrel, slide/body, grip) scaled inside the box.
-  let body_col = render::rgba(225, 235, 245, 255);
-  let dark_col = render::rgba(70, 90, 110, 255);
-  fill_rect(&dev, &color, &depth, &stencil, x + 12.0 * s, y + 22.0 * s, 44.0 * s, 8.0 * s, body_col);
-  fill_rect(&dev, &color, &depth, &stencil, x + 18.0 * s, y + 16.0 * s, 24.0 * s, 16.0 * s, body_col);
-  fill_rect(&dev, &color, &depth, &stencil, x + 14.0 * s, y + 16.0 * s, 8.0 * s, 20.0 * s, dark_col);
-  fill_rect(&dev, &color, &depth, &stencil, x + 38.0 * s, y + 32.0 * s, 10.0 * s, 16.0 * s, dark_col);
-  fill_rect(&dev, &color, &depth, &stencil, x + 20.0 * s, y + 30.0 * s, 4.0 * s, 12.0 * s, dark_col);
-  fill_rect(&dev, &color, &depth, &stencil, x + 50.0 * s, y + 24.0 * s, 4.0 * s, 4.0 * s, accent);
-
-  // Weapon name label fitted inside the bottom of the icon box.
-  let label = weapon_short_name(state.weapon_type);
-  let units = std_text_width_units(label);
-  let max_label_w = w - 8.0 * s;
-  let mut_sx = 0.34 * s;
-  if units > 0.0 and units * mut_sx > max_label_w {
-    mut_sx = max_label_w / units;
+  if !plan.active {
+    extra.sprite_brightness = +0;
+    return;
   }
-  let sy = 0.52 * s;
-  let label_sx = mut_sx;
-  // Vertically place near the box bottom (cell height = 20*sy).
-  let label_y = y + h - 20.0 * sy - 2.0 * s;
-  draw_std_text_center(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1,
-    label, x + w * 0.5, label_y, label_sx, sy,
-    render::rgba(255, 255, 255, 255), false, 0.0,
+  extra.sprite_brightness = min_i32(extra.sprite_brightness + +1, +30);
+  let step = render::sin_f32(
+    ((extra.time_ms & 1023) as F32) / 1024.0 * 6.283185307179586,
   );
+  let brightness = (extra.sprite_brightness as F32) * 0.03 * (0.25 * step + 0.75);
+  let s = hud_screen_scale(height);
+  let cx = (width as F32) * 0.5;
+  let cy = (height as F32) * 0.5;
+  let white = render::rgba(255, 255, 255, 255);
+  if plan.kind == HUD_CROSSHAIR_M16_MOUSE {
+    let fx = (width as F32) * aim.chair_mult_x;
+    let fy = (height as F32) * aim.chair_mult_y - 2.0 * s;
+    let half = if weapon_type == HUD_WT_M4 or weapon_type == HUD_WT_RUGER
+      or weapon_type == HUD_WT_M60
+    {
+      32.0 * 0.6 * s
+    } else {
+      32.0 * 0.4 * s
+    };
+    if assets.has_sight_m16 {
+      draw_sprite(
+        &dev, &color, &depth, &stencil, &assets.sight_m16,
+        fx - half, fy - half, half * 2.0, half * 2.0, white,
+      );
+    }
+  } else {
+    if plan.kind == HUD_CROSSHAIR_M16_CENTER {
+      let half = 32.0 * s;
+      if assets.has_sight_m16 {
+        draw_sprite(
+          &dev, &color, &depth, &stencil, &assets.sight_m16,
+          cx - half, cy - half, half * 2.0, half * 2.0, white,
+        );
+      }
+    } else {
+      if plan.kind == HUD_CROSSHAIR_M16_1STPERSON_RUNABOUT {
+        let half = 32.0 * 0.7 * s;
+        if assets.has_sight_m16 {
+          draw_sprite(
+            &dev, &color, &depth, &stencil, &assets.sight_m16,
+            cx - half, cy - half, half * 2.0, half * 2.0, white,
+          );
+        }
+      } else {
+        if plan.kind == HUD_CROSSHAIR_ROCKET {
+          if assets.has_sight_rocket {
+            dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+            dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+            let cr = (100.0 * brightness) as N32;
+            let cg = (200.0 * brightness) as N32;
+            let cb = (100.0 * brightness) as N32;
+            let half = 40.0 * s;
+            draw_sprite(
+              &dev, &color, &depth, &stencil, &assets.sight_rocket,
+              cx - half, cy - half, half * 2.0, half * 2.0,
+              render::rgba(cr, cg, cb, 255),
+            );
+            dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+            dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+          }
+        } else {
+          let kind = plan.kind;
+          let is_laser = kind == HUD_CROSSHAIR_SIGHT_LASER;
+          let is_viewfinder = kind == HUD_CROSSHAIR_VIEWFINDER;
+          let has_tex = if is_laser {
+            assets.has_sight_laser
+          } else {
+            if is_viewfinder {
+              assets.has_viewfinder
+            } else {
+              assets.has_sight_sniper
+            }
+          };
+          if has_tex {
+            let xoff = if is_viewfinder { 256.0 * s } else { 210.0 * s };
+            let yoff = if is_viewfinder { 192.0 * s } else { 210.0 * s };
+            let l = cx - xoff;
+            let t = cy - yoff;
+            let r = cx + xoff;
+            let b = cy + yoff;
+            if is_laser {
+              draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_laser,
+                l, t, cx, cy, 0.01, 0.01, 1.0, 0.0, 1.0, 1.0, 0.01, 1.0, white);
+              draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_laser,
+                cx, t, r, cy, 0.99, 0.0, 0.01, 0.01, 0.01, 1.0, 0.99, 1.0, white);
+              draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_laser,
+                l, cy, cx, b, 0.01, 0.99, 1.0, 0.99, 1.0, 0.01, 0.01, 0.01, white);
+              draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_laser,
+                cx, cy, r, b, 0.99, 0.99, 0.01, 0.99, 0.01, 0.01, 0.99, 0.01, white);
+            } else {
+              if is_viewfinder {
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.viewfinder,
+                  l, t, cx, cy, 0.01, 0.01, 1.0, 0.0, 1.0, 1.0, 0.01, 1.0, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.viewfinder,
+                  cx, t, r, cy, 0.99, 0.0, 0.01, 0.01, 0.01, 1.0, 0.99, 1.0, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.viewfinder,
+                  l, cy, cx, b, 0.01, 0.99, 1.0, 0.99, 1.0, 0.01, 0.01, 0.01, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.viewfinder,
+                  cx, cy, r, b, 0.99, 0.99, 0.01, 0.99, 0.01, 0.01, 0.99, 0.01, white);
+              } else {
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_sniper,
+                  l, t, cx, cy, 0.01, 0.01, 1.0, 0.0, 1.0, 1.0, 0.01, 1.0, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_sniper,
+                  cx, t, r, cy, 0.99, 0.0, 0.01, 0.01, 0.01, 1.0, 0.99, 1.0, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_sniper,
+                  l, cy, cx, b, 0.01, 0.99, 1.0, 0.99, 1.0, 0.01, 0.01, 0.01, white);
+                draw_sight_quad_uv(&dev, &color, &depth, &stencil, &assets.sight_sniper,
+                  cx, cy, r, b, 0.99, 0.99, 0.01, 0.99, 0.01, 0.01, 0.99, 0.01, white);
+              }
+            }
+          }
+          if is_laser and aim.laser_dot_active and assets.has_laser_dot {
+            let sz = aim.laser_dot_size * s;
+            let inten = aim.laser_dot_intensity;
+            let r = if inten > 36 { inten - 36 } else { 0 };
+            draw_sprite(
+              &dev, &color, &depth, &stencil, &assets.laser_dot,
+              aim.laser_dot_x - sz, aim.laser_dot_y - sz, sz * 2.0, sz * 2.0,
+              render::rgba(r, 0, 0, 127),
+            );
+          }
+        }
+      }
+    }
+  }
 }
 
 fn draw_top_right[B; RenderBackend[B]](
@@ -402,11 +1039,13 @@ fn draw_top_right[B; RenderBackend[B]](
   &stencil: &Buffer,
   &assets: &HudAssets,
   &state: &HudState,
+  &extra: &HudExtraState,
   width: N32,
   height: N32,
 ) {
   let s = hud_screen_scale(height);
   let w = width as F32;
+  let dt = extra.time_step_ms as F32;
 
   // Clock (top-right, above money): reVC anchor right-111, y=22.
   let clock = hud_format_clock(state.hours, state.minutes);
@@ -415,45 +1054,76 @@ fn draw_top_right[B; RenderBackend[B]](
     w - 111.0 * s, 22.0 * s, s, hud_color(COLOR_CLOCK, 255), true,
   );
 
-  // Money: reVC anchor right-110, y=43.
-  let money = hud_format_money(state.money);
-  draw_heading_right(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, money,
-    w - 110.0 * s, 43.0 * s, s, hud_color(COLOR_MONEY, 255), true,
-  );
+  // Money: reVC anchor right-110, y=43, fade gated.
+  let force_score = if extra.last_display_score == state.money {
+    false
+  } else {
+    extra.last_display_score = state.money;
+    true
+  };
+  let score_alpha = hud_fade_draw_state(&extra.score_fade, force_score, dt) as N32;
+  if extra.score_fade.operation != FADED_OUT and extra.show_hud_pref {
+    let money = hud_format_money(state.money);
+    draw_heading_right(
+      &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, money,
+      w - 110.0 * s, 43.0 * s, s, hud_color(COLOR_MONEY, score_alpha), true,
+    );
+  }
 
-  // Health icon (heart glyph "{") + value at right-110, y=65;
-  // heart icon right edge at right-(110+54), matching reVC.
-  let health_v = clamp_f32_local(state.health, 0.0, 100.0);
-  let health_n = (health_v + 0.5) as N32;
-  let hp = pad_digits(health_n, 3);
-  draw_heading_right(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, hp,
-    w - 110.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
-  );
-  draw_heading_right(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, "\{",
-    w - 164.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
-  );
+  // Health / armour: reference flash/fade gates + >1.0 armour gate.
+  let force_energy = if extra.last_time_energy_lost == extra.time_last_health_loss {
+    false
+  } else {
+    extra.last_time_energy_lost = extra.time_last_health_loss;
+    true
+  };
+  let _energy_alpha = hud_fade_draw_state(&extra.energy_fade, force_energy, dt);
+  if extra.energy_fade.operation != FADED_OUT and extra.show_hud_pref {
+    if hud_health_visible(state.health, extra.item_to_flash, extra.frame_counter) {
+      let hp = hud_format_health(state.health);
+      draw_heading_right(
+        &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, hp,
+        w - 110.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
+      );
+      if hud_health_icon_visible(
+        state.health, extra.item_to_flash, extra.frame_counter,
+        extra.time_ms, extra.time_last_health_loss,
+      ) {
+        draw_heading_right(
+          &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, "\{",
+          w - 164.0 * s, 65.0 * s, s, hud_color(COLOR_HEALTH, 255), true,
+        );
+      }
+    }
+    if hud_armour_visible(state.armor, extra.item_to_flash, extra.frame_counter) {
+      let ap = hud_format_armour(state.armor);
+      draw_heading_right(
+        &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, ap,
+        w - 182.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
+      );
+      if hud_armour_icon_visible(
+        state.armor, extra.item_to_flash, extra.frame_counter,
+        extra.time_ms, extra.time_last_armour_loss,
+      ) {
+        draw_heading_right(
+          &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, "<",
+          w - 234.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
+        );
+      }
+    }
+  }
 
-  // Armor icon (shield glyph "<") + value at right-182, y=65;
-  // shield icon right edge at right-(182+52).
-  let armor_v = clamp_f32_local(state.armor, 0.0, 100.0);
-  let armor_n = (armor_v + 0.5) as N32;
-  let ap = pad_digits(armor_n, 3);
-  draw_heading_right(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, ap,
-    w - 182.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
-  );
-  draw_heading_right(
-    &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, "<",
-    w - 234.0 * s, 65.0 * s, s, hud_color(COLOR_ARMOR, 255), true,
-  );
-
-  // Wanted stars: 6 star glyphs (font1 standard glyph index 30) at y=87,
-  // spacing 23, anchored trailing right-110.  Active stars cyan, inactive
-  // dark blue, as in reVC.
-  if assets.has_font1 {
+  // Wanted stars: 6 star glyph slots at y=87, spacing 23, trailing right-110.
+  let force_wanted = if extra.last_wanted == state.wanted {
+    false
+  } else {
+    extra.last_wanted = state.wanted;
+    true
+  };
+  let wanted_alpha = hud_fade_draw_state(&extra.wanted_fade, force_wanted, dt) as N32;
+  if extra.wanted_fade.operation != FADED_OUT and extra.show_hud_pref
+    and assets.has_font1
+  {
     let sx = 0.7 * s;
     let sy = 1.25 * s;
     let star_cell_w = 32.0 * sx;
@@ -464,9 +1134,9 @@ fn draw_top_right[B; RenderBackend[B]](
       let x = cell_right - star_cell_w;
       let y = 87.0 * s;
       let col = if (i as N32) < wanted {
-        hud_color(COLOR_WANTED, 255)
+        hud_color(COLOR_WANTED, wanted_alpha)
       } else {
-        hud_color(COLOR_NOT_WANTED, 255)
+        hud_color(COLOR_NOT_WANTED, wanted_alpha)
       };
       draw_glyph(
         &dev, &color, &depth, &stencil, &assets.font1, 30,
@@ -476,88 +1146,72 @@ fn draw_top_right[B; RenderBackend[B]](
     }
   }
 
-  // Weapon icon: real fist texture for unarmed; fallback coloured silhouette
-  // + weapon label for other weapons (their icons live in model TXDs, not in
-  // loose hud.txd).
-  let wr = hud_weapon_icon_rect(width, height);
-  if state.weapon_type == 0 and assets.has_fist {
-    draw_sprite(
-      &dev, &color, &depth, &stencil, &assets.fist,
-      wr.x, wr.y, wr.w, wr.h, render::rgba(255, 255, 255, 255),
-    );
+  // Weapon icon + ammo, reference fade-gated.
+  let force_weapon = if extra.last_weapon_type == state.weapon_type {
+    false
   } else {
-    if state.weapon_type != 0 {
-      draw_weapon_fallback_icon(&dev, &color, &depth, &stencil, &assets, &state, width, height, s);
+    extra.last_weapon_type = state.weapon_type;
+    true
+  };
+  let weapon_alpha = hud_fade_draw_state(&extra.weapon_fade, force_weapon, dt) as N32;
+  if extra.weapon_fade.operation != FADED_OUT and extra.show_hud_pref {
+    let wr = hud_weapon_icon_rect(width, height);
+    match hud_assets_weapon_icon(&assets, state.weapon_type) {
+      Some(tex) {
+        draw_sprite(
+          &dev, &color, &depth, &stencil, &tex,
+          wr.x, wr.y, wr.w, wr.h,
+          render::rgba(255, 255, 255, weapon_alpha),
+        );
+      }
+      None() {}
+    }
+    let clip = state.ammo_clip as I32;
+    let reserve = state.ammo_reserve as I32;
+    let total = clip + reserve;
+    let ammo_amount = if extra.ammo_amount >= +0 {
+      extra.ammo_amount
+    } else {
+      hud_weapon_ammo_amount(state.weapon_type)
+    };
+    let weapon_slot = if extra.weapon_slot >= +0 {
+      extra.weapon_slot as N32
+    } else {
+      hud_weapon_slot(state.weapon_type)
+    };
+    if hud_ammo_draw_allowed(
+      state.weapon_type, clip, total, extra.frenzy, weapon_slot,
+    ) {
+      let ammo = hud_format_ammo_text(state.weapon_type, clip, total, ammo_amount);
+      let asx = 0.5 * s;
+      let asy = 0.8 * s;
+      draw_std_text_center(
+        &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, ammo,
+        w - 66.0 * s, 90.0 * s, asx, asy,
+        hud_color(COLOR_AMMO, weapon_alpha), true, 2.0 * s,
+      );
     }
   }
-
-  // Ammo display under the weapon icon: clip-reserve, font1 standard,
-  // proportional, pink with black drop shadow like reVC DrawAmmo.
-  let show_ammo = weapon_is_firearm(state.weapon_type)
-    or state.ammo_clip > 0 or state.ammo_reserve > 0;
-  if show_ammo {
-    let ammo = (state.ammo_clip as String) ++ "-" ++ (state.ammo_reserve as String);
-    let asx = 0.5 * s;
-    let asy = 0.8 * s;
-    let ammo_y = 92.0 * s;
-    draw_std_text_center(
-      &dev, &color, &depth, &stencil, &assets.font1, assets.has_font1, ammo,
-      wr.x + wr.w * 0.5, ammo_y, asx, asy,
-      hud_color(COLOR_AMMO, 255), true, 2.0 * s,
-    );
-  }
-}
-
-fn draw_crosshair[B; RenderBackend[B]](
-  &dev: &B,
-  &color: &Buffer,
-  &depth: &Buffer,
-  &stencil: &Buffer,
-  width: N32,
-  height: N32,
-) {
-  let s = hud_screen_scale(height);
-  let cx = (width as F32) * 0.5;
-  let cy = (height as F32) * 0.5;
-  let arm = 11.0 * s;
-  let gap = 3.5 * s;
-  let thick = max_f32(1.0, 2.0 * s);
-  let outline = thick + max_f32(1.0, 1.2 * s);
-  let black = render::rgba(0, 0, 0, 190);
-  let white = render::rgba(255, 255, 255, 255);
-
-  // Black outlines (four arms + center gap).
-  fill_rect(&dev, &color, &depth, &stencil, cx - arm - 1.0, cy - outline * 0.5, arm + gap - 1.0, outline, black);
-  fill_rect(&dev, &color, &depth, &stencil, cx + gap + 1.0, cy - outline * 0.5, arm, outline, black);
-  fill_rect(&dev, &color, &depth, &stencil, cx - outline * 0.5, cy - arm - 1.0, outline, arm - gap + 1.0, black);
-  fill_rect(&dev, &color, &depth, &stencil, cx - outline * 0.5, cy + gap + 1.0, outline, arm, black);
-  fill_rect(&dev, &color, &depth, &stencil, cx - 2.0 * s, cy - 2.0 * s, 4.0 * s, 4.0 * s, black);
-
-  // White arms + center dot.
-  fill_rect(&dev, &color, &depth, &stencil, cx - arm, cy - thick * 0.5, arm - gap, thick, white);
-  fill_rect(&dev, &color, &depth, &stencil, cx + gap, cy - thick * 0.5, arm - gap, thick, white);
-  fill_rect(&dev, &color, &depth, &stencil, cx - thick * 0.5, cy - arm, thick, arm - gap, white);
-  fill_rect(&dev, &color, &depth, &stencil, cx - thick * 0.5, cy + gap, thick, arm - gap, white);
-  let dot = max_f32(1.0, 1.5 * s);
-  fill_rect(&dev, &color, &depth, &stencil, cx - dot * 0.5, cy - dot * 0.5, dot, dot, white);
 }
 
 // ---------------------------------------------------------------------------
-// Public draw entry point
+// Public draw entry points
 // ---------------------------------------------------------------------------
 
-/// Draw the complete free-roam HUD onto `color` (depth/stencil kept for API
-/// symmetry with the other immediate-mode helpers).  The Device render state
-/// is saved at entry and restored at exit; HUD rendering configures no-ztest,
-/// no-zwrite, no-cull, no-fog, no-stencil, alpha blend (SRCALPHA/INVSRCALPHA)
-/// and vertex alpha.  Returns 0.
-pub fn hud_draw[B; RenderBackend[B]](
+/// Full reference-parameter HUD draw.  `extra` carries CHud flash/fade/ammo
+/// state (mutated for fade timers), `aim` carries active camera/aim state,
+/// and `radar`/`tiles` carry CRadar map/blip state and tile textures.
+pub fn hud_draw_ex[B; RenderBackend[B]](
   &dev: &B,
   &color: &Buffer,
   &depth: &Buffer,
   &stencil: &Buffer,
   &assets: &HudAssets,
   &state: &HudState,
+  &extra: &HudExtraState,
+  &aim: &HudAimState,
+  &radar: &RadarState,
+  &tiles: &RadarTiles,
   width: N32,
   height: N32,
 ) -> N32 {
@@ -578,22 +1232,75 @@ pub fn hud_draw[B; RenderBackend[B]](
   dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
   dev.backend_set_render_state(render::RS_SHADEMODE, render::SHADE_SMOOTH);
 
-  if state.show_radar {
-    draw_radar(
+  // Crosshair is evaluated/drawn first (CHud::Draw top); viewfinder hides the
+  // remaining HUD.
+  let plan = hud_crosshair_decision(state.weapon_type, &aim);
+  draw_crosshair_plan(
+    &dev, &color, &depth, &stencil, &assets, &extra, &aim,
+    state.weapon_type, &plan, width, height,
+  );
+  if plan.hides_hud {
+    dev.backend_restore_state(saved);
+    return 0;
+  }
+
+  draw_top_right(
+    &dev, &color, &depth, &stencil, &assets, &state, &extra,
+    width, height,
+  );
+  if state.show_radar and !extra.hide_radar
+    and hud_radar_visible(extra.item_to_flash, extra.frame_counter)
+  {
+    draw_radar_ex(
       &dev, &color, &depth, &stencil,
+      &tiles,
       assets.has_radar_disc, &assets.radar_disc,
       assets.has_radar_centre, &assets.radar_centre,
       assets.has_radar_north, &assets.radar_north,
       assets.has_arrow, &assets.arrow,
-      state.radar_heading, state.radar_x, state.radar_y, state.show_blip,
-      width, height,
+      &radar, width, height, extra.radar_mode,
     );
-  }
-  draw_top_right(&dev, &color, &depth, &stencil, &assets, &state, width, height);
-  if state.aiming and weapon_is_firearm(state.weapon_type) {
-    draw_crosshair(&dev, &color, &depth, &stencil, width, height);
   }
 
   dev.backend_restore_state(saved);
   0
+}
+
+/// Compatibility entry point used by existing runtime callers.  Uses default
+/// CHud flash/fade state, no crosshair camera mode (reference follow-ped
+/// without 3rd-person mouse), legacy single target blip, and no radar map
+/// tiles (install tiles through `hud_draw_ex` for the full CRadar map).
+pub fn hud_draw[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &assets: &HudAssets,
+  &state: &HudState,
+  width: N32,
+  height: N32,
+) -> N32 {
+  let extra = hud_extra_default();
+  let aim = hud_aim_default();
+  let radar = radar_state_new();
+  radar.origin_x = 0.0;
+  radar.origin_y = 0.0;
+  radar.range = 1.0;
+  radar.heading = state.radar_heading;
+  radar.player_heading = state.radar_heading;
+  radar.camera_forward_heading = state.radar_heading;
+  radar.show_map = false;
+  if state.show_blip {
+    let b = radar_blip_new(
+      BLIP_COORD, state.radar_x, state.radar_y, 0.0, 0.0, RADAR_TRACE_LIGHT_BLUE,
+    );
+    b.sprite = RADAR_SPRITE_MAP_HERE;
+    b.display = BLIP_DISPLAY_BLIP_ONLY;
+    radar.blips.push_back(b);
+  }
+  let tiles = radar_tiles_new();
+  hud_draw_ex(
+    &dev, &color, &depth, &stencil, &assets, &state,
+    &extra, &aim, &radar, &tiles, width, height,
+  )
 }
