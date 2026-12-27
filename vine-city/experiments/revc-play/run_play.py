@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Launch the interactive reVC play scenario with the native HIVM backend.
 
-Opens a real minifb window (320x180 internal framebuffer scaled 2x), polls
+Opens a real minifb window (default 320x180 internal framebuffer scaled 2x), polls
 real keyboard/mouse events into the HIVM Input capabilities, and runs the
 full-city free-roam slice (player on foot + Infernus, collision, streaming,
 chase/aim camera, HUD).
@@ -47,7 +47,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--headless", action="store_true", help="run without a window (smoke test)")
     ap.add_argument("--max-presents", type=int, default=0, help="stop after N frames (0 = unlimited)")
-    ap.add_argument("--scale", type=int, default=2, help="window scale for 320x180 buffer")
+    ap.add_argument("--width", type=int, default=320, help="framebuffer/game resolution width")
+    ap.add_argument("--height", type=int, default=180, help="framebuffer/game resolution height")
+    ap.add_argument("--scale", type=int, default=2, help="window scale for framebuffer")
     ap.add_argument("--borderless", action="store_true", help="use a borderless window")
     ap.add_argument("--title", default="Vine City", help="window title")
     ap.add_argument("--screenshot", help="optional frame screenshot prefix/path for headless runs")
@@ -59,7 +61,7 @@ def main() -> int:
         return 2
     cmd = [
         str(HV), *BASE_ARGS,
-        "--width", "320", "--height", "180",
+        "--width", str(args.width), "--height", str(args.height),
         "--title", args.title,
     ]
     if args.headless:
