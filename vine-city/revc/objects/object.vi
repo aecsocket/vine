@@ -1,0 +1,1109 @@
+/// reVC `objects/Object.h` / `Object.cpp` port: CObject, object data binding,
+/// process control, damage effects, render/lighting hooks and object pool
+/// helpers.
+///
+/// C++ globals/pools/pointers become an explicit `ObjectStore` (CPool-backed
+/// slots with handles), explicit `ObjectHooks` event logs for particles,
+/// audio, world/moving-list and renderer calls, and explicit
+/// `ObjectProcessCtx` inputs.  World queries are supplied as state/results
+/// rather than host calls.  The visual debris/particle spawn positions use
+/// the original distribution constants with a deterministic explicit RNG.
+///
+/// Deferred: full CPhysical::ProcessControl collision response, real renderer
+/// lights/particles/timecycle sampling, radar blips and special C++ pool
+/// side-effects.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_length,
+  vec3_length_sq, vec3_length_2d, vec3_normalize, mat4_identity,
+  mat4_transform_point, sin_f32, cos_f32, PI,
+};
+use #revc::entities::entity::{
+  Entity, entity_new, entity_get_type, entity_set_type, entity_get_status,
+  entity_set_status, entity_get_model_index, entity_set_model_index_no_create,
+  entity_position, entity_forward, entity_set_position, entity_set_heading,
+  ENTITY_TYPE_OBJECT, STATUS_ABANDONED, LEVEL_GENERIC,
+};
+use #revc::entities::physical::{
+  Physical, physical_new, GRAVITY, physical_apply_move_force,
+  physical_apply_turn_force, physical_apply_gravity,
+};
+use #revc::modelinfo::base_model_info::{
+  base_model_info_get_object_id, base_model_info_get_model_type,
+  base_model_info_add_ref, base_model_info_remove_ref,
+  MITYPE_WEAPON,
+};
+use #revc::modelinfo::model_info::{
+  ModelInfoStore, model_info_get, model_info_add_ref, model_info_remove_ref,
+};
+use #revc::objects::object_data::{ObjectDataStore, ObjectInfo, object_data_get};
+use #revc::core::pools::{
+  Pool, pool_new, pool_alloc_slot, pool_free_slot, pool_slot_for_handle,
+  pool_handle_for_slot, pool_slot_get,
+};
+
+// ---------------------------------------------------------------------------
+// reVC enums / constants (Object.h, ModelIndices.h, Game.h)
+// ---------------------------------------------------------------------------
+
+pub const UNKNOWN_OBJECT: N32 = 0;
+pub const GAME_OBJECT: N32 = 1;
+pub const MISSION_OBJECT: N32 = 2;
+pub const TEMP_OBJECT: N32 = 3;
+pub const CUTSCENE_OBJECT: N32 = 4;
+pub const CONTROLLED_SUB_OBJECT: N32 = 5;
+
+pub const COLLRESPONSE_NONE: N32 = 0;
+pub const COLLRESPONSE_LAMPOST: N32 = 1;
+pub const COLLRESPONSE_SMALLBOX: N32 = 2;
+pub const COLLRESPONSE_BIGBOX: N32 = 3;
+pub const COLLRESPONSE_FENCEPART: N32 = 4;
+pub const COLLRESPONSE_UNKNOWN5: N32 = 5;
+
+pub const DAMAGE_EFFECT_NONE: N32 = 0;
+pub const DAMAGE_EFFECT_CHANGE_MODEL: N32 = 1;
+pub const DAMAGE_EFFECT_SPLIT_MODEL: N32 = 2;
+pub const DAMAGE_EFFECT_SMASH_AND_DAMAGE_TRAFFICLIGHTS: N32 = 3;
+pub const DAMAGE_EFFECT_SMASH_COMPLETELY: N32 = 20;
+pub const DAMAGE_EFFECT_CHANGE_THEN_SMASH: N32 = 21;
+pub const DAMAGE_EFFECT_SMASH_CARDBOARD_COMPLETELY: N32 = 50;
+pub const DAMAGE_EFFECT_SMASH_YELLOW_TARGET_COMPLETELY: N32 = 51;
+pub const DAMAGE_EFFECT_SMASH_WOODENBOX_COMPLETELY: N32 = 60;
+pub const DAMAGE_EFFECT_SMASH_TRAFFICCONE_COMPLETELY: N32 = 70;
+pub const DAMAGE_EFFECT_SMASH_BARPOST_COMPLETELY: N32 = 80;
+pub const DAMAGE_EFFECT_SMASH_NEWSTANDNEW1: N32 = 91;
+pub const DAMAGE_EFFECT_SMASH_NEWSTANDNEW2: N32 = 92;
+pub const DAMAGE_EFFECT_SMASH_NEWSTANDNEW3: N32 = 93;
+pub const DAMAGE_EFFECT_SMASH_NEWSTANDNEW4: N32 = 94;
+pub const DAMAGE_EFFECT_SMASH_NEWSTANDNEW5: N32 = 95;
+pub const DAMAGE_EFFECT_SMASH_BLACKBAG: N32 = 100;
+pub const DAMAGE_EFFECT_SMASH_VEGPALM: N32 = 110;
+pub const DAMAGE_EFFECT_BURST_BEACHBALL: N32 = 120;
+pub const DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD: N32 = 131;
+pub const DAMAGE_EFFECT_SMASH_BEACHLOUNGE_TOWEL: N32 = 132;
+
+// eAreaName value used by CObject::Init / constructor.
+pub const AREA_EVERYWHERE: I32 = +13;
+
+// reVC ModelIndices.h values matched from default/generic/yacht IDE data.
+pub const MI_EXPLODINGBARREL: I32 = +350;
+pub const MI_BUOY: I32 = +369;
+pub const MI_PETROLPUMP: I32 = +370;
+pub const MI_PETROLPUMP2: I32 = +371;
+pub const MI_PLC_STINGER: I32 = +521;
+pub const MI_BEACHBALL: I32 = +526;
+pub const MI_RCBOMB: I32 = +564;
+pub const MI_YT_MAIN_BODY: I32 = +2590;
+pub const MI_YT_MAIN_BODY2: I32 = +2586;
+pub const MI_GRENADE: I32 = +270;
+pub const MI_TEARGAS: I32 = +271;
+pub const MI_MOLOTOV: I32 = +272;
+pub const MI_MISSILE: I32 = +273;
+pub const MI_SPARROW: I32 = +199;
+pub const MI_HUNTER: I32 = +155;
+pub const MI_SENTINEL: I32 = +135;
+pub const MI_FIRST_PED_MODEL: I32 = +0;
+pub const MI_LAST_PED_MODEL: I32 = +129;
+
+// Script sound ids used by CObject.cpp.
+pub const SCRIPT_SOUND_HIT_BALL: N32 = 37;
+pub const SCRIPT_SOUND_METAL_COLLISION: N32 = 38;
+pub const SCRIPT_SOUND_BOX_DESTROYED_1: N32 = 39;
+pub const SCRIPT_SOUND_BOX_DESTROYED_2: N32 = 40;
+pub const SCRIPT_SOUND_TIRE_COLLISION: N32 = 41;
+
+// Particle type ids (renderer/ParticleType.h) used by damage/render hooks.
+pub const PARTICLE_SPARK: N32 = 0;
+pub const PARTICLE_BLOOD_SMALL: N32 = 7;
+pub const PARTICLE_DEBRIS: N32 = 9;
+pub const PARTICLE_FIREBALL: N32 = 14;
+pub const PARTICLE_BOAT_SPLASH: N32 = 47;
+pub const PARTICLE_CAR_DEBRIS: N32 = 64;
+
+// AT_/CPhysical helper constants.
+pub const BEACHBALL_MAX_SCORE: N32 = 250;
+pub const BEACHBALL_SPEED_PROPORTION: F32 = 0.4;
+
+pub fn is_light_object(id: I32) -> Bool {
+  id == +511 or id == +535 or id == +512 or id == +513 or id == +514
+    or id == +515 or id == +516 or id == +536
+}
+
+pub fn is_ped_model(id: I32) -> Bool {
+  id >= MI_FIRST_PED_MODEL and id <= MI_LAST_PED_MODEL
+}
+
+pub fn is_explosive_thing_model(id: I32) -> Bool {
+  id == MI_EXPLODINGBARREL or id == MI_PETROLPUMP or id == MI_PETROLPUMP2
+}
+
+// ---------------------------------------------------------------------------
+// Explicit hooks / event logs
+// ---------------------------------------------------------------------------
+
+pub struct* ObjectParticleEvent(pub {
+  particle_type: N32,
+  pos: Vec3,
+  vel: Vec3,
+  size: F32,
+  color: N32,        // packed 0xRRGGBBAA
+  rotation: F32,
+  frame_id: N32,
+});
+
+pub struct* ObjectAudioEvent(pub {
+  sound: N32,
+  entity: I32,
+  arg: N32,
+  pos: Vec3,
+});
+
+pub struct* ObjectHooks(pub {
+  particles: Array[ObjectParticleEvent],
+  audio: Array[ObjectAudioEvent],
+  damage_calls: Array[F32],
+  render_calls: N32,
+  render_culled: N32,
+  world_add_calls: N32,
+  world_remove_calls: N32,
+  moving_list_adds: N32,
+  moving_list_removes: N32,
+  fire_starts: Array[Vec3],
+  damage_frame_gen: N32,
+});
+
+pub fn object_hooks_new() -> ObjectHooks {
+  ObjectHooks({
+    particles: Array::empty,
+    audio: Array::empty,
+    damage_calls: Array::empty,
+    render_calls: 0,
+    render_culled: 0,
+    world_add_calls: 0,
+    world_remove_calls: 0,
+    moving_list_adds: 0,
+    moving_list_removes: 0,
+    fire_starts: Array::empty,
+    damage_frame_gen: 0,
+  })
+}
+
+fn hooks_particle(
+  &h: &ObjectHooks,
+  particle_type: N32,
+  pos: Vec3,
+  vel: Vec3,
+  size: F32,
+  color: N32,
+  rotation: F32,
+  frame_id: N32,
+) {
+  h.particles.push_back(ObjectParticleEvent({
+    particle_type, pos, vel, size, color, rotation, frame_id,
+  }));
+}
+
+fn hooks_audio(&h: &ObjectHooks, sound: N32, entity: I32, arg: N32, pos: Vec3) {
+  h.audio.push_back(ObjectAudioEvent({ sound, entity, arg, pos }));
+}
+
+fn pack_rgba(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit deterministic RNG replacing CGeneral::GetRandomNumber globals
+// ---------------------------------------------------------------------------
+
+fn object_rand_next(&seed: &N32) -> N32 {
+  let next = ((seed * 25173) + 13849) & 0xFFFF;
+  seed = next;
+  next
+}
+
+fn object_rand_unit(&seed: &N32) -> F32 {
+  (object_rand_next(&seed) as F32) / 65535.0
+}
+
+fn object_rand_range(&seed: &N32, lo: F32, hi: F32) -> F32 {
+  lo + object_rand_unit(&seed) * (hi - lo)
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+fn pow_f32(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+
+// ---------------------------------------------------------------------------
+// CObject
+// ---------------------------------------------------------------------------
+
+pub struct* Object(pub {
+  physical: Physical,
+  object_matrix: Mat4,
+  uproot_limit: F32,
+  object_created_by: N32,
+  b_is_pickup: Bool,
+  b_ammo_collected: Bool,
+  b_pickup_obj_with_message: Bool,
+  b_out_of_stock: Bool,
+  b_glass_cracked: Bool,
+  b_glass_broken: Bool,
+  b_has_been_damaged: Bool,
+  b_use_vehicle_colours: Bool,
+  b_is_weapon: Bool,
+  b_is_street_light: Bool,
+  bonus_value: I32,
+  cost_value: N32,
+  collision_damage_multiplier: F32,
+  collision_damage_effect: N32,
+  special_collision_response_cases: N32,
+  camera_to_avoid_this_object: Bool,
+  beachball_bounces: N32,
+  obj_unused1: N32,
+  end_of_life_time: N32,
+  ref_model_index: I32,
+  cur_surface_handle: I32,
+  colliding_entity_handle: I32,
+  colour1: I32,
+  colour2: I32,
+  rng_seed: N32,
+});
+
+/// CObject::CObject(void) defaults (Physical base constructor defaults).
+pub fn object_new() -> Object {
+  let p = physical_new();
+  entity_set_type(&p.entity, ENTITY_TYPE_OBJECT);
+  entity_set_status(&p.entity, STATUS_ABANDONED);
+  Object({
+    physical: p,
+    object_matrix: mat4_identity(),
+    uproot_limit: 0.0,
+    object_created_by: UNKNOWN_OBJECT,
+    b_is_pickup: false,
+    b_ammo_collected: false,
+    b_pickup_obj_with_message: false,
+    b_out_of_stock: false,
+    b_glass_cracked: false,
+    b_glass_broken: false,
+    b_has_been_damaged: false,
+    b_use_vehicle_colours: false,
+    b_is_weapon: false,
+    b_is_street_light: false,
+    bonus_value: +0,
+    cost_value: 0,
+    collision_damage_multiplier: 0.0,
+    collision_damage_effect: 0,
+    special_collision_response_cases: COLLRESPONSE_NONE,
+    camera_to_avoid_this_object: false,
+    beachball_bounces: 0,
+    obj_unused1: 0,
+    end_of_life_time: 0,
+    ref_model_index: -1,
+    cur_surface_handle: -1,
+    colliding_entity_handle: -1,
+    colour1: +0,
+    colour2: +0,
+    rng_seed: 1,
+  })
+}
+
+/// CObject::Init (without global ObjectData/World): resets all ownership and
+/// gameplay flags and derives type/weapon/streetlight flags from model info.
+pub fn object_init_basic(&obj: &Object, surface_handle: I32, &models: &ModelInfoStore) {
+  entity_set_type(&obj.physical.entity, ENTITY_TYPE_OBJECT);
+  obj.end_of_life_time = 0;
+  obj.object_created_by = GAME_OBJECT;
+  obj.physical.entity.is_static = true;
+  obj.b_is_pickup = false;
+  obj.b_ammo_collected = false;
+  obj.b_pickup_obj_with_message = false;
+  obj.b_out_of_stock = false;
+  obj.b_glass_cracked = false;
+  obj.b_glass_broken = false;
+  obj.b_has_been_damaged = false;
+  obj.b_use_vehicle_colours = false;
+  obj.ref_model_index = -1;
+  obj.colour1 = +0;
+  obj.colour2 = +0;
+  obj.bonus_value = +0;
+  obj.b_is_weapon = false;
+  obj.cost_value = 0;
+  obj.colliding_entity_handle = -1;
+  obj.cur_surface_handle = surface_handle;
+  let mi = entity_get_model_index(&obj.physical.entity);
+  if mi == MI_BUOY { obj.physical.entity.touching_water = true; }
+  match model_info_get(&models, if mi >= +0 { mi as N32 } else { 0 }) {
+    Some(info) {
+      if base_model_info_get_model_type(&info) == MITYPE_WEAPON {
+        obj.b_is_weapon = true;
+      }
+    }
+    None() { }
+  }
+  obj.b_is_street_light = is_light_object(mi);
+  obj.physical.entity.area = AREA_EVERYWHERE;
+}
+
+/// CObjectData::SetObjectData(modelId, object) faithful port (lives here to
+/// avoid a module dependency cycle with object_data.vi).
+pub fn object_set_data(
+  &obj: &Object,
+  model_id: N32,
+  &data: &ObjectDataStore,
+  &models: &ModelInfoStore,
+) -> Bool {
+  let oid: I32 = match model_info_get(&models, model_id) {
+    Some(info) { base_model_info_get_object_id(&info) }
+    None() { -1 }
+  };
+  if oid < +0 { return false; }
+  match object_data_get(&data, oid as N32) {
+    Some(oi) {
+      obj.physical.mass = oi.mass;
+      obj.physical.turn_mass = oi.turn_mass;
+      obj.physical.air_resistance = oi.air_resistance;
+      obj.physical.elasticity = oi.elasticity;
+      obj.physical.buoyancy = oi.buoyancy;
+      obj.uproot_limit = oi.uproot_limit;
+      obj.collision_damage_multiplier = oi.collision_damage_multiplier;
+      obj.collision_damage_effect = oi.collision_damage_effect;
+      obj.special_collision_response_cases = oi.special_collision_response_cases;
+      obj.camera_to_avoid_this_object = oi.camera_to_avoid_this_object;
+      if obj.physical.mass >= 99998.0 {
+        obj.physical.infinite_mass = true;
+        obj.physical.flag_a08 = true;
+        obj.physical.affected_by_gravity = false;
+        obj.physical.entity.explosion_proof = true;
+      }
+      true
+    }
+    None() { false }
+  }
+}
+
+/// CObject(int32 model, bool createRW) + Init path.
+pub fn object_new_with_model(
+  model_id: N32,
+  create_rw: Bool,
+  &data: &ObjectDataStore,
+  &models: &ModelInfoStore,
+  surface_handle: I32,
+) -> Object {
+  let obj = object_new();
+  if create_rw {
+    entity_set_model_index_no_create(&obj.physical.entity, model_id);
+  } else {
+    entity_set_model_index_no_create(&obj.physical.entity, model_id);
+  }
+  let _ = models;
+  object_init_basic(&obj, surface_handle, &models);
+  let _ = object_set_data(&obj, model_id, &data, &models);
+  obj
+}
+
+/// CObject(CDummyObject*) equivalent built from explicit dummy fields
+/// (model/matrix/rwHandles/level/area).  `dummy_object.vi` wraps this.
+pub fn object_new_from_dummy_fields(
+  model_id: N32,
+  matrix: Mat4,
+  rw_handle: I32,
+  level: I32,
+  area: I32,
+  &data: &ObjectDataStore,
+  &models: &ModelInfoStore,
+  surface_handle: I32,
+) -> Object {
+  let obj = object_new();
+  entity_set_model_index_no_create(&obj.physical.entity, model_id);
+  if rw_handle >= +0 {
+    obj.physical.entity.rw_object_handle = rw_handle;
+  }
+  obj.physical.entity.placeable.matrix = matrix;
+  obj.object_matrix = matrix;
+  object_init_basic(&obj, surface_handle, &models);
+  let _ = object_set_data(&obj, model_id, &data, &models);
+  obj.physical.entity.level = level;
+  obj.physical.entity.area = area;
+  obj
+}
+
+pub fn object_position(&obj: &Object) -> Vec3 {
+  entity_position(&obj.physical.entity)
+}
+pub fn object_forward(&obj: &Object) -> Vec3 {
+  entity_forward(&obj.physical.entity)
+}
+pub fn object_get_model_index(&obj: &Object) -> I32 {
+  entity_get_model_index(&obj.physical.entity)
+}
+pub fn object_set_position(&obj: &Object, pos: Vec3) {
+  entity_set_position(&obj.physical.entity, pos);
+}
+pub fn object_set_heading(&obj: &Object, heading: F32) {
+  entity_set_heading(&obj.physical.entity, heading);
+}
+pub fn object_set_move_speed(&obj: &Object, x: F32, y: F32, z: F32) {
+  obj.physical.move_speed = vec3(x, y, z);
+}
+pub fn object_set_turn_speed(&obj: &Object, x: F32, y: F32, z: F32) {
+  obj.physical.turn_speed = vec3(x, y, z);
+}
+pub fn object_apply_move_force(&obj: &Object, x: F32, y: F32, z: F32) {
+  physical_apply_move_force(&obj.physical, vec3(x, y, z));
+}
+pub fn object_apply_turn_force(&obj: &Object, j: Vec3, p: Vec3) {
+  physical_apply_turn_force(&obj.physical, j, p);
+}
+pub fn object_set_is_static(&obj: &Object, state: Bool) {
+  obj.physical.entity.is_static = state;
+}
+pub fn object_set_visible(&obj: &Object, v: Bool) {
+  obj.physical.entity.is_visible = v;
+}
+pub fn object_set_uses_collision(&obj: &Object, v: Bool) {
+  obj.physical.entity.uses_collision = v;
+}
+
+fn object_mark_moving(&obj: &Object, &hooks: &ObjectHooks) {
+  if obj.physical.entity.is_static {
+    obj.physical.entity.is_static = false;
+    hooks.moving_list_adds += 1;
+  }
+}
+
+fn object_remove_moving(&obj: &Object, &hooks: &ObjectHooks) {
+  if !obj.physical.entity.is_static {
+    hooks.moving_list_removes += 1;
+  }
+}
+
+fn object_break_static(&obj: &Object, &hooks: &ObjectHooks) {
+  obj.physical.entity.is_visible = false;
+  obj.physical.entity.uses_collision = false;
+  if !obj.physical.entity.is_static {
+    object_remove_moving(&obj, &hooks);
+  }
+  obj.physical.entity.is_static = true;
+  obj.physical.entity.explosion_proof = true;
+  obj.physical.move_speed = vec3(0.0, 0.0, 0.0);
+  obj.physical.turn_speed = vec3(0.0, 0.0, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Object process control
+// ---------------------------------------------------------------------------
+
+pub struct* ObjectProcessCtx(pub {
+  time_ms: N32,
+  time_step: F32,
+  random_seed: N32,
+  player_pos: Vec3,
+  player_speed: Vec3,
+  player_in_vehicle: Bool,
+  buoyancy_active: Bool,
+  buoyancy_impulse: Vec3,
+  buoyancy_point: Vec3,
+});
+
+pub fn object_process_ctx_new() -> ObjectProcessCtx {
+  ObjectProcessCtx({
+    time_ms: 0,
+    time_step: 1.0,
+    random_seed: 1,
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_speed: vec3(0.0, 0.0, 0.0),
+    player_in_vehicle: false,
+    buoyancy_active: false,
+    buoyancy_impulse: vec3(0.0, 0.0, 0.0),
+    buoyancy_point: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+/// CObject::ProcessControl.  Buoyancy result and player state are supplied by
+/// explicit context; hooks record audio/particles/score messages.
+pub fn object_process_control(
+  &obj: &Object,
+  &ctx: &ObjectProcessCtx,
+  &hooks: &ObjectHooks,
+) {
+  if obj.collision_damage_effect != 0 {
+    object_damage(&obj, obj.physical.damage_impulse, &hooks);
+  }
+  // CPhysical::ProcessControl collision/force integration is deferred; its
+  // foundation force helpers are used by the object-specific blocks below.
+  if ctx.buoyancy_active {
+    obj.physical.entity.touching_water = true;
+    obj.physical.entity.is_static = false;
+    physical_apply_move_force(&obj.physical, ctx.buoyancy_impulse);
+    physical_apply_turn_force(&obj.physical, ctx.buoyancy_impulse, ctx.buoyancy_point);
+    let f_time_step = pow_f32(0.97, ctx.time_step);
+    obj.physical.move_speed = vec3_scale(obj.physical.move_speed, f_time_step);
+    obj.physical.turn_speed = vec3_scale(obj.physical.turn_speed, f_time_step);
+  }
+  let mi = object_get_model_index(&obj);
+  if (mi == MI_EXPLODINGBARREL or mi == MI_PETROLPUMP or mi == MI_PETROLPUMP2)
+    and obj.b_has_been_damaged and obj.physical.entity.is_visible
+    and ((object_rand_next(&ctx.random_seed) & 0x1F) == 10)
+  {
+    obj.physical.entity.explosion_proof = true;
+    obj.physical.entity.is_visible = false;
+    obj.physical.entity.uses_collision = false;
+    obj.physical.affected_by_gravity = false;
+    obj.physical.move_speed = vec3(0.0, 0.0, 0.0);
+  }
+  if mi == MI_RCBOMB {
+    let f_turn_force = -(obj.physical.turn_mass / 20.0);
+    let j = vec3_scale(obj.physical.move_speed, f_turn_force);
+    let fwd = object_forward(&obj);
+    physical_apply_turn_force(&obj.physical, j, vec3_scale(fwd, -1.0));
+    let f_scalar = 1.0 - vec3_length_sq(obj.physical.move_speed) / 5.0;
+    let f_scalar_timed = pow_f32(f_scalar, ctx.time_step);
+    obj.physical.move_speed = vec3_scale(obj.physical.move_speed, f_scalar_timed);
+  }
+  if mi == MI_BEACHBALL {
+    let f_time_step = pow_f32(0.95, ctx.time_step);
+    let f_prev_mag = vec3_length_2d(obj.physical.move_speed);
+    obj.physical.move_speed.x = obj.physical.move_speed.x * f_time_step;
+    obj.physical.move_speed.y = obj.physical.move_speed.y * f_time_step;
+    obj.physical.move_speed.z =
+      obj.physical.move_speed.z + (f_prev_mag - vec3_length_2d(obj.physical.move_speed));
+    if !ctx.player_in_vehicle {
+      let pos = object_position(&obj);
+      let distance = vec3_sub(ctx.player_pos, pos);
+      if distance.z > 0.0 and distance.z < 1.5 and vec3_length_2d(distance) < 1.0 {
+        let player_speed = ctx.player_speed;
+        if f_prev_mag < 0.05 and vec3_length(player_speed) > 0.1 {
+          let mut_ps = vec3(player_speed.x, player_speed.y, 0.0);
+          mut_ps = vec3_normalize(mut_ps);
+          mut_ps.z = 0.3;
+          obj.physical.move_speed = vec3(
+            mut_ps.x * BEACHBALL_SPEED_PROPORTION,
+            mut_ps.y * BEACHBALL_SPEED_PROPORTION,
+            0.3 * BEACHBALL_SPEED_PROPORTION,
+          );
+          hooks_audio(&hooks, SCRIPT_SOUND_HIT_BALL, -5, 0, pos);
+          let rx = ((object_rand_next(&ctx.random_seed) % 16) as F32 - 7.0) / 10.0;
+          let ry = ((object_rand_next(&ctx.random_seed) % 16) as F32 - 7.0) / 10.0;
+          obj.physical.turn_speed =
+            vec3_add(obj.physical.turn_speed, vec3(rx, ry, 0.0));
+          if obj.beachball_bounces > 0 {
+            obj.beachball_bounces += 1;
+          }
+          if obj.beachball_bounces > 0 {
+            // CMoneyMessages::RegisterOne + CStats::RegisterHighestScore
+            // represented by the hook-visible bounce counter.
+            obj.end_of_life_time = obj.beachball_bounces;
+          }
+        }
+      }
+      if distance.z > -1.05 and distance.z < -0.6
+        and obj.physical.move_speed.z < 0.0
+        and vec3_length_2d(distance) < 0.9
+      {
+        let dx = ((object_rand_next(&ctx.random_seed) % 8) as F32 - 3.0) / 100.0;
+        let dy = ((object_rand_next(&ctx.random_seed) % 8) as F32 - 3.0) / 100.0;
+        obj.physical.move_speed.x = obj.physical.move_speed.x + dx;
+        obj.physical.move_speed.y = obj.physical.move_speed.y + dy;
+        obj.physical.move_speed.z = max_f32(obj.physical.move_speed.z + 0.3, 0.2);
+        hooks_audio(&hooks, SCRIPT_SOUND_HIT_BALL, -5, 0, pos);
+        let tx = ((object_rand_next(&ctx.random_seed) % 16) as F32 - 7.0) / 10.0;
+        let ty = ((object_rand_next(&ctx.random_seed) % 16) as F32 - 7.0) / 10.0;
+        obj.physical.turn_speed =
+          vec3_add(obj.physical.turn_speed, vec3(tx, ty, 0.0));
+        obj.beachball_bounces += 1;
+        obj.beachball_bounces = min_f32(
+          obj.beachball_bounces as F32, BEACHBALL_MAX_SCORE as F32,
+        ) as N32;
+      }
+    }
+  }
+  if obj.physical.entity.is_big_building {
+    obj.physical.entity.is_in_safe_position = true;
+  }
+}
+
+/// CObject::Teleport: world remove/add hooks plus position/matrix update.
+pub fn object_teleport(&obj: &Object, pos: Vec3, &hooks: &ObjectHooks) {
+  hooks.world_remove_calls += 1;
+  obj.physical.entity.placeable.matrix.pos = pos;
+  hooks.world_add_calls += 1;
+}
+
+/// CObject::Render subset: state/timecycle-dependent lighting values are
+/// replaced by explicit event/call logging; boat splash particles are emitted
+/// for the two yacht body models when moving.
+pub fn object_render(&obj: &Object, &hooks: &ObjectHooks) {
+  if obj.physical.entity.do_not_render { return; }
+  hooks.render_calls += 1;
+  if obj.ref_model_index != -1 and obj.object_created_by == TEMP_OBJECT
+    and obj.b_use_vehicle_colours
+  {
+    // CVehicleModelInfo::SetVehicleColour(m_colour1, m_colour2) hook: the
+    // colour pair is surfaced via the audio/visual log as a marker event.
+    hooks_audio(
+      &hooks, 0xFFFFFFFF, obj.ref_model_index, obj.colour1 as N32, object_position(&obj),
+    );
+  }
+  let mi = object_get_model_index(&obj);
+  let move_speed_mag = vec3_length(obj.physical.move_speed);
+  if (mi == MI_YT_MAIN_BODY or mi == MI_YT_MAIN_BODY2) and move_speed_mag > 0.0 {
+    let pos = object_position(&obj);
+    let fwd = object_forward(&obj);
+    let right = obj.physical.entity.placeable.matrix.right;
+    let dir0 = vec3_add(
+      obj.physical.move_speed,
+      vec3_add(vec3_scale(right, 0.3), vec3_scale(fwd, -0.5)),
+    );
+    let dir = vec3(dir0.x, dir0.y, dir0.z + 0.05 * move_speed_mag);
+    let p0 = vec3_add(
+      pos,
+      vec3_add(vec3_scale(fwd, 0.85), vec3_scale(right, 2.25)),
+    );
+    hooks_particle(
+      &hooks, PARTICLE_BOAT_SPLASH, p0, dir, 1.2 * move_speed_mag, 0xFFFFFFFF, 0.0, 0,
+    );
+    let dir2 = vec3(
+      obj.physical.move_speed.x - 0.5 * fwd.x,
+      obj.physical.move_speed.y - 0.5 * fwd.y,
+      obj.physical.move_speed.z - 0.5 * fwd.z + 0.05 * move_speed_mag,
+    );
+    let p1 = vec3_add(
+      pos,
+      vec3_add(vec3_scale(fwd, 1.1), vec3_scale(right, -2.25)),
+    );
+    hooks_particle(
+      &hooks, PARTICLE_BOAT_SPLASH, p1, dir2, 0.9, 0xFFFFFFFF, 0.0, 0,
+    );
+  }
+}
+
+/// CObject::SetupLighting subset (lighting state side effects only).
+pub fn object_setup_lighting(&obj: &Object) -> Bool {
+  if obj.physical.entity.render_scorched { return true; }
+  if obj.b_is_pickup { return true; }
+  if obj.b_is_weapon { return true; }
+  false
+}
+
+/// CObject::RemoveLighting (visual globals deferred; no state changes).
+pub fn object_remove_lighting(&obj: &Object, reset: Bool) {
+  let _ = obj;
+  let _ = reset;
+}
+
+// ---------------------------------------------------------------------------
+// CObject::ObjectDamage
+// ---------------------------------------------------------------------------
+
+fn damage_push_debris(
+  &obj: &Object,
+  &hooks: &ObjectHooks,
+  count: N32,
+  base_dir: Vec3,
+  color: N32,
+  &seed: &N32,
+) {
+  let pos = object_position(&obj);
+  let i = 0;
+  while i < count {
+    let dx = object_rand_range(&seed, -0.35, 0.35);
+    let dy = object_rand_range(&seed, -0.35, 0.35);
+    let dz = object_rand_range(&seed, 0.10, 0.25) + base_dir.z;
+    let size = object_rand_range(&seed, 0.02, 0.20);
+    let rot = object_rand_range(&seed, -40.0, 40.0);
+    hooks.damage_frame_gen += 1;
+    let frame = hooks.damage_frame_gen & 3;
+    hooks_particle(
+      &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), size, color, rot, frame,
+    );
+    i += 1;
+  }
+}
+
+/// CObject::ObjectDamage faithful state machine.  All particle/audio effects
+/// are emitted as hook events; state flags/moves match the reference.
+pub fn object_damage(&obj: &Object, amount: F32, &hooks: &ObjectHooks) {
+  if obj.collision_damage_effect == 0 or !obj.physical.entity.uses_collision {
+    return;
+  }
+  hooks.damage_calls.push_back(amount);
+  let seed = obj.rng_seed;
+  let b_body_cast = false;
+  let triggered = amount * obj.collision_damage_multiplier > 150.0 or b_body_cast;
+  if !triggered { return; }
+  let pos = object_position(&obj);
+  let f_direction_z = 0.0002 * amount;
+  let effect = obj.collision_damage_effect;
+  if effect == DAMAGE_EFFECT_CHANGE_MODEL {
+      obj.physical.entity.render_damaged = true;
+    }
+    if effect == DAMAGE_EFFECT_SPLIT_MODEL { }
+    if effect == DAMAGE_EFFECT_SMASH_AND_DAMAGE_TRAFFICLIGHTS {
+      if !obj.physical.entity.render_damaged {
+        obj.physical.entity.render_damaged = true;
+        let count = 50;
+        let i = 0;
+        while i < count {
+          let dx = object_rand_range(&seed, -0.35, 0.35);
+          let dy = object_rand_range(&seed, -0.35, 0.35);
+          let dz = object_rand_range(&seed, 0.10, 0.25);
+          hooks.damage_frame_gen += 1;
+          let frame = hooks.damage_frame_gen & 3;
+          let fsize = object_rand_range(&seed, 0.02, 0.20);
+          hooks_particle(
+            &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize,
+            pack_rgba(200, 200, 200, 255), object_rand_range(&seed, -0.4, 0.4), frame,
+          );
+          i += 1;
+        }
+        hooks_audio(&hooks, SCRIPT_SOUND_METAL_COLLISION, -5, 0, pos);
+      }
+    }
+    if effect == DAMAGE_EFFECT_CHANGE_THEN_SMASH {
+      if !obj.physical.entity.render_damaged {
+        obj.physical.entity.render_damaged = true;
+      } else {
+        object_break_static(&obj, &hooks);
+      }
+    }
+    if effect == DAMAGE_EFFECT_SMASH_COMPLETELY {
+      object_break_static(&obj, &hooks);
+    }
+    if effect == DAMAGE_EFFECT_SMASH_CARDBOARD_COMPLETELY or effect == DAMAGE_EFFECT_SMASH_YELLOW_TARGET_COMPLETELY {
+      if effect == DAMAGE_EFFECT_SMASH_CARDBOARD_COMPLETELY
+        or effect == DAMAGE_EFFECT_SMASH_YELLOW_TARGET_COMPLETELY
+      {
+      object_break_static(&obj, &hooks);
+      let c = pack_rgba(96, 48, 0, 255);
+      if effect == DAMAGE_EFFECT_SMASH_CARDBOARD_COMPLETELY {
+        let rf = object_rand_range(&seed, 0.01, 1.0);
+        c = pack_rgba(
+          (96.0 * rf) as N32, (48.0 * rf) as N32, (0.0 * rf) as N32, 255,
+        );
+      } else {
+        c = pack_rgba(255, 252, 0, 255);
+      }
+      let i = 0;
+      while i < 25 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.25) + f_direction_z;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        i += 1;
+      }
+      hooks_audio(&hooks, SCRIPT_SOUND_BOX_DESTROYED_2, -5, 0, pos);
+      }
+    }
+    if effect == DAMAGE_EFFECT_SMASH_WOODENBOX_COMPLETELY {
+      object_break_static(&obj, &hooks);
+      let base = pack_rgba(128, 128, 128, 255);
+      let i = 0;
+      while i < 45 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.25) + f_direction_z;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let rf = object_rand_range(&seed, 0.5, 1.0);
+        let c = pack_rgba(
+          (128.0 * rf) as N32, (128.0 * rf) as N32, (128.0 * rf) as N32, 255,
+        );
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        i += 1;
+      }
+      hooks_audio(&hooks, SCRIPT_SOUND_BOX_DESTROYED_1, -5, 0, pos);
+    }
+    if effect == DAMAGE_EFFECT_SMASH_TRAFFICCONE_COMPLETELY or effect == DAMAGE_EFFECT_BURST_BEACHBALL {
+      if effect == DAMAGE_EFFECT_SMASH_TRAFFICCONE_COMPLETELY
+        or effect == DAMAGE_EFFECT_BURST_BEACHBALL
+      {
+      object_break_static(&obj, &hooks);
+      let i = 0;
+      while i < 10 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.25) + f_direction_z;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let c = if (hooks.damage_frame_gen & 1) == 1 {
+          pack_rgba(200, 0, 0, 255)
+        } else {
+          pack_rgba(200, 200, 200, 255)
+        };
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        i += 1;
+      }
+      if effect == DAMAGE_EFFECT_BURST_BEACHBALL {
+        hooks_audio(&hooks, SCRIPT_SOUND_HIT_BALL, -5, 0, pos);
+      } else {
+        hooks_audio(&hooks, SCRIPT_SOUND_TIRE_COLLISION, -5, 0, pos);
+      }
+      }
+    }
+    if effect == DAMAGE_EFFECT_SMASH_BARPOST_COMPLETELY {
+      object_break_static(&obj, &hooks);
+      let i = 0;
+      while i < 32 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.25) + f_direction_z;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let c = if (hooks.damage_frame_gen & 1) == 1 {
+          pack_rgba(200, 0, 0, 255)
+        } else {
+          pack_rgba(200, 200, 200, 255)
+        };
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        i += 1;
+      }
+      hooks_audio(&hooks, SCRIPT_SOUND_METAL_COLLISION, -5, 0, pos);
+    }
+    if effect >= DAMAGE_EFFECT_SMASH_NEWSTANDNEW1 and effect <= DAMAGE_EFFECT_SMASH_NEWSTANDNEW5 {
+      if effect >= DAMAGE_EFFECT_SMASH_NEWSTANDNEW1 and effect <= DAMAGE_EFFECT_SMASH_NEWSTANDNEW5 {
+      object_break_static(&obj, &hooks);
+      let c1: N32 = if effect == DAMAGE_EFFECT_SMASH_NEWSTANDNEW1 { pack_rgba(0xC0, 0x3E, 0x0C, 255) }
+        else { if effect == DAMAGE_EFFECT_SMASH_NEWSTANDNEW2 { pack_rgba(0xA3, 0x36, 0x21, 255) }
+        else { if effect == DAMAGE_EFFECT_SMASH_NEWSTANDNEW3 { pack_rgba(0x12, 0x31, 0x24, 255) }
+        else { if effect == DAMAGE_EFFECT_SMASH_NEWSTANDNEW4 { pack_rgba(0xC0, 0xC8, 0xBE, 255) }
+        else { pack_rgba(0xD0, 0x94, 0x1B, 255) } } } };
+      let c2: N32 = if effect == DAMAGE_EFFECT_SMASH_NEWSTANDNEW4 { pack_rgba(0x10, 0x57, 0x85, 255) }
+        else { c1 };
+      let i = 0;
+      while i < 16 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.15) + f_direction_z;
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks.damage_frame_gen += 1;
+        let c = if (hooks.damage_frame_gen & 1) == 1 { c1 } else { c2 };
+        let frame = hooks.damage_frame_gen & 3;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        if (i % 7) == 0 {
+          let sc: N32 = if (hooks.damage_frame_gen & 3) == 0 { pack_rgba(0xA0, 0x60, 0x60, 255) }
+            else { if (hooks.damage_frame_gen & 3) == 1 { pack_rgba(0x60, 0xA0, 0x60, 255) }
+            else { if (hooks.damage_frame_gen & 3) == 2 { pack_rgba(0x60, 0x60, 0xA0, 255) }
+            else { pack_rgba(0xA0, 0xA0, 0xA0, 255) } } };
+          hooks_particle(
+            &hooks, PARTICLE_DEBRIS, pos, vec3_scale(vec3(dx, dy, dz), 0.5),
+            0.1, sc, 0.0, 1,
+          );
+        }
+        i += 1;
+      }
+      hooks_audio(&hooks, SCRIPT_SOUND_METAL_COLLISION, -5, 0, pos);
+      }
+    }
+    if effect == DAMAGE_EFFECT_SMASH_VEGPALM {
+      object_break_static(&obj, &hooks);
+      let i = 0;
+      while i < 32 {
+        let dx = object_rand_range(&seed, -0.25, 0.25);
+        let dy = object_rand_range(&seed, -0.25, 0.25);
+        let dz = object_rand_range(&seed, -0.05, 0.05) + f_direction_z;
+        let ppos = vec3(pos.x, pos.y, pos.z + object_rand_range(&seed, 0.0, 1.0));
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let c = if (hooks.damage_frame_gen & 1) == 1 {
+          pack_rgba(0x39, 0x4D, 0x29, 255)
+        } else {
+          pack_rgba(0x94, 0x7D, 0x73, 255)
+        };
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, ppos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        if (i % 7) == 0 {
+          hooks_particle(
+            &hooks, PARTICLE_DEBRIS, ppos, vec3(dx, dy, dz), 0.3,
+            pack_rgba(0x9A, 0x99, 0x99, 0x3E), nrot as F32, 0,
+          );
+        }
+        i += 1;
+      }
+      hooks_audio(&hooks, SCRIPT_SOUND_BOX_DESTROYED_2, -5, 0, pos);
+    }
+    if effect == DAMAGE_EFFECT_SMASH_BLACKBAG or effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD or effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_TOWEL {
+      if effect == DAMAGE_EFFECT_SMASH_BLACKBAG
+        or effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD
+        or effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_TOWEL
+      {
+      object_break_static(&obj, &hooks);
+      let c1: N32 = if effect == DAMAGE_EFFECT_SMASH_BLACKBAG { pack_rgba(0, 0, 0, 255) }
+        else { if effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD { pack_rgba(0x8F, 0x8A, 0x8C, 255) }
+        else { pack_rgba(0x52, 0x92, 0x4A, 255) } };
+      let c2: N32 = if effect == DAMAGE_EFFECT_SMASH_BLACKBAG { pack_rgba(0, 0, 0, 255) }
+        else { if effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD { pack_rgba(0x73, 0x75, 0x7B, 255) }
+        else { pack_rgba(0xCE, 0xCF, 0xCE, 255) } };
+      let i = 0;
+      while i < 16 {
+        let dx = object_rand_range(&seed, -0.35, 0.35);
+        let dy = object_rand_range(&seed, -0.35, 0.35);
+        let dz = object_rand_range(&seed, 0.10, 0.25) + f_direction_z;
+        hooks.damage_frame_gen += 1;
+        let frame = hooks.damage_frame_gen & 3;
+        let c = if (hooks.damage_frame_gen & 1) == 1 { c1 } else { c2 };
+        let fsize = object_rand_range(&seed, 0.02, 0.20);
+        let nrot = (object_rand_next(&seed) % 81) as I32 - +40;
+        hooks_particle(
+          &hooks, PARTICLE_CAR_DEBRIS, pos, vec3(dx, dy, dz), fsize, c,
+          nrot as F32, frame,
+        );
+        i += 1;
+      }
+      if effect == DAMAGE_EFFECT_SMASH_BLACKBAG {
+        hooks_audio(&hooks, SCRIPT_SOUND_BOX_DESTROYED_2, -5, 0, pos);
+      }
+      if effect == DAMAGE_EFFECT_SMASH_BEACHLOUNGE_WOOD {
+        hooks_audio(&hooks, SCRIPT_SOUND_METAL_COLLISION, -5, 0, pos);
+      }
+      }
+    }
+  obj.rng_seed = seed;
+}
+
+/// CObject::RefModelInfo(modelId): attach reference model and bump model ref.
+pub fn object_ref_model_info(
+  &obj: &Object,
+  model_id: N32,
+  &models: &ModelInfoStore,
+) {
+  obj.ref_model_index = model_id as I32;
+  let _ = model_info_add_ref(&models, model_id);
+}
+
+/// CObject::CanBeDeleted.
+pub fn object_can_be_deleted(&obj: &Object) -> Bool {
+  if obj.object_created_by == GAME_OBJECT { return true; }
+  if obj.object_created_by == MISSION_OBJECT { return false; }
+  if obj.object_created_by == TEMP_OBJECT { return true; }
+  if obj.object_created_by == CUTSCENE_OBJECT { return false; }
+  if obj.object_created_by == CONTROLLED_SUB_OBJECT { return false; }
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Explicit CPool-backed object store + DeleteAll* helpers
+// ---------------------------------------------------------------------------
+
+pub struct* ObjectStore(pub {
+  pool: Pool[Object],
+});
+
+pub fn object_store_new(capacity: N32) -> ObjectStore {
+  ObjectStore({ pool: pool_new(capacity, object_new()) })
+}
+
+pub fn object_store_alloc(&store: &ObjectStore, obj: Object) -> I32 {
+  let slot = pool_alloc_slot(&store.pool);
+  if slot < +0 { return -1; }
+  store.pool.entries.at(slot as N32).assume().* = obj;
+  pool_handle_for_slot(&store.pool, slot)
+}
+
+pub fn object_store_get(&store: &ObjectStore, handle: I32) -> Option[Object] {
+  let slot = pool_slot_for_handle(&store.pool, handle);
+  if slot < +0 { None() }
+  else { pool_slot_get(&store.pool, slot) }
+}
+
+pub fn object_store_slot(&store: &ObjectStore, handle: I32) -> I32 {
+  pool_slot_for_handle(&store.pool, handle)
+}
+
+pub fn object_store_free(&store: &ObjectStore, handle: I32) -> Bool {
+  let slot = pool_slot_for_handle(&store.pool, handle);
+  if slot < +0 { return false; }
+  pool_free_slot(&store.pool, slot);
+  store.pool.entries.at(slot as N32).assume().* = object_new();
+  true
+}
+
+pub fn object_store_delete_all_mission_objects(&store: &ObjectStore, &hooks: &ObjectHooks) -> N32 {
+  delete_all_with_filter(&store, &hooks, MISSION_OBJECT, vec3(0.0, 0.0, 0.0), -1.0)
+}
+
+pub fn object_store_delete_all_temp_objects(&store: &ObjectStore, &hooks: &ObjectHooks) -> N32 {
+  delete_all_with_filter(&store, &hooks, TEMP_OBJECT, vec3(0.0, 0.0, 0.0), -1.0)
+}
+
+pub fn object_store_delete_all_temp_objects_in_area(
+  &store: &ObjectStore,
+  point: Vec3,
+  radius: F32,
+  &hooks: &ObjectHooks,
+) -> N32 {
+  delete_all_with_filter(&store, &hooks, TEMP_OBJECT, point, radius)
+}
+
+fn delete_all_with_filter(
+  &store: &ObjectStore,
+  &hooks: &ObjectHooks,
+  created_by: N32,
+  point: Vec3,
+  radius: F32,
+) -> N32 {
+  let removed = 0;
+  let size = pool_size_local(&store.pool);
+  let i = 0;
+  while i < size {
+    match pool_slot_get(&store.pool, i as I32) {
+      Some(obj) {
+        if obj.object_created_by == created_by {
+          let in_area = if radius >= 0.0 {
+            vec3_length_sq(vec3_sub(point, object_position(&obj))) < radius * radius
+          } else { true };
+          if in_area {
+            let handle = pool_handle_for_slot(&store.pool, i as I32);
+            let _ = object_store_free(&store, handle);
+            hooks.world_remove_calls += 1;
+            removed += 1;
+          }
+        }
+      }
+      None() { }
+    }
+    i += 1;
+  }
+  removed
+}
+
+fn pool_size_local(&p: &Pool[Object]) -> N32 {
+  p.entries.len()
+}

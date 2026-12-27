@@ -1,0 +1,434 @@
+/// reVC `objects/Stinger.h` / `Stinger.cpp` port: CStingerSegment + CStinger.
+///
+/// Segments are embedded `Object` records; the global `NumOfStingerSegments`
+/// becomes the explicit `StingerWorld` counter.  World add/remove, ground
+/// collision and nearby-vehicle tyre checks are supplied through explicit
+/// context/probe records and event logs (no globals or raw world pointers).
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_add, vec3_scale, vec3_length,
+  atan2_f32, sin_f32, cos_f32, HALF_PI, PI,
+};
+use #revc::entities::entity::entity_set_model_index_no_create;
+use #revc::entities::physical::GRAVITY;
+use #revc::objects::object::{
+  Object, object_new, object_set_position, object_set_heading,
+  MI_PLC_STINGER, CONTROLLED_SUB_OBJECT,
+};
+
+pub const NUM_STINGER_SEGMENTS: N32 = 12;
+
+pub const STINGERSTATE_NONE: N32 = 0;
+pub const STINGERSTATE_DEPLOYING: N32 = 1;
+pub const STINGERSTATE_DEPLOYED: N32 = 2;
+pub const STINGERSTATE_UNDEPLOYING: N32 = 3;
+pub const STINGERSTATE_REMOVE: N32 = 4;
+
+pub const PED_DEPLOY_STINGER: N32 = 65;
+pub const PEDTYPE_COP: N32 = 6;
+
+// Car piece / wheel enums (Vehicle.h).
+pub const CAR_PIECE_WHEEL_LF: N32 = 11;
+pub const CAR_PIECE_WHEEL_RF: N32 = 12;
+pub const CAR_PIECE_WHEEL_LR: N32 = 13;
+pub const CAR_PIECE_WHEEL_RR: N32 = 14;
+
+pub const PARTICLE_BULLETHIT_SMOKE: N32 = 70;
+
+pub struct* StingerSegment(pub {
+  object: Object,
+});
+
+/// CStingerSegment::CStingerSegment().
+pub fn stinger_segment_new() -> StingerSegment {
+  let obj = object_new();
+  obj.physical.mass = 1.0;
+  obj.physical.turn_mass = 1.0;
+  obj.physical.air_resistance = 0.99999;
+  obj.physical.elasticity = 0.75;
+  obj.physical.buoyancy = GRAVITY * obj.physical.mass * 0.1;
+  obj.physical.entity.explosion_proof = true;
+  entity_set_model_index_no_create(&obj.physical.entity, MI_PLC_STINGER as N32);
+  obj.object_created_by = CONTROLLED_SUB_OBJECT;
+  StingerSegment({ object: obj })
+}
+
+pub struct* StingerBurstEvent(pub {
+  vehicle_handle: I32,
+  piece: N32,
+  wheel_id: N32,
+  wheel_pos: Vec3,
+});
+
+pub struct* StingerParticleEvent(pub {
+  particle_type: N32,
+  pos: Vec3,
+  vel: Vec3,
+});
+
+pub struct* StingerEvents(pub {
+  world_adds: N32,
+  world_removes: N32,
+  bursts: Array[StingerBurstEvent],
+  particles: Array[StingerParticleEvent],
+  deploy_requests: N32,
+  owner_anim_adds: N32,
+  owner_idle_calls: N32,
+  cop_throws_spike_cleared: N32,
+  removed_segments: N32,
+});
+
+pub fn stinger_events_new() -> StingerEvents {
+  StingerEvents({
+    world_adds: 0,
+    world_removes: 0,
+    bursts: Array::empty,
+    particles: Array::empty,
+    deploy_requests: 0,
+    owner_anim_adds: 0,
+    owner_idle_calls: 0,
+    cop_throws_spike_cleared: 0,
+    removed_segments: 0,
+  })
+}
+
+pub struct* StingerWorld(pub {
+  num_stinger_segments: N32,
+});
+
+pub fn stinger_world_new() -> StingerWorld {
+  StingerWorld({ num_stinger_segments: 0 })
+}
+
+pub struct* Stinger(pub {
+  b_is_deployed: Bool,
+  time_of_deploy: N32,
+  pos: Vec3,
+  max_z: F32,
+  min_z: F32,
+  positions: Array[Vec3],
+  segments: Array[StingerSegment],
+  owner_handle: I32,
+  spike_state: N32,
+});
+
+/// CStinger::CStinger().
+pub fn stinger_new() -> Stinger {
+  let positions: Array[Vec3] = Array::empty;
+  let i = 0;
+  while i < 60 {
+    positions.push_back(vec3(0.0, 0.0, 0.0));
+    i += 1;
+  }
+  Stinger({
+    b_is_deployed: false,
+    time_of_deploy: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    max_z: 0.0,
+    min_z: 0.0,
+    positions,
+    segments: Array::empty,
+    owner_handle: -1,
+    spike_state: STINGERSTATE_NONE,
+  })
+}
+
+pub struct* StingerOwner(pub {
+  handle: I32,
+  pos: Vec3,
+  forward: Vec3,
+  in_vehicle: Bool,
+  in_control: Bool,
+  ped_state: N32,
+  is_cop: Bool,
+  move_state: N32,
+});
+
+pub fn stinger_owner_new() -> StingerOwner {
+  StingerOwner({
+    handle: -1,
+    pos: vec3(0.0, 0.0, 0.0),
+    forward: vec3(0.0, 1.0, 0.0),
+    in_vehicle: false,
+    in_control: true,
+    ped_state: 0,
+    is_cop: false,
+    move_state: 1,
+  })
+}
+
+/// CStinger::Init(CPed*): allocates the twelve segments and lays them out.
+pub fn stinger_init(
+  &world: &StingerWorld,
+  &s: &Stinger,
+  owner_handle: I32,
+  ped_pos: Vec3,
+  ped_forward: Vec3,
+  time_ms: N32,
+) {
+  s.segments = Array::empty;
+  s.owner_handle = owner_handle;
+  let i = 0;
+  while i < NUM_STINGER_SEGMENTS {
+    let seg = stinger_segment_new();
+    seg.object.physical.entity.uses_collision = false;
+    s.segments.push_back(seg);
+    world.num_stinger_segments += 1;
+    i += 1;
+  }
+  s.b_is_deployed = true;
+  s.pos = vec3(ped_pos.x, ped_pos.y, ped_pos.z - 1.0);
+  s.max_z = atan2_f32(-ped_forward.x, ped_forward.y) + HALF_PI;
+  let heading = atan2_f32(-ped_forward.x, ped_forward.y);
+  let j = 0;
+  while j < NUM_STINGER_SEGMENTS {
+    let &seg = s.segments.at(j).assume();
+    object_set_heading(&seg.object, heading);
+    object_set_position(&seg.object, s.pos);
+    j += 1;
+  }
+  let k = 0;
+  while k < 60 {
+    let deg = (k as F32) * (PI / 180.0);
+    let sn = sin_f32(deg);
+    s.positions.at(k).assume().* = vec3(ped_forward.x * 1.8 * sn, ped_forward.y * 1.8 * sn, 0.0);
+    k += 1;
+  }
+  s.spike_state = STINGERSTATE_NONE;
+  s.time_of_deploy = time_ms;
+}
+
+/// CStinger::Remove().
+pub fn stinger_remove(&world: &StingerWorld, &s: &Stinger, &events: &StingerEvents) {
+  if !s.b_is_deployed { return; }
+  let n = s.segments.len();
+  world.num_stinger_segments = if world.num_stinger_segments >= n {
+    world.num_stinger_segments - n
+  } else { 0 };
+  events.world_removes += n;
+  events.removed_segments += n;
+  s.segments = Array::empty;
+  s.b_is_deployed = false;
+}
+
+/// CStinger::Deploy(CPed*): limit of 24 segments across the world, owner must
+/// be in control, not in a vehicle, and not already playing THROW_UNDER.
+pub fn stinger_deploy(
+  &world: &StingerWorld,
+  &s: &Stinger,
+  &owner: &StingerOwner,
+  owner_has_throw_under_anim: Bool,
+  time_ms: N32,
+  &events: &StingerEvents,
+) -> Bool {
+  if world.num_stinger_segments < NUM_STINGER_SEGMENTS * 2
+    and !owner.in_vehicle and owner.in_control
+  {
+    if !s.b_is_deployed and !owner_has_throw_under_anim {
+      events.deploy_requests += 1;
+      stinger_init(&world, &s, owner.handle, owner.pos, owner.forward, time_ms);
+      if !s.b_is_deployed { return false; }
+      events.owner_anim_adds += 1;
+      return true;
+    }
+  }
+  false
+}
+
+/// CStinger::CheckForBurstTyres with explicit nearby vehicle probes.
+pub fn stinger_check_for_burst_tyres(
+  &s: &Stinger,
+  &ctx: &StingerProcessCtx,
+  &events: &StingerEvents,
+) {
+  if s.segments.len() < NUM_STINGER_SEGMENTS { return; }
+  let first0 = s.segments.get(0).assume().object.physical.entity.placeable.matrix.pos;
+  let last0 = s.segments.get(NUM_STINGER_SEGMENTS - 1).assume().object.physical.entity.placeable.matrix.pos;
+  let first = vec3(first0.x, first0.y, first0.z + 0.2);
+  let last = vec3(last0.x, last0.y, last0.z + 0.2);
+  let d = vec3_sub(last, first);
+  let dist = vec3_length(d);
+  if dist < 0.1 { return; }
+  let mid = vec3_scale(vec3_add(last, first), 0.5);
+  let vi = 0;
+  while vi < ctx.vehicles.len() {
+    let &v = ctx.vehicles.at(vi).assume();
+    if vec3_length(vec3_sub(v.center, mid)) <= dist {
+      let max_wheel_dist = (v.wheel_scale + 0.1) * (v.wheel_scale + 0.1);
+      let wheel_id: N32 = 0;
+      while wheel_id < 4 {
+        if v.suspension_low.get(wheel_id).assume() {
+          let wheel_pos = v.wheel_pos.get(wheel_id).assume();
+          let spike: N32 = 0;
+          while spike < NUM_STINGER_SEGMENTS {
+            let spike_pos = s.segments.get(spike).assume().object.physical.entity.placeable.matrix.pos;
+            if vec3_length(vec3_sub(spike_pos, wheel_pos)) < max_wheel_dist {
+              let piece = if v.is_bike {
+                if wheel_id < 2 { CAR_PIECE_WHEEL_LF } else { CAR_PIECE_WHEEL_LR }
+              } else {
+                if wheel_id == 0 { CAR_PIECE_WHEEL_LF }
+                else { if wheel_id == 1 { CAR_PIECE_WHEEL_LR }
+                else { if wheel_id == 2 { CAR_PIECE_WHEEL_RF }
+                else { CAR_PIECE_WHEEL_RR } } }
+              };
+              events.bursts.push_back(StingerBurstEvent({
+                vehicle_handle: v.handle,
+                piece,
+                wheel_id,
+                wheel_pos,
+              }));
+              let smoke_pos = wheel_pos;
+              smoke_pos.z = smoke_pos.z + 0.15;
+              let j = 0;
+              while j < 4 {
+                events.particles.push_back(StingerParticleEvent({
+                  particle_type: PARTICLE_BULLETHIT_SMOKE,
+                  pos: smoke_pos,
+                  vel: vec3_scale(v.right, 0.1),
+                }));
+                j += 1;
+              }
+            }
+            spike += 1;
+          }
+        }
+        wheel_id += 1;
+      }
+    }
+    vi += 1;
+  }
+}
+
+pub struct* StingerVehicleProbe(pub {
+  handle: I32,
+  is_bike: Bool,
+  center: Vec3,
+  right: Vec3,
+  wheel_scale: F32,
+  suspension_low: Array[Bool],
+  wheel_pos: Array[Vec3],
+});
+
+pub struct* StingerProcessCtx(pub {
+  time_ms: N32,
+  owner_present: Bool,
+  owner_in_vehicle: Bool,
+  owner_in_control: Bool,
+  owner_ped_state: N32,
+  owner_is_cop: Bool,
+  owner_has_throw_under_anim: Bool,
+  owner_anim_time: F32,
+  ground_found: Bool,
+  ground_z: F32,
+  sphere_blocked: Bool,
+  vehicles: Array[StingerVehicleProbe],
+});
+
+pub fn stinger_process_ctx_new() -> StingerProcessCtx {
+  StingerProcessCtx({
+    time_ms: 0,
+    owner_present: false,
+    owner_in_vehicle: false,
+    owner_in_control: true,
+    owner_ped_state: 0,
+    owner_is_cop: false,
+    owner_has_throw_under_anim: false,
+    owner_anim_time: 0.0,
+    ground_found: false,
+    ground_z: 0.0,
+    sphere_blocked: false,
+    vehicles: Array::empty,
+  })
+}
+
+// Small angle wrap equivalent to CGeneral::LimitRadianAngle.
+fn limit_radian_angle(a: F32) -> F32 {
+  let x = a;
+  let guard = 0;
+  while x > PI and guard < 1000 {
+    x = x - 2.0 * PI;
+    guard += 1;
+  }
+  while x < -PI and guard < 1000 {
+    x = x + 2.0 * PI;
+    guard += 1;
+  }
+  x
+}
+
+/// CStinger::Process.
+pub fn stinger_process(
+  &world: &StingerWorld,
+  &s: &Stinger,
+  &ctx: &StingerProcessCtx,
+  &events: &StingerEvents,
+) {
+  let state = s.spike_state;
+  if state == STINGERSTATE_NONE {
+    if ctx.owner_present and !ctx.owner_in_vehicle
+      and ctx.owner_ped_state == PED_DEPLOY_STINGER
+      and ctx.owner_anim_time > 0.39
+    {
+      s.spike_state = STINGERSTATE_DEPLOYING;
+      events.world_adds += NUM_STINGER_SEGMENTS;
+      events.owner_idle_calls += 1;
+    }
+  } if state == STINGERSTATE_DEPLOYED {
+    if ctx.owner_present and ctx.owner_is_cop {
+      events.cop_throws_spike_cleared += 1;
+    }
+  } if state == STINGERSTATE_UNDEPLOYING {
+    if ctx.time_ms > s.time_of_deploy + 2500 {
+      s.spike_state = STINGERSTATE_REMOVE;
+    }
+    // fall through to deployment geometry body (matching reference switch).
+    if s.spike_state == STINGERSTATE_REMOVE {
+      let progress = ((ctx.time_ms - s.time_of_deploy) as F32) / 2500.0;
+      let degangle = (1.0 - progress) * (60.0 as F32);
+      update_deploy_geometry(&s, degangle, &ctx);
+    }
+  } if state == STINGERSTATE_DEPLOYING {
+    if ctx.time_ms > s.time_of_deploy + 2500 {
+      s.spike_state = STINGERSTATE_DEPLOYED;
+    } else {
+      let progress = ((ctx.time_ms - s.time_of_deploy) as F32) / 2500.0;
+      update_deploy_geometry(&s, progress * (60.0 as F32), &ctx);
+    }
+  } if state == STINGERSTATE_REMOVE {
+    stinger_remove(&world, &s, &events);
+    return;
+  }
+  stinger_check_for_burst_tyres(&s, &ctx, &events);
+}
+
+fn update_deploy_geometry(&s: &Stinger, degangle: F32, &ctx: &StingerProcessCtx) {
+  let angle1 = limit_radian_angle(s.max_z + degangle * (PI / 180.0));
+  let angle2 = limit_radian_angle(s.max_z - degangle * (PI / 180.0));
+  let pidx_f = degangle;
+  let pidx_i = pidx_f as I32;
+  let pos_idx: N32 = if pidx_i < +0 { 0 }
+    else { if pidx_i > +59 { 59 } else { pidx_i as N32 } };
+  let pos2d = s.positions.get(pos_idx).assume();
+  let pos3d = s.pos;
+  if ctx.ground_found {
+    pos3d.z = ctx.ground_z + 0.15;
+  }
+  let spike: N32 = 0;
+  while spike < s.segments.len() {
+    if ctx.sphere_blocked {
+      pos2d = vec3(0.0, 0.0, 0.0);
+    }
+    let &seg = s.segments.at(spike).assume();
+    if (spike & 1) == 0 {
+      object_set_heading(&seg.object, angle1);
+      pos3d.x += pos2d.x;
+      pos3d.y += pos2d.y;
+    } else {
+      object_set_heading(&seg.object, angle2);
+    }
+    object_set_position(&seg.object, pos3d);
+    spike += 1;
+  }
+}

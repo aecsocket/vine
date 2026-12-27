@@ -1,0 +1,685 @@
+/// reVC `weapons/Explosion.h` / `Explosion.cpp` port: CExplosion manager.
+///
+/// Global `gaExplosion[NUM_EXPLOSIONS]`, audio handle and static colors become
+/// explicit owned `ExplosionManager` state.  World/particle/fire/camera/shadow
+/// side effects are recorded through explicit `WeaponHooks` events (no audio
+/// IO, renderer globals or raw entity pointers).  Trigger explosions are
+/// emitted as hook events for callers to apply to entities/vehicles.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length_sq, vec3_normalize,
+  sin_f32, cos_f32,
+};
+use #revc::weapons::weapon_effects::{
+  WeaponHooks, weapon_hooks_event, weapon_hooks_particle, weapon_hooks_world,
+  WKH_TRIGGER_EXPLOSION, WKH_START_FIRE, WKH_SET_CARS_ON_FIRE,
+  WKH_SET_PEDS_ON_FIRE, WKH_REGISTER_EVENT, WKH_PERMANENT_SHADOW,
+  WKH_CAMERA_SHAKE, WKH_PAD_SHAKE, WKH_POINT_LIGHT, WKH_CORONA,
+};
+
+pub const NUM_EXPLOSIONS: N32 = 48;
+
+// eExplosionType (Explosion.h), exact enum order.
+pub const EXPLOSION_GRENADE: N32 = 0;
+pub const EXPLOSION_MOLOTOV: N32 = 1;
+pub const EXPLOSION_ROCKET: N32 = 2;
+pub const EXPLOSION_CAR: N32 = 3;
+pub const EXPLOSION_CAR_QUICK: N32 = 4;
+pub const EXPLOSION_BOAT: N32 = 5;
+pub const EXPLOSION_HELI: N32 = 6;
+pub const EXPLOSION_HELI2: N32 = 7;
+pub const EXPLOSION_MINE: N32 = 8;
+pub const EXPLOSION_BARREL: N32 = 9;
+pub const EXPLOSION_TANK_GRENADE: N32 = 10;
+pub const EXPLOSION_HELI_BOMB: N32 = 11;
+
+// Particle ids used by Explosion.cpp.
+pub const PARTICLE_EXPLOSION_MEDIUM: N32 = 42;
+pub const PARTICLE_EXPLOSION_LARGE: N32 = 43;
+pub const PARTICLE_EXPLOSION_MFAST: N32 = 44;
+pub const PARTICLE_EXPLOSION_LFAST: N32 = 45;
+pub const PARTICLE_ENGINE_SMOKE2: N32 = 58;
+
+// Misc hook notification ids.
+pub const EXPLOSION_EVENT_JET: N32 = 1001;
+pub const EXPLOSION_EVENT_AUDIO_CREATE: N32 = 1002;
+pub const EXPLOSION_EVENT_AUDIO_DESTROY: N32 = 1003;
+
+pub const AEHANDLE_NONE: I32 = -1;
+
+pub struct* Explosion(pub {
+  explosion_type: N32,
+  pos: Vec3,
+  radius: F32,
+  propagation_rate: F32,
+  creator_handle: I32,
+  victim_handle: I32,
+  stop_time: F32,
+  iteration: N32,
+  active_counter: N32,
+  is_boat: Bool,
+  make_sound: Bool,
+  start_time: F32,
+  particles_expire_time: N32,
+  power: F32,
+  zshift: F32,
+});
+
+pub struct* ExplosionManager(pub {
+  explosions: Array[Explosion],
+  audio_handle: I32,
+  rng_seed: N32,
+});
+
+pub fn explosion_blank() -> Explosion {
+  Explosion({
+    explosion_type: EXPLOSION_GRENADE,
+    pos: vec3(0.0, 0.0, 0.0),
+    radius: 1.0,
+    propagation_rate: 0.0,
+    creator_handle: -1,
+    victim_handle: -1,
+    stop_time: 0.0,
+    iteration: 0,
+    active_counter: 0,
+    is_boat: false,
+    make_sound: true,
+    start_time: 0.0,
+    particles_expire_time: 0,
+    power: 0.0,
+    zshift: 0.0,
+  })
+}
+
+pub fn explosion_manager_new() -> ExplosionManager {
+  let arr = Array::new(NUM_EXPLOSIONS, explosion_blank());
+  ExplosionManager({ explosions: arr, audio_handle: AEHANDLE_NONE, rng_seed: 1 })
+}
+
+fn pack_rgba(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+fn explosion_rng_next(&mgr: &ExplosionManager) -> N32 {
+  let next = ((mgr.rng_seed * 25173) + 13849) & 0xFFFF;
+  mgr.rng_seed = next;
+  next
+}
+
+fn explosion_rand_unit(&mgr: &ExplosionManager) -> F32 {
+  (explosion_rng_next(&mgr) as F32) / 65535.0
+}
+
+fn explosion_rand_range(&mgr: &ExplosionManager, lo: F32, hi: F32) -> F32 {
+  lo + explosion_rand_unit(&mgr) * (hi - lo)
+}
+
+/// CExplosion::Initialise.
+pub fn explosion_initialise(&mgr: &ExplosionManager) {
+  explosion_clear_all(&mgr);
+  mgr.audio_handle = +1;
+}
+
+/// CExplosion::Shutdown.
+pub fn explosion_shutdown(&mgr: &ExplosionManager, &hooks: &WeaponHooks) {
+  if mgr.audio_handle >= +0 {
+    weapon_hooks_event(&hooks, EXPLOSION_EVENT_AUDIO_DESTROY);
+    mgr.audio_handle = AEHANDLE_NONE;
+  }
+}
+
+/// CExplosion::ClearAllExplosions (faithful: does not clear active_counter,
+/// power or particles_expire_time fields).
+pub fn explosion_clear_all(&mgr: &ExplosionManager) {
+  let i: N32 = 0;
+  while i < NUM_EXPLOSIONS {
+    let e = mgr.explosions.at(i).assume().*;
+    e.explosion_type = EXPLOSION_GRENADE;
+    e.pos = vec3(0.0, 0.0, 0.0);
+    e.radius = 1.0;
+    e.propagation_rate = 0.0;
+    e.zshift = 0.0;
+    e.creator_handle = -1;
+    e.victim_handle = -1;
+    e.stop_time = 0.0;
+    e.iteration = 0;
+    e.start_time = 0.0;
+    e.is_boat = false;
+    e.make_sound = true;
+    mgr.explosions.at(i).assume().* = e;
+    i += 1;
+  }
+}
+
+pub struct* ExplosionContext(pub {
+  time_ms: N32,
+  time_step: F32,
+  frame_counter: N32,
+  ground_z: F32,
+  ground_found: Bool,
+  water_level: F32,
+  water_found: Bool,
+  camera_pos: Vec3,
+  victim_is_vehicle: Bool,
+  victim_is_boat: Bool,
+  victim_pos: Vec3,
+  vehicle_component_pos: Vec3,
+  vehicle_component_present: Bool,
+});
+
+pub fn explosion_ctx_new() -> ExplosionContext {
+  ExplosionContext({
+    time_ms: 0,
+    time_step: 1.0,
+    frame_counter: 0,
+    ground_z: 0.0,
+    ground_found: false,
+    water_level: 0.0,
+    water_found: false,
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    victim_is_vehicle: false,
+    victim_is_boat: false,
+    victim_pos: vec3(0.0, 0.0, 0.0),
+    vehicle_component_pos: vec3(0.0, 0.0, 0.0),
+    vehicle_component_present: false,
+  })
+}
+
+fn explosion_particle(
+  &mgr: &ExplosionManager,
+  &hooks: &WeaponHooks,
+  particle_type: N32,
+  pos: Vec3,
+  vel: Vec3,
+  size: F32,
+  color: N32,
+  rotation: F32,
+  frame_id: N32,
+) {
+  let _ = mgr;
+  weapon_hooks_particle(&hooks, particle_type, pos, vel, size, color, rotation, frame_id, 0);
+}
+
+/// CExplosion::AddExplosion(explodingEntity, culprit, type, pos, lifetime,
+/// makeSound).  Returns false when full or when a molotov is discarded in
+/// water (the slot's iteration is cleared in that case).
+pub fn explosion_add(
+  &mgr: &ExplosionManager,
+  exploding_handle: I32,
+  culprit_handle: I32,
+  typ: N32,
+  pos: Vec3,
+  lifetime: N32,
+  make_sound: Bool,
+  &ctx: &ExplosionContext,
+  &hooks: &WeaponHooks,
+) -> Bool {
+  let mut_posn = vec3(pos.x, pos.y, pos.z + 5.0);
+  weapon_hooks_world(
+    &hooks, WKH_PERMANENT_SHADOW, -1, mut_posn, 8.0, 0.0, 0,
+  );
+  let n: N32 = 0;
+  let found = false;
+  let idx: N32 = 0;
+  while n < NUM_EXPLOSIONS and !found {
+    if mgr.explosions.get(n).assume().iteration == 0 {
+      let _ = idx;
+      found = true;
+    } else { n += 1; }
+  }
+  if !found { return false; }
+  let &slot = mgr.explosions.at(n).assume();
+  slot.explosion_type = typ;
+  slot.pos = pos;
+  slot.radius = 1.0;
+  slot.zshift = 0.0;
+  slot.creator_handle = culprit_handle;
+  slot.victim_handle = exploding_handle;
+  slot.iteration = 1;
+  slot.active_counter = 1;
+  slot.is_boat = false;
+  slot.make_sound = make_sound;
+  if lifetime != 0 {
+    slot.particles_expire_time = ctx.time_ms + lifetime;
+  } else {
+    slot.particles_expire_time = 0;
+  }
+  let mut_pos_ground = pos;
+  let mut_dont_explode = false;
+  if typ == EXPLOSION_GRENADE {
+    slot.radius = 9.0;
+    slot.power = 300.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    mut_pos_ground.z = ctx.ground_z;
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, mut_pos_ground, 250.0, 0.0, 0,
+    );
+    if vec3_length_sq(vec3_sub(slot.pos, ctx.camera_pos)) < 40.0 * 40.0 {
+      let tmp = (explosion_rand_range(&mgr, 0.0, 64.0)) as I32 - +64;
+      let c = pack_rgba(
+        (160 + (tmp as N32)) & 255,
+        (160 + (tmp as N32)) & 255,
+        (160 + (tmp as N32)) & 255,
+        255,
+      );
+      explosion_particle(
+        &mgr, &hooks, PARTICLE_EXPLOSION_LFAST, slot.pos,
+        vec3(0.0, 0.0, 0.0), 4.5, c, 0.0, 0,
+      );
+    }
+  }
+  if typ == EXPLOSION_MOLOTOV {
+    slot.radius = 6.0;
+    slot.power = 0.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 3000) as F32;
+    slot.propagation_rate = 0.5;
+    if ctx.ground_found { mut_pos_ground.z = ctx.ground_z; }
+    if ctx.water_found and mut_pos_ground.z < ctx.water_level
+      and ctx.water_level - 6.0 < mut_pos_ground.z
+    {
+      mut_dont_explode = true;
+    } else {
+      if ctx.ground_found {
+        weapon_hooks_world(
+          &hooks, WKH_START_FIRE, -1, mut_pos_ground, 1.8, 0.0, 0,
+        );
+      }
+    }
+  }
+  if typ == EXPLOSION_ROCKET {
+    slot.radius = 10.0;
+    slot.power = 300.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, pos, 250.0, 0.0, 0,
+    );
+    if vec3_length_sq(vec3_sub(slot.pos, ctx.camera_pos)) < 40.0 * 40.0 {
+      explosion_particle(
+        &mgr, &hooks, PARTICLE_EXPLOSION_LFAST, slot.pos,
+        vec3(0.0, 0.0, 0.0), 5.5, pack_rgba(160, 160, 160, 255), 0.0, 0,
+      );
+    }
+  }
+  if typ == EXPLOSION_CAR or typ == EXPLOSION_CAR_QUICK or typ == EXPLOSION_BOAT {
+    slot.radius = 9.0;
+    slot.power = 300.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 4250) as F32;
+    slot.propagation_rate = 0.5;
+    slot.start_time = ctx.time_ms as F32;
+    if exploding_handle >= +0 {
+      if ctx.victim_is_vehicle and ctx.victim_is_boat { slot.is_boat = true; }
+      weapon_hooks_world(
+        &hooks, WKH_REGISTER_EVENT, exploding_handle, pos, 1000.0, 0.0, 0,
+      );
+    } else {
+      weapon_hooks_world(
+        &hooks, WKH_REGISTER_EVENT, -1, pos, 1000.0, 0.0, 0,
+      );
+    }
+    if exploding_handle >= +0 and !slot.is_boat and ctx.vehicle_component_present {
+      let rn = (explosion_rng_next(&mgr) & 1) + 1;
+      let i: N32 = 0;
+      while i < rn {
+        weapon_hooks_event(&hooks, EXPLOSION_EVENT_JET);
+        let _ = ctx.vehicle_component_pos;
+        i += 1;
+      }
+    }
+  }
+  if typ == EXPLOSION_HELI or typ == EXPLOSION_HELI2 {
+    if typ == EXPLOSION_HELI2 {
+      slot.radius = 12.0;
+      slot.power = 500.0;
+    } else {
+      slot.radius = 6.0;
+      slot.power = 300.0;
+    }
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    slot.start_time = ctx.time_ms as F32;
+    let i: N32 = 0;
+    while i < 10 {
+      let rx = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let ry = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rz = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rp = vec3_add(pos, vec3(rx / 20.0, ry / 20.0, rz / 20.0));
+      explosion_particle(
+        &mgr, &hooks, PARTICLE_EXPLOSION_MFAST, rp,
+        vec3(0.0, 0.0, 0.0), 2.5, pack_rgba(160, 160, 160, 255), 0.0, 0,
+      );
+      let rx2 = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let ry2 = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rz2 = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rp2 = vec3_add(pos, vec3(rx2 / 20.0, ry2 / 20.0, rz2 / 20.0));
+      explosion_particle(
+        &mgr, &hooks, PARTICLE_EXPLOSION_LFAST, rp2,
+        vec3(0.0, 0.0, 0.0), 5.0, pack_rgba(160, 160, 160, 255), 0.0, 0,
+      );
+      weapon_hooks_event(&hooks, EXPLOSION_EVENT_JET);
+      i += 1;
+    }
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, pos, 1000.0, 0.0, 0,
+    );
+  }
+  if typ == EXPLOSION_MINE {
+    slot.radius = 10.0;
+    slot.power = 150.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, mut_pos_ground, 250.0, 0.0, 0,
+    );
+  }
+  if typ == EXPLOSION_BARREL {
+    slot.radius = 7.0;
+    slot.power = 150.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    let i: N32 = 0;
+    while i < 6 {
+      let rx = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let ry = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rz = (explosion_rng_next(&mgr) as F32) - 128.0;
+      let rp = vec3_add(pos, vec3(rx / 50.0, ry / 50.0, rz / 25.0));
+      explosion_particle(
+        &mgr, &hooks, PARTICLE_EXPLOSION_MEDIUM, rp,
+        vec3(0.0, 0.0, 0.0), 0.0, 0, 0.0, 0,
+      );
+      i += 1;
+    }
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, mut_pos_ground, 250.0, 0.0, 0,
+    );
+  }
+  if typ == EXPLOSION_TANK_GRENADE {
+    slot.radius = 10.0;
+    slot.power = 150.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, mut_pos_ground, 250.0, 0.0, 0,
+    );
+  }
+  if typ == EXPLOSION_HELI_BOMB {
+    slot.radius = 8.0;
+    slot.power = 50.0;
+    slot.stop_time = (ctx.time_ms + lifetime + 750) as F32;
+    slot.propagation_rate = 0.5;
+    weapon_hooks_world(
+      &hooks, WKH_REGISTER_EVENT, exploding_handle, mut_pos_ground, 250.0, 0.0, 0,
+    );
+  }
+  if mut_dont_explode {
+    slot.iteration = 0;
+    mgr.explosions.at(n).assume().* = slot;
+    return false;
+  }
+  let quick = typ == EXPLOSION_ROCKET or typ == EXPLOSION_CAR_QUICK
+    or typ == EXPLOSION_MINE or typ == EXPLOSION_BARREL
+    or typ == EXPLOSION_TANK_GRENADE or typ == EXPLOSION_HELI_BOMB;
+  if slot.power != 0.0 and slot.particles_expire_time == 0 {
+    weapon_hooks_world(
+      &hooks, WKH_TRIGGER_EXPLOSION, culprit_handle, pos, slot.radius,
+      slot.power, if quick { 1 } else { 0 },
+    );
+  }
+  if typ == EXPLOSION_MOLOTOV {
+    weapon_hooks_world(&hooks, WKH_CAMERA_SHAKE, -1, pos, 0.2, 0.2, 0);
+  } else {
+    weapon_hooks_world(&hooks, WKH_CAMERA_SHAKE, -1, pos, 0.6, 0.6, 0);
+    weapon_hooks_world(&hooks, WKH_PAD_SHAKE, +0, pos, 300.0, 128.0, 0);
+  }
+  mgr.explosions.at(n).assume().* = slot;
+  true
+}
+
+fn emit_explosion_trigger(
+  &hooks: &WeaponHooks,
+  &e: &Explosion,
+  time_ms: N32,
+) {
+  let quick = e.explosion_type == EXPLOSION_ROCKET
+    or e.explosion_type == EXPLOSION_CAR_QUICK
+    or e.explosion_type == EXPLOSION_MINE
+    or e.explosion_type == EXPLOSION_BARREL
+    or e.explosion_type == EXPLOSION_TANK_GRENADE
+    or e.explosion_type == EXPLOSION_HELI_BOMB;
+  weapon_hooks_world(
+    &hooks, WKH_TRIGGER_EXPLOSION, e.creator_handle, e.pos, e.radius,
+    e.power, if quick { 1 } else { 0 },
+  );
+  let _ = time_ms;
+}
+
+/// CExplosion::Update.
+pub fn explosion_update(
+  &mgr: &ExplosionManager,
+  &ctx: &ExplosionContext,
+  &hooks: &WeaponHooks,
+) {
+  let i: N32 = 0;
+  while i < NUM_EXPLOSIONS {
+    let &e = mgr.explosions.at(i).assume();
+    if e.iteration != 0 {
+      if e.particles_expire_time != 0 {
+        if ctx.time_ms > e.particles_expire_time {
+          e.particles_expire_time = 0;
+          if e.power != 0.0 {
+            emit_explosion_trigger(&hooks, &e, ctx.time_ms);
+          }
+        }
+      } else {
+        e.radius = e.radius + e.propagation_rate * ctx.time_step;
+        let some_time = (e.stop_time - (ctx.time_ms as F32)) as I32;
+        let ty = e.explosion_type;
+        if ty == EXPLOSION_GRENADE or ty == EXPLOSION_ROCKET
+          or ty == EXPLOSION_HELI or ty == EXPLOSION_HELI2
+          or ty == EXPLOSION_MINE or ty == EXPLOSION_BARREL
+        {
+          let light_color = if (ctx.frame_counter & 1) == 1 {
+            pack_rgba(255, 255, 200, 255)
+          } else {
+            pack_rgba(128, 128, 100, 255)
+          };
+          if (ctx.frame_counter & 1) == 1 {
+            weapon_hooks_world(
+              &hooks, WKH_POINT_LIGHT, -1, e.pos, 20.0, 1.0, 0,
+            );
+          }
+          weapon_hooks_world(
+            &hooks, WKH_CORONA, -1, e.pos, 8.0, 120.0, light_color,
+          );
+          weapon_hooks_world(
+            &hooks, WKH_CORONA, -1, e.pos, e.radius, 120.0, pack_rgba(30, 30, 25, 255),
+          );
+        }
+        if ty == EXPLOSION_MOLOTOV {
+          weapon_hooks_world(
+            &hooks, WKH_SET_PEDS_ON_FIRE, e.creator_handle, e.pos, 6.0, 0.0, 0,
+          );
+          weapon_hooks_world(
+            &hooks, WKH_SET_CARS_ON_FIRE, e.creator_handle, e.pos, 6.0, 0.0, 0,
+          );
+          if e.iteration < 10 {
+            if e.iteration == 1 {
+              if ctx.ground_found { e.zshift = ctx.ground_z; }
+              else { e.zshift = e.pos.z; }
+            }
+            let ff = (e.iteration as F32) * 0.55;
+            let count = (5.0 * ff) as N32;
+            let j: N32 = 0;
+            while j < count {
+              let angle = explosion_rand_unit(&mgr) * 6.28;
+              let plen = vec3_add(
+                e.pos,
+                vec3(
+                  ff * sin_f32(angle),
+                  ff * cos_f32(angle),
+                  e.zshift + 0.5 - e.pos.z,
+                ),
+              );
+              explosion_particle(
+                &mgr, &hooks, PARTICLE_EXPLOSION_MEDIUM, plen,
+                vec3(0.0, 0.0, 0.0), 0.0, 0, 0.0, 0,
+              );
+              j += 1;
+            }
+          }
+        }
+        if ty == EXPLOSION_CAR or ty == EXPLOSION_CAR_QUICK
+          or ty == EXPLOSION_BOAT
+        {
+          if some_time >= +3500 {
+            if e.victim_handle >= +0 {
+              if (explosion_rng_next(&mgr) & 0xF) == 0 and !e.is_boat
+                and ctx.vehicle_component_present
+              {
+                weapon_hooks_event(&hooks, EXPLOSION_EVENT_JET);
+              }
+              if (ctx.time_ms as F32) > e.start_time {
+                e.start_time = (ctx.time_ms + 125 + (explosion_rng_next(&mgr) & 0x7F)) as F32;
+                let n = (explosion_rng_next(&mgr) & 1) + 1;
+                let j: N32 = 0;
+                while j < n {
+                  explosion_particle(
+                    &mgr, &hooks, PARTICLE_EXPLOSION_MEDIUM, ctx.victim_pos,
+                    vec3(0.0, 0.0, 0.0), 3.5, 0, 0.0, 0,
+                  );
+                  j += 1;
+                }
+              }
+            }
+            let light_color = if (ctx.frame_counter & 1) == 1 {
+              pack_rgba(200, 100, 0, 255)
+            } else {
+              pack_rgba(128, 0, 0, 255)
+            };
+            if (ctx.frame_counter & 1) == 1 {
+              weapon_hooks_world(
+                &hooks, WKH_POINT_LIGHT, -1, e.pos, 15.0, 1.0, 0,
+              );
+            }
+            weapon_hooks_world(
+              &hooks, WKH_CORONA, -1, e.pos, 6.0, 80.0, light_color,
+            );
+            weapon_hooks_world(
+              &hooks, WKH_CORONA, -1, e.pos, e.radius, 80.0, pack_rgba(30, 15, 0, 255),
+            );
+          } else {
+            if (e.iteration & 1) == 1 {
+              if e.victim_handle >= +0 {
+                explosion_particle(
+                  &mgr, &hooks, PARTICLE_ENGINE_SMOKE2, ctx.victim_pos,
+                  vec3(0.0, 0.0, 0.0), explosion_rand_range(&mgr, 0.5, 0.8),
+                  0, 0.0, 0,
+                );
+              }
+              let p2 = vec3(e.pos.x, e.pos.y, e.pos.z + 1.0);
+              explosion_particle(
+                &mgr, &hooks, PARTICLE_ENGINE_SMOKE2, p2,
+                vec3(0.0, 0.0, 0.11), explosion_rand_range(&mgr, 0.5, 2.0),
+                0, 0.0, 0,
+              );
+            }
+          }
+        }
+        if ty == EXPLOSION_TANK_GRENADE or ty == EXPLOSION_HELI_BOMB {
+          if e.iteration < 5 {
+            let ff = (e.iteration as F32) * 0.65;
+            let count = (10.0 * ff) as N32;
+            let j: N32 = 0;
+            while j < count {
+              let rx = (explosion_rng_next(&mgr) & 255) as F32 - 128.0;
+              let ry = (explosion_rng_next(&mgr) & 255) as F32 - 128.0;
+              let rz = (explosion_rng_next(&mgr) % 128) as F32 + 1.0;
+              let npos = vec3_normalize(vec3(rx, ry, rz));
+              let scale = ((e.iteration + 1) as F32) * ff / 5.0;
+              let plen = vec3_add(
+                e.pos,
+                vec3(npos.x * scale, npos.y * scale, npos.z * scale + 0.5),
+              );
+              explosion_particle(
+                &mgr, &hooks, PARTICLE_EXPLOSION_LARGE, plen,
+                vec3(0.0, 0.0, 0.0), 0.0, 0,
+                explosion_rand_range(&mgr, -180.0, 180.0), 0,
+              );
+              j += 1;
+            }
+          }
+        }
+        if some_time > +0 { e.iteration += 1; }
+        else { e.iteration = 0; }
+      }
+    }
+    i += 1;
+  }
+}
+
+pub fn explosion_get_active_counter(&mgr: &ExplosionManager, id: N32) -> N32 {
+  if id < NUM_EXPLOSIONS { mgr.explosions.get(id).assume().active_counter } else { 0 }
+}
+
+pub fn explosion_reset_active_counter(&mgr: &ExplosionManager, id: N32) {
+  if id < NUM_EXPLOSIONS {
+    let &e = mgr.explosions.at(id).assume();
+    e.active_counter = 0;
+  }
+}
+
+pub fn explosion_get_type(&mgr: &ExplosionManager, id: N32) -> N32 {
+  if id < NUM_EXPLOSIONS { mgr.explosions.get(id).assume().explosion_type } else { 0 }
+}
+
+pub fn explosion_does_make_sound(&mgr: &ExplosionManager, id: N32) -> Bool {
+  if id < NUM_EXPLOSIONS { mgr.explosions.get(id).assume().make_sound } else { false }
+}
+
+pub fn explosion_get_position(&mgr: &ExplosionManager, id: N32) -> Vec3 {
+  if id < NUM_EXPLOSIONS { mgr.explosions.get(id).assume().pos }
+  else { vec3(0.0, 0.0, 0.0) }
+}
+
+/// CExplosion::TestForExplosionInArea.
+pub fn explosion_test_in_area(
+  &mgr: &ExplosionManager,
+  typ: N32,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32,
+) -> Bool {
+  let i: N32 = 0;
+  while i < NUM_EXPLOSIONS {
+    let e = mgr.explosions.get(i).assume();
+    if e.iteration != 0 and e.explosion_type == typ {
+      if e.pos.x >= x1 and e.pos.x <= x2
+        and e.pos.y >= y1 and e.pos.y <= y2
+        and e.pos.z >= z1 and e.pos.z <= z2
+      {
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CExplosion::RemoveAllExplosionsInArea.
+pub fn explosion_remove_all_in_area(
+  &mgr: &ExplosionManager,
+  pos: Vec3,
+  radius: F32,
+) {
+  let i: N32 = 0;
+  while i < NUM_EXPLOSIONS {
+    let &e = mgr.explosions.at(i).assume();
+    if e.iteration != 0 {
+      if vec3_length_sq(vec3_sub(pos, e.pos)) < radius * radius {
+        e.iteration = 0;
+      }
+    }
+    i += 1;
+  }
+}

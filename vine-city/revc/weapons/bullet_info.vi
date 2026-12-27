@@ -1,0 +1,461 @@
+/// reVC `weapons/BulletInfo.h` / `BulletInfo.cpp` port.
+///
+/// Global `gaBulletInfo[100]` plus sniper-bullet globals become explicit
+/// `BulletInfoStore` state.  World line-of-sight results/entity identity are
+/// supplied through `BulletUpdateCtx`/`BulletWorldProbe`; damage, particles,
+/// spikes, tyres, audio and script events are recorded in `WeaponHooks`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length_sq,
+};
+use #revc::weapons::weapon_info::{
+  WeaponDB, weapon_db_info, WEAPONTYPE_COLT45, WEAPONTYPE_FLAMETHROWER,
+  WEAPONTYPE_SNIPERRIFLE, WEAPONTYPE_LASERSCOPE,
+};
+use #revc::weapons::weapon_effects::{
+  WeaponHooks, weapon_hooks_audio, weapon_hooks_damage, weapon_hooks_particle,
+  weapon_hooks_world, weapon_hooks_event,
+  WKH_WORLD_ADD, WKH_BURST_TYRE, WKH_START_FIRE, WKH_OBJECT_DAMAGE,
+  WKH_MOVING_LIST_ADD, WKH_BULLET_HIT_STAT, WKH_GLASS_HIT,
+  WKH_BLOW_UP_EXPLOSIVE, WKH_REGISTER_EVENT, WKH_APPLY_MOVE_FORCE,
+};
+
+pub const NUM_BULLETS: N32 = 100;
+pub const BULLET_LIFETIME: N32 = 1000;
+pub const NUM_PED_BLOOD_PARTICLES: N32 = 8;
+pub const NUM_VEHICLE_SPARKS: N32 = 16;
+pub const NUM_TYRE_POP_SMOKES: N32 = 4;
+pub const NUM_OTHER_SPARKS: N32 = 8;
+pub const BULLET_HIT_FORCE: F32 = 7.5;
+
+pub const BULLET_BOUNDARY_MIN_X: F32 = -2400.0;
+pub const BULLET_BOUNDARY_MAX_X: F32 = 1600.0;
+pub const BULLET_BOUNDARY_MIN_Y: F32 = -2000.0;
+pub const BULLET_BOUNDARY_MAX_Y: F32 = 2000.0;
+
+// Entity type ids (Entity.h).
+pub const ENTITY_TYPE_BUILDING: N32 = 1;
+pub const ENTITY_TYPE_VEHICLE: N32 = 2;
+pub const ENTITY_TYPE_PED: N32 = 3;
+pub const ENTITY_TYPE_OBJECT: N32 = 4;
+pub const ENTITY_TYPE_DUMMY: N32 = 5;
+
+// eCarPiece wheel range (Vehicle.h).
+pub const CAR_PIECE_WHEEL_LF: N32 = 11;
+pub const CAR_PIECE_WHEEL_RR: N32 = 14;
+
+// Particle ids.
+pub const PARTICLE_SPARK: N32 = 0;
+pub const PARTICLE_BLOOD_SMALL: N32 = 7;
+pub const PARTICLE_BULLETHIT_SMOKE: N32 = 70;
+
+// Audio ids.
+pub const SOUND_WEAPON_HIT_PED: N32 = 200;
+pub const SOUND_WEAPON_HIT_VEHICLE: N32 = 201;
+pub const SOUND_PED_BULLET_HIT: N32 = 202;
+pub const SCRIPT_SOUND_BULLET_HIT_GROUND_1: N32 = 40;
+pub const SCRIPT_SOUND_BULLET_HIT_GROUND_2: N32 = 41;
+pub const SCRIPT_SOUND_BULLET_HIT_GROUND_3: N32 = 42;
+pub const EVENT_SHOOT_COP: N32 = 300;
+pub const EVENT_SHOOT_PED: N32 = 301;
+
+pub struct* BulletInfo(pub {
+  weapon_type: N32,
+  source_handle: I32,
+  timer: F32,
+  in_use: Bool,
+  position: Vec3,
+  speed: Vec3,
+  damage: N32,
+});
+
+pub struct* BulletInfoStore(pub {
+  bullets: Array[BulletInfo],
+  player_sniper_bullet: Bool,
+  player_sniper_start: Vec3,
+  player_sniper_end: Vec3,
+});
+
+fn bullet_blank() -> BulletInfo {
+  BulletInfo({
+    weapon_type: WEAPONTYPE_COLT45,
+    source_handle: -1,
+    timer: 0.0,
+    in_use: false,
+    position: vec3(0.0, 0.0, 0.0),
+    speed: vec3(0.0, 0.0, 0.0),
+    damage: 0,
+  })
+}
+
+/// CBulletInfo::Initialise.
+pub fn bullet_info_new() -> BulletInfoStore {
+  let arr = Array::new(NUM_BULLETS, bullet_blank());
+  let i: N32 = 0;
+  while i < NUM_BULLETS {
+    let &b = arr.at(i).assume();
+    b.in_use = false;
+    b.weapon_type = WEAPONTYPE_COLT45;
+    b.timer = 0.0;
+    b.source_handle = -1;
+    i += 1;
+  }
+  BulletInfoStore({
+    bullets: arr,
+    player_sniper_bullet: false,
+    player_sniper_start: vec3(0.0, 0.0, 0.0),
+    player_sniper_end: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+/// CBulletInfo::Shutdown.
+pub fn bullet_info_shutdown(&store: &BulletInfoStore) { let _ = store; }
+
+/// CBulletInfo::AddBullet.
+pub fn bullet_info_add_bullet(
+  &store: &BulletInfoStore,
+  source_handle: I32,
+  weapon_type: N32,
+  pos: Vec3,
+  speed: Vec3,
+  &db: &WeaponDB,
+  time_ms: N32,
+) -> Bool {
+  let i: N32 = 0;
+  let found = false;
+  while i < NUM_BULLETS and !found {
+    if !store.bullets.get(i).assume().in_use {
+      found = true;
+    } else {
+      i += 1;
+    }
+  }
+  if !found { return false; }
+  let info = weapon_db_info(&db, weapon_type);
+  let &b = store.bullets.at(i).assume();
+  b.source_handle = source_handle;
+  b.weapon_type = weapon_type;
+  b.damage = info.damage;
+  b.position = pos;
+  b.speed = speed;
+  b.timer = (time_ms + BULLET_LIFETIME) as F32;
+  b.in_use = true;
+  true
+}
+
+pub struct* BulletWorldProbe(pub {
+  hit: Bool,
+  point: Vec3,
+  normal: Vec3,
+  surface: N32,
+  piece: N32,
+  model: I32,
+  entity_handle: I32,
+  entity_type: N32,
+  entity_dead: Bool,
+  entity_in_control: Bool,
+  entity_ducking: Bool,
+  entity_static: Bool,
+  entity_infinite_mass: Bool,
+  collision_damage_multiplier: F32,
+  uproot_limit: F32,
+  collision_damage_effect: N32,
+  entity_on_screen: Bool,
+  entity_is_explosive_thing: Bool,
+});
+
+pub fn bullet_world_probe_miss() -> BulletWorldProbe {
+  BulletWorldProbe({
+    hit: false,
+    point: vec3(0.0, 0.0, 0.0),
+    normal: vec3(0.0, 0.0, 1.0),
+    surface: 0,
+    piece: 0,
+    model: -1,
+    entity_handle: -1,
+    entity_type: 0,
+    entity_dead: false,
+    entity_in_control: true,
+    entity_ducking: false,
+    entity_static: true,
+    entity_infinite_mass: false,
+    collision_damage_multiplier: 1.0,
+    uproot_limit: 0.0,
+    collision_damage_effect: 0,
+    entity_on_screen: false,
+    entity_is_explosive_thing: false,
+  })
+}
+
+pub struct* BulletUpdateCtx(pub {
+  time_ms: N32,
+  time_step: F32,
+  source_valid: Bool,
+  source_is_ped: Bool,
+  source_attached_to: I32,
+  nasty_game: Bool,
+  probe: BulletWorldProbe,
+});
+
+pub fn bullet_update_ctx_new() -> BulletUpdateCtx {
+  BulletUpdateCtx({
+    time_ms: 0,
+    time_step: 1.0,
+    source_valid: true,
+    source_is_ped: true,
+    source_attached_to: -1,
+    nasty_game: false,
+    probe: bullet_world_probe_miss(),
+  })
+}
+
+/// CBulletInfo::Update.
+pub fn bullet_info_update(
+  &store: &BulletInfoStore,
+  &ctx: &BulletUpdateCtx,
+  &hooks: &WeaponHooks,
+) {
+  store.player_sniper_bullet = false;
+  let i: N32 = 0;
+  while i < NUM_BULLETS {
+    let &b = store.bullets.at(i).assume();
+    if b.source_handle >= +0 and !ctx.source_valid {
+      b.source_handle = -1;
+    }
+    if !b.in_use {
+      i += 1;
+    } else {
+      if (ctx.time_ms as F32) > b.timer {
+        b.in_use = false;
+      }
+      let old_pos = b.position;
+      let new_step = vec3_scale(b.speed, ctx.time_step * 0.5);
+      let mut_new_pos = vec3_add(old_pos, new_step);
+      if mut_new_pos.x <= BULLET_BOUNDARY_MIN_X or mut_new_pos.x >= BULLET_BOUNDARY_MAX_X
+        or mut_new_pos.y <= BULLET_BOUNDARY_MIN_Y or mut_new_pos.y >= BULLET_BOUNDARY_MAX_Y
+      {
+        b.in_use = false;
+      } else {
+        let p = ctx.probe;
+        if p.hit {
+          let mut_vel = vec3_scale(p.normal, 0.05);
+          if p.entity_type == ENTITY_TYPE_PED {
+            if !p.entity_dead and p.entity_handle != b.source_handle {
+              weapon_hooks_damage(
+                &hooks, b.source_handle, p.entity_handle, ENTITY_TYPE_PED,
+                b.weapon_type, b.damage as F32, p.piece, 0,
+              );
+              weapon_hooks_world(
+                &hooks, WKH_REGISTER_EVENT, p.entity_handle, p.point,
+                1000.0, 0.0, EVENT_SHOOT_PED,
+              );
+              b.in_use = false;
+              mut_new_pos = p.point;
+            }
+            if ctx.nasty_game {
+              let blood_dir = vec3_scale(vec3_sub(p.point, p.point), 0.01);
+              let j: N32 = 0;
+              while j < NUM_PED_BLOOD_PARTICLES {
+                weapon_hooks_particle(
+                  &hooks, PARTICLE_BLOOD_SMALL, p.point,
+                  vec3(blood_dir.x, blood_dir.y, 0.01), 0.0, 0, 0.0, 0, 0,
+                );
+                j += 1;
+              }
+              b.in_use = false;
+              mut_new_pos = p.point;
+            }
+          } else {
+            if p.entity_type == ENTITY_TYPE_VEHICLE {
+              let source_ok = b.source_handle < +0 or !ctx.source_is_ped
+                or ctx.source_attached_to != p.entity_handle;
+              if source_ok {
+                if p.piece >= CAR_PIECE_WHEEL_LF and p.piece <= CAR_PIECE_WHEEL_RR {
+                  weapon_hooks_world(
+                    &hooks, WKH_BURST_TYRE, p.entity_handle, p.point, 1.0, 0.0, p.piece,
+                  );
+                  let j: N32 = 0;
+                  while j < NUM_TYRE_POP_SMOKES {
+                    weapon_hooks_particle(
+                      &hooks, PARTICLE_BULLETHIT_SMOKE, p.point,
+                      vec3_scale(p.normal, 0.05), 0.0, 0, 0.0, 0, 0,
+                    );
+                    j += 1;
+                  }
+                } else {
+                  weapon_hooks_damage(
+                    &hooks, b.source_handle, p.entity_handle, ENTITY_TYPE_VEHICLE,
+                    b.weapon_type, b.damage as F32, p.piece, 0,
+                  );
+                  if b.weapon_type == WEAPONTYPE_FLAMETHROWER {
+                    weapon_hooks_world(
+                      &hooks, WKH_START_FIRE, p.entity_handle, p.point,
+                      0.8, 0.8, b.source_handle as N32,
+                    );
+                  } else {
+                    let j: N32 = 0;
+                    while j < NUM_VEHICLE_SPARKS {
+                      weapon_hooks_particle(
+                        &hooks, PARTICLE_SPARK, p.point,
+                        vec3_scale(p.normal, 0.05), 0.0, 0, 0.0, 0, 0,
+                      );
+                      j += 1;
+                    }
+                  }
+                }
+              }
+              b.in_use = false;
+              mut_new_pos = p.point;
+            } else {
+              let j: N32 = 0;
+              while j < NUM_OTHER_SPARKS {
+                weapon_hooks_particle(
+                  &hooks, PARTICLE_SPARK, p.point,
+                  vec3_scale(p.normal, 0.05), 0.0, 0, 0.0, 0, 0,
+                );
+                j += 1;
+              }
+              let source_ok = b.source_handle < +0 or !ctx.source_is_ped
+                or ctx.source_attached_to != p.entity_handle;
+              if source_ok {
+                if p.entity_type == ENTITY_TYPE_OBJECT {
+                  if !p.entity_infinite_mass and p.collision_damage_multiplier < 99.9 {
+                    let not_static = !p.entity_static;
+                    if not_static and p.uproot_limit <= 0.0 {
+                      weapon_hooks_world(
+                        &hooks, WKH_MOVING_LIST_ADD, p.entity_handle, p.point,
+                        0.0, 0.0, 0,
+                      );
+                    }
+                    if p.entity_static {
+                      weapon_hooks_world(
+                        &hooks, WKH_APPLY_MOVE_FORCE, p.entity_handle, p.point,
+                        BULLET_HIT_FORCE, 0.0, 0,
+                      );
+                    }
+                  }
+                  if !(!p.entity_infinite_mass and p.collision_damage_multiplier < 99.9) and p.collision_damage_effect >= 20 {
+                    weapon_hooks_world(
+                      &hooks, WKH_OBJECT_DAMAGE, p.entity_handle, p.point,
+                      50.0, 0.0, 0,
+                    );
+                  }
+                }
+              }
+              b.in_use = false;
+              mut_new_pos = p.point;
+            }
+          }
+          if b.weapon_type == WEAPONTYPE_SNIPERRIFLE or b.weapon_type == WEAPONTYPE_LASERSCOPE {
+            if p.entity_type == ENTITY_TYPE_BUILDING {
+              weapon_hooks_audio(
+                &hooks, SCRIPT_SOUND_BULLET_HIT_GROUND_1, -5, 0, p.point,
+              );
+            }
+            if p.entity_type == ENTITY_TYPE_OBJECT {
+              weapon_hooks_audio(
+                &hooks, SCRIPT_SOUND_BULLET_HIT_GROUND_2, -5, 0, p.point,
+              );
+            }
+            if p.entity_type == ENTITY_TYPE_DUMMY {
+              weapon_hooks_audio(
+                &hooks, SCRIPT_SOUND_BULLET_HIT_GROUND_3, -5, 0, p.point,
+              );
+            }
+            if p.entity_type == ENTITY_TYPE_PED {
+              hooks.stats_bullets_hit += 1;
+              weapon_hooks_audio(
+                &hooks, SOUND_WEAPON_HIT_PED, p.entity_handle, 1, p.point,
+              );
+              weapon_hooks_audio(
+                &hooks, SOUND_PED_BULLET_HIT, p.entity_handle, 0, p.point,
+              );
+            }
+            if p.entity_type == ENTITY_TYPE_VEHICLE {
+              hooks.stats_bullets_hit += 1;
+              weapon_hooks_audio(
+                &hooks, SOUND_WEAPON_HIT_VEHICLE, p.entity_handle, 1, p.point,
+              );
+            }
+          }
+          weapon_hooks_world(
+            &hooks, WKH_GLASS_HIT, p.entity_handle, p.point, 0.0, 0.0, 0,
+          );
+          if p.entity_is_explosive_thing {
+            weapon_hooks_world(
+              &hooks, WKH_BLOW_UP_EXPLOSIVE, p.entity_handle, p.point, 0.0, 0.0, 0,
+            );
+          }
+          let _ = mut_vel;
+        }
+        if b.weapon_type == WEAPONTYPE_SNIPERRIFLE or b.weapon_type == WEAPONTYPE_LASERSCOPE {
+          store.player_sniper_bullet = true;
+          store.player_sniper_start = old_pos;
+          store.player_sniper_end = mut_new_pos;
+        }
+        b.position = mut_new_pos;
+      }
+      let _ = WKH_WORLD_ADD;
+      i += 1;
+    }
+  }
+}
+
+/// CBulletInfo::TestForSniperBullet (FIX_BUGS CColLine/CColBox line-box test).
+pub fn bullet_test_for_sniper_bullet(
+  &store: &BulletInfoStore,
+  x1: F32, x2: F32, y1: F32, y2: F32, z1: F32, z2: F32,
+) -> Bool {
+  if !store.player_sniper_bullet { return false; }
+  let a = store.player_sniper_start;
+  let b = store.player_sniper_end;
+  let mut_min_p = 0.0;
+  let mut_max_p = 1.0;
+  let mut_valid = true;
+  // Slab tests on each axis for segment a -> b vs [lo, hi].
+  let d = vec3_sub(b, a);
+  if !slab_axis(a.x, d.x, x1, x2, &mut_min_p, &mut_max_p) { mut_valid = false; }
+  if !slab_axis(a.y, d.y, y1, y2, &mut_min_p, &mut_max_p) { mut_valid = false; }
+  if !slab_axis(a.z, d.z, z1, z2, &mut_min_p, &mut_max_p) { mut_valid = false; }
+  mut_valid and mut_min_p <= mut_max_p
+}
+
+fn slab_axis(
+  origin: F32,
+  dir: F32,
+  lo: F32,
+  hi: F32,
+  &min_p: &F32,
+  &max_p: &F32,
+) -> Bool {
+  if dir > -0.000001 and dir < 0.000001 {
+    return origin >= lo and origin <= hi;
+  }
+  let inv = 1.0 / dir;
+  let mut_t1 = (lo - origin) * inv;
+  let mut_t2 = (hi - origin) * inv;
+  if mut_t1 > mut_t2 {
+    let t = mut_t1;
+    mut_t1 = mut_t2;
+    mut_t2 = t;
+  }
+  if mut_t1 > min_p { min_p = mut_t1; }
+  if mut_t2 < max_p { max_p = mut_t2; }
+  min_p <= max_p
+}
+
+pub fn bullet_store_count(&store: &BulletInfoStore) -> N32 {
+  let n: N32 = 0;
+  let i: N32 = 0;
+  while i < NUM_BULLETS {
+    if store.bullets.get(i).assume().in_use { n += 1; }
+    i += 1;
+  }
+  n
+}
+
+pub fn bullet_info_get(&store: &BulletInfoStore, id: N32) -> Option[BulletInfo] {
+  if id < NUM_BULLETS { Some(store.bullets.get(id).assume()) } else { None() }
+}
