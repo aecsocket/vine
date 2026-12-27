@@ -1,17 +1,24 @@
-/// reVC `core/Cam.cpp` subset: generalized orbit-chase camera update.
+/// reVC `core/Cam.cpp` / `core/Camera.cpp` camera processors.
 ///
-/// Operates on the explicit `FreeCamera` state defined in `camera.vi`.
-/// References:
-///  - `core/Cam.cpp`: Process_FollowPed / Process_FollowPedWithMouse /
-///    Process_BehindCar geometry, right-stick look, pitch clamp.
-///  - `core/Camera.cpp`: AvoidTheGeometry line-of-sight camera clipping.
+/// Two layers live here:
+///  - Legacy `FreeCamera` damped-orbit update (`free_camera_update` and
+///    on-foot/vehicle wrappers) kept API-compatible for play/slice/freeroam.
+///    Routing that runtime through the faithful `CameraRig` processors remains
+///    a caller integration task (see slop/REVC_PARITY_FIX_CAMERA_FRONTEND.md).
+///  - Explicit `CamInput`/`CamTrack`/`CameraRig` reVC mode processors:
+///    FollowPed classic/mouse, BehindCar, CamOnAString, Fixed, 1stPerson,
+///    Sniper, look helpers and AvoidTheGeometry/SpecialHeightRoutines.
+///    World ray/height/skeleton queries are supplied explicitly through
+///    `CamInput` fields (primary/back/clear-geometry hits, near-ped/near-car
+///    ray results, ped head/neck, vertical-line hits, zoom/LOS flags).
 /// Pure library code: no host IO/globals/threads.
 use #root::data::Array;
 use #revc::math::{
   Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_dot, vec3_cross,
-  vec3_normalize, vec3_length_2d, sin_f32, cos_f32, atan2_f32, asin_f32, mat4_invert,
-  PI, TWO_PI, HALF_PI,
+  vec3_normalize, vec3_length_2d, sin_f32, cos_f32, atan2_f32, asin_f32, acos_f32,
+  tan_f32, mat4_invert, PI, TWO_PI, HALF_PI,
 };
+use #revc::core::general::general_atan_of_xy;
 use #revc::core::pad::{
   Pad, controller_state_right_stick_x, controller_state_right_stick_y,
   pad_are_player_controls_disabled,
@@ -32,7 +39,8 @@ use #revc::core::camera::{
   MODE_FOLLOW_PED_WITH_BIND, MODE_CHRIS, MODE_BEHINDBOAT,
   MODE_PLAYER_FALLEN_WATER, MODE_SYPHON_CRIM_IN_FRONT, MODE_FIGHT_CAM,
   MODE_TOP_DOWN_PED, MODE_M16_1STPERSON, MODE_HELICANNON_1STPERSON,
-  MODE_CAMERA, DEFAULT_FOV, CAM_ZOOM_1, CAM_ZOOM_2, CAM_ZOOM_3,
+  MODE_CAMERA, MODE_PILLOWS_PAPS, DEFAULT_FOV, DEFAULT_NEAR, CAM_ZOOM_1, CAM_ZOOM_2, CAM_ZOOM_3,
+  MOTION_BLUR_SNIPER,
   LOOKING_BEHIND, LOOKING_LEFT, LOOKING_RIGHT, LOOKING_FORWARD,
   CAMERA_SWITCH_INTERPOLATION, CAMERA_SWITCH_JUMP_CUT,
   CAMERA_FADE_OUT, CAMERA_FADE_IN, CAMERA_FADE_NONE,
@@ -322,13 +330,90 @@ pub struct* CamInput(pub {
   controls_disabled_playerinfo: Bool,
   aiming_shooting: Bool,
   moving_state: Bool,
-  // optional world geometry hit for follow/fixed avoid hook
+  weapon_is_minigun: Bool,
+  // explicit primary AvoidTheGeometry / mouse LOS hit result
   has_avoid_hit: Bool,
   avoid_hit_point: Vec3,
   // explicit flags
   is_vehicle_on_train: Bool,
   use_mouse_cam: Bool,
   in_vehicle_side: Bool,
+  // --- explicit H-8/H-9 context inputs (defaults preserve old callers) ---
+  controls_disabled: Bool,
+  player_on_weapon_pickup: Bool,
+  force_camera_behind_player: Bool,
+  ped_is_entering_car: Bool,
+  ped_is_carjacking: Bool,
+  ped_can_strafe_or_mouse_control: Bool,
+  vehicle_is_plane: Bool,
+  vehicle_is_train: Bool,
+  vehicle_is_sparrow_hunter: Bool,
+  vehicle_is_remote: Bool,
+  vehicle_is_upside_down: Bool,
+  is_firetruck: Bool,
+  car_gun_fired: Bool,
+  firetruck_car_gun_lr: F32,
+  is_rc_heli: Bool,
+  is_rc_plane: Bool,
+  has_ped_head: Bool,
+  ped_head_pos: Vec3,
+  has_ped_neck: Bool,
+  ped_neck_pos: Vec3,
+  ped_is_ducking: Bool,
+  ped_rotation_cur: F32,
+  ground_movement: Vec3,
+  move_speed: Vec3,
+  player_move_speed: Vec3,
+  // explicit world ray/height query results
+  avoid_has_back_hit: Bool,
+  avoid_back_hit_point: Vec3,
+  avoid_hit_is_ped: Bool,
+  avoid_second_hit: Bool,
+  avoid_second_hit_point: Vec3,
+  avoid_clear_has_hit: Bool,
+  avoid_clear_point: Vec3,
+  avoid_clear_normal: Vec3,
+  mouse_sphere_hits: Array[Vec3],
+  // special height routines (near peds / near vehicles)
+  surface_is_boat: Bool,
+  near_ped_has: Bool,
+  near_ped_pos: Vec3,
+  near_ped_move_speed: Vec3,
+  near_car_ray0_hit: Bool,
+  near_car_ray0_is_vehicle: Bool,
+  near_car_ray0_height: F32,
+  near_car_ray0_is_train: Bool,
+  near_car_ray1_hit: Bool,
+  near_car_ray1_is_vehicle: Bool,
+  near_car_ray1_height: F32,
+  near_car_ray1_is_train: Bool,
+  near_car_ray2_hit: Bool,
+  near_car_ray2_is_vehicle: Bool,
+  near_car_ray2_height: F32,
+  near_car_ray2_is_train: Bool,
+  // CamOnAString heli vertical line / obscured vehicle probe
+  heli_vertical_hit: Bool,
+  heli_vertical_hit_z: F32,
+  obscured_has_hit: Bool,
+  obscured_box_max_z: F32,
+  camo_string_clear_to_target: Bool,
+  // first person / sniper collision probe results and sniper zoom inputs
+  los_fail_main: Bool,
+  los_fail_left: Bool,
+  los_fail_right: Bool,
+  sniper_zoom_in: Bool,
+  sniper_zoom_out: Bool,
+  sniper_mouse_wheel: Bool,
+  sniper_mouse_wheel_bound: Bool,
+  // look / roll inputs
+  look_input_active: Bool,
+  dpad_left: Bool,
+  dpad_right: Bool,
+  left_stick_x: F32,
+  // explicit outputs (ped orientation writeback hook, pad request)
+  output_ped_rotation: F32,
+  output_ped_rotation_cur: F32,
+  output_request_clear_mouse_history: Bool,
 });
 
 pub fn cam_input_new() -> CamInput {
@@ -350,22 +435,91 @@ pub fn cam_input_new() -> CamInput {
     controls_disabled_playerinfo: false,
     aiming_shooting: false,
     moving_state: false,
+    weapon_is_minigun: false,
     has_avoid_hit: false,
     avoid_hit_point: vec3(0.0, 0.0, 0.0),
     is_vehicle_on_train: false,
     use_mouse_cam: true,
     in_vehicle_side: false,
+    controls_disabled: false,
+    player_on_weapon_pickup: false,
+    force_camera_behind_player: false,
+    ped_is_entering_car: false,
+    ped_is_carjacking: false,
+    ped_can_strafe_or_mouse_control: false,
+    vehicle_is_plane: false,
+    vehicle_is_train: false,
+    vehicle_is_sparrow_hunter: false,
+    vehicle_is_remote: false,
+    vehicle_is_upside_down: false,
+    is_firetruck: false,
+    car_gun_fired: false,
+    firetruck_car_gun_lr: 0.0,
+    is_rc_heli: false,
+    is_rc_plane: false,
+    has_ped_head: false,
+    ped_head_pos: vec3(0.0, 0.0, 0.0),
+    has_ped_neck: false,
+    ped_neck_pos: vec3(0.0, 0.0, 0.0),
+    ped_is_ducking: false,
+    ped_rotation_cur: 0.0,
+    ground_movement: vec3(0.0, 0.0, 0.0),
+    move_speed: vec3(0.0, 0.0, 0.0),
+    player_move_speed: vec3(0.0, 0.0, 0.0),
+    avoid_has_back_hit: false,
+    avoid_back_hit_point: vec3(0.0, 0.0, 0.0),
+    avoid_hit_is_ped: false,
+    avoid_second_hit: false,
+    avoid_second_hit_point: vec3(0.0, 0.0, 0.0),
+    avoid_clear_has_hit: false,
+    avoid_clear_point: vec3(0.0, 0.0, 0.0),
+    avoid_clear_normal: vec3(0.0, 0.0, 0.0),
+    mouse_sphere_hits: Array::empty,
+    surface_is_boat: false,
+    near_ped_has: false,
+    near_ped_pos: vec3(0.0, 0.0, 0.0),
+    near_ped_move_speed: vec3(0.0, 0.0, 0.0),
+    near_car_ray0_hit: false,
+    near_car_ray0_is_vehicle: false,
+    near_car_ray0_height: 0.0,
+    near_car_ray0_is_train: false,
+    near_car_ray1_hit: false,
+    near_car_ray1_is_vehicle: false,
+    near_car_ray1_height: 0.0,
+    near_car_ray1_is_train: false,
+    near_car_ray2_hit: false,
+    near_car_ray2_is_vehicle: false,
+    near_car_ray2_height: 0.0,
+    near_car_ray2_is_train: false,
+    heli_vertical_hit: false,
+    heli_vertical_hit_z: 0.0,
+    obscured_has_hit: false,
+    obscured_box_max_z: 0.0,
+    camo_string_clear_to_target: true,
+    los_fail_main: false,
+    los_fail_left: false,
+    los_fail_right: false,
+    sniper_zoom_in: false,
+    sniper_zoom_out: false,
+    sniper_mouse_wheel: false,
+    sniper_mouse_wheel_bound: false,
+    look_input_active: false,
+    dpad_left: false,
+    dpad_right: false,
+    left_stick_x: 0.0,
+    output_ped_rotation: 0.0,
+    output_ped_rotation_cur: 0.0,
+    output_request_clear_mouse_history: false,
   })
 }
 
 /// `CGeneral::LimitRadianAngle`.
 pub fn cam_limit_radian_angle(a: F32) -> F32 {
-  let x: F64 = a as F64;
-  let pi: F64 = 3.141592653589793[F64];
-  let twopi: F64 = 6.283185307179586[F64];
-  while x >= pi { x -= twopi; }
-  while x < -pi { x += twopi; }
-  x as F32
+  // CGeneral::LimitRadianAngle: float Clamp(angle,-25,25) then PI loops.
+  let result: F32 = if a < -25.0 { -25.0 } else { if a > 25.0 { 25.0 } else { a } };
+  while result >= PI { result -= TWO_PI; }
+  while result < -PI { result += TWO_PI; }
+  result
 }
 
 /// `MakeAngleLessThan180`.
@@ -386,10 +540,246 @@ pub fn cam_well_buffer_me(
   (current + mut_speed * dt, mut_speed)
 }
 
-/// `CCam::Process_FollowPed` (classic orbit, without world height/collision
-/// ray probes; those are exposed through CamInput avoid hook and deferred
-/// world scans).  Preserves target-orbit geometry, zoom target selection,
-/// WellBufferMe zoom/height buffering, distance easing and look-behind.
+/// `CCam::Process_FollowPed` classic distance return rate (Cam.cpp:1315).
+pub const CAM_FOLLOW_PED_RETURN_RATE: F32 = 0.97;
+/// `fMouseAvoidGeomReturnRate` (Cam.cpp:1343,1515).
+pub const CAM_MOUSE_RETURN_RATE: F32 = 0.92;
+
+/// Base-`base` power helper matching reference `Pow(base, timeStep)`.
+pub fn cam_pow_f32(base: F32, exponent: F32) -> F32 {
+  if exponent <= 0.0 { 1.0 } else { (exponent * base.ln()).exp() }
+}
+
+/// `CCam::DoAverageOnVector` (2-vector rolling average with reference reset
+/// and counter edge cases).
+pub fn cam_do_average_on_vector(&t: &CamTrack, v: Vec3) -> Vec3 {
+  if t.reset_statics {
+    t.running_vector_array_pos = 0;
+    t.running_vector_counter = 1;
+  }
+  if t.running_vector_counter == 3 {
+    t.previous_vector_0 = t.previous_vector_1;
+    t.previous_vector_1 = v;
+  } else {
+    if t.running_vector_array_pos == 0 { t.previous_vector_0 = v; }
+    else { t.previous_vector_1 = v; }
+  }
+  let average = vec3(0.0, 0.0, 0.0);
+  let count = t.running_vector_array_pos + 1;
+  let i: N32 = 0;
+  while i <= t.running_vector_array_pos {
+    if i == 0 { average = vec3_add(average, t.previous_vector_0); }
+    else { average = vec3_add(average, t.previous_vector_1); }
+    i += 1;
+  }
+  average = vec3_scale(average, 1.0 / (count as F32));
+  t.running_vector_array_pos += 1;
+  t.running_vector_counter += 1;
+  if t.running_vector_array_pos >= 2 { t.running_vector_array_pos = 1; }
+  if t.running_vector_counter > 3 { t.running_vector_counter = 3; }
+  average
+}
+
+/// `CCamera::AvoidTheGeometry` using explicit line-of-sight / sphere-query
+/// results from `CamInput` (primary hit, secondary back ray, clear-geometry
+/// sphere surface point/normal).  Returns the clipped camera source.
+pub fn cam_avoid_the_geometry(
+  &t: &CamTrack, &r: &CameraRig, source: Vec3, target: Vec3, fov: F32,
+  &inp: &CamInput, time_step_sec: F32,
+) -> Vec3 {
+  let vdist = vec3_sub(target, source);
+  r.clear_geometry_vec = vec3(0.0, 0.0, 0.0);
+  let fdist = vec3_length(vdist);
+  let fdist_ground = vec3_length_2d(vdist);
+  let beta = if vdist.x == 0.0 and vdist.y == 0.0 {
+    general_atan_of_xy(t.front.x, t.front.y)
+  } else {
+    general_atan_of_xy(vdist.x, vdist.y)
+  };
+  let alpha = if fdist_ground != 0.0 or vdist.z != 0.0 {
+    general_atan_of_xy(fdist_ground, vdist.z)
+  } else { 0.0 };
+  let front = vec3(
+    cos_f32(alpha) * cos_f32(beta),
+    cos_f32(alpha) * sin_f32(beta),
+    sin_f32(alpha),
+  );
+  let new_source = vec3_sub(target, vec3_scale(front, fdist));
+  front = vec3_normalize(front);
+  if inp.has_avoid_hit {
+    let clip_point_1 = inp.avoid_hit_point;
+    new_source = clip_point_1;
+    if inp.avoid_has_back_hit {
+      let back_hit = inp.avoid_back_hit_point;
+      if vec3_length(vec3_sub(new_source, back_hit)) < r.near_clip_z {
+        new_source = back_hit;
+      } else { if vec3_length(vec3_sub(new_source, clip_point_1)) < r.near_clip_z {
+        new_source = clip_point_1;
+      } }
+    }
+  }
+  let vdist2 = vec3_sub(target, new_source);
+  let fdist2 = vec3_length(vdist2);
+  if fdist2 - 0.5 < r.near_clip_z {
+    let nc = fdist2 - 0.5;
+    r.near_clip_z = if nc > 0.15 { nc } else { 0.15 };
+  }
+  let near = r.near_clip_z;
+  let view_plane_height = tan_f32(fov * PI / 180.0 / 2.0);
+  let view_plane_width = view_plane_height * r.aspect_ratio * 1.15;
+  let center = vec3_add(new_source, vec3_scale(front, near));
+  let clear_target: F32 = 0.0;
+  if inp.avoid_clear_has_hit {
+    let point = inp.avoid_clear_point;
+    let cam_to_col = vec3_sub(point, new_source);
+    let front_dist = vec3_dot(cam_to_col, front);
+    let center_to_col_raw = vec3_sub(point, center);
+    if front_dist < DEFAULT_NEAR and front_dist > 0.15 {
+      if front_dist < r.near_clip_z { r.near_clip_z = front_dist; }
+    } else { if front_dist < 0.15 { r.near_clip_z = 0.15; } }
+    let col_depth = view_plane_width - vec3_length(center_to_col_raw);
+    let c2c_len = vec3_length(center_to_col_raw);
+    let center_to_col = if c2c_len > 0.00001 {
+      vec3_scale(center_to_col_raw, 1.0 / c2c_len)
+    } else { vec3(0.0, 0.0, 0.0) };
+    let normal = vec3_normalize(inp.avoid_clear_normal);
+    if -vec3_dot(center_to_col, normal) < 0.0 { normal = vec3_scale(normal, -1.0); }
+    let dist_to_move = vec3_dot(vec3_scale(center_to_col, -col_depth), normal);
+    r.clear_geometry_vec = vec3_scale(normal, dist_to_move);
+    if inp.is_ped and r.near_clip_z < 0.3 {
+      let target_normal_dir = vec3_dot(normal, inp.target_forward);
+      if target_normal_dir < 0.0 {
+        if r.avoid_geometry_probs_timer < 0.0 { r.avoid_geometry_probs_timer = 0.0; }
+        r.avoid_geometry_probs_timer += time_step_sec;
+      } else { if target_normal_dir > 0.5 {
+        if r.avoid_geometry_probs_timer > 0.0 { r.avoid_geometry_probs_timer = 0.0; }
+        r.avoid_geometry_probs_timer -= time_step_sec;
+      } }
+      if r.avoid_geometry_probs_dirn == 0 {
+        let cross_v = vec3_cross(vec3_sub(target, new_source), normal);
+        if cross_v.z > 0.0 { r.avoid_geometry_probs_dirn = 0xFFFFFFFF; }
+        else { r.avoid_geometry_probs_dirn = 1; }
+      }
+    }
+    clear_target = 1.0;
+  }
+  r.avoid_geometry_probs_timer *= cam_pow_f32(0.9, time_step_sec);
+  let res = cam_well_buffer_me(
+    clear_target, r.clear_geom_amount, r.clear_geom_amount_speed,
+    0.2, 0.05, false, time_step_sec,
+  );
+  r.clear_geom_amount = res.0;
+  r.clear_geom_amount_speed = res.1;
+  r.clear_geometry_vec = vec3_scale(r.clear_geometry_vec, r.clear_geom_amount);
+  r.move_cam_to_avoid_geom = true;
+  new_source
+}
+
+/// `CCam::ProcessSpecialHeightRoutines` using explicit near-ped and three
+/// near-vehicle ray results from `CamInput`.
+pub fn cam_process_special_height_routines(
+  &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, &inp: &CamInput,
+) {
+  let cam_to_target = vec3_sub(target_pos, r.game_cam_pos);
+  let dist_on_ground = vec3_length_2d(cam_to_target);
+  let beta_angle = general_atan_of_xy(cam_to_target.x, cam_to_target.y);
+  t.height_fixer_vehicle_is_train = false;
+  let standing_on_boat = false;
+  if dist_on_ground > 10.0 { dist_on_ground = 10.0; }
+  if inp.is_ped {
+    if inp.surface_is_boat { standing_on_boat = true; }
+    let found_ped_z: F32 = -100.0;
+    if t.mode == MODE_FOLLOWPED or t.mode == MODE_FIGHT_CAM or t.mode == MODE_PILLOWS_PAPS {
+      if inp.near_ped_has {
+        let cam_to_ped = vec3_sub(inp.near_ped_pos, r.game_cam_pos);
+        if abs_f32(cam_to_ped.z) < 1.0 {
+          let dist_sq = vec3_dot(cam_to_ped, cam_to_ped);
+          if dist_sq < 2.1 * 2.1 {
+            if inp.near_ped_pos.z > found_ped_z { found_ped_z = inp.near_ped_pos.z; }
+          } else {
+            let dist = dist_sq.sqrt();
+            let dir = vec3_scale(cam_to_ped, 1.0 / dist);
+            let player_cam_speed = vec3_scale(t.front, vec3_dot(t.front, inp.player_move_speed));
+            let speed_diff = vec3_dot(vec3_sub(player_cam_speed, inp.near_ped_move_speed), dir);
+            if speed_diff > 0.01 {
+              let ratio = (dist - 2.1) / speed_diff;
+              let hit = if t.ped_between_camera_height_offset > 0.0 {
+                ratio < 75.0
+              } else { ratio < 7.5 };
+              if hit and inp.near_ped_pos.z > found_ped_z { found_ped_z = inp.near_ped_pos.z; }
+            }
+          }
+        }
+      }
+      if found_ped_z > -99.0 {
+        let offset: F32 = 0.0;
+        let ped_z_dist: F32 = 0.0;
+        if found_ped_z > target_pos.z { ped_z_dist = found_ped_z - target_pos.z; }
+        if t.mode == MODE_FOLLOWPED {
+          if r.ped_zoom_indicator == CAM_ZOOM_1 and !inp.ped_is_entering_car and !inp.ped_is_carjacking {
+            offset = 0.45 + ped_z_dist;
+          }
+          if r.ped_zoom_indicator == CAM_ZOOM_2 or r.ped_zoom_indicator == CAM_ZOOM_1 {
+            offset = 0.35 + ped_z_dist;
+          }
+          if r.ped_zoom_indicator == CAM_ZOOM_3 {
+            offset = 0.25 + ped_z_dist;
+          }
+          t.ped_between_camera_height_offset = offset + 1.3;
+        } else { if t.mode == MODE_FIGHT_CAM {
+          t.ped_between_camera_height_offset = ped_z_dist + 1.3 + 0.5;
+        } else { if t.mode == MODE_PILLOWS_PAPS {
+          t.ped_between_camera_height_offset = ped_z_dist + 1.3 + 0.45;
+        } } }
+      } else {
+        t.ped_between_camera_height_offset = 0.0;
+      }
+    }
+    if t.collision_checks_on and (t.mode == MODE_FOLLOWPED or t.mode == MODE_FIGHT_CAM) {
+      let found_car = false;
+      let highest_car: F32 = 0.0;
+      if inp.near_car_ray0_hit and inp.near_car_ray0_is_vehicle {
+        found_car = true;
+        highest_car = inp.near_car_ray0_height;
+        if inp.near_car_ray0_is_train { t.height_fixer_vehicle_is_train = true; }
+      }
+      if inp.near_car_ray1_hit and inp.near_car_ray1_is_vehicle {
+        if found_car { if inp.near_car_ray1_height > highest_car { highest_car = inp.near_car_ray1_height; } }
+        else { found_car = true; highest_car = inp.near_car_ray1_height; }
+        if inp.near_car_ray1_is_train { t.height_fixer_vehicle_is_train = true; }
+      }
+      if inp.near_car_ray2_hit and inp.near_car_ray2_is_vehicle {
+        if found_car { if inp.near_car_ray2_height > highest_car { highest_car = inp.near_car_ray2_height; } }
+        else { found_car = true; highest_car = inp.near_car_ray2_height; }
+        if inp.near_car_ray2_is_train { t.height_fixer_vehicle_is_train = true; }
+      }
+      if found_car {
+        t.dimension_of_highest_near_car = highest_car + 0.1;
+        if t.mode == MODE_FIGHT_CAM { t.dimension_of_highest_near_car += 0.75; }
+      } else {
+        t.dimension_of_highest_near_car = 0.0;
+      }
+    }
+  }
+  if standing_on_boat {
+    t.dimension_of_highest_near_car = 1.0;
+    t.ped_between_camera_height_offset = 0.0;
+  }
+}
+
+fn cam_vehicle_appearance_index(&inp: &CamInput) -> N32 {
+  if inp.vehicle_is_bike { 1 }
+  else { if inp.vehicle_is_heli { 2 }
+  else { if inp.vehicle_is_plane { 3 }
+  else { if inp.vehicle_is_boat { 4 } else { 0 } } } }
+}
+
+/// `CCam::Process_FollowPed` faithful classic orbit processor: target
+/// z-averaging, ground movement, transition-beta reset, zoom/close-in
+/// selection, shooting/force-behind and avoid-timer rotation buffering,
+/// zoom/height WellBufferMe, AvoidTheGeometry clipping and classic `0.97^dt`
+/// distance easing.  SpecialHeightRoutines runs from `cam_track_process`
+/// after the mode processor using explicit near-ped/near-car context.
 pub fn cam_process_follow_ped(
   &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
   &inp: &CamInput, time_step_sec: F32, now_ms: N32,
@@ -412,103 +802,218 @@ pub fn cam_process_follow_ped(
     t.zoom_z = 0.0;
     t.zoom_z_speed = 0.0;
     t.distance = 500.0;
-    t.alpha = 0.0;
-    t.beta = target_heading + PI;
-    t.alpha_speed = 0.0;
-    t.beta_speed = 0.0;
-    t.source = vec3(
-      target_pos.x + t.min_real_ground_dist * cos_f32(t.beta),
-      target_pos.y + t.min_real_ground_dist * sin_f32(t.beta),
-      target_pos.z,
+  }
+
+  // Ground surface movement (vehicle/object under ped).
+  t.source = vec3_add(t.source, inp.ground_movement);
+  let ideal_source = t.source;
+  let target_coors = target_pos;
+  target_coors.z += t.syphon_mode_target_z_offset;
+  let averaged = cam_do_average_on_vector(&t, target_coors);
+  target_coors.z = averaged.z;
+
+  let dist = vec3_sub(ideal_source, target_coors);
+  let length = vec3_length_2d(dist);
+  if length != 0.0 {
+    let scale = t.min_real_ground_dist / length;
+    ideal_source = vec3(
+      target_coors.x + dist.x * scale,
+      target_coors.y + dist.y * scale,
+      target_coors.z + inp.ground_movement.z,
+    );
+  } else {
+    ideal_source = vec3(target_coors.x + 1.0, target_coors.y + 1.0, target_coors.z);
+  }
+
+  if r.use_transition_beta and t.reset_statics {
+    ideal_source.x = target_coors.x + t.min_real_ground_dist * cos_f32(t.transition_beta);
+    ideal_source.y = target_coors.y + t.min_real_ground_dist * sin_f32(t.transition_beta);
+    t.beta = general_atan_of_xy(
+      ideal_source.x - target_coors.x, ideal_source.y - target_coors.y,
+    );
+  } else {
+    t.beta = general_atan_of_xy(
+      t.source.x - target_coors.x, t.source.y - target_coors.y,
     );
   }
 
-  let mut_target = target_pos;
-  mut_target.z += t.syphon_mode_target_z_offset;
-
-  // Base orbit angle relative to target orientation; auto recenters when not
-  // classic mouse mode and player isn't rotating manually.
-  let rot_dist = t.min_real_ground_dist;
-  let mut_beta = t.beta;
-  if r.cam_directly_behind { mut_beta = target_heading + PI; }
-  if r.cam_directly_in_front { mut_beta = target_heading; }
-  let orbit_beta = cam_limit_radian_angle(target_heading + PI);
-  if r.use_mouse_3rd_person {
-    // Process_FollowPed_Rotation/WithMouse action is handled elsewhere; keep
-    // orbit.
+  if r.cam_directly_behind {
+    t.collision_checks_on = true;
+    t.beta = target_heading + PI;
   }
-  if !inp.moving_state and !inp.aiming_shooting {
-    // recenter behind player with WellBufferMe Beta speed
-    let mut_delta = cam_limit_radian_angle(orbit_beta - mut_beta);
-    t.rotating = true;
-    let res = cam_well_buffer_me(orbit_beta, mut_beta, t.beta_speed, 0.15, 0.007, true, time_step_sec);
-    mut_beta = res.0;
-    t.beta_speed = res.1;
-    if abs_f32(mut_delta) < 0.01 { t.rotating = false; }
-  } else { if !r.use_mouse_3rd_person {
-    // moving: recenter at classic rates
-    let res = cam_well_buffer_me(orbit_beta, mut_beta, t.beta_speed, 0.05, 0.01, true, time_step_sec);
-    mut_beta = res.0;
-    t.beta_speed = res.1;
-    t.rotating = true;
-  } }
-  if !t.rotating {
-    mut_beta = t.beta;
-  }
-  t.beta = cam_limit_radian_angle(mut_beta);
-  t.source.x = mut_target.x + rot_dist * cos_f32(t.beta);
-  t.source.y = mut_target.y + rot_dist * sin_f32(t.beta);
-  t.source.z = mut_target.z;
 
-  // Zoom selection by PedZoomIndicator.
-  let mut_zoom_ground_target = 0.0;
-  let mut_zoom_z_target = 0.0;
-  if r.ped_zoom_indicator == CAM_ZOOM_1 {
-    mut_zoom_ground_target = t.target_zoom_ground_one;
-    mut_zoom_z_target = t.target_zoom_one_z_extra;
+  let standing_in_train = inp.is_vehicle_on_train or inp.vehicle_is_train;
+  if r.cam_directly_in_front {
+    t.collision_checks_on = true;
+    t.beta = target_heading;
+  }
+  t.beta = cam_limit_radian_angle(t.beta);
+
+  let zoom_ground_target: F32 = 0.0;
+  let zoom_z_target: F32 = 0.0;
+  if r.ped_zoom_indicator == CAM_ZOOM_1 and !inp.ped_is_entering_car and !inp.ped_is_carjacking {
+    zoom_ground_target = t.target_zoom_ground_one;
+    zoom_z_target = t.target_zoom_one_z_extra;
   } else { if r.ped_zoom_indicator == CAM_ZOOM_2 or r.ped_zoom_indicator == CAM_ZOOM_1 {
-    mut_zoom_ground_target = t.target_zoom_ground_two;
-    mut_zoom_z_target = t.target_zoom_two_z_extra;
+    zoom_ground_target = t.target_zoom_ground_two;
+    zoom_z_target = t.target_zoom_two_z_extra;
   } else { if r.ped_zoom_indicator == CAM_ZOOM_3 {
-    mut_zoom_ground_target = t.target_zoom_ground_three;
-    mut_zoom_z_target = t.target_zoom_three_z_extra;
+    zoom_ground_target = t.target_zoom_ground_three;
+    zoom_z_target = t.target_zoom_three_z_extra;
   } } }
   if t.close_in_ped_height_offset > 0.00001 {
-    mut_zoom_ground_target = t.target_close_in_dist;
-    mut_zoom_z_target = t.target_zoom_z_close_in;
+    zoom_ground_target = t.target_close_in_dist;
+    zoom_z_target = t.target_zoom_z_close_in;
   }
   if t.reset_statics {
-    t.zoom_ground = mut_zoom_ground_target;
-    t.zoom_z = mut_zoom_z_target;
+    t.zoom_ground = zoom_ground_target;
+    t.zoom_z = zoom_z_target;
   }
-  let zg = cam_well_buffer_me(mut_zoom_ground_target, t.zoom_ground, t.zoom_ground_speed, 0.2, 0.07, false, time_step_sec);
-  t.zoom_ground = zg.0; t.zoom_ground_speed = zg.1;
-  let zz = cam_well_buffer_me(mut_zoom_z_target, t.zoom_z, t.zoom_z_speed, 0.2, 0.07, false, time_step_sec);
-  t.zoom_z = zz.0; t.zoom_z_speed = zz.1;
 
-  t.front = vec3_normalize(vec3_sub(mut_target, t.source));
+  let shooting = inp.aiming_shooting;
+  let speed_step: F32 = 0.025;
+  let speed_multiplier: F32 = 0.09;
+  let speed_limit: F32 = 0.15;
+  let force_behind = inp.force_camera_behind_player and !inp.player_on_weapon_pickup;
+  let avoid_timer = r.avoid_geometry_probs_timer;
+
+  if force_behind or shooting {
+    if t.picked_a_side {
+      if t.angle_to_go_to == 0.0 {
+        t.fixed_target_orientation = target_heading + PI;
+        if shooting and inp.weapon_is_minigun { t.fixed_target_orientation -= 0.3; }
+      }
+      t.rotating = true;
+    } else {
+      t.fixed_target_orientation = target_heading + PI;
+      t.rotating = true;
+      t.picked_a_side = true;
+      if shooting and inp.weapon_is_minigun { t.fixed_target_orientation -= 0.3; }
+    }
+  } else { if abs_f32(avoid_timer) > 1.5 and !t.rotating {
+    if avoid_timer < 0.0 { t.fixed_target_orientation = target_heading; }
+    else { t.fixed_target_orientation = target_heading + PI; }
+    let d = vec3_length(vec3_sub(t.source, target_coors));
+    let mult = if d > 0.1 { 1.0 / d } else { 10.0 };
+    speed_step = mult * 0.02;
+    speed_multiplier = mult * 0.05;
+    speed_limit = mult * 0.25;
+  } }
+
+  if inp.moving_state and !(inp.force_camera_behind_player and !inp.player_on_weapon_pickup) and !shooting {
+    t.rotating = false;
+    if avoid_timer <= 1.5 { t.beta_speed = 0.0; }
+  }
+
+  let rot_distance = t.min_real_ground_dist;
+  if t.rotating or avoid_timer > 1.5 {
+    t.fixing_beta = true;
+    t.fixed_target_orientation = cam_limit_radian_angle(t.fixed_target_orientation);
+    t.beta = cam_limit_radian_angle(t.beta);
+    let delta_beta = cam_limit_radian_angle(t.fixed_target_orientation - t.beta);
+    if !t.rotating {
+      if (r.avoid_geometry_probs_dirn == 0xFFFFFFFF and delta_beta > 0.0)
+        or (r.avoid_geometry_probs_dirn == 1 and delta_beta < 0.0) {
+        delta_beta = -delta_beta;
+      }
+    }
+    let req_speed = delta_beta * speed_multiplier;
+    if req_speed > speed_limit { req_speed = speed_limit; }
+    if req_speed < -speed_limit { req_speed = -speed_limit; }
+    if req_speed - t.beta_speed > 0.0 {
+      t.beta_speed += speed_step * abs_f32(req_speed - t.beta_speed) * time_step_sec;
+    } else {
+      t.beta_speed -= speed_step * abs_f32(req_speed - t.beta_speed) * time_step_sec;
+    }
+    if req_speed < 0.0 and t.beta_speed < req_speed { t.beta_speed = req_speed; }
+    else { if req_speed > 0.0 and t.beta_speed > req_speed { t.beta_speed = req_speed; } }
+    let dt_clamped = if time_step_sec < 10.0 { time_step_sec } else { 10.0 };
+    t.beta += t.beta_speed * dt_clamped;
+    if t.reset_statics {
+      t.beta = t.fixed_target_orientation;
+      t.beta_speed = 0.0;
+    }
+    t.source.x = target_coors.x + rot_distance * cos_f32(t.beta);
+    t.source.y = target_coors.y + rot_distance * sin_f32(t.beta);
+    let rem = cam_limit_radian_angle(t.fixed_target_orientation - t.beta);
+    if abs_f32(rem) < 1.0 * PI / 180.0 and !t.behind_player_desired {
+      t.picked_a_side = false;
+      t.rotating = false;
+      t.beta_speed = 0.0;
+    }
+  }
+
+  if r.cam_directly_behind or r.cam_directly_in_front or standing_in_train
+    or t.rotating or (r.use_transition_beta and t.reset_statics) or abs_f32(avoid_timer) > 1.5 {
+    if r.use_transition_beta {
+      t.beta = t.transition_beta;
+      t.source.x = target_coors.x + rot_distance * cos_f32(t.beta);
+      t.source.y = target_coors.y + rot_distance * sin_f32(t.beta);
+    }
+    if r.cam_directly_behind {
+      t.beta = target_heading + PI;
+      t.source.x = target_coors.x + rot_distance * cos_f32(t.beta);
+      t.source.y = target_coors.y + rot_distance * sin_f32(t.beta);
+    }
+    if r.cam_directly_in_front {
+      t.beta = target_heading;
+      t.source.x = target_coors.x + rot_distance * cos_f32(t.beta);
+      t.source.y = target_coors.y + rot_distance * sin_f32(t.beta);
+    }
+    if standing_in_train {
+      t.beta = target_heading + PI;
+      t.source.x = target_coors.x + rot_distance * cos_f32(t.beta);
+      t.source.y = target_coors.y + rot_distance * sin_f32(t.beta);
+      t.dimension_of_highest_near_car = 0.0;
+      t.cam_buffered_height = 0.0;
+      t.cam_buffered_height_speed = 0.0;
+    }
+  } else {
+    t.source = ideal_source;
+    t.beta_speed = 0.0;
+  }
+  t.source.z = ideal_source.z;
+
+  t.front = vec3_normalize(vec3_sub(target_coors, t.source));
+  let zg = cam_well_buffer_me(
+    zoom_ground_target, t.zoom_ground, t.zoom_ground_speed,
+    0.2, 0.07, false, time_step_sec,
+  );
+  t.zoom_ground = zg.0; t.zoom_ground_speed = zg.1;
+  let zz = cam_well_buffer_me(
+    zoom_z_target, t.zoom_z, t.zoom_z_speed,
+    0.2, 0.07, false, time_step_sec,
+  );
+  t.zoom_z = zz.0; t.zoom_z_speed = zz.1;
   t.source.x -= t.front.x * t.zoom_ground;
   t.source.y -= t.front.y * t.zoom_ground;
   t.source.z += t.zoom_z;
 
-  // Height offset buffering (highest near car / ped between camera).
-  let mut_z_offset = t.dimension_of_highest_near_car;
-  if t.ped_between_camera_height_offset > mut_z_offset {
-    mut_z_offset = t.ped_between_camera_height_offset;
+  let z_offset = t.dimension_of_highest_near_car;
+  if t.ped_between_camera_height_offset > z_offset {
+    z_offset = t.ped_between_camera_height_offset;
   }
-  let target_height = target_pos.z + mut_z_offset - t.source.z;
+  let target_height = target_pos.z + z_offset - t.source.z;
   if target_height > t.cam_buffered_height {
-    let accel = if mut_z_offset == t.ped_between_camera_height_offset
-      and mut_z_offset > t.cam_buffered_height { 0.04 } else { 0.025 };
-    let res = cam_well_buffer_me(target_height, t.cam_buffered_height, t.cam_buffered_height_speed, 0.2, accel, false, time_step_sec);
-    t.cam_buffered_height = res.0; t.cam_buffered_height_speed = res.1;
+    let accel = if z_offset == t.ped_between_camera_height_offset
+      and z_offset > t.cam_buffered_height { 0.04 } else { 0.025 };
+    let res = cam_well_buffer_me(
+      target_height, t.cam_buffered_height, t.cam_buffered_height_speed,
+      0.2, accel, false, time_step_sec,
+    );
+    t.cam_buffered_height = res.0;
+    t.cam_buffered_height_speed = res.1;
     t.started_counting_for_go_down = false;
   } else {
     if t.started_counting_for_go_down {
       if now_ms != t.time_indicated_wanted_to_go_down {
         let tgt = if target_height > 0.0 { target_height } else { 0.0 };
-        let res = cam_well_buffer_me(tgt, t.cam_buffered_height, t.cam_buffered_height_speed, 0.2, 0.01, false, time_step_sec);
-        t.cam_buffered_height = res.0; t.cam_buffered_height_speed = res.1;
+        let res = cam_well_buffer_me(
+          tgt, t.cam_buffered_height, t.cam_buffered_height_speed,
+          0.2, 0.01, false, time_step_sec,
+        );
+        t.cam_buffered_height = res.0;
+        t.cam_buffered_height_speed = res.1;
       }
     } else {
       t.started_counting_for_go_down = true;
@@ -516,70 +1021,51 @@ pub fn cam_process_follow_ped(
     }
   }
   t.source.z += t.cam_buffered_height;
-  let mut_target_z = t.cam_buffered_height / 2.0;
-  if mut_target_z > 1.0 { mut_target_z = 1.0; }
-  mut_target.z += mut_target_z;
-  t.target_coors_for_fudge_inter = mut_target;
+  let target_z = t.cam_buffered_height / 2.0;
+  if target_z > 1.0 { target_z = 1.0; }
+  target_coors.z += target_z;
+  t.target_coors_for_fudge_inter = target_coors;
 
-  // Optional geometry avoid hook: pull source to provided hit point.
-  if inp.has_avoid_hit {
-    let mut_dist = vec3_length(vec3_sub(inp.avoid_hit_point, mut_target));
-    if mut_dist < t.distance {
-      t.source = inp.avoid_hit_point;
-    } else {
-      let dir = vec3_normalize(vec3_sub(inp.avoid_hit_point, mut_target));
-      t.source = vec3_add(mut_target, vec3_scale(dir, t.distance));
-    }
-  }
+  let orig_source = t.source;
+  t.source = cam_avoid_the_geometry(
+    &t, &r, orig_source, target_coors, t.fov, &inp, time_step_sec,
+  );
 
-  // Distance easing (FIX_BUGS-like Pow(0.97, dt) return).
-  let target_dist = vec3_length(vec3_sub(mut_target, t.source));
+  let target_dist = vec3_length(vec3_sub(target_coors, t.source));
   if target_dist < t.distance {
     t.distance = target_dist;
   } else {
-    let f = pow_097(time_step_sec);
+    let f = cam_pow_f32(CAM_FOLLOW_PED_RETURN_RATE, time_step_sec);
     t.distance = (1.0 - f) * target_dist + f * t.distance;
     if target_dist > 0.05 {
       let ratio = t.distance / target_dist;
-      t.source = vec3_add(mut_target, vec3_scale(vec3_sub(t.source, mut_target), ratio));
+      t.source = vec3_add(
+        target_coors,
+        vec3_scale(vec3_sub(t.source, target_coors), ratio),
+      );
+    }
+    let clip = t.distance - 0.5;
+    if clip < r.near_clip_z {
+      r.near_clip_z = if clip > 0.15 { clip } else { 0.15 };
     }
   }
-  t.front = vec3_normalize(vec3_sub(mut_target, t.source));
-  t.real_ground_dist = vec3_length_2d(vec3_sub(mut_target, t.source));
+  let front_vec = vec3_sub(target_coors, t.source);
+  t.real_ground_dist = vec3_length_2d(front_vec);
   t.min_dist_away_from_cam_when_interpolating = t.real_ground_dist;
+  t.front = vec3_normalize(front_vec);
   cam_get_vectors_ready_for_rw(&t);
   r.cam_directly_behind = false;
   r.cam_directly_in_front = false;
   t.reset_statics = false;
 }
 
-fn pow_097(dt: F32) -> F32 {
-  // 0.97^dt = exp(dt * ln 0.97); use repeated squaring for determinism.
-  let base = 0.97;
-  let mut_e = dt;
-  let mut_result = 1.0;
-  let mut_p = base;
-  let n = (dt * 16.0) as N32; // integer/fraction mix via exp approx below
-  let _ = n;
-  // exp(e*ln(base))
-  let ln_097 = -0.03045920748;
-  let x = dt * ln_097;
-  // exp Taylor
-  let mut_term = 1.0;
-  let mut_sum = 1.0;
-  let mut_i = 1;
-  while mut_i <= 8 {
-    mut_term = mut_term * x / (mut_i as F32);
-    mut_sum += mut_term;
-    mut_i += 1;
-  }
-  mut_sum
-}
-
 /// `CCam::Process_FollowPedWithMouse` (GTA_PC_CONTROLS mouse orbit).
-/// `look_left_right`/`look_up_down` are LookAround inputs; mouse_x/y real
-/// mouse deltas; uses TheCamera mouse accel/FOV; no world clipping (deferred
-/// to explicit world hook; distance still eases).
+/// Mouse-only look values are used while `mouse_x || mouse_y` and player
+/// controls are not disabled; otherwise pad look is used (including the
+/// positive LookUpDown vertical sign).  Distance return rate is `0.92^dt`.
+/// Clipping uses explicit primary/secondary LOS and sphere-hit context; the
+/// mouse-history clear and ped orientation writeback are exposed as explicit
+/// output fields on `CamInput`.
 pub fn cam_process_follow_ped_with_mouse(
   &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
   &inp: &CamInput, time_step_sec: F32,
@@ -589,138 +1075,394 @@ pub fn cam_process_follow_ped_with_mouse(
   if t.reset_statics {
     t.rotating = false;
     t.collision_checks_on = true;
+    inp.output_request_clear_mouse_history = true;
     t.reset_statics = false;
   }
-  let mut_target = target_pos;
-  mut_target.z += 0.8; // fTranslateCamUp
-  let mut_alpha = t.alpha;
-  let mut_beta = t.beta;
-  let mut_alpha_offset = 0.0;
-  let mut_beta_offset = 0.0;
+  let target_coors = target_pos;
+  target_coors.z += 0.8;
+  let alpha_offset: F32 = 0.0;
+  let beta_offset: F32 = 0.0;
   if inp.controls_disabled_playerinfo {
-    let to_cam = vec3_normalize(vec3_sub(t.source, mut_target));
-    if to_cam.z < -0.9 {
-      mut_beta_offset = target_heading + PI - mut_beta;
+    let to_cam = vec3_sub(t.source, target_coors);
+    let len = vec3_length(to_cam);
+    if len > 0.00001 { to_cam = vec3_scale(to_cam, 1.0 / len); }
+    let target_beta = if to_cam.z < -0.9 {
+      target_heading + PI
     } else {
-      mut_beta_offset = atan2_f32(to_cam.y, to_cam.x) - mut_beta;
-    }
-    mut_alpha_offset = 0.0;
+      general_atan_of_xy(to_cam.x, to_cam.y)
+    };
+    beta_offset = target_beta - t.beta;
+    alpha_offset = 0.0;
   } else {
-    let use_mouse = inp.mouse_x != 0.0 or inp.mouse_y != 0.0;
-    let look_lr = -2.5 * inp.mouse_x + (-inp.look_left_right);
-    let look_ud = 4.0 * inp.mouse_y + inp.look_up_down;
+    let use_mouse = (inp.mouse_x != 0.0 or inp.mouse_y != 0.0) and !inp.controls_disabled;
+    let look_lr: F32 = 0.0;
+    let look_ud: F32 = 0.0;
     if use_mouse {
-      mut_beta_offset = look_lr * r.mouse_accel_horizontal * t.fov / 80.0;
-      mut_alpha_offset = look_ud * r.mouse_accel_vertical * t.fov / 80.0;
+      look_lr = -2.5 * inp.mouse_x;
+      look_ud = 4.0 * inp.mouse_y;
     } else {
-      mut_beta_offset = (-inp.look_left_right) * 0.01 * (1.0 / 14.0) * t.fov / 80.0 * time_step_sec;
-      mut_alpha_offset = (-inp.look_up_down) * 0.01 * (0.6 / 14.0) * t.fov / 80.0 * time_step_sec;
+      look_lr = -inp.look_left_right;
+      look_ud = inp.look_up_down;
+    }
+    if use_mouse {
+      beta_offset = look_lr * r.mouse_accel_horizontal * t.fov / 80.0;
+      alpha_offset = look_ud * r.mouse_accel_vertical * t.fov / 80.0;
+    } else {
+      beta_offset = look_lr * 0.01 * (1.0 / 14.0) * t.fov / 80.0 * time_step_sec;
+      alpha_offset = look_ud * 0.01 * (0.6 / 14.0) * t.fov / 80.0 * time_step_sec;
     }
   }
-  mut_alpha += mut_alpha_offset;
-  mut_beta += mut_beta_offset;
-  mut_beta = cam_limit_radian_angle(mut_beta);
-  let max_a = 45.0 * PI / 180.0;
-  let min_a = -89.5 * PI / 180.0;
-  if mut_alpha > max_a { mut_alpha = max_a; }
-  else { if mut_alpha < min_a { mut_alpha = min_a; } }
-  t.alpha = mut_alpha;
-  t.beta = mut_beta;
-  let base_dist = 1.7;
-  let angle_dist = 2.0;
+  let fade_override = (r.fading and r.fading_direction == CAMERA_FADE_IN and r.fade_value > 45.0)
+    or r.fade_value > 200.0 or inp.controls_disabled_playerinfo;
+  let default_alpha_orient: F32 = -0.22;
+  if fade_override {
+    if t.alpha < default_alpha_orient - 0.05 { alpha_offset = 0.05; }
+    else { if t.alpha < default_alpha_orient { alpha_offset = default_alpha_orient - t.alpha; }
+    else { if t.alpha > default_alpha_orient + 0.05 { alpha_offset = -0.05; }
+    else { if t.alpha > default_alpha_orient { alpha_offset = default_alpha_orient - t.alpha; }
+    else { alpha_offset = 0.0; } } } }
+  }
+  t.alpha += alpha_offset;
+  t.beta = cam_limit_radian_angle(t.beta + beta_offset);
+  if t.alpha > 45.0 * PI / 180.0 { t.alpha = 45.0 * PI / 180.0; }
+  else { if t.alpha < -89.5 * PI / 180.0 { t.alpha = -89.5 * PI / 180.0; } }
+
+  let base_dist: F32 = 1.7;
+  let angle_dist: F32 = 2.0;
   let cam_dist = if t.alpha > base_dist {
-    // angular vs distance comparison quirk in reference
-    base_dist + cos_f32(if 3.0 * t.alpha < PI / 2.0 { 3.0 * t.alpha } else { PI / 2.0 }) * angle_dist
+    let a = if 3.0 * t.alpha < HALF_PI { 3.0 * t.alpha } else { HALF_PI };
+    base_dist + cos_f32(a) * angle_dist
   } else {
     base_dist + cos_f32(t.alpha) * angle_dist
   };
-  let mut_b2 = t.beta;
-  if r.cam_directly_behind { mut_b2 = r.ped_orient_for_behind_or_in_front + PI; }
-  if r.cam_directly_in_front { mut_b2 = r.ped_orient_for_behind_or_in_front; }
-  if inp.is_vehicle_on_train { mut_b2 = target_heading; }
-  let front = vec3(-cos_f32(t.alpha) * cos_f32(mut_b2), -cos_f32(t.alpha) * sin_f32(mut_b2), sin_f32(t.alpha));
-  t.front = front;
-  t.source = vec3_sub(mut_target, vec3_scale(front, cam_dist));
-  t.target_coors_for_fudge_inter = mut_target;
+  if r.use_transition_beta { t.beta = t.transition_beta; }
+  if r.cam_directly_behind { t.beta = r.ped_orient_for_behind_or_in_front + PI; }
+  if r.cam_directly_in_front { t.beta = r.ped_orient_for_behind_or_in_front; }
+  if inp.is_vehicle_on_train or inp.vehicle_is_train { t.beta = target_heading; }
+  t.front = vec3(
+    -cos_f32(t.alpha) * cos_f32(t.beta),
+    -cos_f32(t.alpha) * sin_f32(t.beta),
+    sin_f32(t.alpha),
+  );
+  t.source = vec3_sub(target_coors, vec3_scale(t.front, cam_dist));
+  t.target_coors_for_fudge_inter = target_coors;
+
+  // Explicit line-of-sight clip results (primary + optional ped second ray).
   if inp.has_avoid_hit {
-    let hit_dist = vec3_length(vec3_sub(inp.avoid_hit_point, mut_target));
-    if hit_dist < cam_dist { t.source = inp.avoid_hit_point; }
+    let col_point = inp.avoid_hit_point;
+    let ped_col_dist = vec3_length(vec3_sub(target_coors, col_point));
+    let col_cam_dist = cam_dist - ped_col_dist;
+    if inp.avoid_hit_is_ped and col_cam_dist > DEFAULT_NEAR + 0.1 {
+      if inp.avoid_second_hit {
+        let col2 = inp.avoid_second_hit_point;
+        let ped_col_dist2 = vec3_length(vec3_sub(target_coors, col2));
+        t.source = col2;
+        if ped_col_dist2 < DEFAULT_NEAR + 0.3 {
+          let nc = ped_col_dist2 - 0.3;
+          r.near_clip_z = if nc > 0.05 { nc } else { 0.05 };
+        }
+      } else {
+        let nc = col_cam_dist - 0.35;
+        r.near_clip_z = if nc < DEFAULT_NEAR { nc } else { DEFAULT_NEAR };
+      }
+    } else {
+      t.source = col_point;
+      if ped_col_dist < DEFAULT_NEAR + 0.3 {
+        let nc = ped_col_dist - 0.3;
+        r.near_clip_z = if nc > 0.05 { nc } else { 0.05 };
+      }
+    }
   }
-  let target_dist = vec3_length(vec3_sub(mut_target, t.source));
-  if target_dist < t.distance { t.distance = target_dist; }
-  else {
-    let f = pow_097(time_step_sec); // fMouseAvoidGeomReturnRate 0.92 in ref
+  // Explicit sphere-overlap hits for the near-plane shrink loop (max 5).
+  let view_plane_height = tan_f32(t.fov * PI / 180.0 / 2.0);
+  let view_plane_width = view_plane_height * r.aspect_ratio * 1.1;
+  let near = r.near_clip_z;
+  let sh_i: N32 = 0;
+  while sh_i < inp.mouse_sphere_hits.len() and sh_i <= 5 {
+    let pt = inp.mouse_sphere_hits.get(sh_i).assume();
+    let cam_to_col = vec3_sub(pt, t.source);
+    let front_dist = vec3_dot(cam_to_col, t.front);
+    let side = vec3_sub(cam_to_col, vec3_scale(t.front, front_dist));
+    let dist = vec3_length(side) / view_plane_width;
+    if dist > near { dist = near; }
+    if dist < 0.1 { dist = 0.1; }
+    if dist < near { r.near_clip_z = dist; }
+    if dist == 0.1 {
+      t.source = vec3_add(t.source, vec3_scale(vec3_sub(target_coors, t.source), 0.3));
+    }
+    near = r.near_clip_z;
+    sh_i += 1;
+  }
+
+  let target_dist = vec3_length(vec3_sub(target_coors, t.source));
+  if target_dist < t.distance {
+    t.distance = target_dist;
+  } else {
+    let f = cam_pow_f32(CAM_MOUSE_RETURN_RATE, time_step_sec);
     t.distance = (1.0 - f) * target_dist + f * t.distance;
     if target_dist > 0.05 {
       let ratio = t.distance / target_dist;
-      t.source = vec3_add(mut_target, vec3_scale(vec3_sub(t.source, mut_target), ratio));
+      t.source = vec3_add(
+        target_coors,
+        vec3_scale(vec3_sub(t.source, target_coors), ratio),
+      );
+    }
+    let clip = t.distance - 0.5;
+    if clip < r.near_clip_z {
+      r.near_clip_z = if clip > 0.15 { clip } else { 0.15 };
     }
   }
   r.cam_directly_in_front = false;
   r.cam_directly_behind = false;
   cam_get_vectors_ready_for_rw(&t);
+
+  if inp.ped_can_strafe_or_mouse_control and r.fade_value < 250.0
+    and (r.fading_direction != CAMERA_FADE_OUT or r.fade_value <= 100.0)
+    and !inp.controls_disabled_playerinfo {
+    let rot = atan2_f32(-t.front.x, t.front.y);
+    inp.output_ped_rotation = rot;
+    inp.output_ped_rotation_cur = rot;
+  }
 }
 
-/// `CCam::Process_BehindCar`.
+/// `CCam::RotCamIfInFrontCar` using explicit forward/move-speed inputs.
+pub fn cam_rot_cam_if_in_front_car(
+  &t: &CamTrack, &r: &CameraRig, target_coors: Vec3, target_heading: F32,
+  &inp: &CamInput, time_step_sec: F32,
+) -> Bool {
+  let beta_max_speed: F32 = 0.15;
+  let beta_acceleration: F32 = 0.007;
+  let target_orientation = target_heading;
+  let forward_speed = vec3_dot(inp.target_forward, inp.move_speed);
+  let moving_forward = forward_speed > 0.02;
+  if inp.is_vehicle and inp.vehicle_is_sparrow_hunter {
+    beta_max_speed = 0.1;
+    beta_acceleration = 0.003;
+    let speed = vec3(inp.move_speed.x, inp.move_speed.y, 0.0);
+    if 50.0 * vec3_length(speed) > 3.13 {
+      target_orientation = general_atan_of_xy(speed.x, speed.y);
+    }
+  }
+  let dist = vec3_length_2d(vec3_sub(t.source, target_coors));
+  let delta_beta = cam_limit_radian_angle(target_orientation - t.beta);
+  if abs_f32(delta_beta) > PI - 160.0 * PI / 180.0 and moving_forward and r.transition_state == 0 {
+    t.fixing_beta = true;
+  }
+  if !inp.look_input_active and t.direction_was_looking != LOOKING_FORWARD {
+    r.cam_directly_behind = true;
+  }
+  if !t.fixing_beta and !r.use_transition_beta and !r.cam_directly_behind and !r.cam_directly_in_front {
+    return false;
+  }
+  let set_beta = false;
+  if r.cam_directly_behind or r.cam_directly_in_front or r.use_transition_beta {
+    set_beta = true;
+  }
+  if t.fixing_beta or set_beta {
+    let res = cam_well_buffer_me(
+      target_orientation, t.beta, t.beta_speed,
+      beta_max_speed, beta_acceleration, true, time_step_sec,
+    );
+    t.beta = res.0; t.beta_speed = res.1;
+    if r.cam_directly_behind { t.beta = target_orientation; }
+    if r.cam_directly_in_front { t.beta = target_orientation + PI; }
+    if r.use_transition_beta { t.beta = t.transition_beta; }
+    t.source.x = target_coors.x - cos_f32(t.beta) * dist;
+    t.source.y = target_coors.y - sin_f32(t.beta) * dist;
+    let rem = cam_limit_radian_angle(target_orientation - t.beta);
+    if abs_f32(rem) < 2.0 * PI / 180.0 { t.fixing_beta = false; }
+  }
+  r.cam_directly_behind = false;
+  r.cam_directly_in_front = false;
+  true
+}
+
+/// `CCam::Process_BehindCar` faithful geometry, rotation fix and collision.
 pub fn cam_process_behind_car(
   &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
   forward_speed: F32, &inp: &CamInput, time_step_sec: F32,
 ) {
+  let _ = forward_speed; // reference ignores target speed args here
   if !inp.is_vehicle { return; }
   t.fov = DEFAULT_FOV;
-  let mut_target = target_pos;
-  mut_target.z -= 0.2;
+  let target_coors = target_pos;
+  target_coors.z -= 0.2;
   t.ca_max_distance = 9.95;
   t.ca_min_distance = 8.5;
-  let dist = vec3_sub(t.source, mut_target);
-  let mut_length = vec3_length_2d(dist);
-  t.distance_before_changes = mut_length;
-  if mut_length < 0.002 { mut_length = 0.002; }
-  t.beta = atan2_f32(mut_target.y - t.source.y, mut_target.x - t.source.x);
-  // Old camera horizontal clamp.
-  if mut_length > t.ca_max_distance {
-    let ratio = t.ca_max_distance / mut_length;
-    t.source.x = mut_target.x + dist.x * ratio;
-    t.source.y = mut_target.y + dist.y * ratio;
-  } else { if mut_length < t.ca_min_distance {
-    let ratio = t.ca_min_distance / mut_length;
-    t.source.x = mut_target.x + dist.x * ratio;
-    t.source.y = mut_target.y + dist.y * ratio;
+  let dist = vec3_sub(t.source, target_coors);
+  let length0 = vec3_length_2d(dist);
+  t.distance_before_changes = length0;
+  let length = length0;
+  if length < 0.002 { length = 0.002; }
+  t.beta = general_atan_of_xy(target_coors.x - t.source.x, target_coors.y - t.source.y);
+  if length > t.ca_max_distance {
+    let ratio = t.ca_max_distance / length;
+    t.source.x = target_coors.x + dist.x * ratio;
+    t.source.y = target_coors.y + dist.y * ratio;
+  } else { if length < t.ca_min_distance {
+    let ratio = t.ca_min_distance / length;
+    t.source.x = target_coors.x + dist.x * ratio;
+    t.source.y = target_coors.y + dist.y * ratio;
   } }
-  mut_target.z += 0.8;
+  target_coors.z += 0.8;
   t.alpha = 25.0 * PI / 180.0;
-  t.source.z = mut_target.z + t.ca_max_distance * sin_f32(t.alpha);
-  // RotCamIfInFrontCar simplified: while fixing beta, buffer toward heading.
-  let delta_beta = cam_limit_radian_angle(target_heading - t.beta);
-  if abs_f32(delta_beta) > PI - 160.0 * PI / 180.0 and forward_speed > 0.02 and r.transition_state == 0 {
-    t.fixing_beta = true;
-  }
-  if t.fixing_beta or r.cam_directly_behind or r.cam_directly_in_front {
-    if r.cam_directly_behind { t.beta = target_heading + PI; }
-    else { if r.cam_directly_in_front { t.beta = target_heading; }
-    else {
-      let res = cam_well_buffer_me(target_heading, t.beta, t.beta_speed, 0.15, 0.007, true, time_step_sec);
-      t.beta = res.0; t.beta_speed = res.1;
-    } }
-    let dx = vec3_length_2d(vec3_sub(t.source, mut_target));
-    t.source.x = mut_target.x - cos_f32(t.beta) * dx;
-    t.source.y = mut_target.y - sin_f32(t.beta) * dx;
-    let rem = cam_limit_radian_angle(target_heading - t.beta);
-    if abs_f32(rem) < 2.0 * PI / 180.0 { t.fixing_beta = false; }
-    r.cam_directly_behind = false;
-    r.cam_directly_in_front = false;
-  }
-  t.target_coors_for_fudge_inter = mut_target;
-  if inp.has_avoid_hit { t.source = inp.avoid_hit_point; }
-  t.front = vec3_normalize(vec3_sub(mut_target, t.source));
+  t.source.z = target_coors.z + t.ca_max_distance * sin_f32(t.alpha);
+  let _ = cam_rot_cam_if_in_front_car(&t, &r, target_coors, target_heading, &inp, time_step_sec);
+  t.target_coors_for_fudge_inter = target_coors;
+  let orig_source = t.source;
+  t.source = cam_avoid_the_geometry(
+    &t, &r, orig_source, target_coors, t.fov, &inp, time_step_sec,
+  );
+  t.front = vec3_sub(target_coors, t.source);
   t.reset_statics = false;
   cam_get_vectors_ready_for_rw(&t);
 }
 
-/// `CCam::Process_Cam_On_A_String` partial parity: base distance from vehicle
-/// dimensions, target height offset (0.8*dimz), alpha/height buffer via
-/// WorkOutCamHeight simplified table offsets, horizontal beta tracking and
-/// reset/look vectors.  Collision/fix-obscured probes are hook-deferred.
+/// `CCam::WorkOutCamHeight` alpha offset/height buffering with explicit
+/// heli vertical-line hit hook.
+pub fn cam_work_out_cam_height(
+  &t: &CamTrack, &r: &CameraRig, target_coors: Vec3, target_heading: F32,
+  &inp: &CamInput, time_step_sec: F32,
+) {
+  if !inp.is_vehicle { return; }
+  let is_heli = inp.vehicle_is_heli;
+  let is_bike = inp.vehicle_is_bike;
+  let index = cam_vehicle_appearance_index(&inp);
+  let extra_offset = if inp.is_rc_heli { 0.2 }
+    else { if inp.is_rc_plane { 0.295 } else { 0.0 } };
+  if t.reset_statics {
+    t.alpha_offset = 0.0;
+    t.alpha_offset_speed = 0.0;
+    if r.car_zoom_indicator == CAM_ZOOM_1 {
+      t.alpha_offset = cases_alpha_offset_1(index) + extra_offset;
+    } else { if r.car_zoom_indicator == CAM_ZOOM_2 {
+      t.alpha_offset = cases_alpha_offset_2(index) + extra_offset;
+    } else { if r.car_zoom_indicator == CAM_ZOOM_3 {
+      t.alpha_offset = cases_alpha_offset_3(index) + extra_offset;
+    } } }
+  }
+  if r.car_zoom_indicator == CAM_ZOOM_1 {
+    let res = cam_well_buffer_me(
+      cases_alpha_offset_1(index) + extra_offset,
+      t.alpha_offset, t.alpha_offset_speed, 0.17, 0.08, false, time_step_sec,
+    );
+    t.alpha_offset = res.0; t.alpha_offset_speed = res.1;
+  } else { if r.car_zoom_indicator == CAM_ZOOM_2 {
+    let res = cam_well_buffer_me(
+      cases_alpha_offset_2(index) + extra_offset,
+      t.alpha_offset, t.alpha_offset_speed, 0.17, 0.08, false, time_step_sec,
+    );
+    t.alpha_offset = res.0; t.alpha_offset_speed = res.1;
+  } else { if r.car_zoom_indicator == CAM_ZOOM_3 {
+    let res = cam_well_buffer_me(
+      cases_alpha_offset_3(index) + extra_offset,
+      t.alpha_offset, t.alpha_offset_speed, 0.17, 0.08, false, time_step_sec,
+    );
+    t.alpha_offset = res.0; t.alpha_offset_speed = res.1;
+  } } }
+  let length = vec3_length_2d(vec3_sub(t.source, target_coors));
+  let fwd = inp.target_forward;
+  let car_alpha = cam_limit_radian_angle(
+    general_atan_of_xy(vec3_length_2d(fwd), fwd.z),
+  );
+  let delta_beta = cam_limit_radian_angle(t.beta - target_heading);
+  let behind_car_ness = cos_f32(delta_beta);
+  car_alpha = -car_alpha * behind_car_ness;
+  let fwd_speed = vec3_dot(inp.move_speed, fwd) * 180.0;
+  if inp.is_firetruck and inp.car_gun_fired {
+    car_alpha = 10.0 * PI / 180.0;
+  } else { if is_heli {
+    car_alpha = 0.0;
+    let heli_fwd_z = fwd.z;
+    let heli_fwd_xy = vec3_length_2d(fwd);
+    let amount = abs_f32(fwd_speed / 90.0);
+    if amount > 1.0 { amount = 1.0; }
+    if heli_fwd_xy != 0.0 or heli_fwd_z != 0.0 {
+      car_alpha = general_atan_of_xy(heli_fwd_xy, abs_f32(heli_fwd_z)) * amount;
+    }
+    if inp.heli_vertical_hit and length != 0.0 {
+      let sin_v = (
+        inp.heli_vertical_hit_z - target_coors.z - 0.2 - t.close_in_car_height_offset
+      ) / length;
+      if sin_v > 1.0 { sin_v = 1.0; }
+      if sin_v < -1.0 { sin_v = -1.0; }
+      car_alpha = asin_f32(sin_v) - t.alpha_offset;
+      if car_alpha < 0.0 { t.alpha_offset += car_alpha; }
+    }
+  } }
+  car_alpha = cam_limit_radian_angle(car_alpha);
+  if car_alpha < 0.0 { car_alpha = 0.0; }
+  if car_alpha > 89.0 * PI / 180.0 { car_alpha = 89.0 * PI / 180.0; }
+  if t.reset_statics { t.alpha = car_alpha; }
+  let target_alpha = t.alpha;
+  let delta_alpha = cam_limit_radian_angle(car_alpha - target_alpha);
+  if abs_f32(delta_alpha) > 0.0 and !r.vehicle_suspen_high { target_alpha = car_alpha; }
+  let max_speed = if is_bike or is_heli { 0.09 } else { 0.15 };
+  let acceleration = if is_bike or is_heli { 0.04 } else { 0.07 };
+  let alpha_res = cam_well_buffer_me(
+    target_alpha, t.alpha, t.alpha_speed, max_speed, acceleration, true, time_step_sec,
+  );
+  t.alpha = alpha_res.0;
+  t.alpha_speed = alpha_res.1;
+  t.source.z = target_coors.z + sin_f32(t.alpha + t.alpha_offset) * length
+    + t.close_in_car_height_offset;
+}
+
+/// `CCam::Cam_On_A_String_Unobscured`.
+pub fn cam_on_a_string_unobscured(
+  &t: &CamTrack, &r: &CameraRig, target_coors: Vec3, base_dist: F32, &inp: &CamInput,
+) {
+  let extra_dist = if inp.is_rc_heli { 6.0 }
+    else { if inp.is_rc_plane { 9.5 } else { 0.0 } };
+  t.ca_max_distance = base_dist + 0.1 + r.car_zoom_value_smooth + extra_dist;
+  let ca_min = base_dist * 0.6;
+  if ca_min > 3.5 { ca_min = 3.5; }
+  if ca_min > t.ca_max_distance { ca_min = t.ca_max_distance - 0.05; }
+  t.ca_min_distance = ca_min;
+  let dist = vec3_sub(t.source, target_coors);
+  if t.reset_statics {
+    t.source = vec3_add(target_coors, vec3_scale(dist, t.ca_max_distance + 1.0));
+  }
+  dist = vec3_sub(t.source, target_coors);
+  let length = vec3_length_2d(dist);
+  if length < 0.001 {
+    let forward = inp.target_forward;
+    forward.z = 0.0;
+    let fl = vec3_length(forward);
+    if fl > 0.00001 { forward = vec3_scale(forward, 1.0 / fl); }
+    else { forward = vec3(0.0, 1.0, 0.0); }
+    t.source = vec3_sub(target_coors, vec3_scale(forward, t.ca_max_distance));
+    dist = vec3_sub(t.source, target_coors);
+    length = vec3_length_2d(dist);
+  }
+  if length > t.ca_max_distance {
+    t.source.x = target_coors.x + dist.x / length * t.ca_max_distance;
+    t.source.y = target_coors.y + dist.y / length * t.ca_max_distance;
+  } else { if length < t.ca_min_distance {
+    t.source.x = target_coors.x + dist.x / length * t.ca_min_distance;
+    t.source.y = target_coors.y + dist.y / length * t.ca_min_distance;
+  } }
+}
+
+pub fn cam_fix_cam_when_obscured_by_vehicle(
+  &t: &CamTrack, target_coors: Vec3, &inp: &CamInput, time_step_sec: F32,
+) {
+  let height_target: F32 = 0.0;
+  if inp.obscured_has_hit {
+    height_target = inp.obscured_box_max_z + 1.0
+      + target_coors.z - t.source.z;
+    if height_target < 0.0 { height_target = 0.0; }
+  }
+  let res = cam_well_buffer_me(
+    height_target, t.height_fixer_cars_obscuring,
+    t.height_fixer_cars_obscuring_speed, 0.2, 0.025, false, time_step_sec,
+  );
+  t.height_fixer_cars_obscuring = res.0;
+  t.height_fixer_cars_obscuring_speed = res.1;
+  t.source.z += t.height_fixer_cars_obscuring;
+}
+
+/// `CCam::Process_Cam_On_A_String` faithful vehicle chase processor.
 pub fn cam_process_cam_on_a_string(
   &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
   &inp: &CamInput, time_step_sec: F32,
@@ -733,103 +1475,376 @@ pub fn cam_process_cam_on_a_string(
     t.tilt_speed = 0.0;
   }
   let dims = vec3(inp.dim_x, inp.dim_y, inp.dim_z);
-  let mut_base_dist = vec3_length(dims);
-  if inp.vehicle_is_bike { mut_base_dist *= 1.45; }
-  let mut_target = target_pos;
-  if inp.vehicle_is_heli {
-    mut_target.x += inp.target_up.x * 0.6 * inp.dim_z;
-    mut_target.y += inp.target_up.y * 0.6 * inp.dim_z;
-    mut_target.z += inp.target_up.z * 0.6 * inp.dim_z;
+  let base_dist = vec3_length(dims);
+  if inp.vehicle_is_bike { base_dist *= 1.45; }
+  let target_coors = target_pos;
+  if inp.vehicle_is_heli and !inp.vehicle_is_remote {
+    target_coors.x += 0.6 * inp.target_up.x * dims.z;
+    target_coors.y += 0.6 * inp.target_up.y * dims.z;
+    target_coors.z += 0.6 * inp.target_up.z * dims.z;
   } else {
-    mut_target.z += 0.8 * inp.dim_z;
+    target_coors.z += 0.8 * dims.z;
   }
-  t.beta = cam_limit_radian_angle(atan2_f32(mut_target.y - t.source.y, mut_target.x - t.source.x));
+  t.beta = general_atan_of_xy(target_coors.x - t.source.x, target_coors.y - t.source.y);
   t.alpha = cam_limit_radian_angle(t.alpha);
-  t.distance_before_changes = vec3_length_2d(vec3_sub(t.source, mut_target));
+  t.beta = cam_limit_radian_angle(t.beta);
 
-  let appearance = if inp.vehicle_is_bike { 1 } else { if inp.vehicle_is_heli { 2 } else { 0 } };
-  let extra_dist = 0.0;
-  t.ca_max_distance = mut_base_dist + 0.1 + r.car_zoom_value_smooth + extra_dist;
-  t.ca_min_distance = mut_base_dist * 0.6;
-  if t.ca_min_distance > 3.5 { t.ca_min_distance = 3.5; }
-  if t.ca_min_distance > t.ca_max_distance { t.ca_min_distance = t.ca_max_distance - 0.05; }
-  let mut_source = t.source;
-  if t.reset_statics {
-    let dist = vec3_sub(mut_source, mut_target);
-    mut_source = vec3_add(mut_target, vec3_scale(dist, t.ca_max_distance + 1.0));
-    if vec3_length_2d(vec3_sub(mut_source, mut_target)) < 0.001 {
-      let fwd0 = inp.target_forward;
-      let flat = vec3_normalize(vec3(fwd0.x, fwd0.y, 0.0));
-      mut_source = vec3_sub(mut_target, vec3_scale(flat, t.ca_max_distance));
+  if inp.is_firetruck and inp.car_gun_fired and vec3_length_2d(inp.move_speed) < 0.01 {
+    let target_beta = atan2_f32(-inp.target_forward.x, inp.target_forward.y)
+      - inp.firetruck_car_gun_lr + HALF_PI;
+    let target_beta_lim = cam_limit_radian_angle(target_beta);
+    let delta_beta = target_beta_lim - t.beta;
+    if delta_beta > PI { delta_beta -= TWO_PI; }
+    else { if delta_beta < -PI { delta_beta += TWO_PI; } }
+    let dist = vec3_length(vec3_sub(target_coors, t.source));
+    let clamped = delta_beta;
+    if clamped > 0.8 { clamped = 0.8; }
+    if clamped < -0.8 { clamped = -0.8; }
+    dist = 0.1 * dist * clamped;
+    let cross = vec3_cross(t.front, vec3(0.0, 0.0, 1.0));
+    t.source = vec3_add(t.source, vec3_scale(cross, dist));
+  }
+
+  t.distance_before_changes = vec3_length_2d(vec3_sub(t.source, target_coors));
+  cam_on_a_string_unobscured(&t, &r, target_coors, base_dist, &inp);
+  cam_work_out_cam_height(&t, &r, target_coors, target_heading, &inp, time_step_sec);
+  let _ = cam_rot_cam_if_in_front_car(&t, &r, target_coors, target_heading, &inp, time_step_sec);
+  cam_fix_cam_when_obscured_by_vehicle(&t, target_coors, &inp, time_step_sec);
+  t.target_coors_for_fudge_inter = target_coors;
+  let orig_source = t.source;
+  let avoid_target = if inp.camo_string_clear_to_target { target_coors } else { target_pos };
+  t.source = cam_avoid_the_geometry(
+    &t, &r, orig_source, avoid_target, t.fov, &inp, time_step_sec,
+  );
+  t.front = vec3_normalize(vec3_sub(target_coors, t.source));
+
+  let appearance = cam_vehicle_appearance_index(&inp);
+  // Tilt tables in reference are indexed by appearance (car,bike,heli,plane,boat).
+  let tilt_top = if appearance == 0 { 0.035 } else { if appearance == 1 { 0.035 }
+    else { if appearance == 2 { 0.001 } else { if appearance == 3 { 0.005 } else { 0.035 } } } };
+  let tilt_step = if appearance == 0 { 0.016 } else { if appearance == 1 { 0.016 }
+    else { if appearance == 2 { 0.0002 } else { if appearance == 3 { 0.0014 } else { 0.016 } } } };
+  let tilt_overshoot = if appearance == 0 { 1.05 } else { if appearance == 1 { 1.05 }
+    else { if appearance == 2 { 0.0 } else { if appearance == 3 { 0.0 } else { 1.0 } } } };
+
+  if inp.vehicle_is_heli {
+    let target_tilt = vec3_dot(t.front, inp.move_speed);
+    let up_raw = inp.target_up;
+    let up_len = vec3_length(up_raw);
+    let up_target = if up_len > 0.00001 { vec3_scale(up_raw, 1.0 / up_len) } else { vec3(0.0, 0.0, 1.0) };
+    let dir: F32 = if target_tilt < 0.0 { -1.0 } else { 1.0 };
+    if t.tilt != 0.0 {
+      target_tilt += tilt_overshoot * target_tilt / t.tilt * dir;
     }
-    let dist0 = vec3_sub(mut_source, mut_target);
-    let len2 = vec3_length_2d(dist0);
-    if len2 > t.ca_max_distance {
-      mut_source.x = mut_target.x + dist0.x / len2 * t.ca_max_distance;
-      mut_source.y = mut_target.y + dist0.y / len2 * t.ca_max_distance;
-    } else { if len2 < t.ca_min_distance {
-      mut_source.x = mut_target.x + dist0.x / len2 * t.ca_min_distance;
-      mut_source.y = mut_target.y + dist0.y / len2 * t.ca_min_distance;
-    } }
+    let res = cam_well_buffer_me(
+      target_tilt, t.tilt, t.tilt_speed, tilt_top, tilt_step, false, time_step_sec,
+    );
+    t.tilt = res.0; t.tilt_speed = res.1;
+    let up = vec3_sub(
+      vec3(0.0, 0.0, 1.0),
+      vec3_scale(vec3_sub(vec3(0.0, 0.0, 1.0), up_target), t.tilt),
+    );
+    up = vec3_normalize(up);
+    t.front = vec3_normalize(t.front);
+    let left = vec3_cross(up, t.front);
+    up = vec3_normalize(vec3_cross(t.front, left));
+    t.up = up;
   } else {
-    let dist0 = vec3_sub(mut_source, mut_target);
-    let len2 = vec3_length_2d(dist0);
-    if len2 > t.ca_max_distance {
-      mut_source.x = mut_target.x + dist0.x / len2 * t.ca_max_distance;
-      mut_source.y = mut_target.y + dist0.y / len2 * t.ca_max_distance;
-    } else { if len2 < t.ca_min_distance {
-      mut_source.x = mut_target.x + dist0.x / len2 * t.ca_min_distance;
-      mut_source.y = mut_target.y + dist0.y / len2 * t.ca_min_distance;
-    } }
+    let target_roll: F32 = 0.0;
+    let fwd_speed = 180.0 * vec3_dot(inp.move_speed, inp.target_forward);
+    if fwd_speed > 210.0 { fwd_speed = 210.0; }
+    if inp.dpad_left or inp.dpad_right {
+      if inp.dpad_left {
+        target_roll = 10.0 * PI / 180.0 * tilt_overshoot + t.max_role_angle;
+      } else {
+        target_roll = -(10.0 * PI / 180.0 * tilt_overshoot + t.max_role_angle);
+      }
+    } else {
+      target_roll = inp.left_stick_x / 128.0 * fwd_speed / 210.0;
+      target_roll *= 10.0 * PI / 180.0 * tilt_overshoot + t.max_role_angle;
+    }
+    let fwd_raw = inp.target_forward;
+    let fl = vec3_length(fwd_raw);
+    let fwd_target = if fl > 0.00001 { vec3_scale(fwd_raw, 1.0 / fl) } else { vec3(0.0, 1.0, 0.0) };
+    let dot_v = vec3_dot(fwd_target, t.front);
+    if dot_v < 0.0 { dot_v = -dot_v; }
+    if dot_v > 1.0 { dot_v = 1.0; }
+    let angle_diff = acos_f32(dot_v);
+    target_roll *= fwd_speed / 210.0 * sin_f32(angle_diff);
+    let res = cam_well_buffer_me(
+      target_roll, t.roll, t.roll_speed, 0.15, 0.07, false, time_step_sec,
+    );
+    t.roll = res.0; t.roll_speed = res.1;
+    let up = vec3(cos_f32(t.roll + HALF_PI), 0.0, sin_f32(t.roll + HALF_PI));
+    up = vec3_normalize(up);
+    t.front = vec3_normalize(t.front);
+    let left = vec3_cross(up, t.front);
+    left = vec3_normalize(left);
+    t.up = vec3_normalize(vec3_cross(t.front, left));
   }
-
-  // WorkOutCamHeight
-  let target_alpha_offset = if r.car_zoom_indicator == CAM_ZOOM_1 { cases_alpha_offset_1(appearance) }
-    else { if r.car_zoom_indicator == CAM_ZOOM_2 { cases_alpha_offset_2(appearance) }
-    else { if r.car_zoom_indicator == CAM_ZOOM_3 { cases_alpha_offset_3(appearance) } else { 0.0 } } };
-  if t.reset_statics {
-    t.alpha_offset = target_alpha_offset;
-    t.alpha_offset_speed = 0.0;
-  }
-  let off_res = cam_well_buffer_me(target_alpha_offset, t.alpha_offset, t.alpha_offset_speed, 0.17, 0.08, false, time_step_sec);
-  t.alpha_offset = off_res.0; t.alpha_offset_speed = off_res.1;
-
-  let height_len = vec3_length_2d(vec3_sub(mut_source, mut_target));
-  let fwd = inp.target_forward;
-  let fwd_len2 = vec3_length_2d(fwd);
-  let mut_car_alpha = atan2_f32(fwd.z, fwd_len2);
-  mut_car_alpha = cam_limit_radian_angle(mut_car_alpha);
-  let mut_dbeta = cam_limit_radian_angle(t.beta - target_heading);
-  let behind = cos_f32(mut_dbeta);
-  mut_car_alpha = -mut_car_alpha * behind;
-  if inp.vehicle_is_heli { mut_car_alpha = 0.0; }
-  mut_car_alpha = cam_limit_radian_angle(mut_car_alpha);
-  if mut_car_alpha < 0.0 { mut_car_alpha = 0.0; }
-  if mut_car_alpha > 89.0 * PI / 180.0 { mut_car_alpha = 89.0 * PI / 180.0; }
-  if t.reset_statics { t.alpha = mut_car_alpha; }
-  let max_sp = if inp.vehicle_is_bike or inp.vehicle_is_heli { 0.09 } else { 0.15 };
-  let accel = if inp.vehicle_is_bike or inp.vehicle_is_heli { 0.04 } else { 0.07 };
-  let alpha_res = cam_well_buffer_me(mut_car_alpha, t.alpha, t.alpha_speed, max_sp, accel, true, time_step_sec);
-  t.alpha = alpha_res.0; t.alpha_speed = alpha_res.1;
-  mut_source.z = mut_target.z + sin_f32(t.alpha + t.alpha_offset) * height_len + t.close_in_car_height_offset;
-  if inp.has_avoid_hit { mut_source = inp.avoid_hit_point; }
-  t.source = mut_source;
-  t.target_coors_for_fudge_inter = mut_target;
-  t.front = vec3_normalize(vec3_sub(mut_target, t.source));
   t.reset_statics = false;
+}
+
+/// `CCam::Process_1stPerson` (ped head/ducking/collision and vehicle seat).
+pub fn cam_process_first_person(
+  &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
+  &inp: &CamInput, time_step_sec: F32,
+) {
+  t.fov = DEFAULT_FOV;
+  if t.reset_statics {
+    t.beta = target_heading;
+    t.alpha = 0.0;
+    t.initial_player_orientation = target_heading;
+    if inp.is_ped {
+      t.beta = inp.ped_rotation_cur + HALF_PI;
+      t.alpha = 0.0;
+      t.initial_player_orientation = inp.ped_rotation_cur + HALF_PI;
+    }
+    r.avoid_geometry_probs_timer = 0.0;
+    t.dont_look_through_world_fixer = 0.0;
+  }
+  if inp.is_ped {
+    if t.reset_statics {
+      t.beta = inp.ped_rotation_cur + HALF_PI;
+      t.alpha = 0.0;
+      t.initial_player_orientation = inp.ped_rotation_cur + HALF_PI;
+      t.first_person_failed_test = false;
+      t.collision_checks_on = true;
+      t.reset_statics = false;
+    }
+    let source = if inp.has_ped_head {
+      inp.ped_head_pos
+    } else {
+      vec3(target_pos.x, target_pos.y, target_pos.z + 0.75)
+    };
+    source.z += 0.1;
+    if inp.ped_is_ducking {
+      source.x -= 0.5 * inp.target_forward.x;
+      source.y -= 0.5 * inp.target_forward.y;
+      source.x -= 0.18 * inp.target_right.x;
+      source.y -= 0.18 * inp.target_right.y;
+    } else {
+      source.x -= 0.3 * inp.target_forward.x;
+      source.y -= 0.3 * inp.target_forward.y;
+    }
+    t.source = source;
+    let look_lr = -inp.look_left_right;
+    let look_ud = inp.look_up_down;
+    let xdir: F32 = if look_lr < 0.0 { -1.0 } else { 1.0 };
+    let ydir: F32 = if look_ud < 0.0 { -1.0 } else { 1.0 };
+    let lr_n = look_lr / 100.0;
+    let ud_n = look_ud / 150.0;
+    t.beta += lr_n * lr_n * xdir * 0.8 / 14.0 * t.fov / 80.0 * time_step_sec;
+    t.alpha += ud_n * ud_n * ydir * 1.0 / 14.0 * t.fov / 80.0 * time_step_sec;
+    t.beta = cam_limit_radian_angle(t.beta);
+    if t.alpha > 60.0 * PI / 180.0 { t.alpha = 60.0 * PI / 180.0; }
+    else { if t.alpha < -89.5 * PI / 180.0 { t.alpha = -89.5 * PI / 180.0; } }
+    let target = vec3(
+      t.source.x + 3.0 * cos_f32(t.alpha) * cos_f32(t.beta),
+      t.source.y + 3.0 * cos_f32(t.alpha) * sin_f32(t.beta),
+      t.source.z + 3.0 * sin_f32(t.alpha),
+    );
+    t.front = vec3_normalize(vec3_sub(target, t.source));
+    t.source = vec3_add(t.source, vec3_scale(t.front, 0.4));
+    if t.collision_checks_on {
+      if inp.los_fail_main {
+        r.near_clip_z = 0.4;
+        t.first_person_failed_test = true;
+      } else { if inp.los_fail_left {
+        r.near_clip_z = 0.4;
+        t.first_person_failed_test = true;
+      } else { if inp.los_fail_right {
+        r.near_clip_z = 0.4;
+        t.first_person_failed_test = true;
+      } else {
+        t.first_person_failed_test = false;
+      } } }
+    }
+    if t.first_person_failed_test { r.near_clip_z = 0.4; }
+    t.source = vec3_sub(t.source, vec3_scale(t.front, 0.4));
+    cam_get_vectors_ready_for_rw(&t);
+    let rotation = general_atan_of_xy(t.front.x, t.front.y) - HALF_PI;
+    inp.output_ped_rotation = rotation;
+    inp.output_ped_rotation_cur = rotation;
+  } else { if inp.is_vehicle {
+    if t.reset_statics {
+      t.collision_checks_on = true;
+      t.reset_statics = false;
+    }
+    let campos = inp.seat_pos;
+    campos.x = 0.0;
+    campos.y += 0.08;
+    campos.z += 0.62;
+    t.fov = 60.0;
+    let source = vec3_add(target_pos, campos);
+    if inp.vehicle_is_boat {
+      source.z += 0.5;
+    } else { if inp.vehicle_is_bike and inp.has_ped_neck {
+      let neck = vec3_add(inp.ped_neck_pos, vec3_scale(inp.move_speed, time_step_sec));
+      source.z = neck.z + 0.15;
+    } }
+    if inp.vehicle_is_upside_down {
+      if t.dont_look_through_world_fixer < 0.5 {
+        t.dont_look_through_world_fixer += 0.03;
+      } else { t.dont_look_through_world_fixer = 0.5; }
+    } else {
+      if t.dont_look_through_world_fixer < 0.0 {
+        t.dont_look_through_world_fixer += 0.03;
+      } else { t.dont_look_through_world_fixer = 0.0; }
+    }
+    source.z += t.dont_look_through_world_fixer;
+    t.source = source;
+    t.front = vec3_normalize(inp.seat_forward);
+    t.up = vec3_normalize(inp.seat_up);
+    let right = vec3_normalize(vec3_cross(t.front, t.up));
+    t.up = vec3_normalize(vec3_cross(right, t.front));
+    t.reset_statics = false;
+  } else {
+    t.reset_statics = false;
+  } }
+}
+
+/// `CCam::Process_Sniper` with explicit head/zoom/LOS hooks.
+pub fn cam_process_sniper(
+  &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
+  &inp: &CamInput, time_step_sec: F32,
+) {
+  let _ = target_heading;
+  if !inp.is_ped { return; }
+  let target_coors = target_pos;
+  if t.reset_statics {
+    t.beta = inp.ped_rotation_cur + HALF_PI;
+    t.alpha = 0.0;
+    t.initial_player_orientation = inp.ped_rotation_cur + HALF_PI;
+    t.sniper_failed_test = false;
+    t.collision_checks_on = true;
+    t.fov_speed = 0.0;
+    t.sniper_target_fov = t.fov;
+    t.reset_statics = false;
+  }
+  let back_offset: F32 = if inp.ped_is_ducking { 0.8 } else { 0.19 };
+  let source = if inp.has_ped_head {
+    inp.ped_head_pos
+  } else {
+    vec3(target_pos.x, target_pos.y, target_pos.z + 0.75)
+  };
+  source.z += 0.1;
+  if inp.ped_is_ducking {
+    source.x -= 0.5 * inp.target_forward.x;
+    source.y -= 0.5 * inp.target_forward.y;
+    source.x -= 0.18 * inp.target_right.x;
+    source.y -= 0.18 * inp.target_right.y;
+  } else {
+    source.x -= back_offset * inp.target_forward.x;
+    source.y -= back_offset * inp.target_forward.y;
+  }
+  t.source = source;
+
+  let use_mouse = inp.mouse_x != 0.0 or inp.mouse_y != 0.0;
+  let look_lr: F32 = 0.0;
+  let look_ud: F32 = 0.0;
+  if use_mouse {
+    look_lr = -3.0 * inp.mouse_x;
+    look_ud = 4.0 * inp.mouse_y;
+  } else {
+    look_lr = -inp.look_left_right;
+    look_ud = inp.look_up_down;
+  }
+  if use_mouse {
+    t.beta += r.mouse_accel_horizontal * look_lr * t.fov / 80.0;
+    t.alpha += r.mouse_accel_vertical * look_ud * t.fov / 80.0;
+  } else {
+    let xdir: F32 = if look_lr < 0.0 { -1.0 } else { 1.0 };
+    let ydir: F32 = if look_ud < 0.0 { -1.0 } else { 1.0 };
+    let lr_n = look_lr / 100.0;
+    let ud_n = look_ud / 150.0;
+    t.beta += lr_n * lr_n * xdir * 0.8 / 14.0 * t.fov / 80.0 * time_step_sec;
+    t.alpha += ud_n * ud_n * ydir * 1.0 / 14.0 * t.fov / 80.0 * time_step_sec;
+  }
+  t.beta = cam_limit_radian_angle(t.beta);
+  if t.alpha > 60.0 * PI / 180.0 { t.alpha = 60.0 * PI / 180.0; }
+  else { if t.alpha < -89.5 * PI / 180.0 { t.alpha = -89.5 * PI / 180.0; } }
+  target_coors.x = 3.0 * cos_f32(t.alpha) * cos_f32(t.beta) + t.source.x;
+  target_coors.y = 3.0 * cos_f32(t.alpha) * sin_f32(t.beta) + t.source.y;
+  target_coors.z = 3.0 * sin_f32(t.alpha) + t.source.z;
+
+  let use_mouse_zoom = false;
+  if inp.sniper_mouse_wheel_bound and inp.sniper_mouse_wheel {
+    if inp.sniper_zoom_in {
+      t.sniper_target_fov = t.fov - 10.0;
+      use_mouse_zoom = true;
+    }
+    if inp.sniper_zoom_out {
+      t.sniper_target_fov = t.fov + 10.0;
+      use_mouse_zoom = true;
+    }
+  }
+  if (inp.sniper_zoom_in or inp.sniper_zoom_out) and !use_mouse_zoom {
+    let factor = (255.0 * time_step_sec + 10000.0) / 10000.0;
+    if inp.sniper_zoom_out {
+      t.fov *= factor;
+      t.sniper_target_fov = t.fov;
+      t.fov_speed = 0.0;
+    } else {
+      t.fov /= factor;
+      t.sniper_target_fov = t.fov;
+      t.fov_speed = 0.0;
+    }
+  } else {
+    if abs_f32(t.sniper_target_fov - t.fov) > 0.5 {
+      let res = cam_well_buffer_me(
+        t.sniper_target_fov, t.fov, t.fov_speed, 0.5, 0.25, false, time_step_sec,
+      );
+      t.fov = res.0; t.fov_speed = res.1;
+    } else {
+      t.fov_speed = 0.0;
+    }
+  }
+  r.blur_red = 180; r.blur_green = 255; r.blur_blue = 180;
+  r.motion_blur = 120; r.blur_type = MOTION_BLUR_SNIPER;
+  if t.fov > DEFAULT_FOV { t.fov = DEFAULT_FOV; }
+  if t.mode == MODE_CAMERA {
+    if t.fov < 3.0 { t.fov = 3.0; }
+  } else {
+    if t.fov < 15.0 { t.fov = 15.0; }
+  }
+  t.front = vec3_normalize(vec3_sub(target_coors, t.source));
+  t.source = vec3_add(t.source, vec3_scale(t.front, 0.4));
+  if t.collision_checks_on {
+    if inp.los_fail_main {
+      r.near_clip_z = 0.4;
+      t.sniper_failed_test = true;
+    } else { if inp.los_fail_left {
+      r.near_clip_z = 0.4;
+      t.sniper_failed_test = true;
+    } else { if inp.los_fail_right {
+      r.near_clip_z = 0.4;
+      t.sniper_failed_test = true;
+    } else {
+      t.sniper_failed_test = false;
+    } } }
+  }
+  if t.sniper_failed_test {
+    r.near_clip_z = 0.4;
+  } else { if t.mode == MODE_CAMERA {
+    let f = t.fov;
+    if f > 15.0 { f = 15.0; }
+    r.near_clip_z = ((15.0 - f) * 0.15 + 1.0) * DEFAULT_NEAR;
+  } }
+  t.source = vec3_sub(t.source, vec3_scale(t.front, 0.4));
   cam_get_vectors_ready_for_rw(&t);
+  let rotation = general_atan_of_xy(t.front.x, t.front.y) - HALF_PI;
+  inp.output_ped_rotation = rotation;
+  inp.output_ped_rotation_cur = rotation;
 }
 
 fn cases_alpha_offset_1(app: N32) -> F32 {
-  // ZmOneAlphaOffset[] = { -0.01, 0.1, 0.125, -0.1, -0.06 }
   if app == 1 { 0.1 } else { if app == 2 { 0.125 } else { if app == 3 { -0.1 } else { if app == 4 { -0.06 } else { -0.01 } } } }
 }
 fn cases_alpha_offset_2(app: N32) -> F32 {
-  // ZmTwoAlphaOffset[] = { 0.045, 0.12, 0.045, 0.045, -0.035 }
   if app == 1 { 0.12 } else { if app == 4 { -0.035 } else { if app == 2 or app == 3 { 0.045 } else { 0.045 } } }
 }
 fn cases_alpha_offset_3(app: N32) -> F32 {
-  // ZmThreeAlphaOffset[] = { 0.005, 0.005, 0.15, 0.005, 0.12 }
   if app == 2 { 0.15 } else { if app == 4 { 0.12 } else { 0.005 } }
 }
 
@@ -840,130 +1855,13 @@ pub fn cam_process_fixed(&t: &CamTrack, &r: &CameraRig, target_pos: Vec3) {
   t.front = vec3_normalize(vec3_sub(target_pos, t.source));
   t.target_coors_for_fudge_inter = target_pos;
   cam_get_vectors_ready_for_rw(&t);
-  let mut_up = vec3_add(vec3(0.0, 0.0, 1.0), t.cam_fixed_mode_up_offset);
-  mut_up = vec3_normalize(mut_up);
-  t.up = mut_up;
-  let mut_right = vec3_normalize(vec3_cross(t.front, t.up));
-  t.up = vec3_cross(mut_right, t.front);
+  let up = vec3_add(vec3(0.0, 0.0, 1.0), t.cam_fixed_mode_up_offset);
+  up = vec3_normalize(up);
+  t.up = up;
+  let right = vec3_normalize(vec3_cross(t.front, t.up));
+  t.up = vec3_cross(right, t.front);
   t.fov = DEFAULT_FOV;
   if r.use_special_fov_train { t.fov = r.fov_for_train; }
-}
-
-/// `CCam::Process_1stPerson` (ped head approximation and vehicle seat path
-/// using explicit seat/matrix data).
-pub fn cam_process_first_person(
-  &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
-  &inp: &CamInput, time_step_sec: F32,
-) {
-  let back_offset = 0.3;
-  t.fov = DEFAULT_FOV;
-  if inp.is_ped {
-    if t.reset_statics {
-      t.beta = target_heading + HALF_PI; // PED rotation approximation
-      t.alpha = 0.0;
-      t.initial_player_orientation = target_heading + HALF_PI;
-      t.collision_checks_on = true;
-      t.reset_statics = false;
-    }
-    // source = head (target pos + 0.75z) - 0.3*forward (no IK skeleton hook)
-    let mut_source = vec3_add(target_pos, vec3(0.0, 0.0, 0.75 + 0.1));
-    mut_source.x -= back_offset * inp.target_forward.x;
-    mut_source.y -= back_offset * inp.target_forward.y;
-    t.source = mut_source;
-    let look_lr = -inp.look_left_right;
-    let look_ud = inp.look_up_down;
-    let mut_beta = t.beta;
-    let mut_alpha = t.alpha;
-    if look_lr != 0.0 {
-      let xdir = if look_lr < 0.0 { -1.0 } else { 1.0 };
-      let v = look_lr / 100.0;
-      mut_beta += v * v * xdir * 0.8 / 14.0 * t.fov / 80.0 * time_step_sec;
-    }
-    if look_ud != 0.0 {
-      let ydir = if look_ud < 0.0 { -1.0 } else { 1.0 };
-      let v = look_ud / 150.0;
-      mut_alpha += v * v * ydir * 1.0 / 14.0 * t.fov / 80.0 * time_step_sec;
-    }
-    mut_beta = cam_limit_radian_angle(mut_beta);
-    if mut_alpha > 60.0 * PI / 180.0 { mut_alpha = 60.0 * PI / 180.0; }
-    if mut_alpha < -89.5 * PI / 180.0 { mut_alpha = -89.5 * PI / 180.0; }
-    t.beta = mut_beta; t.alpha = mut_alpha;
-    let target = vec3(
-      target_pos.x + 3.0 * cos_f32(t.alpha) * cos_f32(t.beta) + (mut_source.x - target_pos.x),
-      target_pos.y + 3.0 * cos_f32(t.alpha) * sin_f32(t.beta) + (mut_source.y - target_pos.y),
-      mut_source.z + 3.0 * sin_f32(t.alpha),
-    );
-    t.front = vec3_normalize(vec3_sub(target, mut_source));
-    t.source = vec3_add(t.source, vec3_scale(t.front, 0.4));
-    cam_get_vectors_ready_for_rw(&t);
-    t.source = vec3_sub(t.source, vec3_scale(t.front, 0.4));
-  } else { if inp.is_vehicle {
-    if t.reset_statics {
-      t.collision_checks_on = true;
-      t.reset_statics = false;
-    }
-    let mut_campos = inp.seat_pos;
-    mut_campos.x = 0.0;
-    mut_campos.y += 0.08;
-    mut_campos.z += 0.62;
-    t.fov = 60.0;
-    let mut_source = vec3_add(target_pos, mut_campos);
-    if inp.vehicle_is_boat { mut_source.z += 0.5; }
-    t.source = mut_source;
-    t.front = vec3_normalize(inp.seat_forward);
-    t.up = vec3_normalize(inp.seat_up);
-    let mut_right = vec3_normalize(vec3_cross(t.front, t.up));
-    t.up = vec3_normalize(vec3_cross(mut_right, t.front));
-    t.reset_statics = false;
-  } }
-}
-
-/// `CCam::Process_Sniper` subset: same head/back offset and look-around math
-/// as 1st person, with FOV zoom/clip hooks deferred (look SR relative).
-pub fn cam_process_sniper(
-  &t: &CamTrack, &r: &CameraRig, target_pos: Vec3, target_heading: F32,
-  &inp: &CamInput, time_step_sec: F32,
-) {
-  if !inp.is_ped { return; }
-  if t.reset_statics {
-    t.beta = target_heading + HALF_PI;
-    t.alpha = 0.0;
-    t.initial_player_orientation = target_heading + HALF_PI;
-    t.collision_checks_on = true;
-    t.fov_speed = 0.0;
-    t.reset_statics = false;
-  }
-  let back_offset = 0.19;
-  let mut_source = vec3_add(target_pos, vec3(0.0, 0.0, 0.85));
-  mut_source.x -= back_offset * inp.target_forward.x;
-  mut_source.y -= back_offset * inp.target_forward.y;
-  t.source = mut_source;
-  let use_mouse = inp.mouse_x != 0.0 or inp.mouse_y != 0.0;
-  let look_lr = -3.0 * inp.mouse_x + (-inp.look_left_right);
-  let look_ud = 4.0 * inp.mouse_y + inp.look_up_down;
-  if use_mouse {
-    t.beta += r.mouse_accel_horizontal * look_lr * t.fov / 80.0;
-    t.alpha += r.mouse_accel_vertical * look_ud * t.fov / 80.0;
-  } else {
-    let lr = if look_lr < 0.0 { -1.0 } else { 1.0 };
-    let ud = if look_ud < 0.0 { -1.0 } else { 1.0 };
-    let a = look_lr / 100.0;
-    let b = look_ud / 150.0;
-    t.beta += a * a * lr * 0.8 / 14.0 * t.fov / 80.0 * time_step_sec;
-    t.alpha += b * b * ud * 1.0 / 14.0 * t.fov / 80.0 * time_step_sec;
-  }
-  t.beta = cam_limit_radian_angle(t.beta);
-  if t.alpha > 60.0 * PI / 180.0 { t.alpha = 60.0 * PI / 180.0; }
-  if t.alpha < -89.5 * PI / 180.0 { t.alpha = -89.5 * PI / 180.0; }
-  let target = vec3(
-    t.source.x + 3.0 * cos_f32(t.alpha) * cos_f32(t.beta),
-    t.source.y + 3.0 * cos_f32(t.alpha) * sin_f32(t.beta),
-    t.source.z + 3.0 * sin_f32(t.alpha),
-  );
-  t.front = vec3_normalize(vec3_sub(target, t.source));
-  t.target_coors_for_fudge_inter = target;
-  cam_get_vectors_ready_for_rw(&t);
-  r.near_clip_z = 0.05;
 }
 
 /// `CCam::LookBehind`.
@@ -1085,22 +1983,16 @@ pub fn cam_track_process(
     }
   }
 
+  cam_process_special_height_routines(&t, &r, target_pos, &inp);
   let target_to_cam = vec3_sub(t.source, t.target_coors_for_fudge_inter);
   let dist_on_ground = vec3_length_2d(target_to_cam);
-  t.true_beta = atan2_f32(target_to_cam.y, target_to_cam.x);
-  t.true_alpha = atan2_f32(target_to_cam.z, dist_on_ground);
+  t.true_beta = general_atan_of_xy(target_to_cam.x, target_to_cam.y);
+  t.true_alpha = general_atan_of_xy(dist_on_ground, target_to_cam.z);
   t.source_before_look_behind = t.source;
 
-  // Look-behind/left/right inputs: only active cam side effects on rig flags.
-  if inp.is_vehicle and (mode == MODE_CAM_ON_A_STRING or mode == MODE_1STPERSON
-    or mode == MODE_BEHINDBOAT or mode == MODE_BEHINDCAR) {
-    let disable_lr = inp.vehicle_is_heli; // reference also checks MI_RCBARON
-    if inp.look_left_right < -0.5 { // look behind analog approximation via input flag
-      // caller sets look_left_right < -0.5? better dedicated fields absent;
-    }
-    // Direction flags default forward; detailed input mapping is deferred to
-    // the caller marking CamInput (see cam_track_apply_look_input).
-  }
+  // Look-behind/left/right are dispatched explicitly by
+  // cam_track_apply_look_input; mode processors only mirror the reference
+  // true-beta/true-alpha statistics and source restoration tail here.
   if inp.is_vehicle and t.direction_was_looking != LOOKING_FORWARD
     and t.mode != MODE_TOP_DOWN_PED {
     // Restore source for look direction (Camera::Process tail behavior).
@@ -1142,30 +2034,42 @@ pub fn camera_rig_process_frame(
 ) -> Vec3 {
   r.just_switched = false;
   r.real_previous_camera_position = r.previous_camera_position;
+  r.near_clip_z = DEFAULT_NEAR;
   let t = r.cams.get(r.active_cam).assume();
   cam_track_process(&t, &r, target_pos, target_heading, forward_speed, &inp, time_step_sec, now_ms);
   r.cams.at(r.active_cam).assume().* = t;
 
-  // Update current camera view matrix from active track vectors.
-  let m = camera_rig_build_view_matrix(&r);
+  // Update current camera view matrix from active track vectors (applying
+  // AvoidTheGeometry's clear-geometry push-out only to the rendered matrix).
+  let active = r.cams.get(r.active_cam).assume();
+  let cam_source = if r.move_cam_to_avoid_geom {
+    vec3_add(active.source, r.clear_geometry_vec)
+  } else { active.source };
+  let cam_front = if r.move_cam_to_avoid_geom {
+    vec3_normalize(vec3_sub(active.target_coors_for_fudge_inter, cam_source))
+  } else { active.front };
+  let cam_up = if r.move_cam_to_avoid_geom {
+    let right = vec3_normalize(vec3_cross(cam_front, active.up));
+    vec3_normalize(vec3_cross(right, cam_front))
+  } else { active.up };
+  let m = Mat4({
+    right: vec3_normalize(vec3_cross(cam_up, cam_front)),
+    forward: cam_front,
+    up: cam_up,
+    pos: cam_source,
+  });
   // view_matrix in reference is the actual world matrix (GetMatrix) while
   // camera_matrix is its inverse (CalculateDerivedValues).
   r.view_matrix = m;
   r.scaled_fov = r.fov;
   // The active track FOV is copied through; CDraw::SetFOV(FOV) hook stores.
-  let active = r.cams.get(r.active_cam).assume();
   r.fov = active.fov;
   r.scaled_fov = active.fov;
   let shake = camera_rig_shake_offset(&r, now_ms, rand_sample);
   // Apply shake offset to the view position for this frame only after derived
   // values? Reference applies shake to GetMatrix before CalculateDerivedValues.
   r.view_matrix.pos = vec3_add(r.view_matrix.pos, shake);
-  r.camera_matrix = r.view_matrix;
-  // Recompute derived values using shaken matrix: reconstruct via helper.
-  let saved_view = r.view_matrix;
-  // Build derived from active vectors without rebuilding over shake: set
-  // r.view_matrix then call calculate helper which rebuilds; instead invert m
-  // shaken.
+  // camera_matrix is the inverse of the shaken world matrix.
   r.camera_matrix = mat4_invert(&r.view_matrix);
   // Frustum normals/orientation.
   let half_fov = active.fov * PI / 180.0 / 2.0;
@@ -1178,15 +2082,15 @@ pub fn camera_rig_process_frame(
   let ss = s / r.aspect_ratio;
   r.frustum_normals.at(2).assume().* = vec3(0.0, -ss, -cc);
   r.frustum_normals.at(3).assume().* = vec3(0.0, -ss, cc);
-  if active.front.x != 0.0 or active.front.y != 0.0 {
-    r.orientation = atan2_f32(active.front.x, active.front.y);
+  if cam_front.x != 0.0 or cam_front.y != 0.0 {
+    r.orientation = general_atan_of_xy(cam_front.x, cam_front.y);
   }
-  r.cam_front_x_norm = active.front.x;
-  r.cam_front_y_norm = active.front.y;
+  r.cam_front_x_norm = cam_front.x;
+  r.cam_front_y_norm = cam_front.y;
   let l = (r.cam_front_x_norm * r.cam_front_x_norm + r.cam_front_y_norm * r.cam_front_y_norm).sqrt();
   if l == 0.0 { r.cam_front_x_norm = 1.0; }
   else { r.cam_front_x_norm /= l; r.cam_front_y_norm /= l; }
-  r.game_cam_pos = active.source;
+  r.game_cam_pos = r.view_matrix.pos;
   r.lod_dist_multiplier = 70.0 / r.fov;
   if r.lod_dist_multiplier > 2.2 { r.lod_dist_multiplier = 2.2; }
   r.generation_dist_multiplier = r.lod_dist_multiplier;
