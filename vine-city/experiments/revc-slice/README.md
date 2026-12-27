@@ -63,8 +63,9 @@ no shared mutable globals/threads. Experiments load assets through the kernel
   follow-ped/mouse/aim/vehicle mode processors with world avoidance, ported
   `CAutomobile::ProcessControl` state/determinism, plus 64 real radar tiles,
   real `colt45` weapon-icon registration, persistent HUD state from
-  timer/player/camera and `hud_draw_ex` rendering of radar + icon pixels
-  (`--lib runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi`).
+  timer/player/camera, `hud_draw_ex` rendering of radar + icon pixels, live
+  owned `ScriptRuntime` blip add/update/remove sync and real GXT map-legend
+  loading (`--lib runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi`).
 - `slice.vi` + `run.py`/`verify.py`: V0 static/kinematic Littleha drive slice.
 - `video.vi` + `run_video.py`: V0 Infernus driving video capture
   (`out/infernus_drive.{mp4,gif}`, contact sheet; low-res 240×135 source).
@@ -157,11 +158,16 @@ Notes in the main workspace `slop/REVC_VERTICAL_SLICE.md`,
 - HUD: renders through `hud_draw_ex` with real `hud.txd`/`fonts.txd` glyphs
   and sights, the 64 real `gta3.img` radar map tiles (`radar00..63.txd`) and
   real per-weapon model-TXD icons (`colt45` 64x64 plus 19 other firearm/camera
-  icons preloaded from `weapon.dat` model IDs via default.ide). Flash/fade
-  state, radar origin/range/heading and camera-mode aim state persist across
-  frames; radar blips remain empty because no reference radar trace sources
-  (script missions/police) are wired yet. Melee weapon icons are not preloaded
-  (unarmed uses the real `fist` sprite).
+  icons preloaded from `weapon.dat` model IDs via default.ide) plus real
+  `TEXT/american.gxt` strings for the frontend map legend / `MAP_YAH` labels.
+  Flash/fade state, radar origin/range/heading and camera-mode aim state
+  persist across frames. `HudRuntime` owns a `ScriptRuntime` source; the
+  per-frame `hud_runtime_sync_owned_script_blips` bridge maps live
+  `ScriptBlip`s to `RadarState.blips` (entity/coord/contact/waypoint,
+  colour/dim/scale/radius/display/short-range, height mode and mission/stadium
+  gating). Default play/freeroam run no script engine, so the pool is empty
+  and no player/vehicle blips are invented (reference-consistent). Melee
+  weapon icons are not preloaded (unarmed uses the real `fist` sprite).
 - Streaming: full-city parse and synchronous sector loads are slow in the
   headless Vine interpreter (large building DFF/TXD decodes); no async
   prefetch/per-frame load budget; budgets are soft when active sectors alone

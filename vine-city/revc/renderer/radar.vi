@@ -11,13 +11,15 @@
 /// integration hook over `#librw::gta::img::ByteSource` for callers holding a
 /// real `gta3.img` asset capability.
 use #root::data::Array;
-use #hivm::buffer::Buffer;
+use #hivm::buffer::{Buffer, Blob};
 use #librw::render;
 use #librw::render::backend::RenderBackend;
 use #librw::immediate::{im2d, Im2DVertex};
 use #librw::gta::img::{ByteSource, ImgIndex, img_extract_named};
 use #librw::scene::{TextureSet, load_txd_textures, load_txd_textures_selected};
 use #revc::renderer::draw::{draw_sprite, fill_rect};
+use #revc::renderer::font::{draw_glyph, find_new_character};
+use #revc::text::{Text, text_get_opt};
 
 pub const PI: F32 = 3.141592653589793;
 pub const HALF_PI: F32 = 1.5707963267948966;
@@ -99,6 +101,12 @@ pub const RADAR_SPRITE_RADIO_VCPR: I32 = +36;
 pub const RADAR_SPRITE_RADIO_ESPANTOSO: I32 = +37;
 pub const RADAR_SPRITE_RADIO_EMOTION: I32 = +38;
 pub const RADAR_SPRITE_RADIO_WAVE: I32 = +39;
+// Official atlas has 39 named sprites (1..39); RADAR_SPRITE_COUNT keeps the
+// existing 40-slot table size (index 0 = RADAR_SPRITE_NONE).  The
+// MAP_ENHANCEMENTS waypoint sprite (40) is stored separately in RadarIcons
+// and synthesized from the reference 16x16 pattern when hud.txd lacks it.
+pub const RADAR_SPRITE_WAYPOINT: I32 = +40;
+pub const RADAR_SPRITE_OFFICIAL_COUNT: N32 = 39;
 pub const RADAR_SPRITE_COUNT: N32 = 40;
 
 // CRadar.cpp menu map / legend constants.
@@ -109,6 +117,12 @@ pub const MENU_MAP_HEIGHT_SCALE: F32 = 1.119;
 pub const MENU_MAP_TOP_OFFSET: F32 = 0.28;
 pub const MENU_MAP_LEFT_OFFSET: F32 = 0.185;
 pub const MENU_MAP_LENGTH: F32 = 4000.0 / 1190.0;
+// Frontend.cpp MAP_ENHANCEMENTS map interaction constants.
+pub const MAP_MIN_SIZE: F32 = 162.0;
+pub const MAP_MAX_SIZE: F32 = 1000.0;
+pub const MAP_SIZE_TO_ALLOW_X_MOVE: F32 = 297.0;
+pub const MAP_ZOOM_FACTOR: F32 = 1.1;
+pub const MAP_LEGEND_PULSE_MS: N32 = 600;
 
 // Radar trace colour enum.
 pub const RADAR_TRACE_RED: N32 = 0;
@@ -562,11 +576,49 @@ pub fn radar_tiles_load_from_img[S; ByteSource[S]](
 /// index 0 (`RADAR_SPRITE_NONE`) has no texture.
 pub struct* RadarIcons(pub {
   textures: Array[Option[render::Texture]],
+  waypoint: Option[render::Texture],
 });
+
+/// MAP_ENHANCEMENTS `CRadar::LoadTextures` fallback: synthesize the 16x16
+/// black/red waypoint marker when hud.txd does not ship `radar_waypoint`.
+fn radar_waypoint_texture_make() -> render::Texture {
+  let buf = Buffer::alloc(16 * 16).assume();
+  let y = 0;
+  while y < 16 {
+    let x = 0;
+    while x < 16 {
+      let x2 = if x < 8 { x } else { 7 - (x & 7) };
+      let y2 = if y < 8 { y } else { 7 - (y & 7) };
+      let transparent = (y2 >= 4 and x2 >= 4)
+        or (x2 < 2 and y2 == 0)
+        or (x2 < 1 and y2 == 1);
+      let colored = (x2 == 2 and y2 >= 2) or (y2 == 2 and x2 >= 2);
+      let word = if transparent {
+        render::rgba(0, 0, 0, 0)
+      } else {
+        if colored {
+          render::rgba(255, 72, 77, 255)
+        } else {
+          render::rgba(0, 0, 0, 255)
+        }
+      };
+      buf.store_u32(y * 16 + x, word).or_use(());
+      x += 1;
+    }
+    y += 1;
+  }
+  let blob = Blob::freeze(buf).assume();
+  render::Texture::from_rgba_blob(16, 16, blob, true)
+    .with_filter(render::FILTER_LINEAR)
+    .with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP)
+}
 
 pub fn radar_icons_new() -> RadarIcons {
   let none_tex: Option[render::Texture] = None();
-  RadarIcons({ textures: Array::new(RADAR_SPRITE_COUNT, none_tex) })
+  RadarIcons({
+    textures: Array::new(RADAR_SPRITE_COUNT, none_tex),
+    waypoint: Some(radar_waypoint_texture_make()),
+  })
 }
 
 pub fn radar_sprite_texture_name(sprite: N32) -> String {
@@ -627,10 +679,14 @@ pub fn radar_icons_set(
 pub fn radar_icons_get(
   &icons: &RadarIcons, sprite: I32,
 ) -> Option[render::Texture] {
-  if sprite >= +0 and (sprite as N32) < icons.textures.len() {
-    icons.textures.get(sprite as N32).assume()
+  if sprite == RADAR_SPRITE_WAYPOINT {
+    icons.waypoint
   } else {
-    None()
+    if sprite >= +0 and (sprite as N32) < icons.textures.len() {
+      icons.textures.get(sprite as N32).assume()
+    } else {
+      None()
+    }
   }
 }
 
@@ -669,6 +725,14 @@ pub fn radar_icons_from_texture_set(&set: &TextureSet) -> RadarIcons {
       radar_icons_set(&icons, sprite, tex);
     }
     sprite += 1;
+  }
+  let wp = radar_icons_find_in_set(&set, "radar_waypoint");
+  if wp >= +0 and (wp as N32) < set.textures.len() {
+    let tex = set.textures.get(wp as N32).assume();
+    icons.waypoint = Some(
+      tex.with_filter(render::FILTER_LINEAR)
+        .with_address(render::ADDRESS_CLAMP, render::ADDRESS_CLAMP),
+    );
   }
   icons
 }
@@ -745,6 +809,7 @@ pub fn radar_legend_text_key(sprite: I32) -> String {
   when {
     sprite == RADAR_SPRITE_ENTITY_BLIP { "LG_38" }
     sprite == RADAR_SPRITE_COORD_BLIP { "LG_35" }
+    sprite == RADAR_SPRITE_WAYPOINT { "LG_38" }
     sprite == RADAR_SPRITE_MAP_HERE { "LG_01" }
     sprite == RADAR_SPRITE_AVERY { "LG_02" }
     sprite == RADAR_SPRITE_BIKER { "LG_03" }
@@ -795,10 +860,17 @@ pub struct* RadarBlip(pub {
   z: F32,
   player_z: F32,
   trace_color: N32,
+  // Mirrors CRadar sRadarTrace::m_bDim; GetRadarTraceColour uses this flag
+  // directly (true selects the brighter palette, false the dim palette).
   dim: Bool,
   short_range: Bool,
   display: N32,
   scale: N32,
+  radius: F32,
+  // Script-side origin metadata (handle = ScriptBlip handle, entity_handle
+  // = ScriptBlip entity handle for entity blips; -1 for coord/contact).
+  source_handle: I32,
+  entity_handle: I32,
   icon: Option[render::Texture],
 });
 
@@ -816,8 +888,22 @@ pub fn radar_blip_default() -> RadarBlip {
     short_range: false,
     display: BLIP_DISPLAY_NEITHER,
     scale: 5,
+    radius: 1.0,
+    source_handle: -1,
+    entity_handle: -1,
     icon: None(),
   })
+}
+
+/// CRadar::DrawEntityBlip/DrawCoordBlip height-mode selection
+/// (`blipPos.z - player.z` > 2 -> up, < -4 -> down, else square).
+pub fn radar_blip_height_mode(&b: &RadarBlip) -> N32 {
+  let dz = b.z - b.player_z;
+  if dz > 2.0 {
+    BLIP_MODE_TRIANGULAR_UP
+  } else {
+    if dz < -4.0 { BLIP_MODE_TRIANGULAR_DOWN } else { BLIP_MODE_SQUARE }
+  }
 }
 
 pub fn radar_blip_new(
@@ -870,6 +956,20 @@ pub struct* RadarState(pub {
   legend_counter: I32,
   arrow_blip_colour1: N32,
   arrow_blip_colour2: N32,
+  // Menu map preferences/state (FrontEndManager + MAP_ENHANCEMENTS):
+  // m_PrefsShowLegends, DrawLegend static blink (600ms), map mouse/crosshair.
+  show_legends: Bool,
+  legend_blink_last_change: N32,
+  legend_blink_mode: N32,
+  map_show_mouse: Bool,
+  map_mouse_x: F32,
+  map_mouse_y: F32,
+  // Player centre Z for blip height-mode selection.
+  player_z: F32,
+  // MAP_ENHANCEMENTS CRadar::TargetMarkerId/TargetMarkerPos waypoint.
+  target_marker_active: Bool,
+  target_marker_x: F32,
+  target_marker_y: F32,
 });
 
 pub fn radar_state_new() -> RadarState {
@@ -901,6 +1001,16 @@ pub fn radar_state_new() -> RadarState {
     legend_counter: +0,
     arrow_blip_colour1: 0,
     arrow_blip_colour2: 0,
+    show_legends: true,
+    legend_blink_last_change: 0,
+    legend_blink_mode: 0,
+    map_show_mouse: false,
+    map_mouse_x: 0.0,
+    map_mouse_y: 0.0,
+    player_z: 0.0,
+    target_marker_active: false,
+    target_marker_x: 0.0,
+    target_marker_y: 0.0,
   })
 }
 
@@ -943,6 +1053,312 @@ pub fn radar_legend_get(&state: &RadarState, index: N32) -> I32 {
   } else {
     RADAR_SPRITE_NONE as I32
   }
+}
+
+/// FONT1 EFIGS proportional widths (`CFont::Size[FONT_STANDARD]`, reVC
+/// Font.cpp FIX_BUGS branch, 210 entries).  Codes 0..127 are space/ASCII;
+/// heading glyphs use `find_new_character` indices 128..208.
+const RADAR_FONT_WIDTHS: List[N32] = [
+  15, 7, 31, 25, 20, 23, 21, 7, 11, 10, 26, 14, 6, 12, 6, 26,
+  20, 7, 20, 20, 21, 20, 20, 19, 21, 20, 8, 30, 24, 30, 24, 19,
+  20, 22, 22, 21, 22, 18, 18, 22, 22, 9, 14, 21, 18, 27, 21, 24,
+  22, 22, 23, 20, 19, 23, 22, 31, 23, 23, 21, 25, 13, 30, 7, 19,
+  10, 17, 17, 16, 17, 17, 11, 17, 17, 7, 7, 18, 7, 25, 17, 17,
+  17, 17, 11, 17, 11, 17, 18, 25, 19, 18, 17, 28, 26, 20, 15, 15,
+  20, 20, 20, 20, 29, 22, 19, 19, 19, 19, 9, 9, 9, 9, 23, 23,
+  23, 23, 24, 24, 24, 24, 20, 19, 17, 17, 17, 30, 16, 17, 17, 17,
+  17, 11, 11, 15, 12, 17, 17, 17, 17, 17, 17, 17, 17, 21, 17, 19,
+  20, 18, 19, 19, 21, 19, 19, 19, 19, 19, 16, 19, 19, 19, 20, 19,
+  16, 19, 19, 9, 19, 20, 14, 29, 19, 19, 19, 19, 19, 19, 21, 19,
+  20, 32, 20, 19, 19, 19, 19, 19, 19, 29, 19, 19, 19, 19, 19, 9,
+  9, 9, 9, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 10, 9,
+  10, 20,
+];
+
+fn radar_font_width(code: N32) -> F32 {
+  if code >= 0 and code < RADAR_FONT_WIDTHS.len() {
+    RADAR_FONT_WIDTHS.get(code).assume() as F32
+  } else {
+    19.0
+  }
+}
+
+fn radar_heading_width(text: String, sx: F32) -> F32 {
+  let w = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    let g = find_new_character(code);
+    w += radar_font_width(g) * sx;
+  }
+  w
+}
+
+fn radar_standard_width(text: String, sx: F32) -> F32 {
+  let w = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    w += radar_font_width(code) * sx;
+  }
+  w
+}
+
+/// FONT_HEADING string for the frontend map overlay (MAP_YAH / FE_MLG).
+/// `align`: 0 = left, 1 = centre, 2 = right.
+fn radar_draw_heading_text[B; RenderBackend[B]](
+  &dev: &B, &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  &font: &render::Texture, has_font: Bool,
+  text: String,
+  x: F32, y: F32, align: N32,
+  sx: F32, sy: F32,
+  rgba_color: N32,
+  shadow_off: F32,
+) {
+  if !has_font { return; }
+  let w = radar_heading_width(text, sx);
+  let start_x = if align == 1 { x - w * 0.5 } else {
+    if align == 2 { x - w } else { x }
+  };
+  if shadow_off > 0.0 {
+    let sh = render::rgba(0, 0, 0, render::rgba_a(rgba_color));
+    let cx = 0.0;
+    for ch in text {
+      let ascii = ch as N32;
+      let code = if ascii >= 32 { ascii - 32 } else { 0 };
+      let g = find_new_character(code);
+      draw_glyph(
+        &dev, &color, &depth, &stencil, &font, g,
+        start_x + cx + shadow_off, y + shadow_off, sx, sy, sh,
+      );
+      cx += radar_font_width(g) * sx;
+    }
+  }
+  let cx2 = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    let g = find_new_character(code);
+    draw_glyph(
+      &dev, &color, &depth, &stencil, &font, g,
+      start_x + cx2, y, sx, sy, rgba_color,
+    );
+    cx2 += radar_font_width(g) * sx;
+  }
+}
+
+/// FONT_STANDARD string for legend labels (real font1 glyph bank).
+fn radar_draw_standard_text[B; RenderBackend[B]](
+  &dev: &B, &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  &font: &render::Texture, has_font: Bool,
+  text: String,
+  x: F32, y: F32,
+  sx: F32, sy: F32,
+  rgba_color: N32,
+) {
+  if !has_font { return; }
+  let cx = 0.0;
+  for ch in text {
+    let ascii = ch as N32;
+    let code = if ascii >= 32 { ascii - 32 } else { 0 };
+    draw_glyph(
+      &dev, &color, &depth, &stencil, &font, code,
+      x + cx, y, sx, sy, rgba_color,
+    );
+    cx += radar_font_width(code) * sx;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Frontend menu-map layout / pan / zoom / target marker hooks
+// ---------------------------------------------------------------------------
+
+/// `MENU_X_LEFT_ALIGNED(x)` (common.h `SCALE_AND_CENTER_X`).
+pub fn radar_menu_x_left(x: F32, width: N32, height: N32) -> F32 {
+  if width == 640 {
+    x
+  } else {
+    let w = width as F32;
+    (w - radar_screen_scale_x(640.0, width, height)) * 0.5
+      + radar_screen_scale_x(x, width, height)
+  }
+}
+
+/// `MENU_X(x) = SCREEN_SCALE_X(x)`.
+pub fn radar_menu_x(x: F32, width: N32, height: N32) -> F32 {
+  radar_screen_scale_x(x, width, height)
+}
+
+/// `MENU_Y(y) = SCREEN_SCALE_Y(y)`.
+pub fn radar_menu_y(y: F32, width: N32, height: N32) -> F32 {
+  let _ = width;
+  radar_screen_scale_y(y, height)
+}
+
+pub fn radar_menu_map_clamp(&state: &RadarState, width: N32, height: N32) {
+  let w = width as F32;
+  let h = height as F32;
+  let min_x = radar_menu_x(MAP_MIN_SIZE, width, height);
+  let min_y = radar_menu_y(MAP_MIN_SIZE, width, height);
+  let min_cx = w * 0.5 - (state.map_size - min_x);
+  let max_cx = state.map_size - min_x + w * 0.5;
+  let min_cy = h * 0.5 - (state.map_size - min_y);
+  let max_cy = state.map_size - min_y + h * 0.5;
+  if state.map_center_x < min_cx { state.map_center_x = min_cx; }
+  if state.map_center_x > max_cx { state.map_center_x = max_cx; }
+  if state.map_center_y < min_cy { state.map_center_y = min_cy; }
+  if state.map_center_y > max_cy { state.map_center_y = max_cy; }
+}
+
+/// MAP_ENHANCEMENTS ZOOM macro from FrontEnd.cpp AdditionalOptionInput.
+pub fn radar_menu_map_zoom(
+  &state: &RadarState, width: N32, height: N32,
+  zoom_in: Bool, focus_x: F32, focus_y: F32,
+) {
+  let max_size = radar_menu_y(MAP_MAX_SIZE, width, height);
+  if state.map_size >= max_size and zoom_in { return; }
+  let z2 = if zoom_in { MAP_ZOOM_FACTOR } else { 1.0 / MAP_ZOOM_FACTOR };
+  state.map_center_x += (focus_x - state.map_center_x) * (1.0 - z2);
+  state.map_center_y += (focus_y - state.map_center_y) * (1.0 - z2);
+  let min_size = radar_menu_y(MAP_MIN_SIZE, width, height);
+  if state.map_size <= min_size and !zoom_in { return; }
+  state.map_size *= z2;
+  radar_menu_map_clamp(&state, width, height);
+}
+
+/// Left-mouse drag pan (`m_fMapCenterX/Y += mouse delta`, clamped).
+pub fn radar_menu_map_drag(
+  &state: &RadarState, width: N32, height: N32, dx: F32, dy: F32,
+) {
+  state.map_center_x += dx;
+  state.map_center_y += dy;
+  radar_menu_map_clamp(&state, width, height);
+}
+
+/// Keyboard/DPad pan step (`direction`: 0 up, 1 down, 2 left, 3 right).
+pub fn radar_menu_map_pan_step(
+  &state: &RadarState, width: N32, height: N32, direction: N32,
+) {
+  let w = width as F32;
+  let h = height as F32;
+  let min_x = radar_menu_x(MAP_MIN_SIZE, width, height);
+  let min_y = radar_menu_y(MAP_MIN_SIZE, width, height);
+  let step_x = radar_menu_x(15.0, width, height);
+  let step_y = radar_menu_y(15.0, width, height);
+  if direction == 0 {
+    if (state.map_size - min_y) + h * 0.5 > state.map_center_y {
+      state.map_center_y += step_y;
+    }
+  } else {
+    if direction == 1 {
+      if h * 0.5 - (state.map_size - min_y) < state.map_center_y {
+        state.map_center_y -= step_y;
+      }
+    } else {
+      if direction == 2 {
+        if state.map_size > radar_menu_x(MAP_SIZE_TO_ALLOW_X_MOVE, width, height)
+          and state.map_size - min_x + w * 0.5 > state.map_center_x
+        {
+          state.map_center_x += step_x;
+        }
+      } else {
+        if direction == 3 {
+          if state.map_size > radar_menu_x(MAP_SIZE_TO_ALLOW_X_MOVE, width, height)
+            and w * 0.5 - (state.map_size - min_x) < state.map_center_x
+          {
+            state.map_center_x -= step_x;
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Wheel/page zoom: zoom-in focuses on the map crosshair; zoom-out focuses on
+/// the crosshair only while map_size > MENU_X(MAP_SIZE_TO_ALLOW_X_MOVE),
+/// otherwise screen centre (FrontEnd.cpp AdditionalOptionInput).
+pub fn radar_menu_map_wheel_zoom(
+  &state: &RadarState, width: N32, height: N32,
+  zoom_in: Bool, focus_x: F32, focus_y: F32,
+) {
+  if zoom_in {
+    radar_menu_map_zoom(&state, width, height, true, focus_x, focus_y);
+  } else {
+    let allow_x = radar_menu_x(MAP_SIZE_TO_ALLOW_X_MOVE, width, height);
+    if state.map_size > allow_x {
+      radar_menu_map_zoom(&state, width, height, false, focus_x, focus_y);
+    } else {
+      radar_menu_map_zoom(
+        &state, width, height, false,
+        (width as F32) * 0.5, (height as F32) * 0.5,
+      );
+    }
+  }
+}
+
+/// Crosshair position selection from mouse state (`mapCrosshair`).
+pub fn radar_menu_map_crosshair_x(&state: &RadarState, width: N32) -> F32 {
+  if state.map_show_mouse { state.map_mouse_x } else { (width as F32) * 0.5 }
+}
+
+pub fn radar_menu_map_crosshair_y(&state: &RadarState, height: N32) -> F32 {
+  if state.map_show_mouse { state.map_mouse_y } else { (height as F32) * 0.5 }
+}
+
+/// FrontEnd.cpp right-click waypoint transform (inside map test + world x/y
+/// from crosshair).
+pub fn radar_menu_map_crosshair_to_world(
+  &state: &RadarState, width: N32, height: N32, cx: F32, cy: F32,
+) -> (Bool, F32, F32) {
+  let _ = width;
+  let _ = height;
+  let inside = cy > state.map_center_y - state.map_size
+    and cy < state.map_center_y + state.map_size
+    and cx > state.map_center_x - state.map_size
+    and cx < state.map_center_x + state.map_size;
+  let diff_x = state.map_center_x - state.map_size;
+  let diff_y = state.map_center_y - state.map_size;
+  let x = ((cx - diff_x) / (state.map_size * 2.0))
+      * (4000.0 / MENU_MAP_WIDTH_SCALE)
+    - (2000.0 + MENU_MAP_LEFT_OFFSET * MENU_MAP_LENGTH_UNIT);
+  let y = (2000.0 - MENU_MAP_TOP_OFFSET * MENU_MAP_LENGTH_UNIT)
+    - ((cy - diff_y) / (state.map_size * 2.0))
+      * (4000.0 / MENU_MAP_HEIGHT_SCALE);
+  (inside, x, y)
+}
+
+/// MAP_ENHANCEMENTS CRadar::ToggleTargetMarker(x, y).
+pub fn radar_toggle_target_marker(&state: &RadarState, x: F32, y: F32) {
+  if !state.target_marker_active {
+    state.target_marker_active = true;
+    state.target_marker_x = x;
+    state.target_marker_y = y;
+  } else {
+    state.target_marker_active = false;
+  }
+}
+
+pub fn radar_target_marker_clear(&state: &RadarState) {
+  state.target_marker_active = false;
+}
+
+/// Build the synthetic MAP_ENHANCEMENTS target marker RadarBlip
+/// (BLIP_COORD, gray dim=0, scale 5, BLIP_ONLY, RADAR_SPRITE_WAYPOINT).
+pub fn radar_target_marker_blip(&state: &RadarState) -> RadarBlip {
+  let b = radar_blip_default();
+  b.in_use = state.target_marker_active;
+  b.blip_type = BLIP_COORD;
+  b.sprite = RADAR_SPRITE_WAYPOINT;
+  b.x = state.target_marker_x;
+  b.y = state.target_marker_y;
+  b.z = 0.0;
+  b.player_z = state.player_z;
+  b.trace_color = RADAR_TRACE_GRAY;
+  b.dim = false;
+  b.scale = 5;
+  b.radius = 1.0;
+  b.display = BLIP_DISPLAY_BLIP_ONLY;
+  b
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,12 +1785,7 @@ fn radar_draw_blip[B; RenderBackend[B]](
       radar_legend_add(&state, b.sprite);
     }
   } else {
-    let dz = b.z - b.player_z;
-    let mode = if dz > 2.0 {
-      BLIP_MODE_TRIANGULAR_UP
-    } else {
-      if dz < -4.0 { BLIP_MODE_TRIANGULAR_DOWN } else { BLIP_MODE_SQUARE }
-    };
+    let mode = radar_blip_height_mode(&b);
     let rgba = radar_trace_colour(b.trace_color, b.dim);
     radar_draw_trace_with_height(
       &dev, &color, &depth, &stencil,
@@ -1469,6 +1880,16 @@ fn radar_draw_blips[B; RenderBackend[B]](
       }
     }
     i += 1;
+  }
+
+  // MAP_ENHANCEMENTS target marker lives in CRadar's trace pool at the last
+  // free slot; render it in the coord pass with the waypoint sprite.
+  if state.target_marker_active and !menu_blocked {
+    let tb = radar_target_marker_blip(&state);
+    radar_draw_blip(
+      &dev, &color, &depth, &stencil, &tb, &state, &icons,
+      has_arrow, &arrow, width, height,
+    );
   }
 
   // Menu-map "You are here" arrow: DrawBlips Radar.cpp:660-671.
@@ -1567,6 +1988,11 @@ pub fn draw_radar_ex_icons[B; RenderBackend[B]](
   radar_mode: N32,
 ) {
   if radar_mode == 2 { return; }
+  // PrintMap calls CRadar::InitFrontEndMap each frame: reset legend/colours
+  // before DrawBlips re-collects them.
+  if state.menu_map_active {
+    radar_state_reset_legend(&state);
+  }
   if !state.menu_map_active {
     if radar_mode != 1 {
       if state.show_map {
@@ -1623,6 +2049,211 @@ pub fn draw_radar_ex_icons[B; RenderBackend[B]](
     );
   }
 }
+
+/// Draw one entry in the frontend map legend (`CRadar::DrawLegend`): the
+/// official sprite atlas / synthesized waypoint icon or the 600ms pulsing
+/// -1/-2 arrow emblem, plus `LG_*` label resolved from real GXT `Text`.
+fn radar_draw_legend_entry[B; RenderBackend[B]](
+  &dev: &B, &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  &icons: &RadarIcons,
+  &font: &render::Texture, has_font: Bool,
+  &text: &Text, has_text: Bool,
+  &state: &RadarState,
+  x: F32, y: F32, sprite: I32,
+  width: N32, height: N32,
+) {
+  let sx = radar_screen_scale_x(1.0, width, height);
+  let sy = radar_screen_scale_y(1.0, height);
+  if sprite < +0 {
+    // DrawLegend static blink: 600ms > lastChange cycles modes 0..2.
+    let t = state.time_ms;
+    if t > state.legend_blink_last_change + MAP_LEGEND_PULSE_MS {
+      state.legend_blink_last_change = t;
+      if state.legend_blink_mode == 2 {
+        state.legend_blink_mode = 0;
+      } else {
+        state.legend_blink_mode += 1;
+      }
+    }
+    let color_rgba = if sprite == -1 {
+      state.arrow_blip_colour1
+    } else {
+      state.arrow_blip_colour2
+    };
+    let black = render::rgba(0, 0, 0, 255);
+    let col = render::rgba(
+      render::rgba_r(color_rgba),
+      render::rgba_g(color_rgba),
+      render::rgba_b(color_rgba),
+      255,
+    );
+    when {
+      state.legend_blink_mode == 0 {
+        radar_draw_triangle(
+          &dev, &color, &depth, &stencil,
+          x + 14.0 * sx, y + 13.0 * sy,
+          x + 2.0 * sx, y + 13.0 * sy,
+          x + 8.0 * sx, y + 2.0 * sy, black,
+        );
+        radar_draw_triangle(
+          &dev, &color, &depth, &stencil,
+          x + 12.0 * sx, y + 12.0 * sy,
+          x + 4.0 * sx, y + 12.0 * sy,
+          x + 8.0 * sx, y + 4.0 * sy, col,
+        );
+      }
+      state.legend_blink_mode == 1 {
+        radar_draw_triangle(
+          &dev, &color, &depth, &stencil,
+          x + 8.0 * sx, y + 14.0 * sy,
+          x + 2.0 * sx, y + 3.0 * sy,
+          x + 14.0 * sx, y + 3.0 * sy, black,
+        );
+        radar_draw_triangle(
+          &dev, &color, &depth, &stencil,
+          x + 8.0 * sx, y + 12.0 * sy,
+          x + 4.0 * sx, y + 4.0 * sy,
+          x + 12.0 * sx, y + 4.0 * sy, col,
+        );
+      }
+      _ {
+        fill_rect(
+          &dev, &color, &depth, &stencil,
+          x + 4.0 * sx, y + 3.0 * sy, 8.0 * sx, 9.0 * sy, black,
+        );
+        fill_rect(
+          &dev, &color, &depth, &stencil,
+          x + 5.0 * sx, y + 4.0 * sy, 6.0 * sx, 7.0 * sy, col,
+        );
+      }
+    }
+  } else {
+    match radar_icons_get(&icons, sprite) {
+      Some(tex) {
+        let d = 16.0 * radar_screen_scale_x(1.0, width, height);
+        draw_sprite(
+          &dev, &color, &depth, &stencil, &tex,
+          x, y, d, d, render::rgba(255, 255, 255, 255),
+        );
+      }
+      None() {}
+    }
+  }
+  let key = radar_legend_text_key(sprite);
+  if has_text and key.len() > 0 {
+    match text_get_opt(&text, key) {
+      Some(label) {
+        let scale = 0.55 * radar_screen_scale_y(1.0, height);
+        radar_draw_standard_text(
+          &dev, &color, &depth, &stencil, &font, has_font, label,
+          x + radar_screen_scale_x(20.0, width, height),
+          y + radar_screen_scale_y(3.0, height),
+          scale, scale, render::rgba(225, 225, 225, 255),
+        );
+      }
+      None() {}
+    }
+  }
+}
+
+/// Frontend PrintMap overlay hooks (FrontEnd.cpp:5805-5926):
+///  - MAP_YAH heading label beside the blinking YouAreHere arrow
+///  - legend panel background, centered FE_MLG heading and two-column
+///    DrawLegend entries using real font1 + GXT strings
+///  - MAP_ENHANCEMENTS mouse crosshair lines
+pub fn draw_radar_menu_overlay[B; RenderBackend[B]](
+  &dev: &B, &color: &Buffer, &depth: &Buffer, &stencil: &Buffer,
+  &icons: &RadarIcons,
+  &font: &render::Texture, has_font: Bool,
+  &text: &Text, has_text: Bool,
+  &state: &RadarState,
+  width: N32, height: N32,
+) {
+  if !state.menu_map_active { return; }
+  let sx = radar_screen_scale_x(1.0, width, height);
+  let sy = radar_screen_scale_y(1.0, height);
+  // MAP_YAH text is drawn with the same blink state as the arrow sprite.
+  if state.you_are_here_show and has_font {
+    let wx = if state.stadium { -1302.5 } else { state.player_x };
+    let wy = if state.stadium { 1332.8 } else { state.player_y };
+    let rp = radar_transform_world_to_radar_sc(
+      state.origin_x, state.origin_y, state.range, 0.0, 1.0, wx, wy,
+    );
+    let lim = radar_limit_point_ex(rp.x, rp.y, true);
+    let scr = radar_transform_radar_to_screen_state(
+      &state, lim.1.x, lim.1.y, width, height,
+    );
+    let right = scr.x + 40.0 * sx;
+    let top = scr.y - 40.0 * sy;
+    let label = if has_text {
+      match text_get_opt(&text, "MAP_YAH") { Some(v) { v } None() { "" } }
+    } else { "" };
+    radar_draw_heading_text(
+      &dev, &color, &depth, &stencil, &font, has_font, label,
+      right, top, 0, 0.65 * sx, 0.95 * sy,
+      render::rgba(255, 150, 225, 255), 2.0 * sy,
+    );
+  }
+  if state.show_legends {
+    let second = if state.legend_counter > +0 {
+      ((state.legend_counter - +1) / +2) as N32
+    } else { 0 };
+    let box_bottom = radar_menu_y(100.0, width, height)
+      + ((second + 3) as F32) * radar_menu_y(19.0, width, height);
+    let box_x0 = radar_menu_x_left(95.0, width, height);
+    let box_x1 = radar_menu_x_left(555.0, width, height);
+    fill_rect(
+      &dev, &color, &depth, &stencil,
+      box_x0, radar_menu_y(100.0, width, height),
+      box_x1 - box_x0, box_bottom - radar_menu_y(100.0, width, height),
+      render::rgba(0, 0, 0, 190),
+    );
+    let title = if has_text {
+      match text_get_opt(&text, "FE_MLG") { Some(v) { v } None() { "" } }
+    } else { "" };
+    // CFont::SetScale(SCREEN_SCALE_X(0.65), SCREEN_SCALE_Y(0.95)).
+    let canvas = (height as F32) / 480.0;
+    radar_draw_heading_text(
+      &dev, &color, &depth, &stencil, &font, has_font, title,
+      radar_menu_x_left(320.0, width, height),
+      radar_menu_y(102.0, width, height), 1,
+      0.65 * canvas, 0.95 * canvas,
+      render::rgba(255, 150, 225, 255), 2.0 * canvas,
+    );
+    let mut_x = radar_menu_x_left(160.0, width, height);
+    let mut_y = radar_menu_y(127.0, width, height);
+    let i: N32 = 0;
+    while (i as I32) < state.legend_counter {
+      let sprite = state.legend.get(i).assume();
+      radar_draw_legend_entry(
+        &dev, &color, &depth, &stencil, &icons,
+        &font, has_font, &text, has_text, &state,
+        mut_x, mut_y, sprite, width, height,
+      );
+      if i == second {
+        mut_x = radar_menu_x_left(350.0, width, height);
+        mut_y = radar_menu_y(127.0, width, height);
+      } else {
+        mut_y += radar_menu_y(19.0, width, height);
+      }
+      i += 1;
+    }
+  }
+  // MAP_ENHANCEMENTS PrintMap crosshair lines.
+  let cx = radar_menu_map_crosshair_x(&state, width);
+  let cy = radar_menu_map_crosshair_y(&state, height);
+  let half = radar_menu_x(1.0, width, height);
+  let cross = render::rgba(0, 0, 0, 150);
+  fill_rect(
+    &dev, &color, &depth, &stencil,
+    cx - half, 0.0, half * 2.0, height as F32, cross,
+  );
+  fill_rect(
+    &dev, &color, &depth, &stencil,
+    0.0, cy - half, width as F32, half * 2.0, cross,
+  );
+}
+
 
 /// Compatibility entry (`draw_radar_ex`) without a preloaded icon atlas:
 /// arrow fallback and caller-supplied `RadarBlip.icon` continue to work.

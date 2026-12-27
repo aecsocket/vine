@@ -177,9 +177,15 @@ cargo test --release -p hivm --lib
   AnimBlendClumpData animation runtime -> librw HAnimRig pose bridge,
   ported CameraRig/CamTrack mode processors with explicit input/world-avoid
   contexts, and the persistent `HudRuntime` (CHud extra/flash state, aim
-  camera snapshot, radar origin/range/heading, 64 real `gta3.img` radar tiles
-  and per-weapon model-TXD icon loading/registration) used by `play.vi` and
-  `revc-slice/freeroam.vi` with `hud_draw_ex`.
+  camera snapshot, radar origin/range/heading, 64 real `gta3.img` radar tiles,
+  per-weapon model-TXD icon loading/registration and an owned `ScriptRuntime`
+  blip source synced to `RadarState.blips` each frame via
+  `hud_runtime_sync_owned_script_blips`) used by `play.vi` and
+  `revc-slice/freeroam.vi` with `hud_draw_ex`. `play.vi`/`freeroam.vi` also
+  load `TEXT/american.gxt` into the HUD assets for the real frontend map
+  legend/MAP_YAH text (`draw_radar_menu_overlay`); with no script missions
+  running the owned blip pool is empty, matching the reference (no invented
+  player/vehicle traces).
 - `tests_play_input.vi` — deterministic input mapping checks.
 - `run_play.py` — launcher wrapper (windowed or headless smoke).
 - Host plumbing lives in `hivm/src/input.rs` (window event pump),

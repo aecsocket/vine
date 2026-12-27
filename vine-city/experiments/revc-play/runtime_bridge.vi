@@ -69,10 +69,12 @@ use #revc::renderer::hud::{
 use #revc::renderer::radar::{
   RadarState, RadarTiles, RadarBlip, radar_state_new, radar_range_for_speed,
   radar_blip_default,
-  RADAR_MIN_RANGE, BLIP_CAR, BLIP_CHAR, BLIP_OBJECT, BLIP_NONE,
+  RADAR_MIN_RANGE, BLIP_CAR, BLIP_CHAR, BLIP_OBJECT, BLIP_COORD,
+  BLIP_CONTACT_POINT, BLIP_NONE,
 };
 use #revc::control::script_runtime::{
-  ScriptRuntime, ScriptBlip, script_runtime_ped, script_runtime_vehicle,
+  ScriptRuntime, ScriptBlip, script_runtime_new, script_runtime_player,
+  script_runtime_ped, script_runtime_vehicle,
   script_runtime_object, script_runtime_ped_slot,
   script_runtime_vehicle_slot, script_runtime_object_slot,
 };
@@ -665,6 +667,10 @@ pub struct* HudRuntime(pub {
   has_prev_energy: Bool,
   prev_health: F32,
   prev_armor: F32,
+  // Explicit owned script blip source (reference CRadar traces come from
+  // script/mission commands; an idle runtime has zero active blips).
+  script: ScriptRuntime,
+  script_blips_synced: N32,
 });
 
 pub fn hud_runtime_new(tiles: RadarTiles, tiles_loaded: N32) -> HudRuntime {
@@ -681,7 +687,15 @@ pub fn hud_runtime_new(tiles: RadarTiles, tiles_loaded: N32) -> HudRuntime {
     has_prev_energy: false,
     prev_health: 0.0,
     prev_armor: 0.0,
+    script: script_runtime_new(),
+    script_blips_synced: 0,
   })
+}
+
+/// Publish the current player centre Z for reference blip height-mode
+/// selection (`blipPos.z - player.z` > 2 up / < -4 down / else square).
+pub fn hud_runtime_set_player_z(&rt: &HudRuntime, player_z: F32) {
+  rt.radar.player_z = player_z;
 }
 
 /// Extract/decode one weapon model TXD from the archive using the reference
@@ -846,47 +860,121 @@ pub fn hud_runtime_update(
 }
 
 /// Convert one script-runtime blip (`ScriptBlip`, e.g. from
-/// `COMMAND_ADD_BLIP_FOR_*` / sprite blips) into an explicit radar descriptor.
+/// `COMMAND_ADD_BLIP_FOR_*` / sprite blips) into an explicit radar descriptor
+/// using the current player centre Z for the reference height mode.
 /// Entity blips resolve their live position from the explicit `ScriptRuntime`
-/// ped/vehicle/object slot; coord/contact blips use `sb.pos`.  Preserves
-/// type/sprite/colour/dim/scale/display/short-range and active state.
-pub fn radar_blip_from_script(
-  &rt: &ScriptRuntime, &sb: &ScriptBlip,
+/// vehicle/ped/object slot (a ped in a vehicle uses the vehicle position, as
+/// in `CRadar::DrawEntityBlip`) and are omitted when the entity slot is gone
+/// so no phantom blip is invented at the origin.  Coord/contact blips use
+/// `sb.pos`.  Preserves type/sprite/colour/dim/scale/radius/display/short
+/// range/handles.
+pub fn radar_blip_from_script_at(
+  &rt: &ScriptRuntime, &sb: &ScriptBlip, player_z: F32,
 ) -> RadarBlip {
   let mut_b = radar_blip_default();
   if !sb.active or sb.blip_type == BLIP_NONE { return mut_b; }
   let mut_x = sb.pos.x;
   let mut_y = sb.pos.y;
   let mut_z = sb.pos.z;
-  if sb.blip_type == BLIP_CAR and script_runtime_vehicle_slot(&rt, sb.entity_handle) >= +0 {
-    let v = script_runtime_vehicle(&rt, sb.entity_handle);
-    mut_x = v.pos.x; mut_y = v.pos.y; mut_z = v.pos.z;
-  } else {
-    if sb.blip_type == BLIP_CHAR and script_runtime_ped_slot(&rt, sb.entity_handle) >= +0 {
-      let p = script_runtime_ped(&rt, sb.entity_handle);
-      mut_x = p.pos.x; mut_y = p.pos.y; mut_z = p.pos.z;
+  let mut_has_pos = false;
+  if sb.blip_type == BLIP_CAR {
+    if script_runtime_vehicle_slot(&rt, sb.entity_handle) >= +0 {
+      let v = script_runtime_vehicle(&rt, sb.entity_handle);
+      mut_x = v.pos.x; mut_y = v.pos.y; mut_z = v.pos.z;
+      mut_has_pos = true;
     } else {
-      if sb.blip_type == BLIP_OBJECT and script_runtime_object_slot(&rt, sb.entity_handle) >= +0 {
-        let o = script_runtime_object(&rt, sb.entity_handle);
-        mut_x = o.pos.x; mut_y = o.pos.y; mut_z = o.pos.z;
+      return mut_b;
+    }
+  } else {
+    if sb.blip_type == BLIP_CHAR {
+      if script_runtime_ped_slot(&rt, sb.entity_handle) >= +0 {
+        let p = script_runtime_ped(&rt, sb.entity_handle);
+        if p.in_vehicle and script_runtime_vehicle_slot(&rt, p.vehicle_handle) >= +0 {
+          let v = script_runtime_vehicle(&rt, p.vehicle_handle);
+          mut_x = v.pos.x; mut_y = v.pos.y; mut_z = v.pos.z;
+        } else {
+          mut_x = p.pos.x; mut_y = p.pos.y; mut_z = p.pos.z;
+        }
+        mut_has_pos = true;
+      } else {
+        return mut_b;
+      }
+    } else {
+      if sb.blip_type == BLIP_OBJECT {
+        if script_runtime_object_slot(&rt, sb.entity_handle) >= +0 {
+          let o = script_runtime_object(&rt, sb.entity_handle);
+          mut_x = o.pos.x; mut_y = o.pos.y; mut_z = o.pos.z;
+          mut_has_pos = true;
+        } else {
+          return mut_b;
+        }
+      } else {
+        if sb.blip_type == BLIP_COORD or sb.blip_type == BLIP_CONTACT_POINT {
+          mut_has_pos = true;
+        } else {
+          return mut_b;
+        }
       }
     }
   }
+  if !mut_has_pos { return mut_b; }
   mut_b.in_use = true;
   mut_b.blip_type = sb.blip_type;
   mut_b.x = mut_x;
   mut_b.y = mut_y;
   mut_b.z = mut_z;
-  mut_b.player_z = 0.0;
+  mut_b.player_z = player_z;
   // ScriptBlip.sprite holds eRadarSprite (0 = generic height shape; non-zero
-  // official sprite index from ADD_SPRITE_BLIP / SetBlipSprite).
+  // official sprite index from ADD_SPRITE_BLIP / SetBlipSprite; 40 =
+  // MAP_ENHANCEMENTS waypoint).
   mut_b.sprite = sb.sprite as I32;
   mut_b.trace_color = sb.colour;
-  mut_b.dim = sb.brightness != 1;
+  // ScriptBlip.brightness stores reference sRadarTrace::m_bDim
+  // (script_blip_change_brightness: bright != 1).  RadarBlip.dim is passed
+  // straight to radar_trace_colour(color, m_bDim) in the reference draw path.
+  mut_b.dim = sb.brightness != 0;
   mut_b.scale = if sb.scale <= 0 { 1 } else { sb.scale };
+  mut_b.radius = if sb.radius <= 0.0 { 1.0 } else { sb.radius };
   mut_b.display = sb.display;
   mut_b.short_range = sb.short_range;
+  mut_b.source_handle = sb.handle;
+  mut_b.entity_handle = sb.entity_handle;
   mut_b
+}
+
+/// Compatibility conversion using the ScriptRuntime player ped's Z as the
+/// player centre height (reference `FindPlayerCentreOfWorld_NoSniperShift`).
+pub fn radar_blip_from_script(
+  &rt: &ScriptRuntime, &sb: &ScriptBlip,
+) -> RadarBlip {
+  let pl = script_runtime_player(&rt, 0);
+  let ped = script_runtime_ped(&rt, pl.ped_handle);
+  radar_blip_from_script_at(&rt, &sb, ped.pos.z)
+}
+
+/// Rebuild `rt.radar.blips` from the live explicit `ScriptRuntime` blip pool
+/// (only active resolvable entries) and publish its script gating flags.
+pub fn hud_runtime_sync_script_blips_at(
+  &rt: &HudRuntime, &script: &ScriptRuntime, player_z: F32,
+) -> N32 {
+  while rt.radar.blips.len() > 0 { let _ = rt.radar.blips.pop_back(); }
+  rt.radar.player_z = player_z;
+  rt.radar.stadium = script.player_in_stadium;
+  let n = 0;
+  let i = 0;
+  while i < script.blips.len() {
+    let sb = script.blips.get(i).assume();
+    if sb.active and sb.blip_type != BLIP_NONE {
+      let b = radar_blip_from_script_at(&script, &sb, player_z);
+      if b.in_use {
+        rt.radar.blips.push_back(b);
+        n += 1;
+      }
+    }
+    i += 1;
+  }
+  rt.script_blips_synced = n;
+  n
 }
 
 /// Rebuild `rt.radar.blips` from the live explicit `ScriptRuntime` blip pool
@@ -895,16 +983,33 @@ pub fn radar_blip_from_script(
 pub fn hud_runtime_sync_script_blips(
   &rt: &HudRuntime, &script: &ScriptRuntime,
 ) -> N32 {
+  let pl = script_runtime_player(&script, 0);
+  let ped = script_runtime_ped(&script, pl.ped_handle);
+  hud_runtime_sync_script_blips_at(&rt, &script, ped.pos.z)
+}
+
+/// Per-frame sync from the HudRuntime-owned `ScriptRuntime` source.  With no
+/// script engine running the owned pool is empty and produces zero blips
+/// (reference-consistent: CRadar has no player/vehicle trace of its own).
+/// Callers that own a separate explicit ScriptRuntime can call
+/// `hud_runtime_sync_script_blips_at` instead.
+pub fn hud_runtime_sync_owned_script_blips(&rt: &HudRuntime) -> N32 {
   while rt.radar.blips.len() > 0 { let _ = rt.radar.blips.pop_back(); }
+  rt.radar.stadium = rt.script.player_in_stadium;
+  let pz = rt.radar.player_z;
   let n = 0;
   let i = 0;
-  while i < script.blips.len() {
-    let sb = script.blips.get(i).assume();
+  while i < rt.script.blips.len() {
+    let sb = rt.script.blips.get(i).assume();
     if sb.active and sb.blip_type != BLIP_NONE {
-      rt.radar.blips.push_back(radar_blip_from_script(&script, &sb));
-      n += 1;
+      let b = radar_blip_from_script_at(&rt.script, &sb, pz);
+      if b.in_use {
+        rt.radar.blips.push_back(b);
+        n += 1;
+      }
     }
     i += 1;
   }
+  rt.script_blips_synced = n;
   n
 }
