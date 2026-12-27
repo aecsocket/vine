@@ -1,0 +1,1378 @@
+/// reVC `audio/MusicManager.cpp/.h`: radio/ambient/cutscene/frontend streamed
+/// track state machine, station retuning/cycling, listen stats, ambience
+/// volume, script radio selection and frontend one-shot requests.
+///
+/// Platform time/RTC and vehicle/player/world queries are explicit inputs:
+/// `MusicContext` carries timer/pause/frame/weather/camera/ped values, and
+/// `MusicManager` owns an adapter snapshot for player vehicle/ped radio state.
+/// Device output is SampleManager stream state/mixer commands; frontend
+/// PlayOneShot calls are queued in `pending_oneshots` for AudioManager to
+/// dispatch instead of hidden globals.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_sub};
+use #revc::audio::audio_enums::{
+  AudioRandom, audio_random_get,
+  NUM_RADIOS, USERTRACK, RADIO_OFF, POLICE_RADIO, NO_TRACK, TOTAL_STREAMED_SOUNDS,
+  MAX_VOLUME, MUSICMODE_FRONTEND, MUSICMODE_GAME, MUSICMODE_CUTSCENE,
+  MUSICMODE_DISABLE, MUSICMODE_DISABLED,
+  STREAMED_SOUND_RADIO_WILD, STREAMED_SOUND_RADIO_MP3_PLAYER,
+  STREAMED_SOUND_CITY_AMBIENT, STREAMED_SOUND_WATER_AMBIENT,
+  STREAMED_SOUND_BEACH_AMBIENT, STREAMED_SOUND_HAVANA_CITY_AMBIENT,
+  STREAMED_SOUND_HAVANA_WATER_AMBIENT, STREAMED_SOUND_HAVANA_BEACH_AMBIENT,
+  STREAMED_SOUND_MALL_AMBIENT, STREAMED_SOUND_STRIPCLUB_AMBIENT,
+  STREAMED_SOUND_MALIBU_AMBIENT, STREAMED_SOUND_HOTEL_AMBIENT,
+  STREAMED_SOUND_DIRTRING_AMBIENT, STREAMED_SOUND_LAW4RIOT_AMBIENT,
+  STREAMED_SOUND_AMBSIL_AMBIENT, STREAMED_SOUND_RADIO_WAVE, STREAMED_SOUND_RADIO_POLICE,
+  STREAMED_SOUND_RADIO_TAXI, STREAMED_SOUND_ANNOUNCE_BRIDGE_CLOSED,
+  STREAMED_SOUND_CUTSCENE_ASS_1, STREAMED_SOUND_CUTSCENE_FINALE,
+  STREAMED_SOUND_MISSION_COMPLETED,
+  MI_PLAYER, MI_COP, MI_SWAT, MI_FBI, MI_ARMY, MI_MEDIC, MI_FIREMAN,
+  MI_KAUFMAN, MI_VCNMAV, MI_POLMAV, MI_COASTG, MI_RHINO, MI_BARRACKS,
+  MI_MRWHOOP, MI_HUNTER,
+  PED_DRAG_FROM_CAR, PED_EXIT_CAR, PED_ARRESTED, PED_DIE, PED_DEAD,
+  STATUS_WRECKED, LOADING_STATUS_LOADED,
+};
+use #revc::audio::soundlist::{
+  SOUND_FRONTEND_RADIO_TURN_OFF, SOUND_FRONTEND_RADIO_TURN_ON, SOUND_RADIO_CHANGE,
+  SOUND_FRONTEND_HURRICANE,
+};
+use #revc::audio::sampman::{
+  SampleManager, sampman_is_stream_playing, sampman_get_streamed_file_position,
+  sampman_stop_streamed_file, sampman_set_streamed_volume_and_pan,
+  sampman_preload_streamed_file, sampman_start_preloaded_streamed_file,
+  sampman_start_streamed_file, sampman_set_streamed_file_loop_flag,
+  sampman_get_streamed_file_length, sampman_is_mp3_radio_channel_available,
+  sampman_pause_stream, sampman_service,
+};
+use #revc::audio::audio_samples::{
+  SFX_POLICE_RADIO_CRACKLE,
+};
+
+// CGame::currArea values (core/Game.h).
+pub const AREA_MAIN_MAP: N32 = 0;
+pub const AREA_HOTEL: N32 = 1;
+pub const AREA_MANSION: N32 = 2;
+pub const AREA_BANK: N32 = 3;
+pub const AREA_MALL: N32 = 4;
+pub const AREA_STRIP_CLUB: N32 = 5;
+pub const AREA_LAWYERS: N32 = 6;
+pub const AREA_COFFEE_SHOP: N32 = 7;
+pub const AREA_CONCERT_HALL: N32 = 8;
+pub const AREA_STUDIO: N32 = 9;
+pub const AREA_RIFLE_RANGE: N32 = 10;
+pub const AREA_BIKER_BAR: N32 = 11;
+pub const AREA_POLICE_STATION: N32 = 12;
+pub const AREA_EVERYWHERE: N32 = 13;
+pub const AREA_DIRT: N32 = 14;
+pub const AREA_BLOOD: N32 = 15;
+pub const AREA_OVALRING: N32 = 16;
+pub const AREA_MALIBU_CLUB: N32 = 17;
+
+pub const MAX_RADIO_VOLUME: N32 = 100;
+pub const MAX_RADIO_DIST: F32 = 55.0;
+pub const MIN_RADIO_DIST: F32 = 10.0;
+pub const MAX_WATER_DIST: F32 = 140.0;
+pub const WATER_DIST_STEP: F32 = 50.0;
+pub const MAX_AMBIENCE_VOLUME: F32 = 60.0;
+pub const MAX_RIOT_DIST: F32 = 100.0;
+pub const MID_RIOT_DIST: F32 = 65.0;
+pub const MIN_RIOT_DIST: F32 = 20.0;
+pub const RETUNE_TIME: N32 = 20;
+pub const WEATHER_HURRICANE: N32 = 6; // eWeatherType on VC insertion order; see note
+
+pub struct* StreamedSample(pub {
+  length: N32,
+  position: N32,
+  last_pos_check_timer: N32,
+});
+
+pub fn streamed_sample_new() -> StreamedSample {
+  StreamedSample({ length: 0, position: 0, last_pos_check_timer: 0 })
+}
+
+pub struct* MusicOneShot(pub {
+  entity: I32,
+  sound: N32,
+  volume: F32,
+});
+
+pub struct* MusicManager(pub {
+  initialised: Bool,
+  disabled: Bool,
+  set_next_station: Bool,
+  volume_latency: N32,
+  current_volume: N32,
+  max_volume: N32,
+  announcement: N32,
+  announcement_in_progress: Bool,
+  tracks: Array[StreamedSample],
+  reset_timers_flag: Bool,
+  reset_time: N32,
+  radio_set_by_script: Bool,
+  radio_station_script: N32,
+  radio_position: I32,
+  radio_in_car: N32,
+  frontend_track: N32,
+  playing_track: N32,
+  upcoming_music_mode: N32,
+  music_mode: N32,
+  frontend_loop_flag: Bool,
+  track_change_started: Bool,
+  next_track: N32,
+  next_loop_flag: Bool,
+  verify_next_track_started_to_play: Bool,
+  gameplay_allows_radio: Bool,
+  radio_stream_ready: Bool,
+  frames_since_cutscene_ended: I32,
+  user_resumed_game: Bool,
+  music_mode_change_started: Bool,
+  music_mode_to_be_set: N32,
+  early_frontend_track: Bool,
+  listen_time_array: Array[F32],
+  last_track_service_time: F32,
+  // MusicManager.cpp file statics/globals replaced by owned fields.
+  num_retune_presses: I32,
+  retune_counter: I32,
+  announcement_read_pos_already: Bool,
+  radio_static_counter: N32,
+  radio_static_timer: N32,
+  ambience_vol: F32,
+  b_radio_stats_recorded: Bool,
+  b_radio_stats_recorded2: Bool,
+  saved_listen_times: Array[F32],
+  saved_radio_positions: Array[I32],
+  init_time_seed: N32,
+  // Explicit player vehicle/ped adapter snapshot.
+  player_vehicle_present: Bool,
+  player_vehicle_model: N32,
+  player_vehicle_uses_siren: Bool,
+  player_vehicle_radio_station: N32,
+  player_vehicle_status: N32,
+  player_ped_present: Bool,
+  player_ped_state: N32,
+  player_has_met_debbie_harry: Bool,
+  pending_oneshots: Array[MusicOneShot],
+  request_police_crackle: Bool,
+});
+
+pub fn music_manager_new() -> MusicManager {
+  let tracks: Array[StreamedSample] = Array::from_fn(TOTAL_STREAMED_SOUNDS, fn* () { streamed_sample_new() });
+  MusicManager({
+    initialised: false,
+    disabled: false,
+    set_next_station: false,
+    volume_latency: 0,
+    current_volume: 0,
+    max_volume: 0,
+    announcement: NO_TRACK,
+    announcement_in_progress: false,
+    tracks,
+    reset_timers_flag: false,
+    reset_time: 0,
+    radio_set_by_script: false,
+    radio_station_script: 0,
+    radio_position: -1,
+    radio_in_car: NO_TRACK,
+    frontend_track: NO_TRACK,
+    playing_track: NO_TRACK,
+    upcoming_music_mode: MUSICMODE_DISABLED,
+    music_mode: MUSICMODE_DISABLED,
+    frontend_loop_flag: false,
+    track_change_started: false,
+    next_track: NO_TRACK,
+    next_loop_flag: false,
+    verify_next_track_started_to_play: false,
+    gameplay_allows_radio: false,
+    radio_stream_ready: false,
+    frames_since_cutscene_ended: -1,
+    user_resumed_game: false,
+    music_mode_change_started: false,
+    music_mode_to_be_set: MUSICMODE_DISABLED,
+    early_frontend_track: false,
+    listen_time_array: Array::new(NUM_RADIOS, 0.0),
+    last_track_service_time: 0.0,
+    num_retune_presses: +0,
+    retune_counter: +0,
+    announcement_read_pos_already: false,
+    radio_static_counter: 5,
+    radio_static_timer: 0,
+    ambience_vol: 0.0,
+    b_radio_stats_recorded: false,
+    b_radio_stats_recorded2: false,
+    saved_listen_times: Array::new(NUM_RADIOS, 0.0),
+    saved_radio_positions: Array::new(NUM_RADIOS, -1),
+    init_time_seed: 0,
+    player_vehicle_present: false,
+    player_vehicle_model: 0,
+    player_vehicle_uses_siren: false,
+    player_vehicle_radio_station: RADIO_OFF,
+    player_vehicle_status: 0,
+    player_ped_present: false,
+    player_ped_state: 1,
+    player_has_met_debbie_harry: false,
+    pending_oneshots: Array::empty,
+    request_police_crackle: false,
+  })
+}
+
+pub struct* MusicContext(pub {
+  paused: Bool,
+  was_paused: Bool,
+  frame_counter: N32,
+  front_end_entity: I32,
+  random0: N32,
+  random1: N32,
+  random2: N32,
+  random3: N32,
+  random4: N32,
+  duck_mission_audio_0: Bool,
+  duck_mission_audio_1: Bool,
+  area: N32,
+  time_ms: N32,
+  time_ms_pause: N32,
+  slow_motion: Bool,
+  camera_pos: Vec3,
+  camera_target_pos: Vec3,
+  camera_target_valid: Bool,
+  slow_motion_target_pan: N32,
+  camera_distance_to_water: F32,
+  old_weather: N32,
+  new_weather: N32,
+  wind: F32,
+  riot_intensity: N32,
+  at_beach_for_audio: Bool,
+  change_station_just_down: Bool,
+});
+
+pub fn music_context_new() -> MusicContext {
+  MusicContext({
+    paused: false,
+    was_paused: false,
+    frame_counter: 0,
+    front_end_entity: -1,
+    random0: 0, random1: 0, random2: 0, random3: 0, random4: 0,
+    duck_mission_audio_0: false,
+    duck_mission_audio_1: false,
+    area: AREA_MAIN_MAP,
+    time_ms: 0,
+    time_ms_pause: 0,
+    slow_motion: false,
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    camera_target_pos: vec3(0.0, 0.0, 0.0),
+    camera_target_valid: false,
+    slow_motion_target_pan: 63,
+    camera_distance_to_water: 200.0,
+    old_weather: 0,
+    new_weather: 0,
+    wind: 0.0,
+    riot_intensity: 0,
+    at_beach_for_audio: false,
+    change_station_just_down: false,
+  })
+}
+
+pub fn music_context_random(&rnd: &AudioRandom) -> AudioRandom {
+  AudioRandom({ val0: rnd.val0, val1: rnd.val1, val2: rnd.val2, val3: rnd.val3, val4: rnd.val4 })
+}
+
+pub fn music_manager_push_oneshot(&m: &MusicManager, entity: I32, sound: N32, volume: F32) {
+  m.pending_oneshots.push_back(MusicOneShot({ entity, sound, volume }));
+}
+
+pub fn music_manager_drain_oneshots(&m: &MusicManager) -> Array[MusicOneShot] {
+  let out = m.pending_oneshots;
+  m.pending_oneshots = Array::empty;
+  out
+}
+
+pub fn music_manager_take_police_crackle_request(&m: &MusicManager) -> Bool {
+  let req = m.request_police_crackle;
+  m.request_police_crackle = false;
+  req
+}
+
+pub fn music_manager_is_initialised(&m: &MusicManager) -> Bool { m.initialised }
+pub fn music_manager_get_music_mode(&m: &MusicManager) -> N32 { m.music_mode }
+pub fn music_manager_get_current_track(&m: &MusicManager) -> N32 { m.playing_track }
+
+pub fn music_manager_get_track_start_pos(
+  &m: &MusicManager, &samples: &SampleManager, track: N32, time_ms_pause: N32,
+) -> N32 {
+  if !m.initialised or track >= TOTAL_STREAMED_SOUNDS { return 0; }
+  let &tr = m.tracks.at(track).assume();
+  let mut_pos = tr.position;
+  if time_ms_pause > tr.last_pos_check_timer {
+    let dt = time_ms_pause - tr.last_pos_check_timer;
+    let add = if dt < 270000 { dt } else { 270000 };
+    mut_pos += add;
+  } else {
+    tr.last_pos_check_timer = time_ms_pause;
+  }
+  if tr.length > 0 and mut_pos > tr.length {
+    mut_pos = mut_pos % tr.length;
+  }
+  let _ = samples;
+  mut_pos
+}
+
+pub fn music_manager_set_starting_track_positions(
+  &m: &MusicManager,
+  &samples: &SampleManager,
+  is_new_game_timer: Bool,
+  pos_seed: N32,
+  time_ms_pause: N32,
+  &rnd: &AudioRandom,
+) {
+  if !m.initialised { return; }
+  let new_game_timers: Array[N32] = Array::empty;
+  new_game_timers.push_back(948160);
+  new_game_timers.push_back(452150);
+  new_game_timers.push_back(2438150);
+  new_game_timers.push_back(3538230);
+  new_game_timers.push_back(3513100);
+  new_game_timers.push_back(4246050);
+  new_game_timers.push_back(1418050);
+  new_game_timers.push_back(3178240);
+  new_game_timers.push_back(471210);
+  new_game_timers.push_back(0);
+  let i = 0;
+  while i < TOTAL_STREAMED_SOUNDS {
+    let len = sampman_get_streamed_file_length(&samples, i);
+    let &tr = m.tracks.at(i).assume();
+    tr.length = len;
+    if i < STREAMED_SOUND_CITY_AMBIENT and is_new_game_timer {
+      tr.position = new_game_timers.get(i).assume();
+    } else {
+      if i < STREAMED_SOUND_ANNOUNCE_BRIDGE_CLOSED {
+      if len > 0 {
+        let rv = audio_random_get(&rnd, i % 5);
+        tr.position = (pos_seed * rv) % len;
+      } else { tr.position = 0; }
+    } else {
+      tr.position = 0;
+    }
+    }
+    tr.last_pos_check_timer = time_ms_pause;
+    i += 1;
+  }
+}
+
+pub fn music_manager_initialise(
+  &m: &MusicManager,
+  &samples: &SampleManager,
+  time_ms_pause: N32,
+  &rnd: &AudioRandom,
+) -> Bool {
+  if !m.initialised {
+    m.initialised = true;
+    let seed = m.init_time_seed;
+    music_manager_set_starting_track_positions(&m, &samples, false, seed, time_ms_pause, &rnd);
+    m.reset_timers_flag = false;
+    m.reset_time = 0;
+    m.radio_set_by_script = false;
+    m.radio_station_script = 0;
+    m.radio_position = -1;
+    m.radio_in_car = NO_TRACK;
+    m.retune_counter = +0;
+    m.num_retune_presses = +0;
+    m.frontend_track = NO_TRACK;
+    m.playing_track = NO_TRACK;
+    m.upcoming_music_mode = MUSICMODE_DISABLED;
+    m.music_mode = MUSICMODE_DISABLED;
+    m.frontend_loop_flag = false;
+    m.track_change_started = false;
+    m.next_track = NO_TRACK;
+    m.next_loop_flag = false;
+    m.verify_next_track_started_to_play = false;
+    m.gameplay_allows_radio = false;
+    m.radio_stream_ready = false;
+    m.frames_since_cutscene_ended = -1;
+    m.user_resumed_game = false;
+    m.music_mode_change_started = false;
+    m.music_mode_to_be_set = MUSICMODE_DISABLED;
+    m.early_frontend_track = false;
+    m.volume_latency = 0;
+    m.current_volume = 0;
+    m.max_volume = 0;
+  }
+  m.initialised
+}
+
+pub fn music_manager_terminate(&m: &MusicManager, &samples: &SampleManager) {
+  if m.initialised {
+    if sampman_is_stream_playing(&samples, 0) {
+      sampman_stop_streamed_file(&samples, 0);
+      m.playing_track = NO_TRACK;
+    }
+    m.initialised = false;
+  }
+}
+
+pub fn music_manager_enable(&m: &MusicManager) { m.disabled = false; }
+pub fn music_manager_disable(&m: &MusicManager) { m.disabled = true; }
+
+pub fn music_manager_set_radio_channel_by_script(&m: &MusicManager, station: N32, pos: I32) {
+  if !m.initialised { return; }
+  let mut_station = station;
+  if mut_station == USERTRACK { mut_station = RADIO_OFF; }
+  if mut_station <= STREAMED_SOUND_RADIO_POLICE {
+    m.radio_set_by_script = true;
+    m.radio_station_script = mut_station;
+    let len = m.tracks.get(mut_station).assume().length;
+    if pos != -1 and len > 0 {
+      m.radio_position = pos % (len as I32);
+    } else {
+      m.radio_position = -1;
+    }
+  }
+}
+
+pub fn music_manager_player_in_car(&m: &MusicManager) -> Bool {
+  if m.player_vehicle_present {
+    if m.player_ped_state == PED_DRAG_FROM_CAR or m.player_ped_state == PED_EXIT_CAR
+      or m.player_ped_state == PED_ARRESTED {
+      return false;
+    }
+    if m.player_vehicle_status == STATUS_WRECKED { return false; }
+    true
+  } else { false }
+}
+
+pub fn music_manager_uses_police_radio(&m: &MusicManager) -> Bool {
+  when {
+    m.player_vehicle_model == MI_VCNMAV or m.player_vehicle_model == MI_POLMAV
+      or m.player_vehicle_model == MI_COASTG or m.player_vehicle_model == MI_RHINO
+      or m.player_vehicle_model == MI_BARRACKS { true }
+    m.player_vehicle_model == MI_MRWHOOP or m.player_vehicle_model == MI_HUNTER { false }
+    _ { m.player_vehicle_uses_siren }
+  }
+}
+
+pub fn music_manager_uses_taxi_radio(&m: &MusicManager) -> Bool {
+  if m.player_vehicle_model == MI_KAUFMAN {
+    m.player_has_met_debbie_harry
+  } else { false }
+}
+
+pub fn music_manager_get_radio_in_car(&m: &MusicManager, &samples: &SampleManager) -> N32 {
+  let _ = samples;
+  if m.initialised {
+    if music_manager_player_in_car(&m) {
+      if m.player_vehicle_present {
+        if music_manager_uses_police_radio(&m) or music_manager_uses_taxi_radio(&m) {
+          if m.radio_in_car != NO_TRACK { return m.radio_in_car; }
+          return STREAMED_SOUND_RADIO_POLICE;
+        }
+        return m.player_vehicle_radio_station;
+      } else {
+        if m.radio_in_car != NO_TRACK { return m.radio_in_car; }
+        return RADIO_OFF;
+      }
+    } else {
+      if m.radio_in_car != NO_TRACK { return m.radio_in_car; }
+      return RADIO_OFF;
+    }
+  }
+  0
+}
+
+pub fn music_manager_set_radio_in_car(&m: &MusicManager, station: N32) {
+  if m.initialised {
+    if !music_manager_player_in_car(&m) {
+      m.radio_in_car = station;
+      return;
+    }
+    if !m.player_vehicle_present { return; }
+    if music_manager_uses_police_radio(&m) or music_manager_uses_taxi_radio(&m) {
+      m.radio_in_car = station;
+    } else {
+      m.player_vehicle_radio_station = station;
+    }
+  }
+}
+
+pub fn music_manager_change_music_mode(
+  &m: &MusicManager, &samples: &SampleManager, mode: N32,
+  time_ms_pause: N32,
+) {
+  if !m.initialised { return; }
+  when {
+    mode == MUSICMODE_FRONTEND { m.upcoming_music_mode = MUSICMODE_FRONTEND; }
+    mode == MUSICMODE_GAME { m.upcoming_music_mode = MUSICMODE_GAME; }
+    mode == MUSICMODE_CUTSCENE {
+      m.upcoming_music_mode = MUSICMODE_CUTSCENE;
+      if sampman_is_stream_playing(&samples, 0) {
+        if m.playing_track != NO_TRACK {
+          music_manager_record_radio_stats(&m, &samples, time_ms_pause);
+          let &tr = m.tracks.at(m.playing_track).assume();
+          tr.position = sampman_get_streamed_file_position(&samples, 0);
+          tr.last_pos_check_timer = time_ms_pause;
+        }
+      }
+      sampman_stop_streamed_file(&samples, 0);
+      let guard = 0;
+      while sampman_is_stream_playing(&samples, 0) and guard < 4 {
+        sampman_stop_streamed_file(&samples, 0);
+        guard += 1;
+      }
+      m.music_mode = m.upcoming_music_mode;
+      m.music_mode_change_started = false;
+      m.track_change_started = false;
+      m.next_track = NO_TRACK;
+      m.next_loop_flag = false;
+      m.verify_next_track_started_to_play = false;
+      m.playing_track = NO_TRACK;
+      m.frontend_track = NO_TRACK;
+      m.announcement_in_progress = false;
+      m.announcement = NO_TRACK;
+      m.announcement_read_pos_already = false;
+    }
+    mode == MUSICMODE_DISABLE { m.upcoming_music_mode = MUSICMODE_DISABLED; }
+    _ { return; }
+  }
+}
+
+pub fn music_manager_reset_timers(&m: &MusicManager, time: N32) {
+  m.reset_timers_flag = true;
+  m.reset_time = time;
+}
+
+pub fn music_manager_reset_music_after_reload(
+  &m: &MusicManager, &samples: &SampleManager, time_ms_pause: N32,
+) {
+  m.radio_set_by_script = false;
+  m.radio_station_script = 0;
+  m.radio_position = -1;
+  m.announcement = NO_TRACK;
+  m.announcement_in_progress = false;
+  m.set_next_station = false;
+  m.radio_static_timer = 0;
+  m.num_retune_presses = +0;
+  m.retune_counter = +0;
+  m.frontend_track = NO_TRACK;
+  m.playing_track = NO_TRACK;
+  m.frontend_loop_flag = false;
+  m.track_change_started = false;
+  m.next_track = NO_TRACK;
+  m.next_loop_flag = false;
+  m.verify_next_track_started_to_play = false;
+  m.gameplay_allows_radio = false;
+  m.radio_stream_ready = false;
+  m.frames_since_cutscene_ended = -1;
+  m.user_resumed_game = false;
+  m.music_mode_change_started = false;
+  m.early_frontend_track = false;
+  m.volume_latency = 0;
+  m.current_volume = 0;
+  m.max_volume = 0;
+  let ever = false;
+  let i = 0;
+  while i < NUM_RADIOS {
+    if m.saved_listen_times.get(i).assume() != 0.0 { ever = true; }
+    i += 1;
+  }
+  if !ever { return; }
+  i = 0;
+  while i < NUM_RADIOS {
+    m.listen_time_array.at(i).assume().* = m.saved_listen_times.get(i).assume();
+    let track_pos = m.saved_radio_positions.get(i).assume();
+    if track_pos != -1 {
+      let len = m.tracks.get(i).assume().length;
+      let mut_pos = track_pos as N32;
+      if len > 0 and mut_pos > len { mut_pos = mut_pos % len; }
+      let &tr = m.tracks.at(i).assume();
+      tr.position = mut_pos;
+      tr.last_pos_check_timer = time_ms_pause;
+    }
+    i += 1;
+  }
+  let _ = samples;
+}
+
+pub fn music_manager_record_radio_stats(
+  &m: &MusicManager, &samples: &SampleManager, time_ms_pause: N32,
+) {
+  let _ = samples;
+  if m.playing_track < NUM_RADIOS {
+    let now = time_ms_pause as F32;
+    if now > m.last_track_service_time {
+      m.listen_time_array.at(m.playing_track).assume().* += now - m.last_track_service_time;
+    }
+  }
+}
+
+pub fn music_manager_get_radio_position(&m: &MusicManager, &samples: &SampleManager, station: N32, time_ms_pause: N32) -> N32 {
+  if station < NUM_RADIOS {
+    music_manager_get_track_start_pos(&m, &samples, station, time_ms_pause)
+  } else { 0 }
+}
+
+pub fn music_manager_get_favourite_radio_station(&m: &MusicManager) -> N32 {
+  let fav: N32 = 0;
+  let i: N32 = 1;
+  while i < NUM_RADIOS {
+    if m.listen_time_array.get(i).assume() > m.listen_time_array.get(fav).assume() { fav = i; }
+    i += 1;
+  }
+  fav
+}
+
+pub fn music_manager_check_for_music_interruptions(&m: &MusicManager) -> Bool {
+  m.playing_track == STREAMED_SOUND_MISSION_COMPLETED
+    or m.playing_track == STREAMED_SOUND_CUTSCENE_FINALE
+}
+
+pub fn music_manager_get_car_tuning(&m: &MusicManager, &samples: &SampleManager, rand2: N32) -> N32 {
+  if m.player_vehicle_present {
+    if music_manager_uses_police_radio(&m) { return STREAMED_SOUND_RADIO_POLICE; }
+    if music_manager_uses_taxi_radio(&m) { return STREAMED_SOUND_RADIO_TAXI; }
+    if m.player_vehicle_radio_station == USERTRACK and !sampman_is_mp3_radio_channel_available(&samples) {
+      m.player_vehicle_radio_station = rand2 % USERTRACK;
+    }
+    return m.player_vehicle_radio_station;
+  }
+  RADIO_OFF
+}
+
+pub fn music_manager_get_next_car_tuning(&m: &MusicManager, &samples: &SampleManager) -> N32 {
+  if m.player_vehicle_present {
+    if music_manager_uses_police_radio(&m) { return STREAMED_SOUND_RADIO_POLICE; }
+    if music_manager_uses_taxi_radio(&m) { return STREAMED_SOUND_RADIO_TAXI; }
+    if m.num_retune_presses != +0 {
+      let cur = m.player_vehicle_radio_station;
+      let next = cur as I32 + m.num_retune_presses;
+      let mut_s = next;
+      while mut_s >= +0 and (mut_s as N32) >= NUM_RADIOS + 1 {
+        mut_s -= (NUM_RADIOS + 1) as I32;
+      }
+      while mut_s < +0 {
+        mut_s += (NUM_RADIOS + 1) as I32;
+      }
+      m.player_vehicle_radio_station = mut_s as N32;
+      let _ = sampman_is_mp3_radio_channel_available(&samples);
+      m.num_retune_presses = +0;
+    }
+    return m.player_vehicle_radio_station;
+  }
+  RADIO_OFF
+}
+
+pub fn get_height_scale(camera_z: F32) -> F32 {
+  if camera_z <= 20.0 { return 1.0; }
+  if camera_z >= 50.0 { return 0.0; }
+  1.0 - (camera_z - 20.0) / 30.0
+}
+
+pub fn music_manager_compute_ambience_vol(&m: &MusicManager, reset: Bool, &ctx: &MusicContext) -> N32 {
+  let height_scale = get_height_scale(ctx.camera_pos.z);
+  if ctx.riot_intensity > 0 {
+    let dx = ctx.camera_pos.x - 300.7;
+    let dy = ctx.camera_pos.y + 322.0;
+    let dz = ctx.camera_pos.z - 12.0;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq < MAX_RIOT_DIST * MAX_RIOT_DIST {
+      if dist_sq < MID_RIOT_DIST * MID_RIOT_DIST {
+        if dist_sq < MIN_RIOT_DIST * MIN_RIOT_DIST {
+          let v = (ctx.riot_intensity as F32) * ((MAX_VOLUME as F32) * height_scale) / (MAX_VOLUME as F32);
+          return v as N32;
+        } else {
+          let dist = dist_sq.sqrt();
+          let v = (ctx.riot_intensity as F32)
+            * (1.0 - (dist - MIN_RIOT_DIST) / (MID_RIOT_DIST - MIN_RIOT_DIST))
+            * ((MAX_VOLUME as F32) * height_scale) / (MAX_VOLUME as F32);
+          return v as N32;
+        }
+      } else {
+        let dist = dist_sq.sqrt();
+        let v = (dist - MID_RIOT_DIST) / (MAX_RIOT_DIST - MID_RIOT_DIST)
+          * ((MAX_VOLUME as F32) * height_scale);
+        return v as N32;
+      }
+    }
+  }
+  if reset {
+    m.ambience_vol = 0.0;
+  } else {
+    if m.ambience_vol < MAX_AMBIENCE_VOLUME {
+    if m.playing_track >= STREAMED_SOUND_HAVANA_CITY_AMBIENT
+      and m.playing_track <= STREAMED_SOUND_HAVANA_BEACH_AMBIENT {
+      m.ambience_vol += 20.0;
+    } else {
+      m.ambience_vol += 1.0;
+    }
+    if m.ambience_vol > MAX_AMBIENCE_VOLUME { m.ambience_vol = MAX_AMBIENCE_VOLUME; }
+  }
+  }
+  let mut_out: F32 = m.ambience_vol;
+  if m.playing_track >= STREAMED_SOUND_MALL_AMBIENT and m.playing_track <= STREAMED_SOUND_AMBSIL_AMBIENT {
+    return mut_out as N32;
+  }
+  if ctx.old_weather == WEATHER_HURRICANE or ctx.new_weather == WEATHER_HURRICANE {
+    if ctx.wind > 1.0 {
+      mut_out = (ctx.wind - 1.0) * m.ambience_vol;
+      return mut_out as N32;
+    }
+    m.ambience_vol = (1.0 - ctx.wind) * m.ambience_vol;
+  }
+  if ctx.camera_distance_to_water <= MAX_WATER_DIST {
+    if ctx.camera_distance_to_water > (MAX_WATER_DIST - WATER_DIST_STEP) {
+      mut_out = ((ctx.camera_distance_to_water - (MAX_WATER_DIST - WATER_DIST_STEP))
+        / WATER_DIST_STEP * m.ambience_vol * height_scale);
+    } else {
+      if ctx.camera_distance_to_water > (MAX_WATER_DIST - WATER_DIST_STEP * 2.0) {
+      mut_out = ((MAX_WATER_DIST - WATER_DIST_STEP) - height_scale) / WATER_DIST_STEP * m.ambience_vol;
+    } else {
+      mut_out = m.ambience_vol;
+    }
+    }
+  } else {
+    mut_out = m.ambience_vol;
+  }
+  mut_out as N32
+}
+
+pub fn music_manager_set_up_correct_ambience_track(&m: &MusicManager, &ctx: &MusicContext) {
+  when {
+    ctx.area == AREA_MAIN_MAP or ctx.area == AREA_EVERYWHERE {
+      let dx = ctx.camera_pos.x - 300.7;
+      let dy = ctx.camera_pos.y + 322.0;
+      let dz = ctx.camera_pos.z - 12.0;
+      let d2 = dx * dx + dy * dy + dz * dz;
+      if ctx.riot_intensity > 0 and d2 < MID_RIOT_DIST * MID_RIOT_DIST {
+        m.frontend_track = STREAMED_SOUND_LAW4RIOT_AMBIENT;
+      } else {
+        if ctx.camera_distance_to_water > (MAX_WATER_DIST - WATER_DIST_STEP) {
+        if (ctx.old_weather == WEATHER_HURRICANE or ctx.new_weather == WEATHER_HURRICANE) and ctx.wind > 1.0 {
+          m.frontend_track = STREAMED_SOUND_HAVANA_CITY_AMBIENT;
+        } else {
+          m.frontend_track = STREAMED_SOUND_CITY_AMBIENT;
+        }
+      } else {
+        if ctx.at_beach_for_audio {
+          if (ctx.old_weather == WEATHER_HURRICANE or ctx.new_weather == WEATHER_HURRICANE) and ctx.wind > 1.0 {
+            m.frontend_track = STREAMED_SOUND_HAVANA_BEACH_AMBIENT;
+          } else {
+            m.frontend_track = STREAMED_SOUND_BEACH_AMBIENT;
+          }
+        } else {
+          if (ctx.old_weather == WEATHER_HURRICANE or ctx.new_weather == WEATHER_HURRICANE) and ctx.wind > 1.0 {
+            m.frontend_track = STREAMED_SOUND_HAVANA_WATER_AMBIENT;
+          } else {
+            m.frontend_track = STREAMED_SOUND_WATER_AMBIENT;
+          }
+        }
+      }
+      }
+    }
+    ctx.area == AREA_STRIP_CLUB { m.frontend_track = STREAMED_SOUND_STRIPCLUB_AMBIENT; }
+    ctx.area == AREA_MALL { m.frontend_track = STREAMED_SOUND_MALL_AMBIENT; }
+    ctx.area == AREA_DIRT or ctx.area == AREA_BLOOD or ctx.area == AREA_OVALRING {
+      m.frontend_track = STREAMED_SOUND_DIRTRING_AMBIENT;
+    }
+    ctx.area == AREA_HOTEL { m.frontend_track = STREAMED_SOUND_HOTEL_AMBIENT; }
+    ctx.area == AREA_MALIBU_CLUB { m.frontend_track = STREAMED_SOUND_MALIBU_AMBIENT; }
+    ctx.area == AREA_MANSION or ctx.area == AREA_BANK or ctx.area == AREA_LAWYERS
+      or ctx.area == AREA_COFFEE_SHOP or ctx.area == AREA_CONCERT_HALL
+      or ctx.area == AREA_STUDIO or ctx.area == AREA_RIFLE_RANGE
+      or ctx.area == AREA_BIKER_BAR or ctx.area == AREA_POLICE_STATION {
+      m.frontend_track = STREAMED_SOUND_AMBSIL_AMBIENT;
+    }
+    _ { }
+  }
+}
+
+pub fn music_manager_service(&m: &MusicManager, &samples: &SampleManager, &ctx: &MusicContext) {
+  if m.reset_timers_flag {
+    m.reset_timers_flag = false;
+    m.last_track_service_time = m.reset_time as F32;
+  }
+  if !m.initialised or m.disabled { return; }
+  if !m.music_mode_change_started {
+    m.music_mode_to_be_set = m.upcoming_music_mode;
+  }
+  if m.music_mode_to_be_set != m.music_mode {
+    m.music_mode_change_started = true;
+    if !m.user_resumed_game and !ctx.paused and ctx.was_paused {
+      m.user_resumed_game = true;
+    }
+    if ctx.frame_counter % 4 != 0 { return; }
+    m.num_retune_presses = +0;
+    m.retune_counter = +0;
+    m.set_next_station = false;
+    if sampman_is_stream_playing(&samples, 0) {
+      if m.playing_track != NO_TRACK and !m.b_radio_stats_recorded {
+        music_manager_record_radio_stats(&m, &samples, ctx.time_ms_pause);
+        let &tr = m.tracks.at(m.playing_track).assume();
+        tr.position = sampman_get_streamed_file_position(&samples, 0);
+        tr.last_pos_check_timer = ctx.time_ms_pause;
+        m.b_radio_stats_recorded = true;
+      }
+      sampman_stop_streamed_file(&samples, 0);
+    } else {
+      m.b_radio_stats_recorded = false;
+      m.music_mode = m.music_mode_to_be_set;
+      m.music_mode_change_started = false;
+      m.track_change_started = false;
+      m.next_track = NO_TRACK;
+      m.next_loop_flag = false;
+      m.verify_next_track_started_to_play = false;
+      m.playing_track = NO_TRACK;
+      if !m.early_frontend_track {
+        m.frontend_track = NO_TRACK;
+      } else {
+        m.early_frontend_track = false;
+      }
+    }
+  } else {
+    if ctx.paused and !ctx.was_paused and m.music_mode == MUSICMODE_FRONTEND {
+      m.music_mode = MUSICMODE_DISABLED;
+    }
+    when {
+      m.music_mode == MUSICMODE_FRONTEND { music_manager_service_frontend_mode(&m, &samples, &ctx); }
+      m.music_mode == MUSICMODE_GAME { music_manager_service_game_mode(&m, &samples, &ctx); }
+      m.music_mode == MUSICMODE_CUTSCENE {
+        sampman_set_streamed_volume_and_pan(&samples, MAX_VOLUME, 63, true, 0);
+      }
+      _ { }
+    }
+  }
+}
+
+pub fn music_manager_service_frontend_mode(&m: &MusicManager, &samples: &SampleManager, &ctx: &MusicContext) {
+  if m.announcement_in_progress {
+    sampman_stop_streamed_file(&samples, 0);
+    if sampman_is_stream_playing(&samples, 0) { return; }
+    m.announcement_read_pos_already = false;
+    m.announcement = NO_TRACK;
+    m.announcement_in_progress = false;
+    m.next_track = NO_TRACK;
+    m.frontend_track = NO_TRACK;
+    m.playing_track = NO_TRACK;
+  }
+  if ctx.frame_counter % 4 != 0 { return; }
+  if !m.track_change_started and !m.verify_next_track_started_to_play {
+    m.next_track = m.frontend_track;
+    m.next_loop_flag = m.frontend_loop_flag;
+  }
+  if m.next_track != m.playing_track {
+    m.track_change_started = true;
+    if !m.verify_next_track_started_to_play and sampman_is_stream_playing(&samples, 0) {
+      if m.playing_track != NO_TRACK and !m.b_radio_stats_recorded {
+        let &tr = m.tracks.at(m.playing_track).assume();
+        tr.position = sampman_get_streamed_file_position(&samples, 0);
+        tr.last_pos_check_timer = ctx.time_ms_pause;
+        music_manager_record_radio_stats(&m, &samples, ctx.time_ms_pause);
+        m.b_radio_stats_recorded = true;
+      }
+      sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+      sampman_stop_streamed_file(&samples, 0);
+    } else {
+      m.b_radio_stats_recorded = false;
+      if sampman_is_stream_playing(&samples, 0) or m.next_track == NO_TRACK {
+        m.playing_track = m.next_track;
+        m.verify_next_track_started_to_play = false;
+        m.track_change_started = false;
+      } else {
+        let start_pos = if m.next_track <= STREAMED_SOUND_RADIO_POLICE {
+          let nt = m.next_track;
+          music_manager_get_track_start_pos(&m, &samples, nt, ctx.time_ms_pause)
+        } else { 0 };
+        if m.next_track != NO_TRACK {
+          sampman_set_streamed_file_loop_flag(&samples, m.next_loop_flag, 0);
+          let _ = sampman_start_streamed_file(&samples, m.next_track, start_pos, 0);
+          m.volume_latency = 3;
+          m.current_volume = 0;
+          m.max_volume = MAX_RADIO_VOLUME;
+          sampman_set_streamed_volume_and_pan(&samples, m.current_volume, 63, false, 0);
+          if m.next_track < STREAMED_SOUND_CITY_AMBIENT {
+            m.last_track_service_time = ctx.time_ms_pause as F32;
+          }
+          m.verify_next_track_started_to_play = true;
+        }
+      }
+    }
+  } else {
+    if !sampman_is_stream_playing(&samples, 0) {
+      when {
+        m.playing_track == STREAMED_SOUND_MISSION_COMPLETED {
+          if !ctx.paused { music_manager_change_music_mode(&m, &samples, MUSICMODE_GAME, ctx.time_ms_pause); }
+        }
+        m.playing_track == STREAMED_SOUND_RADIO_MP3_PLAYER {
+          let _ = sampman_start_streamed_file(&samples, STREAMED_SOUND_RADIO_MP3_PLAYER, 0, 0);
+        }
+        _ { }
+      }
+    } else {
+      if m.volume_latency > 0 {
+        m.volume_latency -= 1;
+      } else {
+        if m.current_volume < m.max_volume {
+          let nv = m.current_volume + 6;
+          m.current_volume = if nv > m.max_volume { m.max_volume } else { nv };
+        }
+        sampman_set_streamed_volume_and_pan(&samples, m.current_volume, 63, false, 0);
+      }
+    }
+  }
+}
+
+pub fn music_manager_service_track(
+  &m: &MusicManager, &samples: &SampleManager, &ctx: &MusicContext, has_vehicle: Bool,
+) {
+  if !m.track_change_started { m.next_track = m.frontend_track; }
+  if m.retune_counter != +0 or m.set_next_station {
+    if sampman_is_stream_playing(&samples, 0) {
+      if m.playing_track != NO_TRACK and !m.b_radio_stats_recorded {
+        let &tr = m.tracks.at(m.playing_track).assume();
+        tr.position = sampman_get_streamed_file_position(&samples, 0);
+        tr.last_pos_check_timer = ctx.time_ms_pause;
+        music_manager_record_radio_stats(&m, &samples, ctx.time_ms_pause);
+        m.b_radio_stats_recorded = true;
+      }
+      sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+      sampman_stop_streamed_file(&samples, 0);
+    }
+    return;
+  }
+  if m.b_radio_stats_recorded {
+    m.b_radio_stats_recorded = false;
+    m.playing_track = NO_TRACK;
+  }
+  if m.next_track != m.playing_track {
+    m.track_change_started = true;
+    sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+    if ctx.frame_counter % 2 != 0 { return; }
+    if !m.verify_next_track_started_to_play and sampman_is_stream_playing(&samples, 0) {
+      if m.playing_track != NO_TRACK {
+        if !m.b_radio_stats_recorded2 {
+          let &tr = m.tracks.at(m.playing_track).assume();
+          tr.position = sampman_get_streamed_file_position(&samples, 0);
+          tr.last_pos_check_timer = ctx.time_ms_pause;
+          m.b_radio_stats_recorded2 = true;
+          music_manager_record_radio_stats(&m, &samples, ctx.time_ms_pause);
+          if m.playing_track >= STREAMED_SOUND_HAVANA_CITY_AMBIENT
+            and m.playing_track <= STREAMED_SOUND_HAVANA_BEACH_AMBIENT {
+            if m.next_track >= STREAMED_SOUND_HAVANA_CITY_AMBIENT
+              and m.next_track <= STREAMED_SOUND_HAVANA_BEACH_AMBIENT {
+              music_manager_push_oneshot(&m, ctx.front_end_entity, SOUND_FRONTEND_HURRICANE, 0.0);
+            }
+          }
+        }
+      }
+      sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+      sampman_stop_streamed_file(&samples, 0);
+    } else {
+      m.b_radio_stats_recorded2 = false;
+      if sampman_is_stream_playing(&samples, 0) {
+        m.playing_track = m.next_track;
+        m.verify_next_track_started_to_play = false;
+        m.track_change_started = false;
+        if has_vehicle {
+          if m.playing_track >= STREAMED_SOUND_CITY_AMBIENT
+            and m.playing_track <= STREAMED_SOUND_AMBSIL_AMBIENT {
+            m.player_vehicle_radio_station = RADIO_OFF;
+          } else {
+            if m.playing_track < STREAMED_SOUND_CITY_AMBIENT {
+            m.player_vehicle_radio_station = m.playing_track;
+          }
+          }
+        }
+      } else {
+        let nt = m.next_track;
+        let pos = music_manager_get_track_start_pos(&m, &samples, nt, ctx.time_ms_pause);
+        if m.next_track != NO_TRACK {
+          sampman_set_streamed_file_loop_flag(&samples, true, 0);
+          let _ = sampman_start_streamed_file(&samples, m.next_track, pos, 0);
+          if m.frontend_track >= STREAMED_SOUND_CITY_AMBIENT
+            and m.frontend_track <= STREAMED_SOUND_AMBSIL_AMBIENT {
+            let vol = music_manager_compute_ambience_vol(&m, true, &ctx);
+            sampman_set_streamed_volume_and_pan(&samples, vol, 63, true, 0);
+          } else {
+            m.volume_latency = 10;
+            m.current_volume = 0;
+            m.max_volume = MAX_RADIO_VOLUME;
+            sampman_set_streamed_volume_and_pan(&samples, m.current_volume, 63, false, 0);
+          }
+          if m.next_track < STREAMED_SOUND_CITY_AMBIENT {
+            m.last_track_service_time = ctx.time_ms_pause as F32;
+          }
+          m.verify_next_track_started_to_play = true;
+        }
+      }
+    }
+  } else {
+    if m.playing_track >= STREAMED_SOUND_CITY_AMBIENT
+    and m.playing_track <= STREAMED_SOUND_AMBSIL_AMBIENT {
+    let vol = music_manager_compute_ambience_vol(&m, false, &ctx);
+    sampman_set_streamed_volume_and_pan(&samples, vol, 63, true, 0);
+  } else {
+    let mut_vol: N32 = m.current_volume;
+    if ctx.slow_motion {
+      if ctx.camera_target_valid {
+        let dx = ctx.camera_target_pos.x - ctx.camera_pos.x;
+        let dy = ctx.camera_target_pos.y - ctx.camera_pos.y;
+        let dz = ctx.camera_target_pos.z - ctx.camera_pos.z;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq < MAX_RADIO_DIST * MAX_RADIO_DIST {
+          if dist_sq < MIN_RADIO_DIST * MIN_RADIO_DIST {
+            if ctx.duck_mission_audio_0 or ctx.duck_mission_audio_1 {
+              sampman_set_streamed_volume_and_pan(&samples, m.current_volume, 63, false, 0);
+            } else {
+              if m.retune_counter != +0 {
+              sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+            } else {
+              sampman_set_streamed_volume_and_pan(&samples, m.current_volume, 63, false, 0);
+            }
+            }
+          } else {
+            let dist = dist_sq.sqrt();
+            let mut_v = (((MAX_RADIO_DIST - MIN_RADIO_DIST) - (dist - MIN_RADIO_DIST))
+              / (MAX_RADIO_DIST - MIN_RADIO_DIST) * (m.current_volume as F32)) as N32;
+            if ctx.duck_mission_audio_0 or ctx.duck_mission_audio_1 { mut_v >>= 2; }
+            let mut_pan: N32 = if mut_v > 0 { ctx.slow_motion_target_pan } else { 0 };
+            if m.retune_counter != +0 { mut_v = 0; }
+            sampman_set_streamed_volume_and_pan(&samples, mut_v, mut_pan, false, 0);
+          }
+        } else {
+          sampman_set_streamed_volume_and_pan(&samples, 0, 63, false, 0);
+        }
+      }
+    } else {
+      if ctx.duck_mission_audio_0 or ctx.duck_mission_audio_1 {
+        let max_duck = MAX_RADIO_VOLUME >> 2;
+        mut_vol = if m.current_volume < max_duck { m.current_volume } else { max_duck };
+        m.frames_since_cutscene_ended = +0;
+      } else {
+        if m.frames_since_cutscene_ended != -1 {
+          if m.frames_since_cutscene_ended < +20 {
+            let max_duck = MAX_RADIO_VOLUME >> 2;
+            mut_vol = if m.current_volume < max_duck { m.current_volume } else { max_duck };
+            m.frames_since_cutscene_ended += +1;
+          } else {
+            if m.frames_since_cutscene_ended < +40 {
+            let base: I32 = +3 * (m.frames_since_cutscene_ended - +20) + ((MAX_RADIO_VOLUME >> 2) as I32);
+            mut_vol = if (m.current_volume as I32) < base { m.current_volume } else { base as N32 };
+            m.frames_since_cutscene_ended += +1;
+          } else {
+            m.frames_since_cutscene_ended = -1;
+            mut_vol = m.current_volume;
+          }
+          }
+        } else {
+          mut_vol = m.current_volume;
+        }
+        if m.retune_counter != +0 { mut_vol = 0; }
+      }
+      sampman_set_streamed_volume_and_pan(&samples, mut_vol, 63, false, 0);
+    }
+    if m.volume_latency > 0 {
+      m.volume_latency -= 1;
+    } else {
+      if m.current_volume < m.max_volume {
+      let nv = m.current_volume + 6;
+      m.current_volume = if nv > m.max_volume { m.max_volume } else { nv };
+    }
+    }
+  }
+  }
+}
+
+pub fn music_manager_service_announcement(
+  &m: &MusicManager, &samples: &SampleManager, &ctx: &MusicContext,
+) -> Bool {
+  if m.announcement_in_progress {
+    if !sampman_is_stream_playing(&samples, 0) {
+      if m.playing_track != NO_TRACK {
+        m.announcement = NO_TRACK;
+        m.announcement_in_progress = false;
+        m.playing_track = NO_TRACK;
+      }
+    } else {
+      m.playing_track = m.next_track;
+    }
+  } else {
+    if sampman_is_stream_playing(&samples, 0) {
+    if m.playing_track != NO_TRACK and !m.announcement_read_pos_already {
+      music_manager_record_radio_stats(&m, &samples, ctx.time_ms_pause);
+      let &tr = m.tracks.at(m.playing_track).assume();
+      tr.position = sampman_get_streamed_file_position(&samples, 0);
+      m.announcement_read_pos_already = true;
+      tr.last_pos_check_timer = ctx.time_ms_pause;
+    }
+    sampman_stop_streamed_file(&samples, 0);
+  } else {
+    m.announcement_read_pos_already = false;
+    m.playing_track = NO_TRACK;
+    m.next_track = m.announcement;
+    sampman_set_streamed_file_loop_flag(&samples, false, 0);
+    let _ = sampman_start_streamed_file(&samples, m.next_track, 0, 0);
+    sampman_set_streamed_volume_and_pan(&samples, MAX_VOLUME, 63, false, 0);
+    m.announcement_in_progress = true;
+  }
+  }
+  true
+}
+
+pub fn music_manager_service_game_mode(&m: &MusicManager, &samples: &SampleManager, &ctx: &MusicContext) {
+  m.radio_stream_ready = m.gameplay_allows_radio;
+  m.gameplay_allows_radio = false;
+  when {
+    ctx.area == AREA_HOTEL or ctx.area == AREA_MALL or ctx.area == AREA_STRIP_CLUB
+      or ctx.area == AREA_DIRT or ctx.area == AREA_BLOOD or ctx.area == AREA_OVALRING
+      or ctx.area == AREA_MALIBU_CLUB {
+      m.gameplay_allows_radio = false;
+    }
+    _ {
+      if samples.music_volume == 0 {
+        m.gameplay_allows_radio = false;
+      } else {
+        if music_manager_player_in_car(&m) {
+        m.gameplay_allows_radio = true;
+      }
+      }
+    }
+  }
+  if m.gameplay_allows_radio {
+    if m.player_ped_present {
+      if m.player_ped_state != PED_DIE and m.player_ped_state != PED_DEAD {
+        if ctx.change_station_just_down and m.player_vehicle_present {
+          if !music_manager_uses_police_radio(&m) and !music_manager_uses_taxi_radio(&m) {
+            m.num_retune_presses += +1;
+            m.retune_counter = RETUNE_TIME as I32;
+            m.radio_static_counter = 0;
+          }
+        }
+      }
+    }
+  } else {
+    m.frames_since_cutscene_ended = -1;
+    m.num_retune_presses = +0;
+    m.retune_counter = +0;
+    m.set_next_station = false;
+  }
+  if m.user_resumed_game {
+    m.radio_stream_ready = false;
+    m.user_resumed_game = false;
+  }
+  if m.playing_track == NO_TRACK and m.frontend_track == NO_TRACK {
+    m.radio_stream_ready = false;
+  }
+  if m.gameplay_allows_radio {
+    if m.radio_stream_ready {
+      if m.announcement < NO_TRACK {
+        if (m.announcement_in_progress or m.frontend_track == m.playing_track)
+          and music_manager_service_announcement(&m, &samples, &ctx) {
+          if m.announcement_in_progress {
+            m.set_next_station = false;
+            m.num_retune_presses = +0;
+            m.retune_counter = +0;
+            return;
+          }
+          if m.announcement == NO_TRACK {
+            m.next_track = NO_TRACK;
+            m.frontend_track = music_manager_get_car_tuning(&m, &samples, ctx.random2);
+            m.set_next_station = false;
+            m.retune_counter = +0;
+            m.num_retune_presses = +0;
+          }
+        }
+      }
+      if !m.announcement_in_progress and m.announcement == NO_TRACK
+        and m.playing_track == STREAMED_SOUND_RADIO_MP3_PLAYER
+        and !sampman_is_stream_playing(&samples, 0) {
+        let _ = sampman_start_streamed_file(&samples, STREAMED_SOUND_RADIO_MP3_PLAYER, 0, 0);
+      }
+      if m.radio_set_by_script {
+        if music_manager_uses_police_radio(&m) {
+          m.frontend_track = STREAMED_SOUND_RADIO_POLICE;
+        } else {
+          if music_manager_uses_taxi_radio(&m) {
+          m.frontend_track = STREAMED_SOUND_RADIO_TAXI;
+        } else {
+          m.frontend_track = m.radio_station_script;
+          m.player_vehicle_radio_station = m.radio_station_script;
+        }
+        }
+        if m.radio_position != -1 {
+          let &tr = m.tracks.at(m.frontend_track).assume();
+          tr.position = m.radio_position as N32;
+          tr.last_pos_check_timer = ctx.time_ms_pause;
+        }
+        m.retune_counter = +0;
+        m.num_retune_presses = +0;
+        m.set_next_station = false;
+        m.radio_set_by_script = false;
+      } else {
+        if m.num_retune_presses != +0 {
+          m.retune_counter -= +1;
+          if m.retune_counter == +0 {
+            m.set_next_station = true;
+            m.retune_counter = +0;
+          }
+        }
+        if m.retune_counter != +0 {
+          let station_raw = m.num_retune_presses as N32 + m.player_vehicle_radio_station;
+          let mut_station = station_raw;
+          while mut_station >= NUM_RADIOS + 1 { mut_station -= NUM_RADIOS + 1; }
+          if !sampman_is_mp3_radio_channel_available(&samples) and mut_station == USERTRACK {
+            m.num_retune_presses += +1;
+            mut_station = RADIO_OFF;
+          }
+          if mut_station == RADIO_OFF {
+            if m.retune_counter == ((RETUNE_TIME as I32) - +1) {
+              music_manager_push_oneshot(&m, ctx.front_end_entity, SOUND_FRONTEND_RADIO_TURN_OFF, 0.0);
+              m.radio_static_counter = 5;
+            }
+          } else {
+            if mut_station == 0 and m.retune_counter == ((RETUNE_TIME as I32) - +1) {
+              music_manager_push_oneshot(&m, ctx.front_end_entity, SOUND_FRONTEND_RADIO_TURN_ON, 0.0);
+            }
+            m.request_police_crackle = true;
+          }
+        }
+        if m.radio_static_counter < 2 and ctx.time_ms > m.radio_static_timer + 800 {
+          music_manager_push_oneshot(&m, ctx.front_end_entity, SOUND_RADIO_CHANGE, 0.0);
+          m.radio_static_counter += 1;
+          m.radio_static_timer = ctx.time_ms;
+        }
+        if m.set_next_station {
+          m.frontend_track = music_manager_get_next_car_tuning(&m, &samples);
+        }
+      }
+      if m.frontend_track >= STREAMED_SOUND_CITY_AMBIENT
+        and m.frontend_track <= STREAMED_SOUND_AMBSIL_AMBIENT {
+        music_manager_set_up_correct_ambience_track(&m, &ctx);
+      }
+      let hasveh = m.player_vehicle_present;
+      music_manager_service_track(&m, &samples, &ctx, hasveh);
+      if m.set_next_station { m.set_next_station = false; }
+    } else {
+      if m.player_vehicle_present {
+        if m.radio_set_by_script {
+          if music_manager_uses_police_radio(&m) {
+            m.frontend_track = STREAMED_SOUND_RADIO_POLICE;
+          } else {
+            if music_manager_uses_taxi_radio(&m) {
+            m.frontend_track = STREAMED_SOUND_RADIO_TAXI;
+          } else {
+            m.frontend_track = m.radio_station_script;
+            m.player_vehicle_radio_station = m.radio_station_script;
+          }
+          }
+          if m.radio_position != -1 {
+            let &tr = m.tracks.at(m.frontend_track).assume();
+            tr.position = m.radio_position as N32;
+            tr.last_pos_check_timer = ctx.time_ms_pause;
+          }
+          m.radio_set_by_script = false;
+        } else {
+          m.frontend_track = music_manager_get_car_tuning(&m, &samples, ctx.random2);
+        }
+      } else {
+        m.frontend_track = STREAMED_SOUND_RADIO_WAVE;
+      }
+    }
+  } else {
+    if m.announcement_in_progress {
+      sampman_stop_streamed_file(&samples, 0);
+      if sampman_is_stream_playing(&samples, 0) { return; }
+      m.announcement_read_pos_already = false;
+      m.announcement = NO_TRACK;
+      m.announcement_in_progress = false;
+      m.next_track = NO_TRACK;
+      m.frontend_track = NO_TRACK;
+      m.playing_track = NO_TRACK;
+    }
+    music_manager_set_up_correct_ambience_track(&m, &ctx);
+    music_manager_service_track(&m, &samples, &ctx, false);
+  }
+}
+
+pub fn music_manager_play_announcement(&m: &MusicManager, announcement: N32) {
+  if m.initialised and !m.disabled and !m.announcement_in_progress {
+    m.announcement = announcement;
+  }
+}
+
+pub fn music_manager_play_frontend_track(&m: &MusicManager, track: N32, loop_flag: Bool) {
+  if m.initialised and !m.disabled and track < TOTAL_STREAMED_SOUNDS
+    and (m.upcoming_music_mode == MUSICMODE_FRONTEND or m.music_mode == MUSICMODE_FRONTEND) {
+    m.frontend_track = track;
+    m.frontend_loop_flag = loop_flag;
+    if m.music_mode != MUSICMODE_FRONTEND { m.early_frontend_track = true; }
+  }
+}
+
+pub fn music_manager_stop_frontend_track(&m: &MusicManager) {
+  if m.upcoming_music_mode == MUSICMODE_FRONTEND or m.music_mode == MUSICMODE_FRONTEND {
+    m.frontend_track = NO_TRACK;
+  }
+}
+
+pub fn music_manager_preload_cutscene_music(
+  &m: &MusicManager, &samples: &SampleManager, track: N32,
+) {
+  if m.initialised and !m.disabled and track < TOTAL_STREAMED_SOUNDS
+    and m.music_mode == MUSICMODE_CUTSCENE {
+    let guard = 0;
+    while sampman_is_stream_playing(&samples, 0) and guard < 4 {
+      sampman_stop_streamed_file(&samples, 0);
+    }
+    sampman_preload_streamed_file(&samples, track, 0);
+    sampman_set_streamed_volume_and_pan(&samples, MAX_VOLUME, 63, true, 0);
+    m.playing_track = track;
+  }
+}
+
+pub fn music_manager_play_preloaded_cutscene_music(&m: &MusicManager, &samples: &SampleManager) {
+  if m.initialised and !m.disabled and m.music_mode == MUSICMODE_CUTSCENE {
+    sampman_start_preloaded_streamed_file(&samples, 0);
+  }
+}
+
+pub fn music_manager_stop_cutscene_music(&m: &MusicManager, &samples: &SampleManager) {
+  if m.initialised and !m.disabled and m.music_mode == MUSICMODE_CUTSCENE {
+    sampman_stop_streamed_file(&samples, 0);
+    m.playing_track = NO_TRACK;
+  }
+}
+
+pub fn music_manager_set_malibu_club_track_pos(&m: &MusicManager, script_object: N32, rand0: N32, time_ms_pause: N32) {
+  if !m.initialised {
+    let &tr0 = m.tracks.at(STREAMED_SOUND_MALIBU_AMBIENT).assume();
+    tr0.position = 8640;
+  }
+  if m.next_track != STREAMED_SOUND_MALIBU_AMBIENT and m.playing_track != STREAMED_SOUND_MALIBU_AMBIENT {
+    let &tr = m.tracks.at(STREAMED_SOUND_MALIBU_AMBIENT).assume();
+    when {
+      script_object == 40 { tr.position = (rand0 % 128) + 8640; } // SCRIPT_SOUND_NEW_BUILDING_MALIBU_1
+      script_object == 41 { tr.position = (rand0 % 128) + 286720; }
+      script_object == 42 { tr.position = (rand0 % 128) + 509120; }
+      _ { }
+    }
+    tr.last_pos_check_timer = time_ms_pause;
+  }
+}
+
+pub fn music_manager_set_strip_club_track_pos(&m: &MusicManager, script_object: N32, rand0: N32, time_ms_pause: N32) {
+  if !m.initialised {
+    let &tr0 = m.tracks.at(STREAMED_SOUND_STRIPCLUB_AMBIENT).assume();
+    tr0.position = 0;
+  }
+  if m.next_track != STREAMED_SOUND_STRIPCLUB_AMBIENT and m.playing_track != STREAMED_SOUND_STRIPCLUB_AMBIENT {
+    let &tr = m.tracks.at(STREAMED_SOUND_STRIPCLUB_AMBIENT).assume();
+    when {
+      script_object == 43 { tr.position = rand0 % 128; }
+      script_object == 44 { tr.position = (rand0 % 128) + 320200; }
+      script_object == 45 { tr.position = (rand0 % 128) + 672000; }
+      _ { }
+    }
+    tr.last_pos_check_timer = time_ms_pause;
+  }
+}
+
+pub fn music_manager_get_listen_time(&m: &MusicManager, index: N32) -> F32 {
+  if index < NUM_RADIOS { m.listen_time_array.get(index).assume() } else { 0.0 }
+}
+
+pub fn music_manager_get_weather_hurricane() -> N32 { WEATHER_HURRICANE }

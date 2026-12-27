@@ -1,0 +1,1526 @@
+/// reVC `audio/AudioManager.cpp/.h`: owned audio manager state, entity table,
+/// requested/active sample queues, priority eviction, volume/pan/doppler/
+/// random displacement math, timer reset, collision sample setup and police
+/// crackle.  Device output is SampleManager channel/stream state + mixer
+/// commands (no raw IO/threads/globals).
+///
+/// ServiceSoundEffects/ProcessEntity orchestration lives in `audio_logic.vi`
+/// because it calls the gameplay event handlers there; this file owns the
+/// AudioManager core methods and game-specific init/terminate setup.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Mat4, vec3, mat4_multiply_inverse, abs_f32,
+};
+use #revc::audio::audio_enums::{
+  AudioRandom, SoundSample, AudioEntity, PedComment, audio_entity_new, sound_sample_new,
+  ped_comment_new,
+  AEHANDLE_NONE, AEHANDLE_ERROR_NOAUDIOSYS, AEHANDLE_ERROR_NOFREESLOT,
+  AEHANDLE_ERROR_NOENTITY, AEHANDLE_ERROR_BADAUDIOTYPE,
+  AUDIOTYPE_PHYSICAL, AUDIOTYPE_EXPLOSION, AUDIOTYPE_FIRE, AUDIOTYPE_WEATHER,
+  AUDIOTYPE_SCRIPTOBJECT, AUDIOTYPE_COLLISION, AUDIOTYPE_FRONTEND, AUDIOTYPE_PROJECTILE,
+  AUDIOTYPE_GARAGE, AUDIOTYPE_FIREHYDRANT, AUDIOTYPE_WATERCANNON, AUDIOTYPE_ESCALATOR,
+  AUDIOTYPE_EXTRA_SOUNDS, AUDIOTYPE_POLICERADIO, TOTAL_AUDIO_TYPES,
+  NUM_CHANNELS_GENERIC, CHANNEL_POLICE_RADIO, NUM_CHANNELS, NUM_SOUND_QUEUES,
+  NUM_AUDIOENTITIES, NUM_AUDIOENTITY_EVENTS, NUM_PED_COMMENTS_SLOTS,
+  NUM_SCRIPT_MAX_ENTITIES, MISSION_AUDIO_SLOTS, NUMAUDIOCOLLISIONS, NUMAUDIOZONES,
+  NO_SAMPLE, TOTAL_AUDIO_SAMPLES, MAX_VOLUME, MAX_SFX_BANKS,
+  PLAY_STATUS_STOPPED, PLAY_STATUS_PLAYING, PLAY_STATUS_FINISHED,
+  LOADING_STATUS_NOT_LOADED, LOADING_STATUS_LOADED,
+  MUSICMODE_CUTSCENE, MUSICMODE_DISABLED, NO_TRACK, TOTAL_STREAMED_SOUNDS,
+  PED_COMMENT_VOLUME, PED_COMMENT_VOLUME_BEHIND_WALL, COLLISION_MAX_DIST,
+  CRIME_NONE, NUM_CRIME_TYPES,
+  PLAYER_MOOD_CALM, MAX_PLAYER_MOODS, STATUS_WRECKED,
+};
+use #revc::audio::audio_samples::{
+  SFX_COL_TARMAC_1, SFX_COL_CAR_PANEL_1, SFX_COL_LAMP_POST_1,
+  SFX_COL_METAL_CHAIN_FENCE_1, SFX_COL_PED_1, SFX_COL_WOOD_CRATES_1,
+  SFX_COL_WOOD_BENCH_1, SFX_COL_VEG_1, SFX_COL_NEWS_VENDOR_1, SFX_COL_CAR_1,
+  SFX_COL_CARDBOARD_1, SFX_POLICE_RADIO_CRACKLE,
+};
+use #revc::audio::soundlist::{
+  SOUND_NO_SOUND,
+};
+use #revc::audio::audio_collision::{
+  AudioCollision, AudioCollisionManager, audio_collision_manager_new,
+  audio_collision_new, audio_collision_copy, audio_collision_reset,
+  audio_distance_squared, audio_collision_report,
+  collision_one_shot_info, collision_looping_info, audio_collision_manager_add_to_requested_queue,
+};
+use #revc::audio::pol_radio::{
+  PoliceRadioZone, Crime, PoliceRadioQueue, crime_new,
+  police_radio_zones_init, police_radio_queue_new, police_radio_queue_reset,
+};
+use #revc::audio::music_manager::{
+  MusicManager, music_manager_new, music_manager_terminate, music_manager_initialise,
+  music_manager_reset_music_after_reload,
+};
+use #revc::audio::sampman::{
+  SampleManager, sampman_new, sampman_initialise, sampman_terminate,
+  sampman_get_sample_base_frequency, sampman_get_sample_loop_start,
+  sampman_get_sample_loop_end, sampman_get_sample_length,
+  sampman_get_channel_used_flag, sampman_initialise_channel, sampman_start_channel,
+  sampman_stop_channel, sampman_set_channel_volume, sampman_set_channel_pan,
+  sampman_set_channel_frequency, sampman_set_channel_loop_points,
+  sampman_set_channel_loop_count, sampman_set_channel_reverb_flag,
+  sampman_set_channel_emitting_volume, sampman_set_channel_3d_position,
+  sampman_set_channel_3d_distances, sampman_stop_streamed_file,
+  sampman_set_effects_master_volume, sampman_set_music_master_volume,
+  sampman_set_mp3_boost_volume, sampman_set_effects_fade_volume, sampman_set_music_fade_volume,
+  sampman_unload_sample_bank, sampman_is_sample_bank_loaded,
+  sampman_load_sample_bank,
+};
+
+pub const SPEED_OF_SOUND: F32 = 343.0;
+pub const TIME_SPENT: N32 = 40;
+
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn min_n32(a: N32, b: N32) -> N32 { if a < b { a } else { b } }
+fn max_n32(a: N32, b: N32) -> N32 { if a > b { a } else { b } }
+
+fn clamp2_i32(v: I32, center: I32, radius: I32) -> I32 {
+  if v > center {
+    let hi = center + radius;
+    if v < hi { v } else { hi }
+  } else {
+    let lo = center - radius;
+    if v > lo { v } else { lo }
+  }
+}
+
+pub fn sound_sample_copy(&s: &SoundSample) -> SoundSample {
+  SoundSample({
+    entity_index: s.entity_index,
+    counter: s.counter,
+    sample_index: s.sample_index,
+    bank_index: s.bank_index,
+    is_2d: s.is_2d,
+    priority: s.priority,
+    frequency: s.frequency,
+    volume: s.volume,
+    distance: s.distance,
+    loop_count: s.loop_count,
+    loop_start: s.loop_start,
+    loop_end: s.loop_end,
+    emitting_volume: s.emitting_volume,
+    speed_multiplier: s.speed_multiplier,
+    max_distance: s.max_distance,
+    is_static: s.is_static,
+    pos: s.pos,
+    reverb: s.reverb,
+    pan: s.pan,
+    front_rear_pan: s.front_rear_pan,
+    frames_to_play: s.frames_to_play,
+    is_being_played: s.is_being_played,
+    is_playing_finished: s.is_playing_finished,
+    final_priority: s.final_priority,
+    volume_change: s.volume_change,
+    emitting_volume_change: s.emitting_volume_change,
+  })
+}
+
+fn active_sample_default() -> SoundSample {
+  let s = sound_sample_new();
+  s.loop_count = 1;
+  s
+}
+
+pub struct* AudioManager(pub {
+  initialised: Bool,
+  is_surround: Bool,
+  reduce_releasing_priority: Bool,
+  active_samples: N32,
+  double_volume: Bool,
+  dynamic_acoustic_modeling_status: Bool,
+  channel_offset: N32,
+  speed_of_sound: F32,
+  timer_just_reset: Bool,
+  timer: N32,
+  queue_sample: SoundSample,
+  active_queue: N32,
+  requested_queue: Array[SoundSample],
+  requested_order_list: Array[N32],
+  requested_count: Array[N32],
+  active_samples_arr: Array[SoundSample],
+  audio_entities: Array[AudioEntity],
+  audio_entity_order: Array[N32],
+  audio_entities_count: N32,
+  script_object_entity_indices: Array[I32],
+  script_object_entity_total: N32,
+  // miami/police/ped state
+  is_player_shut_up: Bool,
+  player_mood: N32,
+  player_mood_timer: N32,
+  generic_sfx: Bool,
+  ped_comment_queue: Array[PedComment],
+  ped_comment_order: Array[N32],
+  ped_comment_count: Array[N32],
+  ped_comment_active_queue: N32,
+  ped_prev_samples: Array[N32],
+  ped_comment_counter: N32,
+  fire_audio_entity: I32,
+  water_cannon_entity: I32,
+  police_channel_entity: I32,
+  front_end_entity: I32,
+  collision_entity: I32,
+  projectile_entity: I32,
+  escalator_entity: I32,
+  extra_sounds_entity: I32,
+  police_radio_queue: PoliceRadioQueue,
+  audio_zones: Array[PoliceRadioZone],
+  crimes: Array[Crime],
+  special_suspect_last_seen_report: Bool,
+  min_time_to_next_report: Array[N32],
+  police_mission_audio_sfx: N32,
+  police_mission_audio_playing_status: N32,
+  police_wait: I32,
+  police_channel_open: Bool,
+  police_mission_physical_playing_status: N32,
+  police_channel_freq: N32,
+  police_last_seen: N32,
+  collision_manager: AudioCollisionManager,
+  collision_counter: N32,
+  mission_audio_pos: Array[Vec3],
+  mission_audio_is_2d: Array[Bool],
+  mission_audio_sample_index: Array[N32],
+  mission_audio_loading_status: Array[N32],
+  mission_audio_play_status: Array[N32],
+  mission_audio_is_playing: Array[Bool],
+  mission_audio_frames_to_play: Array[I32],
+  mission_audio_allowed_to_play: Array[Bool],
+  mission_audio_phone_call: Array[Bool],
+  mission_audio_load_failed: Array[Bool],
+  mission_audio_check_delay: Array[N32],
+  mission_audio_frames_failed: Array[N32],
+  mission_audio_frames_pretend: Array[N32],
+  global_sfx_volume_multiplier: N32,
+  random_table: Array[N32],
+  random_adjustment: N32,
+  random_bpos: Bool,
+  random_seed: N32,
+  time_spent: N32,
+  time_scale: F32,
+  time_step_fix: F32,
+  is_paused: Bool,
+  was_paused: Bool,
+  frame_counter: N32,
+  // static counters hoisted from AudioLogic/AudioCollision/PolRadio.
+  script_one_shot_sound_counter: N32,
+  script_i_sound: N32,
+  script_loop_i_sound: N32,
+  frontend_i_sound: N32,
+  frontend_pickup_next_frame: N32,
+  frontend_partmiscom_next_frame: N32,
+  frontend_radio_dial: N32,
+  weather_i_sound: N32,
+  // Gameplay adapter values replacing FindPlayerPed()->m_pWanted/vehicle reads.
+  player_wanted_level: N32,
+  player_vehicle_present: Bool,
+  player_vehicle_colour: N32,
+  player_vehicle_model: N32,
+  last_mission_passed_time: I32,
+  current_time_ms: N32,
+  ped_i_sound: N32,
+  ped_splash_frame: N32,
+  vehicle_i_sound: N32,
+  vehicle_wave_index: N32,
+  vehicle_gun_index: N32,
+  vehicle_heli_index: N32,
+  vehicle_wheel_index: N32,
+  vehicle_wheel_index2: N32,
+  vehicle_crunch_index: N32,
+  waterfall_frame: N32,
+  garage_i_sound: N32,
+  police_static_last_seen: N32,
+});
+
+pub fn audio_manager_new() -> AudioManager {
+  let req: Array[SoundSample] = Array::from_fn(NUM_SOUND_QUEUES * NUM_CHANNELS_GENERIC, fn* () { sound_sample_new() });
+  let order: Array[N32] = Array::new(NUM_SOUND_QUEUES * NUM_CHANNELS_GENERIC, NUM_CHANNELS_GENERIC);
+  let active: Array[SoundSample] = Array::from_fn(NUM_CHANNELS_GENERIC, fn* () { active_sample_default() });
+  let entities: Array[AudioEntity] = Array::from_fn(NUM_AUDIOENTITIES, fn* () { audio_entity_new() });
+  let ent_order: Array[N32] = Array::new(NUM_AUDIOENTITIES, NUM_AUDIOENTITIES);
+  let ped_q: Array[PedComment] = Array::from_fn(NUM_SOUND_QUEUES * NUM_PED_COMMENTS_SLOTS, fn* () { ped_comment_new() });
+  let crimes: Array[Crime] = Array::from_fn(10, fn* () { crime_new() });
+  let mission_pos: Array[Vec3] = Array::new(MISSION_AUDIO_SLOTS, vec3(0.0, 0.0, 0.0));
+  let randt: Array[N32] = Array::new(5, 0);
+  let am = AudioManager({
+    initialised: false,
+    is_surround: true,
+    reduce_releasing_priority: false,
+    active_samples: NUM_CHANNELS_GENERIC,
+    double_volume: false,
+    dynamic_acoustic_modeling_status: true,
+    channel_offset: 0,
+    speed_of_sound: SPEED_OF_SOUND / (TIME_SPENT as F32),
+    timer_just_reset: false,
+    timer: 0,
+    queue_sample: sound_sample_new(),
+    active_queue: 1,
+    requested_queue: req,
+    requested_order_list: order,
+    requested_count: Array::new(NUM_SOUND_QUEUES, 0),
+    active_samples_arr: active,
+    audio_entities: entities,
+    audio_entity_order: ent_order,
+    audio_entities_count: 0,
+    script_object_entity_indices: Array::new(NUM_SCRIPT_MAX_ENTITIES, -1),
+    script_object_entity_total: 0,
+    is_player_shut_up: false,
+    player_mood: PLAYER_MOOD_CALM,
+    player_mood_timer: 0,
+    generic_sfx: false,
+    ped_comment_queue: ped_q,
+    ped_comment_order: Array::new(NUM_SOUND_QUEUES * NUM_PED_COMMENTS_SLOTS, NUM_PED_COMMENTS_SLOTS),
+    ped_comment_count: Array::new(NUM_SOUND_QUEUES, 0),
+    ped_comment_active_queue: 0,
+    ped_prev_samples: Array::new(10, NO_SAMPLE),
+    ped_comment_counter: 0,
+    fire_audio_entity: AEHANDLE_NONE,
+    water_cannon_entity: AEHANDLE_NONE,
+    police_channel_entity: AEHANDLE_NONE,
+    front_end_entity: AEHANDLE_NONE,
+    collision_entity: AEHANDLE_NONE,
+    projectile_entity: AEHANDLE_NONE,
+    escalator_entity: AEHANDLE_NONE,
+    extra_sounds_entity: AEHANDLE_NONE,
+    police_radio_queue: police_radio_queue_new(),
+    audio_zones: Array::empty,
+    crimes,
+    special_suspect_last_seen_report: false,
+    min_time_to_next_report: Array::new(NUM_CRIME_TYPES, 0),
+    police_mission_audio_sfx: TOTAL_AUDIO_SAMPLES,
+    police_mission_audio_playing_status: PLAY_STATUS_FINISHED,
+    police_wait: +0,
+    police_channel_open: false,
+    police_mission_physical_playing_status: PLAY_STATUS_STOPPED,
+    police_channel_freq: 22050,
+    police_last_seen: 300,
+    collision_manager: audio_collision_manager_new(),
+    collision_counter: 28,
+    mission_audio_pos: mission_pos,
+    mission_audio_is_2d: Array::new(MISSION_AUDIO_SLOTS, true),
+    mission_audio_sample_index: Array::new(MISSION_AUDIO_SLOTS, NO_SAMPLE),
+    mission_audio_loading_status: Array::new(MISSION_AUDIO_SLOTS, LOADING_STATUS_NOT_LOADED),
+    mission_audio_play_status: Array::new(MISSION_AUDIO_SLOTS, PLAY_STATUS_STOPPED),
+    mission_audio_is_playing: Array::new(MISSION_AUDIO_SLOTS, false),
+    mission_audio_frames_to_play: Array::new(MISSION_AUDIO_SLOTS, +0),
+    mission_audio_allowed_to_play: Array::new(MISSION_AUDIO_SLOTS, false),
+    mission_audio_phone_call: Array::new(MISSION_AUDIO_SLOTS, false),
+    mission_audio_load_failed: Array::new(MISSION_AUDIO_SLOTS, false),
+    mission_audio_check_delay: Array::new(MISSION_AUDIO_SLOTS, 0),
+    mission_audio_frames_failed: Array::new(MISSION_AUDIO_SLOTS, 0),
+    mission_audio_frames_pretend: Array::new(MISSION_AUDIO_SLOTS, 0),
+    global_sfx_volume_multiplier: 127,
+    random_table: randt,
+    random_adjustment: 0,
+    random_bpos: true,
+    random_seed: 1,
+    time_spent: TIME_SPENT,
+    time_scale: 1.0,
+    time_step_fix: 1.0,
+    is_paused: false,
+    was_paused: false,
+    frame_counter: 0,
+    script_one_shot_sound_counter: 0,
+    script_i_sound: 0,
+    script_loop_i_sound: 0,
+    frontend_i_sound: 0,
+    frontend_pickup_next_frame: 0,
+    frontend_partmiscom_next_frame: 0,
+    frontend_radio_dial: 344, // SFX_RADIO_DIAL_1
+    weather_i_sound: 0,
+    player_wanted_level: 0,
+    player_vehicle_present: false,
+    player_vehicle_colour: 0,
+    player_vehicle_model: 0,
+    last_mission_passed_time: -1,
+    current_time_ms: 0,
+    ped_i_sound: 21,
+    ped_splash_frame: 0,
+    vehicle_i_sound: 0,
+    vehicle_wave_index: 41,
+    vehicle_gun_index: 53,
+    vehicle_heli_index: 89,
+    vehicle_wheel_index: 82,
+    vehicle_wheel_index2: 91,
+    vehicle_crunch_index: 0,
+    waterfall_frame: 0,
+    garage_i_sound: 32,
+    police_static_last_seen: 300,
+  });
+  audio_manager_clear_requested_queue(&am, 1);
+  audio_manager_clear_requested_queue(&am, 0);
+  audio_manager_clear_active_samples(&am);
+  am.active_queue = 0;
+  audio_manager_generate_random_table(&am);
+  am
+}
+
+pub fn audio_manager_random_snapshot(&am: &AudioManager) -> AudioRandom {
+  AudioRandom({
+    val0: am.random_table.get(0).assume(),
+    val1: am.random_table.get(1).assume(),
+    val2: am.random_table.get(2).assume(),
+    val3: am.random_table.get(3).assume(),
+    val4: am.random_table.get(4).assume(),
+  })
+}
+
+/// reVC myrand() PC linear congruential generator (re3.cpp).  Seed is owned
+/// by AudioManager instead of the host global myrand_seed.
+fn audio_myrand(&am: &AudioManager) -> N32 {
+  am.random_seed = am.random_seed * 1103515245 + 12345;
+  (am.random_seed >> 16) & 0x7FFF
+}
+
+pub fn audio_manager_generate_random_table(&am: &AudioManager) {
+  let i = 0;
+  while i < 5 {
+    am.random_table.at(i).assume().* = audio_myrand(&am);
+    i += 1;
+  }
+}
+
+pub fn audio_manager_clear_requested_queue(&am: &AudioManager, queue: N32) {
+  let base = queue * NUM_CHANNELS_GENERIC;
+  let i = 0;
+  while i < am.active_samples {
+    am.requested_order_list.at(base + i).assume().* = am.active_samples;
+    i += 1;
+  }
+  am.requested_count.at(queue).assume().* = 0;
+}
+
+pub fn audio_manager_clear_active_samples(&am: &AudioManager) {
+  let i = 0;
+  while i < am.active_samples {
+    am.active_samples_arr.at(i).assume().* = active_sample_default();
+    i += 1;
+  }
+}
+
+/// cAudioManager::ComputeVolume.
+pub fn audio_manager_compute_volume(emitting_volume: N32, max_distance: F32, distance: F32) -> N32 {
+  if max_distance <= 0.0 { return 0; }
+  let min_distance = max_distance / 5.0;
+  if min_distance > distance { return emitting_volume; }
+  let numer = max_distance - min_distance - (distance - min_distance);
+  let ratio = numer / (max_distance - min_distance);
+  let new_vol = (emitting_volume as F32) * ratio * ratio;
+  if new_vol <= 0.0 { return 0; }
+  let iv = new_vol as N32;
+  if iv > MAX_VOLUME { MAX_VOLUME } else { iv }
+}
+
+pub fn audio_manager_translate_entity(&camera_matrix: &Mat4, input: Vec3) -> Vec3 {
+  mat4_multiply_inverse(&camera_matrix, input)
+}
+
+fn pan_table_value(index: N32) -> N32 {
+  let table: Array[N32] = [0, 3, 8, 12, 16, 19, 22, 24, 26, 28, 30, 31, 33, 34, 36, 37, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 49, 50, 51, 52, 53, 53, 54, 55, 55, 56, 56, 57, 57, 58, 58, 58, 59, 59, 59, 60, 60, 61, 61, 61, 61, 62, 62, 62, 62, 62, 63, 63, 63, 63, 63, 63, 63, 63] as Array;
+  if index < table.len() { table.get(index).assume() } else { 63 }
+}
+
+/// cAudioManager::ComputeFrontRearMix.
+pub fn audio_manager_compute_front_rear_mix(dist: F32, vec: Vec3) -> N32 {
+  if dist <= 0.0 { return 63; }
+  let raw = (vec.y / (dist / 64.0)) as I32;
+  let idx = if raw < +0 { -raw } else { raw };
+  let index: N32 = if idx > +63 { 63 } else { idx as N32 };
+  let pt = pan_table_value(index) as I32;
+  if vec.y > 0.0 {
+    let v: I32 = +63 - pt;
+    if v < +0 { 0 } else { v as N32 }
+  } else {
+    let v: I32 = pt + +63;
+    if v > +127 { 127 } else { v as N32 }
+  }
+}
+
+/// cAudioManager::ComputePan.
+pub fn audio_manager_compute_pan(dist: F32, vec: Vec3) -> N32 {
+  if dist <= 0.0 { return 63; }
+  let raw = (vec.x / (dist / 64.0)) as I32;
+  let idx = if raw < +0 { -raw } else { raw };
+  let index: N32 = if idx > +63 { 63 } else { idx as N32 };
+  let pt = pan_table_value(index) as I32;
+  if vec.x > 0.0 {
+    let v: I32 = +63 - pt;
+    if v < +20 { 20 } else { v as N32 }
+  } else {
+    let v: I32 = pt + +63;
+    if v > +107 { 107 } else { v as N32 }
+  }
+}
+
+fn audio_manager_compute_doppler_values(
+  old_freq: N32, position1: F32, position2: F32, speed_multiplier: F32,
+  camera_just_switched: Bool, time_spent: N32, speed_of_sound: F32,
+) -> N32 {
+  let mut_freq: N32 = old_freq;
+  if !camera_just_switched and speed_multiplier != 0.0 {
+    let dist = position2 - position1;
+    if dist != 0.0 {
+      let mut_speed = (dist / (time_spent as F32)) * speed_multiplier;
+      if speed_of_sound > abs_f32(mut_speed) {
+        if mut_speed > 0.0 {
+          if mut_speed > 1.5 { mut_speed = 1.5; }
+        } else {
+          if mut_speed < -1.5 { mut_speed = -1.5; }
+        }
+        let num = (old_freq as F32) * speed_of_sound;
+        let den = mut_speed + speed_of_sound;
+        if den != 0.0 {
+          mut_freq = (num / den) as N32;
+        }
+      }
+    }
+  }
+  mut_freq
+}
+
+/// cAudioManager::ComputeDopplerEffectedFrequency.
+pub fn audio_manager_compute_doppler(
+  &am: &AudioManager,
+  old_freq: N32,
+  position1: F32,
+  position2: F32,
+  speed_multiplier: F32,
+  camera_just_switched: Bool,
+) -> N32 {
+  audio_manager_compute_doppler_values(
+    old_freq, position1, position2, speed_multiplier, camera_just_switched,
+    am.time_spent, am.speed_of_sound,
+  )
+}
+
+/// cAudioManager::RandomDisplacement: stateful signed displacement with
+/// bPos/Adjustment statics owned by AudioManager.
+pub fn audio_manager_random_displacement(&am: &AudioManager, seed: N32) -> I32 {
+  if seed == 0 { return +0; }
+  let idx = (am.random_adjustment + seed) % 5;
+  let mut_value: I32 = (am.random_table.get(idx).assume() % seed) as I32;
+  am.random_adjustment += mut_value as N32;
+  if (mut_value % +2) != +0 {
+    am.random_bpos = !am.random_bpos;
+  }
+  if !am.random_bpos { mut_value = -mut_value; }
+  mut_value
+}
+
+pub fn audio_manager_add_details_to_requested_order_list(&am: &AudioManager, queue: N32, sample: N32) {
+  let base = queue * NUM_CHANNELS_GENERIC;
+  let mut_i: N32 = 0;
+  if sample > 0 {
+    while mut_i < sample {
+      let entry = am.requested_queue.get(base + am.requested_order_list.get(base + mut_i).assume()).assume();
+      let samp = am.requested_queue.get(base + sample).assume();
+      if entry.final_priority > samp.final_priority { break; }
+      mut_i += 1;
+    }
+    if mut_i < sample {
+      let k = am.active_samples - 1;
+      let stop = mut_i;
+      while k > stop {
+        am.requested_order_list.at(base + k).assume().* = am.requested_order_list.get(base + k - 1).assume();
+        k -= 1;
+      }
+    }
+  }
+  am.requested_order_list.at(base + mut_i).assume().* = sample;
+}
+
+/// cAudioManager::AddSampleToRequestedQueue.
+pub fn audio_manager_add_sample_to_requested_queue(&am: &AudioManager) {
+  let q = am.active_queue;
+  let base = q * NUM_CHANNELS_GENERIC;
+  let qs = am.queue_sample;
+  if qs.sample_index < TOTAL_AUDIO_SAMPLES {
+    let final_priority = qs.priority * (MAX_VOLUME - qs.volume);
+    let mut_sample_index = am.requested_count.get(q).assume();
+    if mut_sample_index >= am.active_samples {
+      mut_sample_index = am.requested_order_list.get(base + am.active_samples - 1).assume();
+      let existing = am.requested_queue.get(base + mut_sample_index).assume();
+      if existing.final_priority <= final_priority { return; }
+    } else {
+      am.requested_count.at(q).assume().* += 1;
+    }
+    am.queue_sample.final_priority = final_priority;
+    am.queue_sample.is_playing_finished = false;
+    if am.is_surround and am.queue_sample.is_2d {
+      am.queue_sample.front_rear_pan = 30;
+    }
+    am.requested_queue.at(base + mut_sample_index).assume().* = sound_sample_copy(&am.queue_sample);
+    audio_manager_add_details_to_requested_order_list(&am, q, mut_sample_index);
+  }
+}
+
+fn audio_manager_requested_queue_has(&am: &AudioManager, queue: N32, entity: I32, counter: N32) -> Bool {
+  let base = queue * NUM_CHANNELS_GENERIC;
+  let count = am.requested_count.get(queue).assume();
+  let i = 0;
+  while i < count {
+    let idx = am.requested_order_list.get(base + i).assume();
+    let s = am.requested_queue.get(base + idx).assume();
+    if s.entity_index == entity and s.counter == counter { return true; }
+    i += 1;
+  }
+  false
+}
+
+/// cAudioManager::AddReleasingSounds (FIX_BUGS branch).
+pub fn audio_manager_add_releasing_sounds(&am: &AudioManager) {
+  let queue: N32 = if am.active_queue == 0 { 1 } else { 0 };
+  let other = queue * NUM_CHANNELS_GENERIC;
+  let count = am.requested_count.get(queue).assume();
+  let i = 0;
+  while i < count {
+    let idx = am.requested_order_list.get(other + i).assume();
+    let &sample = am.requested_queue.at(other + idx).assume();
+    if sample.is_playing_finished {
+      i += 1;
+      continue;
+    }
+    let aq = am.active_queue;
+    if audio_manager_requested_queue_has(&am, aq, sample.entity_index, sample.counter) {
+      i += 1;
+      continue;
+    }
+    if sample.frames_to_play <= 0.0 {
+      i += 1;
+      continue;
+    }
+    if sample.loop_count == 0 {
+      if sample.volume_change == -1 {
+        let vc = ((sample.volume as F32) / sample.frames_to_play) as I32;
+        sample.volume_change = if vc <= +0 { +1 } else { vc };
+        let ec = ((sample.emitting_volume as F32) / sample.frames_to_play) as I32;
+        sample.emitting_volume_change = if ec <= +0 { +1 } else { ec };
+      }
+      let reduce_v = (sample.volume_change as F32) * am.time_step_fix;
+      if (sample.volume as F32) <= reduce_v {
+        sample.frames_to_play = 0.0;
+        i += 1;
+        continue;
+      }
+      sample.volume = ((sample.volume as F32) - reduce_v) as N32;
+      let reduce_e = (sample.emitting_volume_change as F32) * am.time_step_fix;
+      if (sample.emitting_volume as F32) <= reduce_e {
+        sample.frames_to_play = 0.0;
+        i += 1;
+        continue;
+      }
+      sample.emitting_volume = ((sample.emitting_volume as F32) - reduce_e) as N32;
+    }
+    sample.frames_to_play -= am.time_step_fix;
+    if sample.frames_to_play < 0.0 { sample.frames_to_play = 0.0; }
+    if am.reduce_releasing_priority {
+      if sample.priority < 20 { sample.priority += 1; }
+    }
+    sample.is_static = false;
+    am.queue_sample = sound_sample_copy(&sample);
+    audio_manager_add_sample_to_requested_queue(&am);
+    i += 1;
+  }
+}
+
+/// cAudioManager::ProcessActiveQueues (FIX_BUGS + EXTERNAL_3D_SOUND +
+/// USE_TIME_SCALE_FOR_AUDIO paths).  Emits SampleManager channel/state mixer
+/// commands instead of driving a device.
+pub fn audio_manager_process_active_queues(&am: &AudioManager, &samples: &SampleManager, &camera_matrix: &Mat4) {
+  let q = am.active_queue;
+  let base = q * NUM_CHANNELS_GENERIC;
+  let mut_i = 0;
+  while mut_i < am.active_samples {
+    am.requested_queue.at(base + mut_i).assume().* .is_being_played = false;
+    am.active_samples_arr.at(mut_i).assume().* .is_being_played = false;
+    mut_i += 1;
+  }
+  let count = am.requested_count.get(q).assume();
+  let time_spent_local = am.time_spent;
+  let sos_local = am.speed_of_sound;
+  let i = 0;
+  while i < count {
+    let idx = am.requested_order_list.get(base + i).assume();
+    let &sample = am.requested_queue.at(base + idx).assume();
+    if sample.sample_index != NO_SAMPLE {
+      let j = 0;
+      while j < am.active_samples {
+        let &active = am.active_samples_arr.at(j).assume();
+        if sample.entity_index == active.entity_index and sample.counter == active.counter
+          and sample.sample_index == active.sample_index {
+          let mut_skip = false;
+          if sample.loop_count > 0 {
+            let flag = if (am.frame_counter & 1) != 0 { (j & 1) != 0 } else { (j & 1) == 0 };
+            if flag and !sampman_get_channel_used_flag(&samples, j) {
+              sample.is_playing_finished = true;
+              active.is_playing_finished = true;
+              active.sample_index = NO_SAMPLE;
+              active.entity_index = AEHANDLE_NONE;
+              mut_skip = true;
+            } else {
+              if sample.frames_to_play == 0.0 { sample.frames_to_play = 1.0; }
+            }
+          }
+          if !mut_skip {
+            sample.is_being_played = true;
+            active.is_being_played = true;
+            sample.volume_change = -1;
+            if !sample.is_static {
+              if sample.is_2d {
+                let work = if am.double_volume {
+                  2 * min_n32(63, sample.emitting_volume)
+                } else { sample.emitting_volume };
+                let freq = ((sample.frequency as F32) * am.time_scale) as N32;
+                sampman_set_channel_frequency(&samples, j, freq);
+                sampman_set_channel_emitting_volume(&samples, j, work);
+                sampman_set_channel_pan(&samples, j, sample.pan);
+                sampman_set_channel_volume(&samples, j, work);
+              } else {
+                let position2 = sample.distance;
+                let position1 = active.distance;
+                active.distance = sample.distance;
+                sample.frequency = audio_manager_compute_doppler_values(
+                  sample.frequency, position1, position2, sample.speed_multiplier,
+                  false, time_spent_local, sos_local,
+                );
+                if sample.frequency != active.frequency {
+                  let freq_i = clamp2_i32(sample.frequency as I32, active.frequency as I32, +6000);
+                  let freq_n: N32 = freq_i as N32;
+                  active.frequency = freq_n;
+                  let scaled = ((freq_n as F32) * am.time_scale) as N32;
+                  sampman_set_channel_frequency(&samples, j, scaled);
+                }
+                if sample.emitting_volume != active.emitting_volume {
+                  let vol_i = clamp2_i32(sample.emitting_volume as I32, active.emitting_volume as I32, +10);
+                  let mut_vol: N32 = if vol_i < +0 { 0 } else { vol_i as N32 };
+                  let mut_emitting: N32 = if am.double_volume {
+                    2 * min_n32(63, mut_vol)
+                  } else { mut_vol };
+                  let is_phone = am.mission_audio_phone_call.get(0).assume()
+                    or am.mission_audio_phone_call.get(1).assume();
+                  if is_phone {
+                    mut_emitting = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+                  } else {
+                    if am.global_sfx_volume_multiplier < 127 {
+                    mut_emitting = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+                  }
+                  }
+                  sampman_set_channel_emitting_volume(&samples, j, mut_emitting);
+                  sampman_set_channel_volume(&samples, j, mut_emitting);
+                  active.emitting_volume = mut_vol;
+                }
+                if sample.volume != active.volume {
+                  let vol_i = clamp2_i32(sample.volume as I32, active.volume as I32, +10);
+                  let mut_vol: N32 = if vol_i < +0 { 0 } else { vol_i as N32 };
+                  let mut_emitting: N32 = if am.double_volume {
+                    2 * min_n32(63, mut_vol)
+                  } else { mut_vol };
+                  let is_phone = am.mission_audio_phone_call.get(0).assume()
+                    or am.mission_audio_phone_call.get(1).assume();
+                  if is_phone {
+                    mut_emitting = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+                  } else {
+                    if am.global_sfx_volume_multiplier < 127 {
+                    mut_emitting = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+                  }
+                  }
+                  sampman_set_channel_volume(&samples, j, mut_emitting);
+                  active.volume = mut_vol;
+                }
+                let position = audio_manager_translate_entity(&camera_matrix, sample.pos);
+                sampman_set_channel_3d_position(&samples, j, position.x, position.y, position.z);
+                sampman_set_channel_3d_distances(&samples, j, sample.max_distance, 0.25 * sample.max_distance);
+                sample.pan = audio_manager_compute_pan(sample.max_distance, position);
+                if sample.pan != active.pan {
+                  let p_i = clamp2_i32(sample.pan as I32, active.pan as I32, +10);
+                  active.pan = if p_i < +0 { 0 } else { p_i as N32 };
+                }
+                sampman_set_channel_pan(&samples, j, active.pan);
+              }
+              sampman_set_channel_reverb_flag(&samples, j, sample.reverb);
+              j = am.active_samples;
+            } else {
+              // loop finished / continue outer j loop
+              j += 1;
+            }
+          } else {
+            j += 1;
+          }
+        } else {
+          j += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  // Stop active samples no longer being played.
+  let a = 0;
+  while a < am.active_samples {
+    let &active = am.active_samples_arr.at(a).assume();
+    if active.sample_index != NO_SAMPLE and !active.is_being_played {
+      sampman_stop_channel(&samples, a);
+      active.sample_index = NO_SAMPLE;
+      active.entity_index = AEHANDLE_NONE;
+    }
+    a += 1;
+  }
+  // Allocate free active channels for still-unplayed requested samples.
+  let mut_channel_offset: N32 = 0;
+  let ri = 0;
+  while ri < count {
+    let idx = am.requested_order_list.get(base + ri).assume();
+    let se = am.requested_queue.get(base + idx).assume().entity_index;
+    let ent_ok = se >= +0 and se < +250 and audio_manager_entity_is_used(&am, se);
+    let &sample = am.requested_queue.at(base + idx).assume();
+    if !sample.is_being_played and !sample.is_playing_finished and ent_ok
+      and sample.sample_index < NO_SAMPLE {
+      let j = 0;
+      while j < am.active_samples {
+        let k = (j + am.channel_offset) % am.active_samples;
+        let active_busy = am.active_samples_arr.get(k).assume().is_being_played;
+        if !active_busy {
+          let mut_skip = false;
+          if sample.loop_count > 0 {
+            let samples_per_frame = sample.frequency / am.time_spent;
+            let samples_to_play = sample.loop_count * sampman_get_sample_length(&samples, sample.sample_index);
+            if samples_per_frame != 0 {
+              sample.frames_to_play = ((samples_to_play / samples_per_frame) as F32) + 1.0;
+            } else {
+              mut_skip = true;
+            }
+          }
+          if !mut_skip {
+            let mut_ak = sound_sample_copy(&sample);
+            if !mut_ak.is_2d {
+              let position = audio_manager_translate_entity(&camera_matrix, mut_ak.pos);
+              mut_ak.pan = audio_manager_compute_pan(mut_ak.max_distance, position);
+            }
+            let mut_emitting = if am.double_volume {
+              2 * min_n32(63, mut_ak.emitting_volume)
+            } else { mut_ak.emitting_volume };
+            if sampman_initialise_channel(&samples, k, mut_ak.sample_index, mut_ak.bank_index) {
+              let freq = ((mut_ak.frequency as F32) * am.time_scale) as N32;
+              sampman_set_channel_frequency(&samples, k, freq);
+              let is_phone = am.mission_audio_phone_call.get(0).assume()
+                or am.mission_audio_phone_call.get(1).assume();
+              let mut_vol = mut_emitting;
+              if !is_phone or mut_ak.is_2d {
+                if am.global_sfx_volume_multiplier < 127 {
+                  mut_emitting = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+                }
+                mut_vol = mut_emitting;
+              } else {
+                mut_vol = (mut_emitting * am.global_sfx_volume_multiplier) / 127;
+              }
+              sampman_set_channel_emitting_volume(&samples, k, mut_vol);
+              sampman_set_channel_volume(&samples, k, mut_emitting);
+              sampman_set_channel_pan(&samples, k, mut_ak.pan);
+              sampman_set_channel_loop_points(&samples, k, mut_ak.loop_start, mut_ak.loop_end);
+              sampman_set_channel_loop_count(&samples, k, mut_ak.loop_count);
+              sampman_set_channel_reverb_flag(&samples, k, mut_ak.reverb);
+              let mut_x: F32 = 0.0;
+              let mut_y: F32 = 0.0;
+              let mut_z: F32 = 0.0;
+              if mut_ak.is_2d {
+                let offset = mut_ak.pan;
+                if offset == 63 {
+                  mut_x = 0.0;
+                } else {
+                  if offset > 63 {
+                    mut_x = ((offset - 63) as F32) * 1000.0 / 63.0;
+                  } else {
+                    mut_x = -((63 - offset) as F32) * 1000.0 / 63.0;
+                  }
+                }
+                mut_ak.max_distance = 100000.0;
+              } else {
+                let position = audio_manager_translate_entity(&camera_matrix, mut_ak.pos);
+                mut_x = position.x; mut_y = position.y; mut_z = position.z;
+              }
+              sampman_set_channel_3d_position(&samples, k, mut_x, mut_y, mut_z);
+              sampman_set_channel_3d_distances(&samples, k, mut_ak.max_distance, 0.25 * mut_ak.max_distance);
+              sampman_start_channel(&samples, k);
+            }
+            mut_ak.is_being_played = true;
+            am.active_samples_arr.at(k).assume().* = mut_ak;
+            mut_channel_offset += 1;
+            sample.is_being_played = true;
+            sample.volume_change = -1;
+            j = am.active_samples;
+          } else { j += 1; }
+        } else { j += 1; }
+      }
+    }
+    ri += 1;
+  }
+  am.channel_offset = (am.channel_offset + mut_channel_offset) % am.active_samples;
+  let u = 0;
+  while u < am.active_samples {
+    let &active = am.active_samples_arr.at(u).assume();
+    if active.sample_index != NO_SAMPLE and active.is_being_played {
+      let freq = ((active.frequency as F32) * am.time_scale) as N32;
+      sampman_set_channel_frequency(&samples, u, freq);
+    }
+    u += 1;
+  }
+}
+
+pub fn one_shot_priority(sound: N32) -> N32 {
+  let table: Array[N32] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 4, 2, 5, 5, 3, 5, 2, 2, 1, 1, 3, 1, 3, 3, 1, 1, 1, 1, 4, 4, 4, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 6, 1, 1, 1, 1, 1, 1, 3, 4, 2, 0, 0, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 3, 1, 1, 1, 9, 0, 0, 0, 1, 2, 2, 0, 0, 2, 3, 3, 3, 5, 1, 1, 1, 1, 1, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4, 7, 1, 4, 3, 4, 2, 2, 2, 3, 1, 2, 1, 3, 5, 3, 4, 6, 4, 6, 3, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 3, 1, 1, 2, 1, 1, 0, 0, 0, 0, 0, 3, 3, 1, 0] as Array;
+  if sound < table.len() { table.get(sound).assume() } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Entity lifecycle & one-shots (AudioManager.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn audio_manager_create_entity(&am: &AudioManager, audio_type: N32, entity_handle: I32) -> I32 {
+  if !am.initialised { return AEHANDLE_ERROR_NOAUDIOSYS; }
+  if entity_handle < +0 { return AEHANDLE_ERROR_NOENTITY; }
+  if audio_type >= TOTAL_AUDIO_TYPES { return AEHANDLE_ERROR_BADAUDIOTYPE; }
+  let still_used: Array[I32] = Array::empty;
+  let q = 0;
+  while q < NUM_SOUND_QUEUES {
+    let base = q * NUM_CHANNELS_GENERIC;
+    let j = 0;
+    while j < am.requested_count.get(q).assume() {
+      let s = am.requested_queue.get(base + am.requested_order_list.get(base + j).assume()).assume();
+      if s.entity_index >= +0 {
+        let ei = s.entity_index as N32;
+        if ei < NUM_AUDIOENTITIES and !audio_manager_entity_is_used(&am, s.entity_index) {
+          let mut_found = false;
+          let k = 0;
+          while k < still_used.len() {
+            if still_used.get(k).assume() == s.entity_index { mut_found = true; }
+            k += 1;
+          }
+          if !mut_found { still_used.push_back(s.entity_index); }
+        }
+      }
+      j += 1;
+    }
+    q += 1;
+  }
+  let i = 0;
+  while i < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(i).assume();
+    if !ent.is_used {
+      let mut_skip = false;
+      let k = 0;
+      while k < still_used.len() {
+        if still_used.get(k).assume() == i as I32 { mut_skip = true; }
+        k += 1;
+      }
+      if !mut_skip {
+        ent.is_used = true;
+        ent.status = false;
+        ent.audio_type = audio_type;
+        ent.entity_handle = entity_handle;
+        ent.audio_event.at(0).assume().* = SOUND_NO_SOUND;
+        ent.audio_event.at(1).assume().* = SOUND_NO_SOUND;
+        ent.audio_event.at(2).assume().* = SOUND_NO_SOUND;
+        ent.audio_event.at(3).assume().* = SOUND_NO_SOUND;
+        ent.audio_events = 0;
+        am.audio_entity_order.at(am.audio_entities_count).assume().* = i;
+        am.audio_entities_count += 1;
+        return i as I32;
+      }
+    }
+    i += 1;
+  }
+  AEHANDLE_ERROR_NOFREESLOT
+}
+
+pub fn audio_manager_destroy_entity(&am: &AudioManager, id: I32) {
+  if am.initialised and id >= +0 and (id as N32) < NUM_AUDIOENTITIES
+    and am.audio_entities.get(id as N32).assume().is_used {
+    let &__ar0 = am.audio_entities.at(id as N32).assume();
+    __ar0.is_used = false;
+    let i = 0;
+    while i < am.audio_entities_count {
+      if am.audio_entity_order.get(i).assume() == id as N32 {
+        if i < NUM_AUDIOENTITIES - 1 {
+          let k = i;
+          while k + 1 < am.audio_entities_count {
+            am.audio_entity_order.at(k).assume().* = am.audio_entity_order.get(k + 1).assume();
+            k += 1;
+          }
+        }
+        am.audio_entities_count -= 1;
+        am.audio_entity_order.at(am.audio_entities_count).assume().* = NUM_AUDIOENTITIES;
+        return;
+      }
+      i += 1;
+    }
+  }
+}
+
+pub fn audio_manager_entity_type(&am: &AudioManager, id: I32) -> N32 {
+  if id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &e = am.audio_entities.at(id as N32).assume();
+    return e.audio_type;
+  }
+  TOTAL_AUDIO_TYPES
+}
+
+pub fn audio_manager_entity_event_count(&am: &AudioManager, id: I32) -> N32 {
+  if id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &e = am.audio_entities.at(id as N32).assume();
+    return e.audio_events;
+  }
+  0
+}
+
+pub fn audio_manager_entity_event(&am: &AudioManager, id: I32, i: N32) -> N32 {
+  if id >= +0 and (id as N32) < NUM_AUDIOENTITIES and i < NUM_AUDIOENTITY_EVENTS {
+    let &e = am.audio_entities.at(id as N32).assume();
+    return e.audio_event.get(i).assume();
+  }
+  SOUND_NO_SOUND
+}
+
+pub fn audio_manager_entity_volume(&am: &AudioManager, id: I32, i: N32) -> F32 {
+  if id >= +0 and (id as N32) < NUM_AUDIOENTITIES and i < NUM_AUDIOENTITY_EVENTS {
+    let &e = am.audio_entities.at(id as N32).assume();
+    return e.volume.get(i).assume();
+  }
+  0.0
+}
+
+pub fn audio_manager_entity_is_used(&am: &AudioManager, id: I32) -> Bool {
+  if id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(id as N32).assume();
+    ent.is_used
+  } else { false }
+}
+
+pub fn audio_manager_get_entity_status(&am: &AudioManager, id: I32) -> Bool {
+  if am.initialised and id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(id as N32).assume();
+    if ent.is_used { return ent.status; }
+  }
+  false
+}
+
+pub fn audio_manager_set_entity_status(&am: &AudioManager, id: I32, status: Bool) {
+  if am.initialised and id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(id as N32).assume();
+    if ent.is_used { ent.status = status; }
+  }
+}
+
+pub fn audio_manager_get_entity_pointer(&am: &AudioManager, id: I32) -> I32 {
+  if am.initialised and id >= +0 and (id as N32) < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(id as N32).assume();
+    if ent.is_used { return ent.entity_handle; }
+  }
+  AEHANDLE_NONE
+}
+
+pub fn audio_manager_play_one_shot(&am: &AudioManager, index: I32, sound: N32, vol: F32) {
+  if !am.initialised { return; }
+  if index >= +0 and (index as N32) < NUM_AUDIOENTITIES {
+    let &ent = am.audio_entities.at(index as N32).assume();
+    if ent.is_used {
+      if sound < TOTAL_AUDIO_SAMPLES {
+        if ent.audio_type == AUDIOTYPE_SCRIPTOBJECT {
+          if am.script_object_entity_total < NUM_SCRIPT_MAX_ENTITIES {
+            ent.audio_event.at(0).assume().* = sound;
+            ent.audio_events = 1;
+            am.script_object_entity_indices.at(am.script_object_entity_total).assume().* = index;
+            am.script_object_entity_total += 1;
+          }
+        } else {
+          let mut_i: N32 = 0;
+          while mut_i < ent.audio_events {
+            let old_sound = ent.audio_event.get(mut_i).assume();
+            if one_shot_priority(old_sound) > one_shot_priority(sound) { break; }
+            mut_i += 1;
+          }
+          if mut_i >= ent.audio_events {
+            if ent.audio_events < NUM_AUDIOENTITY_EVENTS {
+              ent.audio_event.at(mut_i).assume().* = sound;
+              ent.volume.at(mut_i).assume().* = vol;
+              ent.audio_events += 1;
+            }
+            return;
+          }
+          let k = NUM_AUDIOENTITY_EVENTS - 1;
+          while k > mut_i {
+            ent.audio_event.at(k).assume().* = ent.audio_event.get(k - 1).assume();
+            ent.volume.at(k).assume().* = ent.volume.get(k - 1).assume();
+            k -= 1;
+          }
+          ent.audio_event.at(mut_i).assume().* = sound;
+          ent.volume.at(mut_i).assume().* = vol;
+          if ent.audio_events < NUM_AUDIOENTITY_EVENTS { ent.audio_events += 1; }
+        }
+      }
+    }
+  }
+}
+
+pub fn audio_manager_reset_audio_logic_timers(&am: &AudioManager, &samples: &SampleManager, timer: N32) {
+  let _ = timer;
+  audio_manager_clear_mission_audio(&am, &samples, 0);
+  audio_manager_clear_mission_audio(&am, &samples, 1);
+  sampman_stop_channel(&samples, CHANNEL_POLICE_RADIO);
+}
+
+pub fn audio_manager_clear_mission_audio(&am: &AudioManager, &samples: &SampleManager, slot: N32) {
+  if am.initialised and slot < MISSION_AUDIO_SLOTS {
+    am.mission_audio_sample_index.at(slot).assume().* = NO_SAMPLE;
+    am.mission_audio_loading_status.at(slot).assume().* = LOADING_STATUS_NOT_LOADED;
+    am.mission_audio_play_status.at(slot).assume().* = PLAY_STATUS_STOPPED;
+    am.mission_audio_is_playing.at(slot).assume().* = false;
+    am.mission_audio_allowed_to_play.at(slot).assume().* = false;
+    am.mission_audio_is_2d.at(slot).assume().* = true;
+    am.mission_audio_frames_to_play.at(slot).assume().* = +0;
+    am.mission_audio_phone_call.at(slot).assume().* = false;
+    sampman_stop_streamed_file(&samples, slot + 1);
+  }
+}
+
+pub fn audio_manager_initialise_police_radio_zones(&am: &AudioManager) {
+  am.audio_zones = police_radio_zones_init();
+}
+
+pub fn audio_manager_initialise_police_radio(&am: &AudioManager, &samples: &SampleManager) {
+  police_radio_queue_reset(&am.police_radio_queue);
+  let i = 0;
+  while i < 10 {
+    let &__ar2 = am.crimes.at(i).assume();
+    __ar2.crime_type = CRIME_NONE;
+    i += 1;
+  }
+  sampman_set_channel_reverb_flag(&samples, CHANNEL_POLICE_RADIO, false);
+  am.special_suspect_last_seen_report = false;
+  i = 0;
+  while i < NUM_CRIME_TYPES {
+    am.min_time_to_next_report.at(i).assume().* = am.frame_counter;
+    i += 1;
+  }
+}
+
+pub fn audio_manager_reset_police_radio(&am: &AudioManager, &samples: &SampleManager) {
+  if !am.initialised { return; }
+  if sampman_get_channel_used_flag(&samples, CHANNEL_POLICE_RADIO) {
+    sampman_stop_channel(&samples, CHANNEL_POLICE_RADIO);
+  }
+  audio_manager_initialise_police_radio(&am, &samples);
+}
+
+pub fn audio_manager_post_initialise_game_specific_setup(&am: &AudioManager) {
+  let fe = audio_manager_create_entity(&am, AUDIOTYPE_FIRE, +1);
+  am.fire_audio_entity = fe;
+  if fe >= +0 { audio_manager_set_entity_status(&am, fe, true); }
+  let ce = audio_manager_create_entity(&am, AUDIOTYPE_COLLISION, +1);
+  am.collision_entity = ce;
+  if ce >= +0 { audio_manager_set_entity_status(&am, ce, true); }
+  let fe2 = audio_manager_create_entity(&am, AUDIOTYPE_FRONTEND, +1);
+  am.front_end_entity = fe2;
+  if fe2 >= +0 { audio_manager_set_entity_status(&am, fe2, true); }
+  let pe = audio_manager_create_entity(&am, AUDIOTYPE_PROJECTILE, +1);
+  am.projectile_entity = pe;
+  if pe >= +0 { audio_manager_set_entity_status(&am, pe, true); }
+  let we = audio_manager_create_entity(&am, AUDIOTYPE_WATERCANNON, +1);
+  am.water_cannon_entity = we;
+  if we >= +0 { audio_manager_set_entity_status(&am, we, true); }
+  let pce = audio_manager_create_entity(&am, AUDIOTYPE_POLICERADIO, +1);
+  am.police_channel_entity = pce;
+  if pce >= +0 { audio_manager_set_entity_status(&am, pce, true); }
+  let ese = audio_manager_create_entity(&am, AUDIOTYPE_ESCALATOR, +1);
+  am.escalator_entity = ese;
+  if ese >= +0 { audio_manager_set_entity_status(&am, ese, true); }
+  let xse = audio_manager_create_entity(&am, AUDIOTYPE_EXTRA_SOUNDS, +1);
+  am.extra_sounds_entity = xse;
+  if xse >= +0 { audio_manager_set_entity_status(&am, xse, true); }
+  let i = 0;
+  while i < MISSION_AUDIO_SLOTS {
+    am.mission_audio_sample_index.at(i).assume().* = NO_SAMPLE;
+    am.mission_audio_loading_status.at(i).assume().* = LOADING_STATUS_NOT_LOADED;
+    am.mission_audio_play_status.at(i).assume().* = PLAY_STATUS_STOPPED;
+    am.mission_audio_is_playing.at(i).assume().* = false;
+    am.mission_audio_allowed_to_play.at(i).assume().* = false;
+    am.mission_audio_is_2d.at(i).assume().* = true;
+    am.mission_audio_frames_to_play.at(i).assume().* = +0;
+    am.mission_audio_phone_call.at(i).assume().* = false;
+    am.mission_audio_load_failed.at(i).assume().* = false;
+    am.mission_audio_check_delay.at(i).assume().* = 0;
+    am.mission_audio_frames_failed.at(i).assume().* = 0;
+    am.mission_audio_frames_pretend.at(i).assume().* = 0;
+    i += 1;
+  }
+  am.global_sfx_volume_multiplier = 127;
+  am.is_player_shut_up = false;
+  am.player_mood = PLAYER_MOOD_CALM;
+  am.player_mood_timer = 0;
+}
+
+pub fn audio_manager_pre_terminate_game_specific_shutdown(&am: &AudioManager) {
+  let e1 = am.escalator_entity;
+  if e1 >= +0 { audio_manager_destroy_entity(&am, e1); am.escalator_entity = AEHANDLE_NONE; }
+  let e2 = am.extra_sounds_entity;
+  if e2 >= +0 { audio_manager_destroy_entity(&am, e2); am.extra_sounds_entity = AEHANDLE_NONE; }
+  let e3 = am.police_channel_entity;
+  if e3 >= +0 { audio_manager_destroy_entity(&am, e3); am.police_channel_entity = AEHANDLE_NONE; }
+  let e4 = am.water_cannon_entity;
+  if e4 >= +0 { audio_manager_destroy_entity(&am, e4); am.water_cannon_entity = AEHANDLE_NONE; }
+  let e5 = am.fire_audio_entity;
+  if e5 >= +0 { audio_manager_destroy_entity(&am, e5); am.fire_audio_entity = AEHANDLE_NONE; }
+  let e6 = am.collision_entity;
+  if e6 >= +0 { audio_manager_destroy_entity(&am, e6); am.collision_entity = AEHANDLE_NONE; }
+  let e7 = am.front_end_entity;
+  if e7 >= +0 { audio_manager_destroy_entity(&am, e7); am.front_end_entity = AEHANDLE_NONE; }
+  let e8 = am.projectile_entity;
+  if e8 >= +0 { audio_manager_destroy_entity(&am, e8); am.projectile_entity = AEHANDLE_NONE; }
+}
+
+pub fn audio_manager_initialise(&am: &AudioManager, &samples: &SampleManager, &music: &MusicManager) -> Bool {
+  if !am.initialised {
+    am.initialised = sampman_initialise(&samples);
+    if am.initialised {
+      am.active_samples = NUM_CHANNELS_GENERIC;
+      audio_manager_post_initialise_game_specific_setup(&am);
+      audio_manager_initialise_police_radio_zones(&am);
+      audio_manager_initialise_police_radio(&am, &samples);
+      let rnd = audio_manager_random_snapshot(&am);
+      let _ = music_manager_initialise(&music, &samples, 0, &rnd);
+    }
+  }
+  am.initialised
+}
+
+pub fn audio_manager_terminate(&am: &AudioManager, &samples: &SampleManager, &music: &MusicManager) {
+  if am.initialised {
+    music_manager_terminate(&music, &samples);
+    let i = 0;
+    while i < NUM_AUDIOENTITIES {
+      let &e = am.audio_entities.at(i).assume();
+      e.is_used = false;
+      am.audio_entity_order.at(i).assume().* = NUM_AUDIOENTITIES;
+      i += 1;
+    }
+    am.audio_entities_count = 0;
+    am.script_object_entity_total = 0;
+    audio_manager_pre_terminate_game_specific_shutdown(&am);
+    let b = 0;
+    while b < MAX_SFX_BANKS {
+      if sampman_is_sample_bank_loaded(&samples, b) != LOADING_STATUS_NOT_LOADED {
+        sampman_unload_sample_bank(&samples, b);
+      }
+      b += 1;
+    }
+    sampman_terminate(&samples);
+    am.initialised = false;
+  }
+}
+
+pub fn audio_manager_reset_timers(&am: &AudioManager, &samples: &SampleManager, &music: &MusicManager, time: N32) {
+  if am.initialised {
+    am.timer_just_reset = true;
+    am.timer = time;
+    let aq = am.active_queue;
+    audio_manager_clear_requested_queue(&am, aq);
+    if am.active_queue != 0 {
+      am.active_queue = 0;
+      audio_manager_clear_requested_queue(&am, 0);
+      am.active_queue = 1;
+    } else {
+      am.active_queue = 1;
+      audio_manager_clear_requested_queue(&am, 1);
+      am.active_queue = 0;
+    }
+    audio_manager_clear_active_samples(&am);
+    audio_manager_clear_mission_audio(&am, &samples, 0);
+    audio_manager_clear_mission_audio(&am, &samples, 1);
+    sampman_stop_channel(&samples, CHANNEL_POLICE_RADIO);
+    sampman_set_effects_fade_volume(&samples, 0);
+    sampman_set_music_fade_volume(&samples, 0);
+    music_manager_reset_music_after_reload(&music, &samples, time);
+    am.is_player_shut_up = false;
+  }
+}
+
+pub fn audio_manager_destroy_all_game_created_entities(&am: &AudioManager) {
+  if am.initialised {
+    let i = 0;
+    while i < NUM_AUDIOENTITIES {
+      let &ent = am.audio_entities.at(i).assume();
+      if ent.is_used {
+        let t = ent.audio_type;
+        if t == AUDIOTYPE_PHYSICAL or t == AUDIOTYPE_EXPLOSION or t == AUDIOTYPE_WEATHER
+          or t == AUDIOTYPE_GARAGE or t == AUDIOTYPE_FIREHYDRANT {
+          audio_manager_destroy_entity(&am, i as I32);
+        } else {
+          if t == AUDIOTYPE_SCRIPTOBJECT {
+          ent.entity_handle = AEHANDLE_NONE;
+          audio_manager_destroy_entity(&am, i as I32);
+        }
+        }
+      }
+      i += 1;
+    }
+    am.script_object_entity_total = 0;
+  }
+}
+
+pub fn audio_manager_set_effects_master_volume(&samples: &SampleManager, volume: N32) {
+  sampman_set_effects_master_volume(&samples, volume);
+}
+pub fn audio_manager_set_music_master_volume(&samples: &SampleManager, volume: N32) {
+  sampman_set_music_master_volume(&samples, volume);
+}
+pub fn audio_manager_set_mp3_boost_volume(&samples: &SampleManager, volume: N32) {
+  sampman_set_mp3_boost_volume(&samples, volume);
+}
+pub fn audio_manager_set_effects_fade_vol(&samples: &SampleManager, volume: N32) {
+  sampman_set_effects_fade_volume(&samples, volume);
+}
+pub fn audio_manager_set_music_fade_vol(&samples: &SampleManager, volume: N32) {
+  sampman_set_music_fade_volume(&samples, volume);
+}
+
+pub fn audio_manager_set_output_mode(&am: &AudioManager, surround: Bool) {
+  am.is_surround = surround;
+}
+
+pub fn audio_manager_get_num_3d_providers(&am: &AudioManager) -> N32 {
+  if am.initialised { 1 } else { 0 }
+}
+
+pub fn audio_manager_is_audio_initialised(&am: &AudioManager) -> Bool { am.initialised }
+
+// ---------------------------------------------------------------------------
+// Collision sound setup (AudioCollision.cpp methods)
+// ---------------------------------------------------------------------------
+
+pub fn audio_manager_calculate_distance(&am: &AudioManager, dist_sq: F32) {
+  am.queue_sample.distance = if dist_sq > 0.0 { dist_sq.sqrt() } else { 0.0 };
+}
+
+pub fn audio_manager_report_collision(
+  &am: &AudioManager,
+  entity1: I32, is_building1: Bool, pos1: Vec3,
+  entity2: I32, is_building2: Bool, pos2: Vec3,
+  surface1: N32, surface2: N32,
+  collision_power: F32, velocity: F32,
+  camera_pos: Vec3,
+) -> Bool {
+  if !am.initialised or am.collision_entity < +0 or am.is_paused
+    or (velocity < 0.0016 and collision_power < 0.01) {
+    return false;
+  }
+  audio_collision_report(
+    &am.collision_manager, entity1, is_building1, pos1, entity2, is_building2, pos2,
+    surface1, surface2, collision_power, velocity, camera_pos,
+  )
+}
+
+fn audio_manager_setup_one_shot_collision_sound(&am: &AudioManager, &samples: &SampleManager, &col: &AudioCollision) {
+  let side = 0;
+  while side < 2 {
+    let s1 = if side != 0 { col.surface2 } else { col.surface1 };
+    let s2 = if side != 0 { col.surface1 } else { col.surface2 };
+    let info = collision_one_shot_info(s1, s2, col.intensity1);
+    if info.emitting_volume != 0 {
+      am.queue_sample.distance = if col.distance > 0.0 { col.distance.sqrt() } else { 0.0 };
+      am.queue_sample.volume = audio_manager_compute_volume(
+        info.emitting_volume, COLLISION_MAX_DIST as F32, am.queue_sample.distance,
+      );
+      if am.queue_sample.volume > 0 {
+        let mut_sample = info.sample;
+        when {
+          info.sample == SFX_COL_TARMAC_1 {
+            mut_sample += am.random_table.get(3).assume() % 5;
+          }
+          info.sample == SFX_COL_CAR_PANEL_1 {
+            mut_sample += am.random_table.get(0).assume() % 6;
+          }
+          info.sample == SFX_COL_LAMP_POST_1 {
+            mut_sample += am.random_table.get(1).assume() % 2;
+          }
+          info.sample == SFX_COL_METAL_CHAIN_FENCE_1 {
+            mut_sample += am.random_table.get(3).assume() % 4;
+          }
+          info.sample == SFX_COL_PED_1 {
+            mut_sample += am.random_table.get(4).assume() % 2;
+          }
+          info.sample == SFX_COL_WOOD_CRATES_1 {
+            mut_sample += am.random_table.get(4).assume() % 4;
+          }
+          info.sample == SFX_COL_WOOD_BENCH_1 {
+            mut_sample += am.random_table.get(1).assume() % 4;
+          }
+          info.sample == SFX_COL_VEG_1 {
+            mut_sample += am.random_table.get(2).assume() % 5;
+          }
+          info.sample == SFX_COL_NEWS_VENDOR_1 {
+            mut_sample += am.random_table.get(2).assume() % 3;
+          }
+          info.sample == SFX_COL_CAR_1 {
+            mut_sample += am.random_table.get(1).assume() % 5;
+          }
+          info.sample == SFX_COL_CARDBOARD_1 {
+            mut_sample += am.random_table.get(3).assume() % 2;
+          }
+          _ { }
+        }
+        am.queue_sample.sample_index = mut_sample;
+        let mut_freq: N32 = 0;
+        when {
+          info.surface == 7 { mut_freq = 13500; } // SURFACE_GLASS
+          info.surface == 15 { mut_freq = 8819; } // SURFACE_GIRDER
+          info.surface == 19 { mut_freq = 2 * sampman_get_sample_base_frequency(&samples, mut_sample); } // WATER
+          info.surface == 23 { mut_freq = 6000; } // RUBBER
+          info.surface == 24 { mut_freq = 8000; } // PLASTIC
+          _ { mut_freq = sampman_get_sample_base_frequency(&samples, mut_sample); }
+        }
+        let disp = audio_manager_random_displacement(&am, mut_freq / 16);
+        mut_freq = (mut_freq as I32 + disp) as N32;
+        am.queue_sample.frequency = mut_freq;
+        am.queue_sample.counter = am.collision_counter;
+        am.collision_counter += 1;
+        if am.collision_counter >= 255 { am.collision_counter = 28; }
+        am.queue_sample.pos = col.position;
+        am.queue_sample.bank_index = 0;
+        am.queue_sample.is_2d = false;
+        am.queue_sample.priority = 11;
+        am.queue_sample.loop_count = 1;
+        am.queue_sample.emitting_volume = info.emitting_volume;
+        am.queue_sample.loop_start = 0;
+        am.queue_sample.loop_end = -1;
+        am.queue_sample.speed_multiplier = 4.0;
+        am.queue_sample.max_distance = COLLISION_MAX_DIST as F32;
+        am.queue_sample.is_static = true;
+        am.queue_sample.reverb = true;
+        audio_manager_add_sample_to_requested_queue(&am);
+      }
+    }
+    side += 1;
+  }
+}
+
+fn audio_manager_setup_looping_collision_sound(
+  &am: &AudioManager, &samples: &SampleManager, &col: &AudioCollision, counter: N32,
+) {
+  if col.intensity2 > 0.0016 {
+    let info = collision_looping_info(col.surface1, col.surface2, col.intensity2, col.base_volume);
+    let emitting = if info.volume > +0 { info.volume as N32 } else { 0 };
+    if emitting > 0 {
+      audio_manager_calculate_distance(&am, col.distance);
+      am.queue_sample.volume = audio_manager_compute_volume(
+        emitting, COLLISION_MAX_DIST as F32, am.queue_sample.distance,
+      );
+      if am.queue_sample.volume > 0 {
+        am.queue_sample.sample_index = info.sample;
+        am.queue_sample.frequency = info.frequency;
+        am.queue_sample.counter = counter;
+        am.queue_sample.pos = col.position;
+        am.queue_sample.bank_index = 0;
+        am.queue_sample.is_2d = false;
+        am.queue_sample.priority = 7;
+        am.queue_sample.loop_count = 0;
+        am.queue_sample.emitting_volume = emitting;
+        am.queue_sample.loop_start = sampman_get_sample_loop_start(&samples, info.sample);
+        am.queue_sample.loop_end = sampman_get_sample_loop_end(&samples, info.sample);
+        am.queue_sample.speed_multiplier = 4.0;
+        am.queue_sample.max_distance = COLLISION_MAX_DIST as F32;
+        am.queue_sample.is_static = false;
+        am.queue_sample.frames_to_play = 5.0;
+        am.queue_sample.reverb = true;
+        audio_manager_add_sample_to_requested_queue(&am);
+      }
+    }
+  }
+}
+
+pub fn audio_manager_service_collisions(&am: &AudioManager, &samples: &SampleManager) {
+  am.queue_sample.entity_index = am.collision_entity;
+  let rep1: Array[Bool] = Array::new(NUMAUDIOCOLLISIONS, false);
+  let rep2: Array[Bool] = Array::new(NUMAUDIOCOLLISIONS, false);
+  let i = 0;
+  while i < am.collision_manager.collisions_in_queue {
+    let j = 0;
+    while j < NUMAUDIOCOLLISIONS {
+      let index = am.collision_manager.indices_table.get(i).assume();
+      let &c1 = am.collision_manager.collisions1.at(index).assume();
+      let &c2 = am.collision_manager.collisions2.at(j).assume();
+      if c1.entity1 == c2.entity1 and c1.entity2 == c2.entity2
+        and c1.surface1 == c2.surface1 and c1.surface2 == c2.surface2 {
+        rep1.at(index).assume().* = true;
+        rep2.at(j).assume().* = true;
+        c2.base_volume += +1;
+        c1.base_volume = c2.base_volume;
+        audio_manager_setup_looping_collision_sound(&am, &samples, &c1, j as N32);
+        break;
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+  let k = 0;
+  while k < NUMAUDIOCOLLISIONS {
+    if !rep2.get(k).assume() {
+      audio_collision_reset(am.collision_manager.collisions2.at(k).assume());
+    }
+    k += 1;
+  }
+  let q = 0;
+  while q < am.collision_manager.collisions_in_queue {
+    let index = am.collision_manager.indices_table.get(q).assume();
+    if !rep1.get(index).assume() {
+      let &col = am.collision_manager.collisions1.at(index).assume();
+      let mut_j: N32 = NUMAUDIOCOLLISIONS;
+      let jj = 0;
+      while jj < NUMAUDIOCOLLISIONS {
+        if !rep2.get(jj).assume() {
+          let &c2 = am.collision_manager.collisions2.at(jj).assume();
+          c2.base_volume = +1;
+          c2.entity1 = col.entity1;
+          c2.entity2 = col.entity2;
+          c2.surface1 = col.surface1;
+          c2.surface2 = col.surface2;
+          mut_j = jj;
+          break;
+        }
+        jj += 1;
+      }
+      audio_manager_setup_one_shot_collision_sound(&am, &samples, &col);
+      if mut_j < NUMAUDIOCOLLISIONS {
+        audio_manager_setup_looping_collision_sound(&am, &samples, &col, mut_j);
+      }
+    }
+    q += 1;
+  }
+  let z = 0;
+  while z < NUMAUDIOCOLLISIONS {
+    am.collision_manager.indices_table.at(z).assume().* = NUMAUDIOCOLLISIONS;
+    z += 1;
+  }
+  am.collision_manager.collisions_in_queue = 0;
+}
+
+/// cAudioManager::DoPoliceRadioCrackle.
+pub fn audio_manager_do_police_radio_crackle(&am: &AudioManager, &samples: &SampleManager) {
+  am.queue_sample.entity_index = am.police_channel_entity;
+  am.queue_sample.counter = 0;
+  am.queue_sample.sample_index = SFX_POLICE_RADIO_CRACKLE;
+  am.queue_sample.bank_index = 0;
+  am.queue_sample.is_2d = true;
+  am.queue_sample.priority = 10;
+  am.queue_sample.frequency = sampman_get_sample_base_frequency(&samples, SFX_POLICE_RADIO_CRACKLE);
+  am.queue_sample.volume = am.random_table.get(2).assume() % 20 + 15;
+  am.queue_sample.loop_count = 0;
+  am.queue_sample.emitting_volume = am.queue_sample.volume;
+  am.queue_sample.loop_start = sampman_get_sample_loop_start(&samples, SFX_POLICE_RADIO_CRACKLE);
+  am.queue_sample.loop_end = sampman_get_sample_loop_end(&samples, SFX_POLICE_RADIO_CRACKLE);
+  am.queue_sample.is_static = false;
+  am.queue_sample.reverb = false;
+  am.queue_sample.pan = 63;
+  am.queue_sample.frames_to_play = 3.0;
+  audio_manager_add_sample_to_requested_queue(&am);
+}
+
