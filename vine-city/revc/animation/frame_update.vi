@@ -1,0 +1,1027 @@
+/// reVC `animation/FrameUpdate.cpp` port.
+///
+/// Frame callbacks blend the active association nodes into output quaternion
+/// and position fields on `AnimBlendFrameData` (replacing direct RwMatrix /
+/// RpHAnimStdInterpFrame mutation).  The reference global `gpAnimBlendClump`
+/// is passed explicitly as `clump`, and `updateData` is the explicit
+/// `AnimBlendFrameUpdateContext` holding active association handles plus a
+/// per-association node cursor.
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #root::data::Array;
+use #librw::plugins::math::{
+  Quat, quat, quat_dot, quat_add, quat_scale,
+};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale,
+};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, AnimBlendFrameData,
+  FRAME_IGNORE_ROTATION, FRAME_IGNORE_TRANSLATION,
+  FRAME_VELOCITY_EXTRACTION, FRAME_VELOCITY_EXTRACTION_3D,
+};
+use #revc::animation::anim_blend_association::{
+  AnimBlendAssociation,
+  anim_blend_association_is_running, anim_blend_association_is_repeating,
+  anim_blend_association_is_partial, anim_blend_association_is_movement,
+  anim_blend_association_has_translation, anim_blend_association_has_x_translation,
+};
+use #revc::animation::anim_blend_sequence::{
+  AnimBlendSequence, anim_blend_sequence_has_translation,
+};
+use #revc::animation::anim_blend_hierarchy::AnimBlendHierarchy;
+use #revc::animation::anim_blend_node::{
+  AnimBlendNode, anim_blend_node_update, anim_blend_node_update_compressed,
+  anim_blend_node_get_current_translation,
+  anim_blend_node_get_current_translation_compressed,
+  anim_blend_node_get_end_translation,
+  anim_blend_node_get_end_translation_compressed,
+  anim_quat_normalise, anim_quat_sub,
+};
+
+/// AnimBlendFrameUpdateData equivalent.
+pub struct* AnimBlendFrameUpdateContext(pub {
+  foobar: N32,
+  assoc_handles: Array[I32],
+  node_indices: Array[N32],
+});
+
+pub fn frame_update_context_new(
+  foobar: N32,
+  assoc_handles: Array[I32],
+) -> AnimBlendFrameUpdateContext {
+  let n = assoc_handles.len();
+  AnimBlendFrameUpdateContext({
+    foobar,
+    assoc_handles,
+    node_indices: Array::new(n, 0),
+  })
+}
+
+fn total_partial_blend(
+  &clump: &AnimBlendClumpData,
+  &ctx: &AnimBlendFrameUpdateContext,
+) -> F32 {
+  let total = 0.0;
+  if ctx.foobar != 0 {
+    let k = 0;
+    while k < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k).assume();
+      let nidx = ctx.node_indices.get(k).assume();
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let seq_idx = assoc.nodes.get(nidx).assume().sequence;
+          if seq_idx >= +0 and anim_blend_association_is_partial(&assoc) {
+            total += assoc.blend_amount;
+          }
+        }
+      }
+      k += 1;
+    }
+  }
+  total
+}
+
+fn adjust_velocity_z(z: F32, reset_z: F32) -> F32 {
+  if z >= -0.8 {
+    if z < -0.4 {
+      z + (2.5 * z + 2.0) * reset_z
+    } else {
+      z + reset_z
+    }
+  } else {
+    z
+  }
+}
+
+fn write_rot(&frame: &AnimBlendFrameData, rot: Quat) {
+  if (frame.flag & FRAME_IGNORE_ROTATION) == 0 {
+    frame.out_rot = anim_quat_normalise(rot);
+  }
+}
+
+fn write_pos(&frame: &AnimBlendFrameData, pos: Vec3) {
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    frame.out_pos = pos;
+  }
+}
+
+/// FrameUpdateCallBackNonSkinned.
+pub fn frame_update_callback_non_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let frame_flag = clump.frames.get(frame_index).assume().flag;
+  if (frame_flag & FRAME_VELOCITY_EXTRACTION) != 0 and clump.velocity_mode != 0 {
+    if (frame_flag & FRAME_VELOCITY_EXTRACTION_3D) != 0 {
+      frame_update_callback_with_3d_velocity_extraction_non_skinned(
+        &clump, frame_index, &ctx, &hierarchies,
+      );
+    } else {
+      frame_update_callback_with_velocity_extraction_non_skinned(
+        &clump, frame_index, &ctx, &hierarchies,
+      );
+    }
+    return;
+  }
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount,
+              1.0 - total_blend,
+            );
+            let vec = res.1;
+            let q = res.2;
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+            }
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  write_pos(&frame, vec3_add(pos, frame.reset_pos));
+}
+
+/// FrameUpdateCallBackSkinned.
+pub fn frame_update_callback_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let frame_flag = clump.frames.get(frame_index).assume().flag;
+  if (frame_flag & FRAME_VELOCITY_EXTRACTION) != 0 and clump.velocity_mode != 0 {
+    if (frame_flag & FRAME_VELOCITY_EXTRACTION_3D) != 0 {
+      frame_update_callback_with_3d_velocity_extraction_skinned(
+        &clump, frame_index, &ctx, &hierarchies,
+      );
+    } else {
+      frame_update_callback_with_velocity_extraction_skinned(
+        &clump, frame_index, &ctx, &hierarchies,
+      );
+    }
+    return;
+  }
+  let pos = vec3(0.0, 0.0, 0.0);
+  let trans_blend_amount = 0.0;
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount,
+              1.0 - total_blend,
+            );
+            let vec = res.1;
+            let q = res.2;
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+              trans_blend_amount += assoc.blend_amount;
+            }
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    let p = vec3_scale(pos, trans_blend_amount);
+    let r = vec3_scale(frame.reset_pos, 1.0 - trans_blend_amount);
+    frame.out_pos = vec3_add(p, r);
+  }
+}
+
+/// FrameUpdateCallBackWithVelocityExtractionNonSkinned.
+pub fn frame_update_callback_with_velocity_extraction_non_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let transx = 0.0;
+  let transy = 0.0;
+  let curx = 0.0;
+  let cury = 0.0;
+  let endx = 0.0;
+  let endy = 0.0;
+  let looped = false;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+
+  // Current translation sum across associations before advancing.
+  let k0 = 0;
+  while k0 < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k0).assume();
+    let nidx = ctx.node_indices.get(k0).assume();
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            if anim_blend_sequence_has_translation(&seq)
+              and anim_blend_association_has_translation(&assoc) {
+              let vec = anim_blend_node_get_current_translation(
+                &node, &seq,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              cury += vec.y;
+              if anim_blend_association_has_x_translation(&assoc) { curx += vec.x; }
+            }
+          }
+        }
+      }
+    }
+    k0 += 1;
+  }
+
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount, weight,
+            );
+            let nodelooped = res.0;
+            let vec = res.1;
+            let q = res.2;
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+              if anim_blend_association_has_translation(&assoc) {
+                transy += vec.y;
+                if anim_blend_association_has_x_translation(&assoc) { transx += vec.x; }
+                looped = looped or nodelooped;
+                if nodelooped {
+                  let evec = anim_blend_node_get_end_translation(
+                    &node, &seq,
+                    anim_blend_association_is_partial(&assoc),
+                    assoc.blend_amount, weight,
+                  );
+                  endy += evec.y;
+                  if anim_blend_association_has_x_translation(&assoc) { endx += evec.x; }
+                }
+              }
+            }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    let vz = clump.velocity.z;
+    let addx = if looped { endx } else { 0.0 };
+    let addy = if looped { endy } else { 0.0 };
+    clump.velocity = vec3(transx - curx + addx, transy - cury + addy, vz);
+    let z = pos.z;
+    if z >= -0.8 {
+      if z < -0.4 { z += (2.5 * z + 2.0) * frame.reset_pos.z; }
+      else { z += frame.reset_pos.z; }
+    }
+    frame.out_pos = vec3(pos.x - transx + frame.reset_pos.x, pos.y - transy + frame.reset_pos.y, z);
+  }
+}
+
+/// FrameUpdateCallBackWith3dVelocityExtractionNonSkinned.
+pub fn frame_update_callback_with_3d_velocity_extraction_non_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let trans = vec3(0.0, 0.0, 0.0);
+  let cur = vec3(0.0, 0.0, 0.0);
+  let end = vec3(0.0, 0.0, 0.0);
+  let looped = false;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+
+  let k0 = 0;
+  while k0 < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k0).assume();
+    let nidx = ctx.node_indices.get(k0).assume();
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            if anim_blend_sequence_has_translation(&seq)
+              and anim_blend_association_has_translation(&assoc) {
+              let vec = anim_blend_node_get_current_translation(
+                &node, &seq,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              cur = vec3_add(cur, vec);
+            }
+          }
+        }
+      }
+    }
+    k0 += 1;
+  }
+
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount, weight,
+            );
+            let nodelooped = res.0;
+            let vec = res.1;
+            let q = res.2;
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+              if anim_blend_association_has_translation(&assoc) {
+                trans = vec3_add(trans, vec);
+                looped = looped or nodelooped;
+                if nodelooped {
+                  let evec = anim_blend_node_get_end_translation(
+                    &node, &seq,
+                    anim_blend_association_is_partial(&assoc),
+                    assoc.blend_amount, weight,
+                  );
+                  end = vec3_add(end, evec);
+                }
+              }
+            }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    let v = vec3_sub(trans, cur);
+    if looped { v = vec3_add(v, end); }
+    clump.velocity = v;
+    let p = vec3_sub(pos, trans);
+    frame.out_pos = vec3_add(p, frame.reset_pos);
+  }
+}
+
+/// FrameUpdateCallBackWithVelocityExtractionSkinned.
+pub fn frame_update_callback_with_velocity_extraction_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let transx = 0.0;
+  let transy = 0.0;
+  let curx = 0.0;
+  let cury = 0.0;
+  let endx = 0.0;
+  let endy = 0.0;
+  let looped = false;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+
+  let k0 = 0;
+  while k0 < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k0).assume();
+    let nidx = ctx.node_indices.get(k0).assume();
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            if anim_blend_sequence_has_translation(&seq)
+              and anim_blend_association_has_translation(&assoc) {
+              let vec = anim_blend_node_get_current_translation(
+                &node, &seq,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              cury += vec.y;
+              if anim_blend_association_has_x_translation(&assoc) { curx += vec.x; }
+            }
+          }
+        }
+      }
+    }
+    k0 += 1;
+  }
+
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount, weight,
+            );
+            let nodelooped = res.0;
+            let vec = res.1;
+            let q = res.2;
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+              if anim_blend_association_has_translation(&assoc) {
+                transy += vec.y;
+                if anim_blend_association_has_x_translation(&assoc) { transx += vec.x; }
+                looped = looped or nodelooped;
+                if nodelooped {
+                  let evec = anim_blend_node_get_end_translation(
+                    &node, &seq,
+                    anim_blend_association_is_partial(&assoc),
+                    assoc.blend_amount, weight,
+                  );
+                  endy += evec.y;
+                  if anim_blend_association_has_x_translation(&assoc) { endx += evec.x; }
+                }
+              }
+            }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    let vz = clump.velocity.z;
+    let addx = if looped { endx } else { 0.0 };
+    let addy = if looped { endy } else { 0.0 };
+    clump.velocity = vec3(transx - curx + addx, transy - cury + addy, vz);
+    let z = pos.z;
+    if z >= -0.8 {
+      if z < -0.4 { z += (2.5 * z + 2.0) * frame.reset_pos.z; }
+      else { z += frame.reset_pos.z; }
+    }
+    frame.out_pos = vec3(pos.x - transx + frame.reset_pos.x, pos.y - transy + frame.reset_pos.y, z);
+  }
+}
+
+/// FrameUpdateCallBackWith3dVelocityExtractionSkinned.
+pub fn frame_update_callback_with_3d_velocity_extraction_skinned(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+  let trans = vec3(0.0, 0.0, 0.0);
+  let cur = vec3(0.0, 0.0, 0.0);
+  let end = vec3(0.0, 0.0, 0.0);
+  let looped = false;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+
+  let k0 = 0;
+  while k0 < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k0).assume();
+    let nidx = ctx.node_indices.get(k0).assume();
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            if anim_blend_sequence_has_translation(&seq)
+              and anim_blend_association_has_translation(&assoc) {
+              let vec = anim_blend_node_get_current_translation(
+                &node, &seq,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              cur = vec3_add(cur, vec);
+            }
+          }
+        }
+      }
+    }
+    k0 += 1;
+  }
+
+  let k = 0;
+  while k < ctx.assoc_handles.len() {
+    let handle = ctx.assoc_handles.get(k).assume();
+    let nidx = ctx.node_indices.get(k).assume();
+    ctx.node_indices.at(k).assume().* = nidx + 1;
+    if handle >= +0 and (handle as N32) < clump.associations.len() {
+      let &assoc = clump.associations.at(handle as N32).assume();
+      if nidx < assoc.nodes.len() {
+        let node = assoc.nodes.get(nidx).assume();
+        let seq_idx = node.sequence;
+        let hi = assoc.hierarchy;
+        if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+          let &hier = hierarchies.at(hi as N32).assume();
+          if (seq_idx as N32) < hier.sequences.len() {
+            let seq = hier.sequences.get(seq_idx as N32).assume();
+            let res = anim_blend_node_update(
+              &node, &seq,
+              anim_blend_association_is_running(&assoc),
+              anim_blend_association_is_repeating(&assoc),
+              assoc.time_step,
+              anim_blend_association_is_partial(&assoc),
+              assoc.blend_amount, weight,
+            );
+            let nodelooped = res.0;
+            let vec = res.1;
+            let q = res.2;
+            if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+            else { rot = quat_add(rot, q); }
+            if anim_blend_sequence_has_translation(&seq) {
+              pos = vec3_add(pos, vec);
+              if anim_blend_association_has_translation(&assoc) {
+                trans = vec3_add(trans, vec);
+                looped = looped or nodelooped;
+                if nodelooped {
+                  let evec = anim_blend_node_get_end_translation(
+                    &node, &seq,
+                    anim_blend_association_is_partial(&assoc),
+                    assoc.blend_amount, weight,
+                  );
+                  end = vec3_add(end, evec);
+                }
+              }
+            }
+          }
+        }
+        assoc.nodes.at(nidx).assume().* = node;
+      }
+    }
+    k += 1;
+  }
+
+  let &frame = clump.frames.at(frame_index).assume();
+  write_rot(&frame, rot);
+  if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+    let v = vec3_sub(trans, cur);
+    if looped { v = vec3_add(v, end); }
+    clump.velocity = v;
+    let p = vec3_sub(pos, trans);
+    frame.out_pos = vec3_add(p, frame.reset_pos);
+  }
+}
+
+/// FrameUpdateCallBackOffscreen.
+pub fn frame_update_callback_offscreen(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let frame = clump.frames.get(frame_index).assume();
+  if (frame.flag & FRAME_VELOCITY_EXTRACTION) != 0 and clump.velocity_mode != 0 {
+    frame_update_callback_with_velocity_extraction_skinned(
+      &clump, frame_index, &ctx, &hierarchies,
+    );
+  }
+}
+
+/// FrameUpdateCallBackNonSkinnedCompressed.
+pub fn frame_update_callback_non_skinned_compressed(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let frame_flag = clump.frames.get(frame_index).assume().flag;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+
+  if (frame_flag & FRAME_VELOCITY_EXTRACTION) != 0 and clump.velocity_mode != 0 {
+    let trans = vec3(0.0, 0.0, 0.0);
+    let cur = vec3(0.0, 0.0, 0.0);
+    let end = vec3(0.0, 0.0, 0.0);
+    let looped = false;
+
+    let k0 = 0;
+    while k0 < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k0).assume();
+      let nidx = ctx.node_indices.get(k0).assume();
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              if anim_blend_sequence_has_translation(&seq)
+                and anim_blend_association_has_translation(&assoc) {
+                let vec = anim_blend_node_get_current_translation_compressed(
+                  &node, &seq,
+                  anim_blend_association_is_partial(&assoc),
+                  assoc.blend_amount, weight,
+                );
+                cur = vec3_add(cur, vec);
+              }
+            }
+          }
+        }
+      }
+      k0 += 1;
+    }
+
+    let k = 0;
+    while k < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k).assume();
+      let nidx = ctx.node_indices.get(k).assume();
+      ctx.node_indices.at(k).assume().* = nidx + 1;
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              let res = anim_blend_node_update_compressed(
+                &node, &seq,
+                anim_blend_association_is_running(&assoc),
+                anim_blend_association_is_repeating(&assoc),
+                assoc.time_step,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              let nodelooped = res.0;
+              let vec = res.1;
+              let q = res.2;
+              if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+              else { rot = quat_add(rot, q); }
+              if anim_blend_sequence_has_translation(&seq) {
+                pos = vec3_add(pos, vec);
+                if anim_blend_association_has_translation(&assoc) {
+                  trans = vec3_add(trans, vec);
+                  looped = looped or nodelooped;
+                  if nodelooped {
+                    let evec = anim_blend_node_get_end_translation_compressed(
+                      &node, &seq,
+                      anim_blend_association_is_partial(&assoc),
+                      assoc.blend_amount, weight,
+                    );
+                    end = vec3_add(end, evec);
+                  }
+                }
+              }
+            }
+          }
+          assoc.nodes.at(nidx).assume().* = node;
+        }
+      }
+      k += 1;
+    }
+
+    let &frame = clump.frames.at(frame_index).assume();
+    write_rot(&frame, rot);
+    if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+      let v = vec3_sub(trans, cur);
+      if looped { v = vec3_add(v, end); }
+      clump.velocity = v;
+      let p = vec3_sub(pos, trans);
+      frame.out_pos = vec3_add(p, frame.reset_pos);
+    }
+  } else {
+    let k = 0;
+    while k < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k).assume();
+      let nidx = ctx.node_indices.get(k).assume();
+      ctx.node_indices.at(k).assume().* = nidx + 1;
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              let res = anim_blend_node_update_compressed(
+                &node, &seq,
+                anim_blend_association_is_running(&assoc),
+                anim_blend_association_is_repeating(&assoc),
+                assoc.time_step,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              let vec = res.1;
+              let q = res.2;
+              if anim_blend_sequence_has_translation(&seq) {
+                pos = vec3_add(pos, vec);
+              }
+              if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+              else { rot = quat_add(rot, q); }
+            }
+          }
+          assoc.nodes.at(nidx).assume().* = node;
+        }
+      }
+      k += 1;
+    }
+    let &frame = clump.frames.at(frame_index).assume();
+    write_rot(&frame, rot);
+    write_pos(&frame, vec3_add(pos, frame.reset_pos));
+  }
+}
+
+/// FrameUpdateCallBackSkinnedCompressed.
+pub fn frame_update_callback_skinned_compressed(
+  &clump: &AnimBlendClumpData,
+  frame_index: N32,
+  &ctx: &AnimBlendFrameUpdateContext,
+  &hierarchies: &Array[AnimBlendHierarchy],
+) {
+  let frame_flag = clump.frames.get(frame_index).assume().flag;
+  let total_blend = total_partial_blend(&clump, &ctx);
+  let weight = 1.0 - total_blend;
+  let pos = vec3(0.0, 0.0, 0.0);
+  let rot = quat(0.0, 0.0, 0.0, 0.0);
+
+  if (frame_flag & FRAME_VELOCITY_EXTRACTION) != 0 and clump.velocity_mode != 0 {
+    let trans = vec3(0.0, 0.0, 0.0);
+    let cur = vec3(0.0, 0.0, 0.0);
+    let end = vec3(0.0, 0.0, 0.0);
+    let looped = false;
+
+    let k0 = 0;
+    while k0 < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k0).assume();
+      let nidx = ctx.node_indices.get(k0).assume();
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              if anim_blend_sequence_has_translation(&seq)
+                and anim_blend_association_has_translation(&assoc) {
+                let vec = anim_blend_node_get_current_translation_compressed(
+                  &node, &seq,
+                  anim_blend_association_is_partial(&assoc),
+                  assoc.blend_amount, weight,
+                );
+                cur = vec3_add(cur, vec);
+              }
+            }
+          }
+        }
+      }
+      k0 += 1;
+    }
+
+    let k = 0;
+    while k < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k).assume();
+      let nidx = ctx.node_indices.get(k).assume();
+      ctx.node_indices.at(k).assume().* = nidx + 1;
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              let res = anim_blend_node_update_compressed(
+                &node, &seq,
+                anim_blend_association_is_running(&assoc),
+                anim_blend_association_is_repeating(&assoc),
+                assoc.time_step,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              let nodelooped = res.0;
+              let vec = res.1;
+              let q = res.2;
+              if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+              else { rot = quat_add(rot, q); }
+              if anim_blend_sequence_has_translation(&seq) {
+                pos = vec3_add(pos, vec);
+                if anim_blend_association_has_translation(&assoc) {
+                  trans = vec3_add(trans, vec);
+                  looped = looped or nodelooped;
+                  if nodelooped {
+                    let evec = anim_blend_node_get_end_translation_compressed(
+                      &node, &seq,
+                      anim_blend_association_is_partial(&assoc),
+                      assoc.blend_amount, weight,
+                    );
+                    end = vec3_add(end, evec);
+                  }
+                }
+              }
+            }
+          }
+          assoc.nodes.at(nidx).assume().* = node;
+        }
+      }
+      k += 1;
+    }
+    let &frame = clump.frames.at(frame_index).assume();
+    write_rot(&frame, rot);
+    if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+      let v = vec3_sub(trans, cur);
+      if looped { v = vec3_add(v, end); }
+      clump.velocity = v;
+      let p = vec3_sub(pos, trans);
+      frame.out_pos = vec3_add(p, frame.reset_pos);
+    }
+  } else {
+    let trans_blend_amount = 0.0;
+    let k = 0;
+    while k < ctx.assoc_handles.len() {
+      let handle = ctx.assoc_handles.get(k).assume();
+      let nidx = ctx.node_indices.get(k).assume();
+      ctx.node_indices.at(k).assume().* = nidx + 1;
+      if handle >= +0 and (handle as N32) < clump.associations.len() {
+        let &assoc = clump.associations.at(handle as N32).assume();
+        if nidx < assoc.nodes.len() {
+          let node = assoc.nodes.get(nidx).assume();
+          let seq_idx = node.sequence;
+          let hi = assoc.hierarchy;
+          if seq_idx >= +0 and hi >= +0 and (hi as N32) < hierarchies.len() {
+            let &hier = hierarchies.at(hi as N32).assume();
+            if (seq_idx as N32) < hier.sequences.len() {
+              let seq = hier.sequences.get(seq_idx as N32).assume();
+              let res = anim_blend_node_update_compressed(
+                &node, &seq,
+                anim_blend_association_is_running(&assoc),
+                anim_blend_association_is_repeating(&assoc),
+                assoc.time_step,
+                anim_blend_association_is_partial(&assoc),
+                assoc.blend_amount, weight,
+              );
+              let vec = res.1;
+              let q = res.2;
+              if anim_blend_sequence_has_translation(&seq) {
+                pos = vec3_add(pos, vec);
+                trans_blend_amount += assoc.blend_amount;
+              }
+              if quat_dot(rot, q) < 0.0 { rot = anim_quat_sub(rot, q); }
+              else { rot = quat_add(rot, q); }
+            }
+          }
+          assoc.nodes.at(nidx).assume().* = node;
+        }
+      }
+      k += 1;
+    }
+    let &frame = clump.frames.at(frame_index).assume();
+    write_rot(&frame, rot);
+    if (frame.flag & FRAME_IGNORE_TRANSLATION) == 0 {
+      let p = vec3_scale(pos, trans_blend_amount);
+      let r = vec3_scale(frame.reset_pos, 1.0 - trans_blend_amount);
+      frame.out_pos = vec3_add(p, r);
+    }
+  }
+}

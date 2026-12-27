@@ -46,6 +46,7 @@ RUNS = [
     ("tests_assets", "tests_assets.vi", SLICE_LIBS),
     ("tests_streaming", "tests_streaming.vi", SLICE_LIBS),
     ("tests_parity_modules", "tests_parity_modules.vi", CORE_LIBS),
+    ("tests_parity_animation", "tests_parity_animation.vi", SLICE_LIBS),
     ("freeroam", "freeroam.vi", SLICE_LIBS),
 ]
 

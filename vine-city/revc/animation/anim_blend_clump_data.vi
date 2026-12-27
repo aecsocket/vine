@@ -1,0 +1,407 @@
+/// reVC `animation/AnimBlendClumpData.cpp` / `AnimBlendClumpData.h` port.
+///
+/// The reVC `CAnimBlendClumpData` is attached to an RpClump and owns the
+/// per-frame animation slots and the intrusive association list sentinel.
+/// In Vine the clump/rig binding is explicit: a caller owns one
+/// `AnimBlendClumpData` per animated entity/clump and passes it to
+/// `rp_anim_blend`/`anim_manager` functions.  Associations are stored in
+/// stable integer-handle slots; link indexes are handles (-1 nil).
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #root::data::Array;
+use #librw::plugins::math::{Quat, quat_identity};
+use #revc::math::{Vec3, vec3};
+use #librw::scene::HAnimRig;
+use #revc::animation::anim_blend_list::{AnimBlendLink, anim_blend_link_init};
+use #revc::animation::bones::{
+  convert_bone_tag_to_bone_name, convert_ped_node_to_bone_tag, PED_MID,
+};
+use #revc::animation::anim_blend_association::{
+  AnimBlendAssociation, anim_blend_association_new,
+};
+
+// AnimBlendFrameData flag bits (AnimBlendClumpData.h).
+pub const FRAME_IGNORE_ROTATION: N32 = 2;
+pub const FRAME_IGNORE_TRANSLATION: N32 = 4;
+pub const FRAME_VELOCITY_EXTRACTION: N32 = 8;
+pub const FRAME_VELOCITY_EXTRACTION_3D: N32 = 16;
+pub const FRAME_UPDATE_KEYFRAMES: N32 = 32;
+pub const FRAME_COMPRESSED: N32 = 64;
+
+pub struct* AnimBlendFrameData(pub {
+  flag: N32,
+  reset_pos: Vec3,
+  frame: I32,       // RwFrame* -> explicit rig frame handle (-1 nil)
+  hanim_frame: I32, // RpHAnimStdInterpFrame* -> explicit interp slot (-1 nil)
+  node_id: I32,     // bone tag / HAnim node id
+  name: String,     // frame node name for non-skinned lookup
+  // FrameUpdate outputs (replaces mutation of RwMatrix / interp frame):
+  out_rot: Quat,
+  out_pos: Vec3,
+});
+
+pub fn anim_blend_frame_data_new() -> AnimBlendFrameData {
+  AnimBlendFrameData({
+    flag: 0,
+    reset_pos: vec3(0.0, 0.0, 0.0),
+    frame: -1,
+    hanim_frame: -1,
+    node_id: -1,
+    name: "",
+    out_rot: quat_identity(),
+    out_pos: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+/// CAnimBlendClumpData: replaces the C++ plugin union of association
+/// pointers with an explicit association array + linked-list index and
+/// velocity output fields.
+pub struct* AnimBlendClumpData(pub {
+  link: AnimBlendLink, // sentinel; link.next is first association handle
+  num_frames: N32,
+  frames: Array[AnimBlendFrameData],
+  velocity: Vec3,      // velocity2d/velocity3d output storage
+  velocity_mode: N32,  // 0 none, 2 = 2D (velocity2d), 3 = 3D (velocity3d)
+  associations: Array[AnimBlendAssociation],
+  free_assoc_handles: Array[I32],
+  skinned: Bool,
+});
+
+pub fn anim_blend_clump_data_new() -> AnimBlendClumpData {
+  AnimBlendClumpData({
+    link: AnimBlendLink({ next: -1, prev: -1 }),
+    num_frames: 0,
+    frames: Array::empty,
+    velocity: vec3(0.0, 0.0, 0.0),
+    velocity_mode: 0,
+    associations: Array::empty,
+    free_assoc_handles: Array::empty,
+    skinned: false,
+  })
+}
+
+fn ci_equal(a: String, b: String) -> Bool {
+  if a.len() != b.len() { return false; }
+  let al = a as List[Char];
+  let bl = b as List[Char];
+  let ok = true;
+  let i = 0;
+  while i < al.len() and ok {
+    let ca = al.get(i).assume() as N32;
+    let cb = bl.get(i).assume() as N32;
+    let la = if ca >= 65 and ca <= 90 { ca + 32 } else { ca };
+    let lb = if cb >= 65 and cb <= 90 { cb + 32 } else { cb };
+    if la != lb { ok = false; }
+    i += 1;
+  }
+  ok
+}
+
+/// CAnimBlendClumpData::SetNumberOfFrames / SetNumberOfBones.
+pub fn anim_blend_clump_data_set_number_of_frames(
+  &clump: &AnimBlendClumpData,
+  n: N32,
+) {
+  clump.num_frames = n;
+  clump.frames = Array::new(n, anim_blend_frame_data_new());
+}
+
+pub fn anim_blend_clump_data_set_number_of_bones(
+  &clump: &AnimBlendClumpData,
+  n: N32,
+) {
+  anim_blend_clump_data_set_number_of_frames(&clump, n);
+}
+
+/// RpAnimBlendClumpInitSkinned (skeleton/hierarchy explicit form).
+/// `bone_tags` are HAnim node ids (bone tags), `reset_pos` bind pose
+/// positions, `frame_handles`/`hanim_frames` optional explicit handles.
+pub fn anim_blend_clump_init_skinned(
+  &clump: &AnimBlendClumpData,
+  &bone_tags: &Array[I32],
+  &reset_pos: &Array[Vec3],
+  &frame_handles: &Array[I32],
+  &hanim_frames: &Array[I32],
+) {
+  let n = bone_tags.len();
+  let frames: Array[AnimBlendFrameData] = Array::empty;
+  let i = 0;
+  while i < n {
+    let tag = bone_tags.get(i).assume();
+    let rp = if i < reset_pos.len() { reset_pos.get(i).assume() } else { vec3(0.0, 0.0, 0.0) };
+    let fh = if i < frame_handles.len() { frame_handles.get(i).assume() } else { -1 };
+    let hf = if i < hanim_frames.len() { hanim_frames.get(i).assume() } else { -1 };
+    frames.push_back(AnimBlendFrameData({
+      flag: 0,
+      reset_pos: rp,
+      frame: fh,
+      hanim_frame: hf,
+      node_id: tag,
+      name: convert_bone_tag_to_bone_name(tag),
+      out_rot: quat_identity(),
+      out_pos: rp,
+    }));
+    i += 1;
+  }
+  clump.num_frames = n;
+  clump.frames = frames;
+  clump.skinned = true;
+  if n > 0 {
+    clump.frames.at(0).assume().*.flag |= FRAME_VELOCITY_EXTRACTION;
+  }
+}
+
+/// RpAnimBlendClumpInitNotSkinned (explicit frame-name list).
+pub fn anim_blend_clump_init_not_skinned(
+  &clump: &AnimBlendClumpData,
+  &frame_names: &Array[String],
+  &reset_pos: &Array[Vec3],
+  &frame_handles: &Array[I32],
+) {
+  let n = frame_names.len();
+  let frames: Array[AnimBlendFrameData] = Array::empty;
+  let i = 0;
+  while i < n {
+    let rp = if i < reset_pos.len() { reset_pos.get(i).assume() } else { vec3(0.0, 0.0, 0.0) };
+    let fh = if i < frame_handles.len() { frame_handles.get(i).assume() } else { -1 };
+    frames.push_back(AnimBlendFrameData({
+      flag: 0,
+      reset_pos: rp,
+      frame: fh,
+      hanim_frame: -1,
+      node_id: -1,
+      name: frame_names.get(i).assume(),
+      out_rot: quat_identity(),
+      out_pos: rp,
+    }));
+    i += 1;
+  }
+  clump.num_frames = n;
+  clump.frames = frames;
+  clump.skinned = false;
+  if n > 0 {
+    clump.frames.at(0).assume().*.flag |= FRAME_VELOCITY_EXTRACTION;
+  }
+}
+
+/// Convenience bridge from a librw scene HAnimRig (`#librw::scene::HAnimRig`)
+/// to `RpAnimBlendClumpInitSkinned` semantics: node id = rig node id,
+/// resetPos = bind matrix translation, frame = scene frame index, interp
+/// slot = hierarchy node index.
+pub fn anim_blend_clump_init_from_hanim_rig(
+  &clump: &AnimBlendClumpData,
+  &rig: &HAnimRig,
+) {
+  let n = rig.hierarchy.num_nodes;
+  let tags: Array[I32] = Array::empty;
+  let rp: Array[Vec3] = Array::empty;
+  let fh: Array[I32] = Array::empty;
+  let hf: Array[I32] = Array::empty;
+  let i = 0;
+  while i < n {
+    let tag = if i < rig.node_ids.len() { rig.node_ids.get(i).assume() } else { -1 };
+    tags.push_back(tag);
+    let rpos = if i < rig.bind_matrices.len() {
+      let bm = rig.bind_matrices.get(i).assume();
+      vec3(bm.pos.x, bm.pos.y, bm.pos.z)
+    } else {
+      vec3(0.0, 0.0, 0.0)
+    };
+    rp.push_back(rpos);
+    fh.push_back(if i < rig.node_frames.len() { rig.node_frames.get(i).assume() } else { -1 });
+    hf.push_back(i as I32);
+    i += 1;
+  }
+  anim_blend_clump_init_skinned(&clump, &tags, &rp, &fh, &hf);
+}
+
+/// RpAnimBlendClumpFindFrame: skinned clumps match the frame's node id
+/// converted through ConvertBoneTag2BoneName; non-skinned match node name.
+pub fn anim_blend_clump_find_frame(
+  &clump: &AnimBlendClumpData,
+  name: String,
+) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < clump.frames.len() and found < +0 {
+    let &f = clump.frames.at(i).assume();
+    if clump.skinned {
+      let bn = convert_bone_tag_to_bone_name(f.node_id);
+      if bn.len() > 0 and ci_equal(bn, name) { found = i as I32; }
+    } else {
+      if ci_equal(f.name, name) { found = i as I32; }
+    }
+    i += 1;
+  }
+  found
+}
+
+/// RpAnimBlendClumpFindBone: frame whose nodeID equals boneTag.
+pub fn anim_blend_clump_find_bone(
+  &clump: &AnimBlendClumpData,
+  bone_tag: I32,
+) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < clump.frames.len() and found < +0 {
+    if clump.frames.get(i).assume().node_id == bone_tag { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+/// RpAnimBlendClumpGetAssociation lookup helper on the stored list.
+fn clump_prepend_assoc(&clump: &AnimBlendClumpData, handle: I32) {
+  let old = clump.link.next;
+  let &a = clump.associations.at(handle as N32).assume();
+  anim_blend_link_init(&a.link);
+  a.link.next = old;
+  a.link.prev = -1; // sentinel
+  if old >= +0 and (old as N32) < clump.associations.len() {
+    clump.associations.at(old as N32).assume().*.link.prev = handle;
+  }
+  clump.link.next = handle;
+}
+
+/// Prepend an association record into the clump's association list.
+/// Returns its stable integer handle.  Mirrors link.Prepend in
+/// `AddAnimation` / `SetCutsceneAnim`.
+pub fn anim_blend_clump_data_add_association(
+  &clump: &AnimBlendClumpData,
+  assoc: AnimBlendAssociation,
+) -> I32 {
+  let handle: I32 = -1;
+  if clump.free_assoc_handles.len() > 0 {
+    handle = clump.free_assoc_handles.pop_back().assume();
+    clump.associations.at(handle as N32).assume().* = assoc;
+  } else {
+    handle = clump.associations.len() as I32;
+    clump.associations.push_back(assoc);
+  }
+  clump.associations.at(handle as N32).assume().*.slot_alive = true;
+  clump_prepend_assoc(&clump, handle);
+  handle
+}
+
+/// CAnimBlendLink::Remove for one stored association slot.
+pub fn anim_blend_clump_remove_association(
+  &clump: &AnimBlendClumpData,
+  handle: I32,
+) -> Bool {
+  if handle < +0 or (handle as N32) >= clump.associations.len() { return false; }
+  let &a = clump.associations.at(handle as N32).assume();
+  if !a.slot_alive { return false; }
+  let next = a.link.next;
+  let prev = a.link.prev;
+  if next >= +0 and (next as N32) < clump.associations.len() {
+    clump.associations.at(next as N32).assume().*.link.prev = prev;
+  }
+  if prev >= +0 and (prev as N32) < clump.associations.len() {
+    clump.associations.at(prev as N32).assume().*.link.next = next;
+  } else {
+    if clump.link.next == handle { clump.link.next = next; }
+  }
+  a.link.next = -1;
+  a.link.prev = -1;
+  a.slot_alive = false;
+  clump.free_assoc_handles.push_back(handle);
+  true
+}
+
+/// RpAnimBlendClumpRemoveAssociations(clump, mask).  mask==0 removes all.
+pub fn anim_blend_clump_remove_associations(
+  &clump: &AnimBlendClumpData,
+  mask: N32,
+) {
+  let link = clump.link.next;
+  while link >= +0 {
+    let next = clump.associations.get(link as N32).assume().link.next;
+    let flags = clump.associations.get(link as N32).assume().flags;
+    if mask == 0 or (flags & mask) != 0 {
+      let _ = anim_blend_clump_remove_association(&clump, link);
+    }
+    link = next;
+  }
+}
+
+pub fn anim_blend_clump_remove_all_associations(&clump: &AnimBlendClumpData) {
+  anim_blend_clump_remove_associations(&clump, 0);
+}
+
+/// RpAnimBlendClumpSetBlendDeltas(clump, mask, delta).
+pub fn anim_blend_clump_set_blend_deltas(
+  &clump: &AnimBlendClumpData,
+  mask: N32,
+  delta: F32,
+) {
+  let link = clump.link.next;
+  while link >= +0 {
+    let &a = clump.associations.at(link as N32).assume();
+    if mask == 0 or (a.flags & mask) != 0 {
+      a.blend_delta = delta;
+    }
+    link = a.link.next;
+  }
+}
+
+pub fn anim_blend_clump_association_count(&clump: &AnimBlendClumpData) -> N32 {
+  let n = 0;
+  let link = clump.link.next;
+  while link >= +0 {
+    n += 1;
+    link = clump.associations.get(link as N32).assume().link.next;
+  }
+  n
+}
+
+pub fn anim_blend_clump_first_association(&clump: &AnimBlendClumpData) -> I32 {
+  clump.link.next
+}
+
+pub fn anim_blend_clump_next_association(
+  &clump: &AnimBlendClumpData,
+  handle: I32,
+) -> I32 {
+  if handle < +0 or (handle as N32) >= clump.associations.len() { return -1; }
+  clump.associations.get(handle as N32).assume().link.next
+}
+
+pub fn anim_blend_clump_get_association_by_id(
+  &clump: &AnimBlendClumpData,
+  anim_id: N32,
+) -> I32 {
+  let link = clump.link.next;
+  while link >= +0 {
+    let a = clump.associations.get(link as N32).assume();
+    if a.anim_id == (anim_id as I32) { return link; }
+    link = a.link.next;
+  }
+  -1
+}
+
+/// RpAnimBlendClumpFillFrameArraySkin: map PedNode -> clump frame index.
+/// Returns an array of length PED_NODE_MAX initialized to -1.  Non-skinned
+/// clumps return identity frame indexes for as many entries as frames.
+pub fn anim_blend_clump_fill_frame_array(
+  &clump: &AnimBlendClumpData,
+) -> Array[I32] {
+  let out: Array[I32] = Array::new(18, -1);
+  if clump.skinned {
+    let node = PED_MID;
+    while node < 18 {
+      let bone = convert_ped_node_to_bone_tag(node);
+      if bone >= +0 {
+        let fi = anim_blend_clump_find_bone(&clump, bone);
+        out.at(node).assume().* = fi;
+      }
+      node += 1;
+    }
+  } else {
+    let i = 0;
+    while i < clump.frames.len() and i < 18 {
+      out.at(i).assume().* = i as I32;
+      i += 1;
+    }
+  }
+  out
+}

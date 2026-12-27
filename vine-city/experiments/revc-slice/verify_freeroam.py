@@ -42,6 +42,13 @@ EXPECTED_LAYOUT = [
     "modelinfo/modelinfo.vi", "modelinfo/base_model_info.vi",
     "modelinfo/model_info.vi",
     "buildings/buildings.vi", "buildings/building.vi",
+    "animation/animation.vi", "animation/animation_id.vi",
+    "animation/anim_blend_list.vi", "animation/anim_blend_sequence.vi",
+    "animation/anim_blend_node.vi", "animation/anim_blend_hierarchy.vi",
+    "animation/anim_blend_clump_data.vi", "animation/anim_blend_association.vi",
+    "animation/anim_blend_assoc_group.vi", "animation/rp_anim_blend.vi",
+    "animation/frame_update.vi", "animation/anim_manager.vi",
+    "animation/cutscene_mgr.vi", "animation/bones.vi",
 ]
 
 UNIT_MARKERS = [
@@ -57,6 +64,7 @@ UNIT_MARKERS = [
     ("tests_assets", "ALL_REVC_ASSET_TESTS ok=true"),
     ("tests_streaming", "ALL_REVC_STREAMING_TESTS ok=true"),
     ("tests_parity_modules", "ALL_REVC_PARITY_MODULE_TESTS ok=true"),
+    ("tests_parity_animation", "ALL_REVC_PARITY_ANIMATION ok=true"),
     ("freeroam", "ALL_REVC_FREEROAM ok=true"),
 ]
 

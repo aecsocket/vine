@@ -1,0 +1,1150 @@
+/// Faithful reVC animation subsystem parity checks:
+///  - real `anim/ped.ifp` IFP load (block/hierarchy/sequence/keyframes, flip
+///    removal, total length, compressed load/uncompress + LRU cache eviction)
+///  - AnimManager definitions/blocks/refs/templates/add/blend/release
+///  - AnimBlendList/Sequence/Node interpolation, loop/clamp, finish & delete
+///    callbacks, blend state machine
+///  - RpAnimBlend clump update + FrameUpdate normal/velocity/skinned paths
+///  - Bones mapping and clump frame/bone lookups
+///  - CutsceneMgr state machine, CUTS.DIR parsing, cutscene anim/object setup
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_parity_animation.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib vine-city/kernel \
+///     --lib provider=vine-city/experiments/librw-world/asset_source.vi --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::img::ByteSource;
+use #librw::plugins::math::{Quat, quat, quat_dot, quat_identity};
+use #revc::math::{Vec3, vec3};
+use #revc::animation::animation_id::{
+  ANIM_STD_WALK, ANIM_STD_RUN, ANIM_STD_RUNFAST, ANIM_STD_IDLE,
+  ANIM_WEAPON_FIRE, ANIM_ATTACK_1, ANIM_MELEE_ATTACK, NUM_ANIMATIONS,
+};
+use #revc::animation::bones::{
+  BONE_ROOT, BONE_PELVIS, BONE_SPINE, BONE_SPINE1, BONE_NECK, BONE_HEAD,
+  BONE_L_CLAVICLE, BONE_L_UPPERARM, BONE_L_FOREARM, BONE_L_HAND, BONE_L_FINGER,
+  BONE_R_CLAVICLE, BONE_R_UPPERARM, BONE_R_FOREARM, BONE_R_HAND, BONE_R_FINGER,
+  BONE_L_THIGH, BONE_L_CALF, BONE_L_FOOT, BONE_R_THIGH, BONE_R_CALF, BONE_R_FOOT,
+  PED_TORSO, PED_MID, PED_HEAD, PED_NECK, PED_FOOTL, PED_LOWERLEGR, PED_NODE_MAX,
+  convert_ped_node_to_bone_tag, convert_bone_tag_to_bone_name,
+};
+use #revc::animation::anim_blend_list::{
+  AnimBlendLink, anim_blend_link_new, anim_blend_link_prepend, anim_blend_link_remove,
+};
+use #revc::animation::anim_blend_sequence::{
+  AnimBlendSequence, KeyFrame, KeyFrameCompressed, KF_ROT, KF_TRANS,
+  anim_blend_sequence_new, anim_blend_sequence_set_name,
+  anim_blend_sequence_set_bone_tag, anim_blend_sequence_set_num_frames,
+  anim_blend_sequence_remove_quaternion_flips, anim_blend_sequence_uncompress,
+  anim_blend_sequence_remove_uncompressed_data,
+  key_frame_compressed_get_rotation, key_frame_compressed_set_rotation,
+  key_frame_compressed_set_time, key_frame_compressed_set_translation,
+  anim_blend_sequence_get_key_frame, anim_blend_sequence_get_key_frame_compressed,
+};
+use #revc::animation::anim_blend_hierarchy::{
+  AnimBlendHierarchy, anim_blend_hierarchy_new, anim_blend_hierarchy_set_name,
+  anim_blend_hierarchy_calc_total_time,
+  anim_blend_hierarchy_calc_total_time_compressed,
+  anim_blend_hierarchy_remove_quaternion_flips,
+  anim_blend_hierarchy_uncompress,
+};
+use #revc::animation::anim_blend_node::{
+  AnimBlendNode, anim_blend_node_new, anim_blend_node_init,
+  anim_blend_node_find_key_frame, anim_blend_node_next_key_frame,
+  anim_blend_node_setup_key_frame_compressed, anim_blend_node_update,
+  anim_blend_node_update_compressed, anim_blend_node_get_current_translation,
+  anim_blend_node_get_end_translation,
+};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, AnimBlendFrameData,
+  FRAME_VELOCITY_EXTRACTION, FRAME_VELOCITY_EXTRACTION_3D, FRAME_UPDATE_KEYFRAMES,
+  FRAME_COMPRESSED, FRAME_IGNORE_ROTATION, FRAME_IGNORE_TRANSLATION,
+  anim_blend_clump_data_new, anim_blend_clump_init_skinned,
+  anim_blend_clump_init_not_skinned, anim_blend_clump_find_frame,
+  anim_blend_clump_find_bone, anim_blend_clump_fill_frame_array,
+  anim_blend_clump_data_add_association, anim_blend_clump_remove_association,
+  anim_blend_clump_remove_associations, anim_blend_clump_set_blend_deltas,
+  anim_blend_clump_association_count,
+};
+use #revc::animation::anim_blend_association::{
+  AnimBlendAssociation, AnimCallbackEvent,
+  ASSOC_RUNNING, ASSOC_REPEAT, ASSOC_DELETEFADEDOUT, ASSOC_FADEOUTWHENDONE,
+  ASSOC_PARTIAL, ASSOC_MOVEMENT, ASSOC_HAS_TRANSLATION, ASSOC_HAS_X_TRANSLATION,
+  ASSOC_WALK, CB_NONE, CB_FINISH, CB_DELETE,
+  anim_blend_association_new, anim_blend_association_init_clump,
+  anim_blend_association_clone, anim_blend_association_set_blend,
+  anim_blend_association_set_finish_callback,
+  anim_blend_association_set_delete_callback,
+  anim_blend_association_set_current_time, anim_blend_association_start,
+  anim_blend_association_update_time_step, anim_blend_association_update_time,
+  anim_blend_association_update_blend, anim_blend_association_is_running,
+  anim_blend_association_is_repeating, anim_blend_association_is_partial,
+  anim_blend_association_get_blend_amount, anim_blend_association_set_run,
+  anim_blend_association_get_time_left, anim_blend_association_get_progress,
+};
+use #revc::animation::anim_blend_assoc_group::{
+  AnimBlendAssocGroup, anim_blend_assoc_group_new,
+  anim_blend_assoc_group_get_animation,
+  anim_blend_assoc_group_get_animation_by_name,
+  anim_blend_assoc_group_copy_animation,
+  anim_blend_assoc_group_copy_animation_by_name,
+  anim_blend_assoc_group_get_animation_flags,
+  anim_blend_assoc_group_set_animation_flags,
+};
+use #revc::animation::rp_anim_blend::{
+  rp_anim_blend_clump_update_animations, rp_anim_blend_clump_get_association,
+  rp_anim_blend_clump_get_first_association,
+  rp_anim_blend_clump_get_first_association_mask,
+  rp_anim_blend_clump_get_main_association,
+  rp_anim_blend_clump_get_main_partial_association,
+  rp_anim_blend_clump_get_main_association_n,
+  rp_anim_blend_clump_association_count,
+  rp_anim_blend_clump_remove_all_associations,
+  rp_anim_blend_clump_set_blend_deltas,
+  rp_anim_blend_get_next_association, rp_anim_blend_get_next_association_mask,
+  rp_anim_blend_clump_find_frame, rp_anim_blend_clump_find_bone,
+  rp_anim_blend_clump_fill_frame_array,
+};
+use #revc::animation::anim_manager::{
+  AnimManager, AnimBlock, AnimAssocDesc, AnimAssocDefinition,
+  NUM_ANIM_BLOCKS, MAX_ANIMBLOCK_NAME, NUM_ANIM_ASSOC_GROUPS, ANIM_CACHE_SIZE,
+  ASSOCGRP_STD, ASSOCGRP_UNARMED, ASSOCGRP_COLT, ASSOCGRP_WOMAN, ASSOCGRP_SKATE,
+  ASSOCGRP_PLAYERBACK, ASSOCGRP_CHAINSAWRIGHT,
+  anim_manager_new, anim_manager_initialise, anim_manager_shutdown,
+  anim_manager_get_animation_block_index, anim_manager_get_animation_block,
+  anim_manager_register_anim_block, anim_manager_get_num_refs_to_anim_block,
+  anim_manager_add_anim_block_ref,
+  anim_manager_remove_anim_block_ref_without_delete,
+  anim_manager_remove_anim_block_ref, anim_manager_remove_anim_block,
+  anim_manager_remove_last_anim_file,
+  anim_manager_get_animation_in_block, anim_manager_get_animation_index,
+  anim_manager_get_anim_group_name, anim_manager_get_anim_assoc_definition,
+  anim_manager_load_anim_file, anim_manager_load_anim_files,
+  anim_manager_load_anim_files_with_rig, anim_manager_create_anim_assoc_groups,
+  anim_manager_uncompress_animation,
+  anim_manager_create_anim_association, anim_manager_get_anim_association,
+  anim_manager_get_anim_association_by_name,
+  anim_manager_add_animation, anim_manager_add_animation_and_sync,
+  anim_manager_blend_animation,
+};
+use #revc::animation::cutscene_mgr::{
+  CutsceneMgr, CutsceneDirEntry, CutsceneObject, CUTSCENENAMESIZE, CUTSCENEDIRSIZE,
+  CUTSCENE_LOADING_0, CUTSCENE_LOADING_AUDIO, CUTSCENE_LOADING_2,
+  CUTSCENE_LOADING_3, CUTSCENE_LOADING_4,
+  cutscene_mgr_new, cutscene_mgr_initialise, cutscene_mgr_shutdown,
+  cutscene_mgr_read_dir, cutscene_mgr_dir_find,
+  cutscene_mgr_load_cutscene_data, cutscene_mgr_finish_cutscene,
+  cutscene_mgr_setup_cutscene_to_start, cutscene_mgr_set_cutscene_anim,
+  cutscene_mgr_set_cutscene_anim_to_loop, cutscene_mgr_create_cutscene_object,
+  cutscene_mgr_delete_cutscene_data, cutscene_mgr_update,
+  cutscene_mgr_has_cutscene_finished, cutscene_mgr_get_cutscene_time_ms,
+  cutscene_mgr_load_animation_uncompressed,
+  cutscene_mgr_attach_object_to_parent, cutscene_mgr_attach_object_to_frame,
+  cutscene_mgr_attach_object_to_bone,
+  cutscene_mgr_remove_everything_for_cutscene,
+  cutscene_mgr_save_weapons, find_cutscene_audio_track_id,
+  cutscene_mgr_start_cutscene_processing, cutscene_mgr_is_running,
+  cutscene_mgr_has_loaded, cutscene_mgr_is_cutscene_processing,
+  cutscene_mgr_was_cutscene_skipped, cutscene_mgr_use_lod_multiplier,
+  cutscene_mgr_get_cutscene_name, cutscene_mgr_get_cutscene_object_handle,
+  cutscene_mgr_set_cutscene_offset, cutscene_mgr_disable_cutscene_shadows,
+  cutscene_mgr_get_cutscene_time_in_milleseconds,
+};
+
+fn alen(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_asset(&io: &IO, path: String) -> (Buffer, N32) {
+  let a = kernel::open_asset(&io, path);
+  let l = alen(&a);
+  let b = #librw::gta::img::source_read_all(&a, 0, l).assume();
+  a.release();
+  (b, l)
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("ANIM {name} ok=true"); true }
+  else { io.println("ANIM {name} ok=false"); false }
+}
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32, eps: F32) -> Bool {
+  approx(a.x, x, eps) and approx(a.y, y, eps) and approx(a.z, z, eps)
+}
+
+fn quat_len(q: Quat) -> F32 { quat_dot(q, q).sqrt() }
+
+fn quat_near(a: Quat, b: Quat, eps: F32) -> Bool {
+  approx(a.x, b.x, eps) and approx(a.y, b.y, eps)
+    and approx(a.z, b.z, eps) and approx(a.w, b.w, eps)
+}
+
+fn make_ped_skeleton() -> AnimBlendClumpData {
+  let cl = anim_blend_clump_data_new();
+  let tags: Array[I32] = Array::empty;
+  tags.push_back(BONE_ROOT);
+  tags.push_back(BONE_PELVIS);
+  tags.push_back(BONE_SPINE);
+  tags.push_back(BONE_SPINE1);
+  tags.push_back(BONE_NECK);
+  tags.push_back(BONE_HEAD);
+  tags.push_back(BONE_L_CLAVICLE);
+  tags.push_back(BONE_L_UPPERARM);
+  tags.push_back(BONE_L_FOREARM);
+  tags.push_back(BONE_L_HAND);
+  tags.push_back(BONE_L_FINGER);
+  tags.push_back(BONE_R_CLAVICLE);
+  tags.push_back(BONE_R_UPPERARM);
+  tags.push_back(BONE_R_FOREARM);
+  tags.push_back(BONE_R_HAND);
+  tags.push_back(BONE_R_FINGER);
+  tags.push_back(BONE_L_THIGH);
+  tags.push_back(BONE_L_CALF);
+  tags.push_back(BONE_L_FOOT);
+  tags.push_back(BONE_R_THIGH);
+  tags.push_back(BONE_R_CALF);
+  tags.push_back(BONE_R_FOOT);
+  let rp: Array[Vec3] = Array::empty;
+  let i = 0;
+  while i < 22 { rp.push_back(vec3(0.0, 0.0, 0.0)); i += 1; }
+  let fh: Array[I32] = Array::empty;
+  let hf: Array[I32] = Array::empty;
+  anim_blend_clump_init_skinned(&cl, &tags, &rp, &fh, &hf);
+  cl
+}
+
+fn make_synth_hierarchy(&h: &AnimBlendHierarchy) {
+  anim_blend_hierarchy_set_name(&h, "synth");
+  let seq = anim_blend_sequence_new();
+  anim_blend_sequence_set_name(&seq, "Root");
+  anim_blend_sequence_set_bone_tag(&seq, -1);
+  anim_blend_sequence_set_num_frames(&seq, 3, true, false);
+  let &k0 = seq.key_frames.at(0).assume();
+  k0.rotation = quat_identity();
+  k0.translation = vec3(0.0, 0.0, 0.0);
+  k0.delta_time = 0.0;
+  let &k1 = seq.key_frames.at(1).assume();
+  k1.rotation = quat(0.0, 0.0, 0.7071067811865476, 0.7071067811865476);
+  k1.translation = vec3(1.0, 0.0, 0.0);
+  k1.delta_time = 1.0;
+  let &k2 = seq.key_frames.at(2).assume();
+  k2.rotation = quat_identity();
+  k2.translation = vec3(2.0, 0.0, 0.0);
+  k2.delta_time = 2.0;
+  h.sequences.push_back(seq);
+  anim_blend_hierarchy_remove_quaternion_flips(&h);
+  anim_blend_hierarchy_calc_total_time(&h);
+}
+
+fn make_synth_hierarchy_bone(&h: &AnimBlendHierarchy) {
+  anim_blend_hierarchy_set_name(&h, "synth_bone");
+  let seq = anim_blend_sequence_new();
+  anim_blend_sequence_set_name(&seq, "Root");
+  anim_blend_sequence_set_bone_tag(&seq, BONE_ROOT);
+  anim_blend_sequence_set_num_frames(&seq, 2, true, false);
+  let &k0 = seq.key_frames.at(0).assume();
+  k0.rotation = quat_identity();
+  k0.translation = vec3(0.0, 0.0, 0.5);
+  k0.delta_time = 0.0;
+  let &k1 = seq.key_frames.at(1).assume();
+  k1.rotation = quat(0.0, 0.0, 0.7071067811865476, 0.7071067811865476);
+  k1.translation = vec3(1.0, 0.0, 0.5);
+  k1.delta_time = 1.0;
+  h.sequences.push_back(seq);
+  anim_blend_hierarchy_remove_quaternion_flips(&h);
+  anim_blend_hierarchy_calc_total_time(&h);
+}
+
+fn main_impl(&io: &IO) -> Bool {
+  let mut_ok = true;
+  let (ifp_buf, ifp_len) = read_asset(&io, "anim/ped.ifp");
+  let (dir_buf, dir_len) = read_asset(&io, "anim/cuts.dir");
+
+  // -------------------------------------------------------------------------
+  // 1. Real ped.ifp parse + manager/block/definitions/refcount basics
+  // -------------------------------------------------------------------------
+  let m = anim_manager_new();
+  mut_ok = check(&io, "manager.defs_count", m.definitions.len() == NUM_ANIM_ASSOC_GROUPS
+    and NUM_ANIM_ASSOC_GROUPS == 61 and NUM_ANIM_BLOCKS == 35
+    and MAX_ANIMBLOCK_NAME == 20 and ANIM_CACHE_SIZE == 25
+    and NUM_ANIMATIONS == 450) and mut_ok;
+  let empty_names: Array[String] = Array::empty;
+  let load_ok = anim_manager_load_anim_file(&m, &ifp_buf, ifp_len, false, &empty_names);
+  mut_ok = check(&io, "pedifp.load_uncompressed",
+    load_ok and m.blocks.len() == 1 and m.animations.len() == 234
+    and m.num_animations == 234) and mut_ok;
+  let bi = anim_manager_get_animation_block_index(&m, "PED");
+  let blk = anim_manager_get_animation_block(&m, bi).assume();
+  mut_ok = check(&io, "pedifp.block_info",
+    bi == +0 and blk.name == "ped" and blk.num_anims == 234
+    and blk.first_index == 0 and blk.is_loaded and blk.ref_count == +0) and mut_ok;
+  let idle_idx = anim_manager_get_animation_in_block(&m, "idle_stance", 0);
+  mut_ok = check(&io, "pedifp.find_idle", idle_idx >= +0) and mut_ok;
+  if idle_idx >= +0 {
+    let &ih = m.animations.at(idle_idx as N32).assume();
+    mut_ok = check(&io, "pedifp.idle_shape",
+      ih.name == "IDLE_stance" and ih.sequences.len() == 22
+      and approx(ih.total_length, 2.5, 0.001) and !ih.compressed) and mut_ok;
+    let s0 = ih.sequences.get(0).assume();
+    mut_ok = check(&io, "pedifp.idle_root_seq",
+      s0.name == "Root" and s0.bone_tag == BONE_ROOT and s0.num_frames == 76
+      and (s0.type_flags & (KF_ROT | KF_TRANS)) == (KF_ROT | KF_TRANS)
+      and approx(s0.key_frames.get(1).assume().delta_time, 1.0 / 30.0, 0.001)) and mut_ok;
+    // RemoveQuaternionFlips invariant: adjacent keyframe dot >= 0.
+    let flips_ok = true;
+    let si = 0;
+    while si < ih.sequences.len() {
+      let s = ih.sequences.get(si).assume();
+      let fi = 1;
+      while fi < s.num_frames {
+        let a = s.key_frames.get(fi - 1).assume();
+        let b = s.key_frames.get(fi).assume();
+        if quat_dot(a.rotation, b.rotation) < -0.0001 { flips_ok = false; }
+        fi += 1;
+      }
+      si += 1;
+    }
+    mut_ok = check(&io, "pedifp.quaternion_flips_removed", flips_ok) and mut_ok;
+  }
+  mut_ok = check(&io, "manager.group_names",
+    anim_manager_get_anim_group_name(&m, ASSOCGRP_STD) == "man"
+    and anim_manager_get_anim_group_name(&m, ASSOCGRP_UNARMED) == "unarmed"
+    and anim_manager_get_anim_group_name(&m, ASSOCGRP_COLT) == "colt45"
+    and anim_manager_get_anim_group_name(&m, ASSOCGRP_SKATE) == "skate"
+    and anim_manager_get_anim_group_name(&m, ASSOCGRP_CHAINSAWRIGHT) == "csawright") and mut_ok;
+  let def0 = anim_manager_get_anim_assoc_definition(&m, 0).assume();
+  mut_ok = check(&io, "manager.definition_std",
+    def0.name == "man" and def0.block_name == "ped" and def0.num_anims == 173
+    and def0.anim_names.len() == 173 and def0.anim_descs.len() == 173
+    and def0.anim_names.get(0).assume() == "walk_civi"
+    and def0.anim_descs.get(0).assume().anim_id == ANIM_STD_WALK
+    and def0.anim_descs.get(0).assume().flags
+      == (ASSOC_REPEAT | ASSOC_MOVEMENT | ASSOC_HAS_TRANSLATION | ASSOC_WALK)) and mut_ok;
+  let def_sun = anim_manager_get_anim_assoc_definition(&m, 25).assume();
+  mut_ok = check(&io, "manager.definition_sunbathe_num1",
+    def_sun.name == "sunbathe" and def_sun.num_anims == 1 and def_sun.anim_names.len() == 4) and mut_ok;
+  let reg_a = anim_manager_register_anim_block(&m, "NewBlock");
+  let reg_b = anim_manager_register_anim_block(&m, "newblock");
+  mut_ok = check(&io, "manager.register_block",
+    reg_a == +1 and reg_b == reg_a and m.blocks.len() == 2
+    and anim_manager_get_num_refs_to_anim_block(&m, reg_a) == +0) and mut_ok;
+  anim_manager_add_anim_block_ref(&m, reg_a);
+  anim_manager_add_anim_block_ref(&m, reg_a);
+  mut_ok = check(&io, "manager.block_refs",
+    anim_manager_get_num_refs_to_anim_block(&m, reg_a) == +2) and mut_ok;
+  anim_manager_remove_anim_block_ref_without_delete(&m, reg_a);
+  let release_one = anim_manager_remove_anim_block_ref(&m, reg_a);
+  mut_ok = check(&io, "manager.block_ref_release",
+    release_one and anim_manager_get_num_refs_to_anim_block(&m, reg_a) == +0) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 2. Compressed IFP load, uncompress, LRU cache eviction
+  // -------------------------------------------------------------------------
+  let m_comp = anim_manager_new();
+  let load_c = anim_manager_load_anim_file(&m_comp, &ifp_buf, ifp_len, true, &empty_names);
+  let idle_c = anim_manager_get_animation_in_block(&m_comp, "IDLE_stance", 0);
+  mut_ok = check(&io, "pedifp.load_compressed",
+    load_c and idle_c >= +0 and m_comp.num_animations == 234) and mut_ok;
+  if idle_c >= +0 {
+    let &hc = m_comp.animations.at(idle_c as N32).assume();
+    let sc = hc.sequences.get(0).assume();
+    mut_ok = check(&io, "pedifp.compressed_shape",
+      hc.compressed and hc.total_length == 0.0
+      and sc.key_frames.len() == 0 and sc.key_frames_compressed.len() == 76
+      and sc.num_frames == 76) and mut_ok;
+    mut_ok = check(&io, "pedifp.compressed_quant_rot",
+      approx(key_frame_compressed_get_rotation(
+        &sc.key_frames_compressed.get(1).assume()).w,
+        sc.key_frames_compressed.get(1).assume().rot_w as F32 / 4096.0, 0.0001)) and mut_ok;
+  }
+  m_comp.cache_capacity = 2;
+  anim_manager_uncompress_animation(&m_comp, idle_c);
+  if idle_c >= +0 {
+    let &hc = m_comp.animations.at(idle_c as N32).assume();
+    let sc = hc.sequences.get(0).assume();
+    mut_ok = check(&io, "pedifp.uncompressed_from_compressed",
+      !hc.compressed and approx(hc.total_length, 2.5, 0.02)
+      and sc.key_frames.len() == 76 and sc.key_frames_compressed.len() == 0
+      and m_comp.cache.len() == 1 and m_comp.cache.get(0).assume() == idle_c) and mut_ok;
+    let &ih = m.animations.at(idle_idx as N32).assume();
+    let q_comp = sc.key_frames.get(0).assume().rotation;
+    let q_ref = ih.sequences.get(0).assume().key_frames.get(0).assume().rotation;
+    mut_ok = check(&io, "pedifp.compression_matches_raw", quat_near(q_comp, q_ref, 0.002)) and mut_ok;
+  }
+  let armed_idx = anim_manager_get_animation_in_block(&m_comp, "IDLE_armed", 0);
+  let walk_idx = anim_manager_get_animation_in_block(&m_comp, "walk_civi", 0);
+  anim_manager_uncompress_animation(&m_comp, armed_idx);
+  anim_manager_uncompress_animation(&m_comp, walk_idx);
+  if idle_c >= +0 and armed_idx >= +0 and walk_idx >= +0 {
+    let idle_evicted = m_comp.animations.get(idle_c as N32).assume().compressed;
+    let armed_live = !m_comp.animations.get(armed_idx as N32).assume().compressed;
+    let walk_live = !m_comp.animations.get(walk_idx as N32).assume().compressed;
+    mut_ok = check(&io, "pedifp.cache_lru_eviction",
+      idle_evicted and armed_live and walk_live and m_comp.cache.len() == 2
+      and m_comp.animations.get(idle_c as N32).assume().sequences.get(0).assume().key_frames.len() == 0) and mut_ok;
+  }
+  let uncomp_one: Array[String] = Array::empty;
+  uncomp_one.push_back("IDLE_stance");
+  let m_uncomp = anim_manager_new();
+  let load_u = anim_manager_load_anim_file(&m_uncomp, &ifp_buf, ifp_len, true, &uncomp_one);
+  let idle_u = anim_manager_get_animation_in_block(&m_uncomp, "IDLE_stance", 0);
+  mut_ok = check(&io, "pedifp.uncompressed_whitelist",
+    load_u and idle_u >= +0 and !m_uncomp.animations.get(idle_u as N32).assume().compressed
+    and approx(m_uncomp.animations.get(idle_u as N32).assume().total_length, 2.5, 0.001)) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 3. Synthetic hierarchy/sequence/node timing + node loop/clamp
+  // -------------------------------------------------------------------------
+  let sh = anim_blend_hierarchy_new();
+  make_synth_hierarchy(&sh);
+  mut_ok = check(&io, "synth.hierarchy_calc",
+    sh.total_length == 2.0 and sh.sequences.len() == 1
+    and sh.sequences.get(0).assume().key_frames.get(1).assume().delta_time == 1.0
+    and sh.sequences.get(0).assume().key_frames.get(2).assume().delta_time == 1.0) and mut_ok;
+  let &sseq = sh.sequences.at(0).assume();
+  let node = anim_blend_node_new();
+  anim_blend_node_init(&node);
+  let found = anim_blend_node_find_key_frame(&node, &sseq, 0.5, false);
+  mut_ok = check(&io, "node.find_keyframe_mid",
+    found and node.frame_a == +1 and node.frame_b == +0
+    and approx(node.remaining_time, 0.5, 0.0001)) and mut_ok;
+  let r1 = anim_blend_node_update(&node, &sseq, false, false, 0.0, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.sample_mid_rot_trans",
+    !r1.0 and approx(r1.1.x, 0.5, 0.001) and approx(r1.1.y, 0.0, 0.001)
+    and approx(r1.2.x, 0.0, 0.001) and approx(r1.2.y, 0.0, 0.001)
+    and approx(r1.2.z, 0.38268343, 0.001) and approx(r1.2.w, 0.92387953, 0.001)
+    and approx(quat_len(r1.2), 1.0, 0.002)) and mut_ok;
+  let found2 = anim_blend_node_find_key_frame(&node, &sseq, 1.5, false);
+  let r2 = anim_blend_node_update(&node, &sseq, false, false, 0.0, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.sample_second_segment",
+    found2 and node.frame_a == +2 and node.frame_b == +1
+    and approx(r2.1.x, 1.5, 0.001) and approx(r2.2.z, 0.38268343, 0.001)) and mut_ok;
+
+  // Repeat wrap: remaining goes negative -> NextKeyFrame wraps and reports loop.
+  let _ = anim_blend_node_find_key_frame(&node, &sseq, 1.5, false);
+  let r3 = anim_blend_node_update(&node, &sseq, true, true, 1.0, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.loop_wrap",
+    r3.0 and node.frame_a == +1 and node.frame_b == +0
+    and approx(node.remaining_time, 0.5, 0.001)
+    and approx(r3.1.x, 0.5, 0.001)) and mut_ok;
+
+  // Non-repeating clamp at end.
+  let _ = anim_blend_node_find_key_frame(&node, &sseq, 1.5, false);
+  let r4 = anim_blend_node_update(&node, &sseq, true, false, 2.0, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.non_repeat_clamp",
+    !r4.0 and node.frame_a == +2 and approx(node.remaining_time, 0.0, 0.0001)
+    and approx(r4.1.x, 2.0, 0.001) and approx(r4.2.w, 1.0, 0.001)) and mut_ok;
+
+  // FindKeyFrame non-repeat past end returns false and clamps at last frame.
+  anim_blend_node_init(&node);
+  let past = anim_blend_node_find_key_frame(&node, &sseq, 99.0, false);
+  mut_ok = check(&io, "node.find_past_end_clamps",
+    !past and node.frame_a == +2 and node.remaining_time == 0.0) and mut_ok;
+  // Partial blend weighting and current/end translation helpers.
+  let cur_t = anim_blend_node_get_current_translation(&node, &sseq, false, 0.5, 0.5);
+  let end_t = anim_blend_node_get_end_translation(&node, &sseq, false, 0.5, 1.0);
+  mut_ok = check(&io, "node.blend_weight_helpers",
+    approx(cur_t.x, 0.5, 0.001) and approx(end_t.x, 1.0, 0.001)) and mut_ok;
+
+  // Compressed sequence path.
+  let cseq = anim_blend_sequence_new();
+  anim_blend_sequence_set_name(&cseq, "Root");
+  anim_blend_sequence_set_bone_tag(&cseq, -1);
+  anim_blend_sequence_set_num_frames(&cseq, 2, true, false);
+  let &ck0 = cseq.key_frames.at(0).assume();
+  ck0.rotation = quat_identity();
+  ck0.translation = vec3(0.0, 0.0, 0.0);
+  ck0.delta_time = 0.0;
+  let &ck1 = cseq.key_frames.at(1).assume();
+  ck1.rotation = quat(0.0, 0.0, 0.7071067811865476, 0.7071067811865476);
+  ck1.translation = vec3(1.0, 0.0, 0.0);
+  ck1.delta_time = 1.0;
+  anim_blend_sequence_remove_uncompressed_data(&cseq);
+  let cnode = anim_blend_node_new();
+  let csetup = anim_blend_node_setup_key_frame_compressed(&cnode, &cseq);
+  let cr1 = anim_blend_node_update_compressed(&cnode, &cseq, true, false, 0.5, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.compressed_sample",
+    csetup and cseq.key_frames.len() == 0 and cseq.key_frames_compressed.len() == 2
+    and approx(cr1.1.x, 0.5, 0.01) and approx(cr1.2.z, 0.38268, 0.01)
+    and approx(quat_len(cr1.2), 1.0, 0.01)) and mut_ok;
+  let csetup2 = anim_blend_node_setup_key_frame_compressed(&cnode, &cseq);
+  let cr2 = anim_blend_node_update_compressed(&cnode, &cseq, true, false, 0.25, false, 1.0, 1.0);
+  mut_ok = check(&io, "node.compressed_time_quarter",
+    csetup2 and approx(cr2.1.x, 0.25, 0.01) and approx(cr2.2.z, 0.19096, 0.01)) and mut_ok;
+
+  // Link list prepend/remove semantics.
+  let head = anim_blend_link_new();
+  let links: Array[AnimBlendLink] = Array::empty;
+  links.push_back(anim_blend_link_new());
+  links.push_back(anim_blend_link_new());
+  links.push_back(anim_blend_link_new());
+  anim_blend_link_prepend(&head, &links, +0);
+  anim_blend_link_prepend(&head, &links, +1);
+  anim_blend_link_prepend(&head, &links, +2);
+  let chain_ok = head.next == +2 and links.get(2).assume().next == +1
+    and links.get(1).assume().prev == +2 and links.get(1).assume().next == +0
+    and links.get(0).assume().prev == +1;
+  anim_blend_link_remove(&head, &links, +1);
+  let remove_mid_ok = head.next == +2 and links.get(2).assume().next == +0
+    and links.get(0).assume().prev == +2 and links.get(1).assume().next == -1;
+  anim_blend_link_remove(&head, &links, +2);
+  let remove_head_ok = head.next == +0 and links.get(0).assume().prev == -1;
+  anim_blend_link_remove(&head, &links, +0);
+  mut_ok = check(&io, "blend_list.link_ops",
+    chain_ok and remove_mid_ok and remove_head_ok and head.next == -1) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 4. Association blend/time state machine, callbacks, clump update
+  // -------------------------------------------------------------------------
+  let m_syn = anim_manager_new();
+  let sh_cl = anim_blend_hierarchy_new();
+  make_synth_hierarchy(&sh_cl);
+  m_syn.animations.push_back(sh_cl);
+  let syn_clump = anim_blend_clump_data_new();
+  let syn_names: Array[String] = Array::empty;
+  syn_names.push_back("Root");
+  let syn_rp: Array[Vec3] = Array::empty;
+  syn_rp.push_back(vec3(0.5, 0.0, 0.0));
+  let syn_fh: Array[I32] = Array::empty;
+  anim_blend_clump_init_not_skinned(&syn_clump, &syn_names, &syn_rp, &syn_fh);
+  let syn_h = m_syn.animations.get(0).assume();
+  let syn_assoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&syn_assoc, &syn_clump, +0, &syn_h);
+  syn_assoc.anim_id = +42;
+  syn_assoc.flags = ASSOC_REPEAT | ASSOC_HAS_TRANSLATION;
+  anim_blend_association_set_blend(&syn_assoc, 1.0, 0.0);
+  anim_blend_association_start(&syn_assoc, 0.0, &syn_h);
+  mut_ok = check(&io, "assoc.init_clump_maps_sequence",
+    syn_assoc.num_nodes == 1 and syn_assoc.nodes.len() == 1
+    and syn_assoc.nodes.get(0).assume().sequence == +0
+    and anim_blend_association_is_running(&syn_assoc)
+    and anim_blend_association_get_time_left(&syn_assoc, &syn_h) == 2.0
+    and anim_blend_association_get_progress(&syn_assoc, &syn_h) == 0.0) and mut_ok;
+  let syn_handle = anim_blend_clump_data_add_association(&syn_clump, syn_assoc);
+  let ev1: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&syn_clump, &m_syn, 0.25, true, &ev1);
+  let &sa1 = syn_clump.associations.at(syn_handle as N32).assume();
+  let f_syn = syn_clump.frames.get(0).assume();
+  mut_ok = check(&io, "clump.update_normal_frame",
+    syn_handle == +0 and approx(sa1.current_time, 0.25, 0.001)
+    and approx(sa1.time_step, 0.25, 0.001)
+    and approx(f_syn.out_pos.x, 0.75, 0.001)
+    and approx(f_syn.out_rot.z, 0.19509032, 0.001)
+    and approx(f_syn.out_rot.w, 0.98078528, 0.001)) and mut_ok;
+  // Offscreen update defers frame sampling, then render refreshes keyframes.
+  rp_anim_blend_clump_update_animations(&syn_clump, &m_syn, 0.25, false, &ev1);
+  let &sa_off = syn_clump.associations.at(syn_handle as N32).assume();
+  mut_ok = check(&io, "clump.offscreen_marks_keyframes",
+    (syn_clump.frames.get(0).assume().flag & FRAME_UPDATE_KEYFRAMES) != 0
+    and approx(sa_off.current_time, 0.5, 0.001)) and mut_ok;
+  rp_anim_blend_clump_update_animations(&syn_clump, &m_syn, 0.25, true, &ev1);
+  mut_ok = check(&io, "clump.render_clears_keyframes",
+    (syn_clump.frames.get(0).assume().flag & FRAME_UPDATE_KEYFRAMES) == 0
+    and approx(syn_clump.associations.get(syn_handle as N32).assume().current_time, 0.75, 0.001)) and mut_ok;
+
+  // Finish callback at non-repeating end.
+  let fin_clump = anim_blend_clump_data_new();
+  anim_blend_clump_init_not_skinned(&fin_clump, &syn_names, &syn_rp, &syn_fh);
+  let fin_assoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&fin_assoc, &fin_clump, +0, &syn_h);
+  fin_assoc.flags = ASSOC_HAS_TRANSLATION;
+  anim_blend_association_set_finish_callback(&fin_assoc, +77, +88);
+  anim_blend_association_start(&fin_assoc, 1.8, &syn_h);
+  let fin_handle = anim_blend_clump_data_add_association(&fin_clump, fin_assoc);
+  let ev_fin: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&fin_clump, &m_syn, 0.5, true, &ev_fin);
+  let &fa_after = fin_clump.associations.at(fin_handle as N32).assume();
+  let fin_flags_after = fa_after.flags;
+  let ev_fin2: Array[AnimCallbackEvent] = Array::empty;
+  let _ = anim_blend_association_update_time(
+    &fa_after, 0.0, 1.0, &syn_h, fin_handle, &ev_fin2,
+  );
+  mut_ok = check(&io, "assoc.finish_callback_event",
+    ev_fin.len() == 1 and ev_fin.get(0).assume().kind == CB_FINISH
+    and ev_fin.get(0).assume().assoc_handle == fin_handle
+    and ev_fin.get(0).assume().callback_handle == +77
+    and ev_fin.get(0).assume().callback_arg == +88
+    and ev_fin2.len() == 0
+    and fa_after.current_time == 2.0
+    and (fin_flags_after & ASSOC_RUNNING) != 0
+    and !anim_blend_association_is_running(&fa_after)) and mut_ok;
+
+  // Faded-out association deletion (UpdateBlend returns false + delete callback).
+  let fade_assoc = anim_blend_association_new();
+  fade_assoc.flags = ASSOC_DELETEFADEDOUT | ASSOC_FADEOUTWHENDONE;
+  anim_blend_association_set_blend(&fade_assoc, 1.0, -4.0);
+  anim_blend_association_set_delete_callback(&fade_assoc, +55, +66);
+  let ev_fade: Array[AnimCallbackEvent] = Array::empty;
+  let still_alive = anim_blend_association_update_blend(&fade_assoc, 0.5, +9, &ev_fade);
+  mut_ok = check(&io, "assoc.update_blend_delete",
+    !still_alive and fade_assoc.blend_amount == 0.0 and fade_assoc.blend_delta == 0.0
+    and ev_fade.len() == 1 and ev_fade.get(0).assume().kind == CB_DELETE
+    and ev_fade.get(0).assume().callback_handle == +55) and mut_ok;
+  let clamp_assoc = anim_blend_association_new();
+  anim_blend_association_set_blend(&clamp_assoc, 0.9, 1.0);
+  let alive_clamp = anim_blend_association_update_blend(&clamp_assoc, 0.5, -1, &ev_fade);
+  mut_ok = check(&io, "assoc.blend_clamp",
+    alive_clamp and clamp_assoc.blend_amount == 1.0 and clamp_assoc.blend_delta == 0.0) and mut_ok;
+
+  // FADEOUTWHENDONE on update_time schedules delete and sets blendDelta -4.
+  let end_assoc = anim_blend_association_new();
+  end_assoc.flags = ASSOC_FADEOUTWHENDONE | ASSOC_RUNNING;
+  end_assoc.current_time = 1.9;
+  end_assoc.time_step = 0.5;
+  end_assoc.speed = 1.0;
+  end_assoc.hierarchy = +0;
+  let ev_end: Array[AnimCallbackEvent] = Array::empty;
+  let _ = anim_blend_association_update_time(&end_assoc, 0.5, 1.0, &syn_h, -1, &ev_end);
+  mut_ok = check(&io, "assoc.fadeout_when_done_marks_delete",
+    (end_assoc.flags & ASSOC_DELETEFADEDOUT) != 0
+    and end_assoc.blend_delta == -4.0 and end_assoc.current_time == 2.0) and mut_ok;
+
+  // Clump association list/order/main association queries + blend deltas.
+  let q_clump = anim_blend_clump_data_new();
+  anim_blend_clump_init_not_skinned(&q_clump, &syn_names, &syn_rp, &syn_fh);
+  let qa = anim_blend_association_new();
+  qa.anim_id = +1;
+  qa.blend_amount = 0.5;
+  qa.flags = ASSOC_PARTIAL;
+  let qa_h = anim_blend_clump_data_add_association(&q_clump, qa);
+  let qb = anim_blend_association_new();
+  qb.anim_id = +2;
+  qb.blend_amount = 0.8;
+  let qb_h = anim_blend_clump_data_add_association(&q_clump, qb);
+  let qc = anim_blend_association_new();
+  qc.anim_id = +3;
+  qc.blend_amount = 0.3;
+  let qc_h = anim_blend_clump_data_add_association(&q_clump, qc);
+  let (main_h, second_h, second_blend) = rp_anim_blend_clump_get_main_association(&q_clump);
+  mut_ok = check(&io, "rp.main_association_order",
+    qb_h == +1 and rp_anim_blend_clump_association_count(&q_clump) == 3
+    and rp_anim_blend_clump_get_first_association(&q_clump) == qc_h
+    and rp_anim_blend_clump_get_association(&q_clump, 2) == qb_h
+    and rp_anim_blend_get_next_association(&q_clump, qb_h) == qa_h
+    and rp_anim_blend_get_next_association_mask(&q_clump, qb_h, ASSOC_PARTIAL) == qa_h
+    and rp_anim_blend_clump_get_first_association_mask(&q_clump, ASSOC_PARTIAL) == qa_h
+    and main_h == qb_h and second_h == qc_h and approx(second_blend, 0.3, 0.0001)
+    and rp_anim_blend_clump_get_main_partial_association(&q_clump) == qa_h
+    and rp_anim_blend_clump_get_main_association_n(&q_clump, +0) == qc_h
+    and rp_anim_blend_clump_get_main_association_n(&q_clump, +1) == qb_h) and mut_ok;
+  rp_anim_blend_clump_set_blend_deltas(&q_clump, ASSOC_PARTIAL, -2.0);
+  let qd_ok = q_clump.associations.get(qa_h as N32).assume().blend_delta == -2.0
+    and q_clump.associations.get(qb_h as N32).assume().blend_delta == 0.0
+    and q_clump.associations.get(qc_h as N32).assume().blend_delta == 0.0;
+  anim_blend_clump_remove_associations(&q_clump, ASSOC_PARTIAL);
+  mut_ok = check(&io, "rp.blend_deltas_and_remove_mask",
+    qd_ok and rp_anim_blend_clump_association_count(&q_clump) == 2
+    and rp_anim_blend_clump_get_association(&q_clump, 1) == -1) and mut_ok;
+  rp_anim_blend_clump_remove_all_associations(&q_clump);
+  mut_ok = check(&io, "rp.remove_all", rp_anim_blend_clump_association_count(&q_clump) == 0) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 5. Velocity extraction + skinned FrameUpdate paths
+  // -------------------------------------------------------------------------
+  let m_vel = anim_manager_new();
+  let vh = anim_blend_hierarchy_new();
+  make_synth_hierarchy(&vh);
+  m_vel.animations.push_back(vh);
+  let mh_vel = m_vel.animations.get(0).assume();
+  let vclump = anim_blend_clump_data_new();
+  anim_blend_clump_init_not_skinned(&vclump, &syn_names, &syn_rp, &syn_fh);
+  vclump.velocity_mode = 2;
+  let vassoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&vassoc, &vclump, +0, &mh_vel);
+  vassoc.flags = ASSOC_REPEAT | ASSOC_HAS_TRANSLATION | ASSOC_HAS_X_TRANSLATION;
+  anim_blend_association_start(&vassoc, 0.0, &mh_vel);
+  let _ = anim_blend_clump_data_add_association(&vclump, vassoc);
+  let ev_vel: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&vclump, &m_vel, 0.5, true, &ev_vel);
+  let vf = vclump.frames.get(0).assume();
+  mut_ok = check(&io, "frame_update.velocity_2d_extraction",
+    (vclump.frames.get(0).assume().flag & FRAME_VELOCITY_EXTRACTION) != 0
+    and approx(vclump.velocity.x, 0.5, 0.001)
+    and approx(vf.out_pos.x, 0.5, 0.001)
+    and approx(vf.out_pos.y, 0.0, 0.001)) and mut_ok;
+
+  // Skinned normal frame callback: translation weight = blendAmount, reset
+  // position only fills the remaining (1 - transBlendAmount) weight.
+  let m_skin = anim_manager_new();
+  let skh = anim_blend_hierarchy_new();
+  make_synth_hierarchy_bone(&skh);
+  m_skin.animations.push_back(skh);
+  let mh_skin = m_skin.animations.get(0).assume();
+  let skcl = anim_blend_clump_data_new();
+  let sk_tags: Array[I32] = Array::empty;
+  sk_tags.push_back(BONE_ROOT);
+  let sk_rp: Array[Vec3] = Array::empty;
+  sk_rp.push_back(vec3(0.0, 0.0, 1.0));
+  let sk_fh: Array[I32] = Array::empty;
+  let sk_hf: Array[I32] = Array::empty;
+  anim_blend_clump_init_skinned(&skcl, &sk_tags, &sk_rp, &sk_fh, &sk_hf);
+  let skassoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&skassoc, &skcl, +0, &mh_skin);
+  skassoc.flags = ASSOC_REPEAT | ASSOC_HAS_TRANSLATION;
+  anim_blend_association_start(&skassoc, 0.0, &mh_skin);
+  let _ = anim_blend_clump_data_add_association(&skcl, skassoc);
+  let ev_sk: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&skcl, &m_skin, 0.0, true, &ev_sk);
+  let skf = skcl.frames.get(0).assume();
+  mut_ok = check(&io, "frame_update.skinned_translation_weighting",
+    skcl.skinned and skassoc.num_nodes == 1
+    and approx(skf.out_pos.x, 0.0, 0.001)
+    and approx(skf.out_pos.z, 0.5, 0.001)
+    and approx(quat_len(skf.out_rot), 1.0, 0.002)) and mut_ok;
+
+  // Ignore translation/rotation flags keep previous frame outputs.
+  let ign_co = anim_blend_clump_data_new();
+  anim_blend_clump_init_not_skinned(&ign_co, &syn_names, &syn_rp, &syn_fh);
+  ign_co.frames.at(0).assume().*.flag =
+    ign_co.frames.get(0).assume().flag | FRAME_IGNORE_ROTATION | FRAME_IGNORE_TRANSLATION;
+  let ign_assoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&ign_assoc, &ign_co, +0, &mh_skin);
+  ign_assoc.flags = ASSOC_REPEAT;
+  anim_blend_association_start(&ign_assoc, 0.0, &mh_skin);
+  let _ = anim_blend_clump_data_add_association(&ign_co, ign_assoc);
+  rp_anim_blend_clump_update_animations(&ign_co, &m_skin, 0.0, true, &ev_sk);
+  let ign_f = ign_co.frames.get(0).assume();
+  mut_ok = check(&io, "frame_update.ignore_flags",
+    quat_near(ign_f.out_rot, quat_identity(), 0.0001)
+    and vec_near(ign_f.out_pos, 0.5, 0.0, 0.0, 0.001)) and mut_ok;
+
+  // Compressed frame update path (FRAME_COMPRESSED + keep_compressed).
+  let m_cfr = anim_manager_new();
+  let cfh = anim_blend_hierarchy_new();
+  anim_blend_hierarchy_set_name(&cfh, "cframe");
+  let cfs = anim_blend_sequence_new();
+  anim_blend_sequence_set_name(&cfs, "Root");
+  anim_blend_sequence_set_bone_tag(&cfs, -1);
+  anim_blend_sequence_set_num_frames(&cfs, 2, true, false);
+  let &cfk0 = cfs.key_frames.at(0).assume();
+  cfk0.rotation = quat_identity();
+  cfk0.translation = vec3(0.0, 0.0, 0.0);
+  cfk0.delta_time = 0.0;
+  let &cfk1 = cfs.key_frames.at(1).assume();
+  cfk1.rotation = quat(0.0, 0.0, 0.7071067811865476, 0.7071067811865476);
+  cfk1.translation = vec3(1.0, 0.0, 0.0);
+  cfk1.delta_time = 1.0;
+  cfh.sequences.push_back(cfs);
+  anim_blend_hierarchy_remove_quaternion_flips(&cfh);
+  let &cfseq = cfh.sequences.at(0).assume();
+  anim_blend_sequence_remove_uncompressed_data(&cfseq);
+  anim_blend_hierarchy_calc_total_time_compressed(&cfh);
+  cfh.compressed = true;
+  cfh.keep_compressed = true;
+  m_cfr.animations.push_back(cfh);
+  let cfh_local = m_cfr.animations.get(0).assume();
+  let cfcl = anim_blend_clump_data_new();
+  anim_blend_clump_init_not_skinned(&cfcl, &syn_names, &syn_rp, &syn_fh);
+  cfcl.frames.at(0).assume().*.flag = cfcl.frames.get(0).assume().flag | FRAME_COMPRESSED;
+  let cfassoc = anim_blend_association_new();
+  anim_blend_association_init_clump(&cfassoc, &cfcl, +0, &cfh_local);
+  cfassoc.flags = ASSOC_REPEAT | ASSOC_HAS_TRANSLATION;
+  anim_blend_association_start(&cfassoc, 0.0, &cfh_local);
+  let _ = anim_blend_clump_data_add_association(&cfcl, cfassoc);
+  rp_anim_blend_clump_update_animations(&cfcl, &m_cfr, 0.25, true, &ev_sk);
+  let cff = cfcl.frames.get(0).assume();
+  mut_ok = check(&io, "frame_update.compressed_path",
+    approx(cff.out_pos.x, 0.75, 0.02)
+    and approx(cff.out_rot.z, 0.19509032, 0.02)
+    and approx(cff.out_rot.w, 0.98078528, 0.02)) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 6. Real ped.ifp manager templates/add/blend/pose sampling
+  // -------------------------------------------------------------------------
+  let rig = make_ped_skeleton();
+  let m_real = anim_manager_new();
+  let load_rig = anim_manager_load_anim_files_with_rig(&m_real, &ifp_buf, ifp_len, &rig);
+  mut_ok = check(&io, "manager.load_anim_files_with_rig",
+    load_rig and m_real.blocks.len() == 1 and m_real.animations.len() == 234
+    and m_real.assoc_groups.len() == NUM_ANIM_ASSOC_GROUPS) and mut_ok;
+  let idle_t = anim_manager_get_anim_association(&m_real, ASSOCGRP_STD, ANIM_STD_IDLE);
+  let walk_t = anim_manager_get_anim_association(&m_real, ASSOCGRP_STD, ANIM_STD_WALK);
+  let by_name_t = anim_manager_get_anim_association_by_name(&m_real, ASSOCGRP_STD, "idle_stance");
+  let unarmed_t = anim_manager_get_anim_association(&m_real, ASSOCGRP_UNARMED, ANIM_MELEE_ATTACK);
+  mut_ok = check(&io, "manager.templates_created",
+    idle_t == +3 and walk_t == +0 and by_name_t == idle_t and unarmed_t == +0
+    and m_real.assoc_groups.get(0).assume().num_associations == 173
+    and m_real.assoc_groups.get(0).assume().first_anim_id == +0
+    and anim_blend_assoc_group_get_animation_flags(
+      &m_real.assoc_groups.get(0).assume(), ANIM_STD_WALK)
+      == (ASSOC_REPEAT | ASSOC_MOVEMENT | ASSOC_HAS_TRANSLATION | ASSOC_WALK)
+    and anim_blend_assoc_group_get_animation_flags(
+      &m_real.assoc_groups.get(0).assume(), ANIM_STD_IDLE) == ASSOC_REPEAT
+    and anim_blend_assoc_group_get_animation_flags(
+      &m_real.assoc_groups.get(ASSOCGRP_UNARMED).assume(), ANIM_MELEE_ATTACK)
+      == (ASSOC_FADEOUTWHENDONE | ASSOC_PARTIAL)) and mut_ok;
+  let tmpl_idle = m_real.assoc_groups.get(0).assume().assoc_list.get(idle_t as N32).assume();
+  mut_ok = check(&io, "manager.template_nodes_mapped",
+    tmpl_idle.num_nodes == 22 and tmpl_idle.nodes.get(0).assume().sequence == +0
+    and tmpl_idle.nodes.get(5).assume().sequence == +5
+    and tmpl_idle.nodes.get(21).assume().sequence == +21) and mut_ok;
+  let clone_opt = anim_manager_create_anim_association(&m_real, ASSOCGRP_STD, ANIM_STD_IDLE);
+  match clone_opt {
+    Some(cloned) {
+      mut_ok = check(&io, "manager.create_anim_association_clone",
+        cloned.anim_id == +3 and cloned.group_id == +0 and cloned.hierarchy == idle_idx
+        and cloned.num_nodes == 22 and cloned.blend_amount == 1.0
+        and cloned.current_time == 0.0 and cloned.speed == 1.0
+        and cloned.nodes.get(0).assume().sequence == +0) and mut_ok;
+    }
+    None() { mut_ok = check(&io, "manager.create_anim_association_clone", false) and mut_ok; }
+  }
+
+  // Add idle, sample pose at t=0 and after advance; check root frame values.
+  let real_clump = make_ped_skeleton();
+  let idle_h = anim_manager_add_animation(&m_real, &real_clump, ASSOCGRP_STD, ANIM_STD_IDLE);
+  let real_assoc0 = real_clump.associations.get(idle_h as N32).assume();
+  mut_ok = check(&io, "manager.add_animation_idle",
+    idle_h == +0 and real_assoc0.anim_id == +3 and real_assoc0.hierarchy == idle_idx
+    and anim_blend_association_is_running(&real_assoc0)
+    and real_assoc0.current_time == 0.0 and real_assoc0.num_nodes == 22
+    and rp_anim_blend_clump_association_count(&real_clump) == 1) and mut_ok;
+  let ev_real: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&real_clump, &m_real, 0.0, true, &ev_real);
+  let &iref = m_real.animations.at(idle_idx as N32).assume();
+  let root_ref = iref.sequences.get(0).assume();
+  let root_kf0 = anim_blend_sequence_get_key_frame(&root_ref, 0);
+  let rf0 = real_clump.frames.get(0).assume();
+  mut_ok = check(&io, "pose.idle_root_at_t0",
+    approx(rf0.out_rot.x, root_kf0.rotation.x, 0.01)
+    and approx(rf0.out_rot.y, root_kf0.rotation.y, 0.01)
+    and approx(rf0.out_rot.z, root_kf0.rotation.z, 0.01)
+    and approx(rf0.out_rot.w, root_kf0.rotation.w, 0.01)
+    and approx(rf0.out_pos.x, root_kf0.translation.x, 0.02)
+    and approx(rf0.out_pos.y, root_kf0.translation.y, 0.02)
+    and approx(rf0.out_pos.z, root_kf0.translation.z, 0.02)) and mut_ok;
+  rp_anim_blend_clump_update_animations(&real_clump, &m_real, 0.5, true, &ev_real);
+  let &ra1 = real_clump.associations.at(idle_h as N32).assume();
+  let rf1 = real_clump.frames.get(0).assume();
+  mut_ok = check(&io, "pose.idle_root_advances",
+    approx(ra1.current_time, 0.5, 0.001)
+    and approx(quat_len(rf1.out_rot), 1.0, 0.005)
+    and !quat_near(rf1.out_rot, root_kf0.rotation, 0.001)) and mut_ok;
+
+  // Movement sync: add walk then run synced to walk.
+  let walk_h = anim_manager_add_animation(&m_real, &real_clump, ASSOCGRP_STD, ANIM_STD_WALK);
+  rp_anim_blend_clump_update_animations(&real_clump, &m_real, 0.25, true, &ev_real);
+  let walk_assoc = real_clump.associations.get(walk_h as N32).assume();
+  mut_ok = check(&io, "manager.add_movement_walk",
+    walk_h >= +0 and walk_assoc.anim_id == +0
+    and ((walk_assoc.flags & ASSOC_MOVEMENT) != 0)
+    and rp_anim_blend_clump_get_first_association(&real_clump) == walk_h) and mut_ok;
+  let run_h = anim_manager_add_animation_and_sync(
+    &m_real, &real_clump, walk_h, ASSOCGRP_STD, ANIM_STD_RUN,
+  );
+  let walk_after = real_clump.associations.get(walk_h as N32).assume();
+  let run_after = real_clump.associations.get(run_h as N32).assume();
+  let &walk_hier = m_real.animations.at(walk_after.hierarchy as N32).assume();
+  let &run_hier = m_real.animations.at(run_after.hierarchy as N32).assume();
+  let expected_sync = walk_after.current_time / walk_hier.total_length * run_hier.total_length;
+  mut_ok = check(&io, "manager.add_animation_sync",
+    run_h > walk_h and run_after.anim_id == +1
+    and approx(run_after.current_time, expected_sync, 0.0001)
+    and anim_blend_association_is_running(&run_after)) and mut_ok;
+
+  // Blend fade out/in: idle -> walk fades idle out and walk in.
+  let blend_clump = make_ped_skeleton();
+  let b_idle = anim_manager_add_animation(&m_real, &blend_clump, ASSOCGRP_STD, ANIM_STD_IDLE);
+  let b_walk = anim_manager_blend_animation(&m_real, &blend_clump, ASSOCGRP_STD, ANIM_STD_WALK, 4.0);
+  let b_idle_after = blend_clump.associations.get(b_idle as N32).assume();
+  let b_walk_after = blend_clump.associations.get(b_walk as N32).assume();
+  mut_ok = check(&io, "manager.blend_fade_out_in_setup",
+    b_walk >= +0 and rp_anim_blend_clump_association_count(&blend_clump) == 2
+    and (b_idle_after.flags & ASSOC_DELETEFADEDOUT) != 0
+    and approx(b_idle_after.blend_delta, -4.0, 0.001)
+    and b_walk_after.blend_amount == 0.0 and approx(b_walk_after.blend_delta, 4.0, 0.001)) and mut_ok;
+  let ev_blend: Array[AnimCallbackEvent] = Array::empty;
+  rp_anim_blend_clump_update_animations(&blend_clump, &m_real, 0.25, true, &ev_blend);
+  let walk_blended = blend_clump.associations.get(b_walk as N32).assume();
+  mut_ok = check(&io, "manager.blend_update_removes_old",
+    rp_anim_blend_clump_association_count(&blend_clump) == 1
+    and blend_clump.associations.get(b_idle as N32).assume().slot_alive == false
+    and approx(walk_blended.blend_amount, 1.0, 0.001)
+    and approx(walk_blended.current_time, 0.25, 0.001)) and mut_ok;
+  rp_anim_blend_clump_update_animations(&blend_clump, &m_real, 0.25, true, &ev_blend);
+  let b_partial = anim_manager_blend_animation(
+    &m_real, &blend_clump, ASSOCGRP_UNARMED, ANIM_MELEE_ATTACK, 4.0,
+  );
+  mut_ok = check(&io, "manager.blend_partial_keeps_movement",
+    b_partial >= +0 and rp_anim_blend_clump_association_count(&blend_clump) == 2
+    and blend_clump.associations.get(b_walk as N32).assume().blend_delta == 0.0
+    and (blend_clump.associations.get(b_partial as N32).assume().flags & ASSOC_PARTIAL) != 0
+    and (blend_clump.associations.get(b_partial as N32).assume().flags & ASSOC_DELETEFADEDOUT) == 0
+    and approx(blend_clump.associations.get(b_partial as N32).assume().blend_amount, 0.0, 0.001)
+    and approx(blend_clump.associations.get(b_partial as N32).assume().blend_delta, 4.0, 0.001)
+    and approx(blend_clump.associations.get(b_walk as N32).assume().blend_amount, 1.0, 0.001)) and mut_ok;
+
+  // Release semantics: ref release flag, remove block kills groups/animations,
+  // remove_last_anim_file rolls back block/animation arrays.
+  let m_rel = anim_manager_new();
+  let _ = anim_manager_load_anim_file(&m_rel, &ifp_buf, ifp_len, false, &empty_names);
+  anim_manager_remove_anim_block(&m_rel, +0);
+  mut_ok = check(&io, "manager.remove_anim_block",
+    m_rel.blocks.get(0).assume().is_loaded == false
+    and m_rel.animations.get(0).assume().sequences.len() == 0) and mut_ok;
+  let m_last = anim_manager_new();
+  let _ = anim_manager_load_anim_file(&m_last, &ifp_buf, ifp_len, false, &empty_names);
+  anim_manager_remove_last_anim_file(&m_last);
+  mut_ok = check(&io, "manager.remove_last_anim_file",
+    m_last.blocks.len() == 0 and m_last.animations.len() == 0
+    and m_last.num_animations == 0) and mut_ok;
+  let m_shut = anim_manager_new();
+  let _ = anim_manager_load_anim_file(&m_shut, &ifp_buf, ifp_len, false, &empty_names);
+  anim_manager_shutdown(&m_shut);
+  mut_ok = check(&io, "manager.shutdown",
+    m_shut.blocks.len() == 0 and m_shut.animations.len() == 0
+    and m_shut.assoc_groups.len() == 0 and m_shut.cache.len() == 0
+    and m_shut.num_animations == 0) and mut_ok;
+  anim_manager_initialise(&m_shut);
+  mut_ok = check(&io, "manager.initialise",
+    m_shut.blocks.len() == 0 and m_shut.cache_capacity == ANIM_CACHE_SIZE) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 7. Bones mapping + clump frame/bone lookups
+  // -------------------------------------------------------------------------
+  mut_ok = check(&io, "bones.convert",
+    convert_ped_node_to_bone_tag(PED_MID) == BONE_SPINE1
+    and convert_ped_node_to_bone_tag(PED_HEAD) == BONE_HEAD
+    and convert_ped_node_to_bone_tag(PED_NECK) == BONE_NECK
+    and convert_ped_node_to_bone_tag(PED_FOOTL) == BONE_L_FOOT
+    and convert_ped_node_to_bone_tag(PED_LOWERLEGR) == BONE_R_CALF
+    and convert_ped_node_to_bone_tag(PED_TORSO) == -1
+    and convert_ped_node_to_bone_tag(99) == -1
+    and convert_bone_tag_to_bone_name(BONE_ROOT) == "Root"
+    and convert_bone_tag_to_bone_name(BONE_HEAD) == "Head"
+    and convert_bone_tag_to_bone_name(BONE_R_FOOT) == "R Foot"
+    and convert_bone_tag_to_bone_name(+99) == "") and mut_ok;
+  let bcl = make_ped_skeleton();
+  let farray = rp_anim_blend_clump_fill_frame_array(&bcl);
+  mut_ok = check(&io, "clump.skinned_lookups",
+    bcl.skinned and bcl.num_frames == 22
+    and (bcl.frames.get(0).assume().flag & FRAME_VELOCITY_EXTRACTION) != 0
+    and rp_anim_blend_clump_find_frame(&bcl, "head") == +5
+    and rp_anim_blend_clump_find_frame(&bcl, "BIP01 L CLAVICLE") == +6
+    and rp_anim_blend_clump_find_bone(&bcl, BONE_SPINE1) == +3
+    and rp_anim_blend_clump_find_bone(&bcl, +99) == -1
+    and farray.len() == PED_NODE_MAX
+    and farray.get(PED_TORSO).assume() == -1
+    and farray.get(PED_MID).assume() == +3
+    and farray.get(PED_HEAD).assume() == +5
+    and farray.get(PED_NECK).assume() == +4
+    and farray.get(PED_FOOTL).assume() == +18
+    and farray.get(PED_LOWERLEGR).assume() == +20) and mut_ok;
+  let ncl = anim_blend_clump_data_new();
+  let nnames: Array[String] = Array::empty;
+  nnames.push_back("Root");
+  nnames.push_back("Spine1");
+  let nrp: Array[Vec3] = Array::empty;
+  nrp.push_back(vec3(1.0, 2.0, 3.0));
+  nrp.push_back(vec3(4.0, 5.0, 6.0));
+  let nfh: Array[I32] = Array::empty;
+  anim_blend_clump_init_not_skinned(&ncl, &nnames, &nrp, &nfh);
+  mut_ok = check(&io, "clump.nonskinned_lookups",
+    !ncl.skinned and ncl.num_frames == 2
+    and anim_blend_clump_find_frame(&ncl, "spine1") == +1
+    and anim_blend_clump_find_frame(&ncl, "missing") == -1
+    and anim_blend_clump_find_bone(&ncl, BONE_ROOT) == -1
+    and vec_near(ncl.frames.get(1).assume().reset_pos, 4.0, 5.0, 6.0, 0.0001)) and mut_ok;
+
+  // -------------------------------------------------------------------------
+  // 8. CutsceneMgr state, CUTS.DIR, cutscene animations/objects/attachments
+  // -------------------------------------------------------------------------
+  let track_ok = find_cutscene_audio_track_id("ASS_1") == +27
+    and find_cutscene_audio_track_id("ass_2") == +28
+    and find_cutscene_audio_track_id("EL_PH2") == +100
+    and find_cutscene_audio_track_id("NOPE") == -1;
+  let cm = cutscene_mgr_new();
+  cutscene_mgr_initialise(&cm);
+  mut_ok = check(&io, "cutscene.initialise",
+    !cm.running and !cm.loaded and !cm.anim_loaded and !cm.cutscene_processing
+    and cm.num_cutscene_objs == 0 and cm.use_cutscene_shadows
+    and cm.cutscene_load_status == CUTSCENE_LOADING_0 and track_ok) and mut_ok;
+  cutscene_mgr_start_cutscene_processing(&cm);
+  cutscene_mgr_set_cutscene_offset(&cm, vec3(1.0, 2.0, 3.0));
+  cutscene_mgr_disable_cutscene_shadows(&cm);
+  mut_ok = check(&io, "cutscene.inline_accessors",
+    cutscene_mgr_is_cutscene_processing(&cm)
+    and !cutscene_mgr_is_running(&cm) and !cutscene_mgr_has_loaded(&cm)
+    and !cutscene_mgr_was_cutscene_skipped(&cm)
+    and !cutscene_mgr_use_lod_multiplier(&cm)
+    and cm.cutscene_offset.x == 1.0 and cm.cutscene_offset.z == 3.0
+    and !cm.use_cutscene_shadows) and mut_ok;
+  cm.use_cutscene_shadows = true;
+  cm.cutscene_processing = false;
+  cm.cutscene_offset = vec3(0.0, 0.0, 0.0);
+  let dir_count = cutscene_mgr_read_dir(&cm, &dir_buf, dir_len);
+  let f_ifp = cutscene_mgr_dir_find(&cm, "ass_1.ifp");
+  let f_dat = cutscene_mgr_dir_find(&cm, "ASS_1.DAT");
+  mut_ok = check(&io, "cutscene.read_cuts_dir",
+    dir_count > 40 and cm.dir_entries.len() == dir_count
+    and match f_ifp { Some(v) { v.1 > 0 } None() { false } }
+    and match f_dat { Some(v) { v.1 > 0 } None() { false } }
+    and match cutscene_mgr_dir_find(&cm, "missing.ifp") { Some(_) { false } None() { true } }) and mut_ok;
+
+  // State-only cutscene load with audio track, camera, and no IFP.
+  let blank_cl = anim_blend_clump_data_new();
+  let dummy_m = anim_manager_new();
+  let cm_state = cutscene_mgr_new();
+  cutscene_mgr_initialise(&cm_state);
+  let load_state = cutscene_mgr_load_cutscene_data(
+    &cm_state, &dummy_m, "ass_1", &ifp_buf, 0, false, &blank_cl, true, 12345.0,
+  );
+  mut_ok = check(&io, "cutscene.load_state_no_anim",
+    load_state and !cm_state.anim_loaded and cm_state.loaded
+    and cm_state.cutscene_processing and !cm_state.was_cutscene_skipped
+    and cm_state.cutscene_name == "ass_1" and cm_state.audio_track_id == +27
+    and cm_state.cam_loaded and cm_state.cam_finish_time_ms == 12345.0
+    and cm_state.cutscene_offset.x == 0.0 and cm_state.cutscene_timer == 0.0
+    and cm_state.player_hidden and cm_state.controls_disabled and cm_state.player_safe) and mut_ok;
+  mut_ok = check(&io, "cutscene.finished_check",
+    !cutscene_mgr_has_cutscene_finished(&cm_state)) and mut_ok;
+  cutscene_mgr_finish_cutscene(&cm_state);
+  mut_ok = check(&io, "cutscene.finish_skip",
+    cm_state.was_cutscene_skipped and approx(cm_state.cutscene_timer, 12.345, 0.001)
+    and !cm_state.player_hidden and !cm_state.player_safe) and mut_ok;
+  cm_state.cam_spline_position = 1.0;
+  mut_ok = check(&io, "cutscene.finished_spline",
+    cutscene_mgr_has_cutscene_finished(&cm_state)
+    and cutscene_mgr_get_cutscene_time_ms(&cm_state) == +12345
+    and cutscene_mgr_get_cutscene_time_in_milleseconds(&cm_state) == +12345
+    and cutscene_mgr_has_loaded(&cm_state)
+    and cutscene_mgr_was_cutscene_skipped(&cm_state)) and mut_ok;
+
+  // Update loading-state machine + timer advance.
+  cm_state.cutscene_load_status = CUTSCENE_LOADING_AUDIO;
+  cutscene_mgr_update(&cm_state, &dummy_m, 0.5);
+  let after_audio_ok = cm_state.running and cm_state.cutscene_load_status == CUTSCENE_LOADING_2
+    and approx(cm_state.cutscene_timer, 0.5, 0.001)
+    and approx(cm_state.cutscene_offset.z, 1.0, 0.001);
+  cutscene_mgr_update(&cm_state, &dummy_m, 0.25);
+  let after_loading2 = cm_state.cutscene_load_status == CUTSCENE_LOADING_3
+    and approx(cm_state.cutscene_timer, 0.75, 0.001);
+  cutscene_mgr_update(&cm_state, &dummy_m, 0.25);
+  let after_loading3 = cm_state.cutscene_load_status == CUTSCENE_LOADING_4;
+  cutscene_mgr_update(&cm_state, &dummy_m, 0.25);
+  let after_loading4 = cm_state.cutscene_load_status == CUTSCENE_LOADING_0
+    and approx(cm_state.cutscene_timer, 1.25, 0.001);
+  mut_ok = check(&io, "cutscene.update_state_machine",
+    after_audio_ok and after_loading2 and after_loading3 and after_loading4) and mut_ok;
+  cutscene_mgr_load_animation_uncompressed(&cm_state, "IDLE_stance");
+  mut_ok = check(&io, "cutscene.uncompressed_list",
+    cm_state.uncompressed_anims.len() == 1
+    and cm_state.uncompressed_anims.get(0).assume() == "IDLE_stance") and mut_ok;
+  cutscene_mgr_delete_cutscene_data(&cm_state, &dummy_m);
+  mut_ok = check(&io, "cutscene.delete_state",
+    !cm_state.loaded and !cm_state.running and !cm_state.cutscene_processing
+    and cm_state.use_cutscene_shadows and !cm_state.player_hidden
+    and !cm_state.controls_disabled and !cm_state.player_safe
+    and cm_state.objects.len() == 0 and cm_state.uncompressed_anims.len() == 0) and mut_ok;
+
+  // Real compressed cutscene animation load + object/anim/setup/attachments.
+  let cm_anim = cutscene_mgr_new();
+  cutscene_mgr_initialise(&cm_anim);
+  let cm_template = make_ped_skeleton();
+  let m_cut = anim_manager_new();
+  let cut_load = cutscene_mgr_load_cutscene_data(
+    &cm_anim, &m_cut, "ped", &ifp_buf, ifp_len, true, &cm_template, false, 0.0,
+  );
+  let cm_idle_t = anim_blend_assoc_group_get_animation_by_name(
+    &cm_anim.cutscene_associations, &m_cut, "IDLE_stance",
+  );
+  mut_ok = check(&io, "cutscene.load_anim_block",
+    cut_load and cm_anim.anim_loaded and cm_anim.loaded
+    and cm_anim.cutscene_associations.num_associations == 234
+    and m_cut.animations.len() == 234 and m_cut.blocks.len() == 1
+    and cm_idle_t >= +0) and mut_ok;
+  let cm_obj = cutscene_mgr_create_cutscene_object(
+    &cm_anim, +123, +555, make_ped_skeleton(),
+  );
+  mut_ok = check(&io, "cutscene.create_object",
+    cm_obj == +0 and cutscene_mgr_get_cutscene_object_handle(&cm_anim, +0) == +555
+    and cutscene_mgr_get_cutscene_object_handle(&cm_anim, +99) == -1
+    and cutscene_mgr_get_cutscene_name(&cm_anim) == "ped"
+    and cm_anim.num_cutscene_objs == 1
+    and cm_anim.objects.get(0).assume().handle == +555
+    and cm_anim.objects.get(0).assume().model_id == +123
+    and cm_anim.objects.get(0).assume().has_shadow
+    and !cm_anim.objects.get(0).assume().attached) and mut_ok;
+  let cut_anim_h = cutscene_mgr_set_cutscene_anim(
+    &cm_anim, &m_cut, "IDLE_stance", +0,
+  );
+  let cut_obj_clump = cm_anim.objects.get(0).assume().clump;
+  let cut_a = cut_obj_clump.associations.get(cut_anim_h as N32).assume();
+  let cut_hier = m_cut.animations.get(cut_a.hierarchy as N32).assume();
+  mut_ok = check(&io, "cutscene.set_anim",
+    cut_anim_h == +0 and rp_anim_blend_clump_association_count(&cut_obj_clump) == 1
+    and (cut_a.flags & ASSOC_HAS_TRANSLATION) != 0
+    and (cut_a.flags & ASSOC_RUNNING) == 0
+    and cut_a.current_time == 0.0 and cut_hier.keep_compressed
+    and (cm_anim.objects.get(0).assume().clump.frames.get(0).assume().flag & FRAME_COMPRESSED) != 0) and mut_ok;
+  mut_ok = check(&io, "cutscene.set_anim_loop",
+    cutscene_mgr_set_cutscene_anim_to_loop(&cm_anim, &m_cut, "idle_stance")
+    and (cm_anim.cutscene_associations.assoc_list.get(cm_idle_t as N32).assume().flags
+      & ASSOC_REPEAT) != 0) and mut_ok;
+  cutscene_mgr_setup_cutscene_to_start(&cm_anim, &m_cut);
+  let cut_seq0 = cut_hier.sequences.get(0).assume();
+  let cut_ck0 = anim_blend_sequence_get_key_frame_compressed(&cut_seq0, 0);
+  let cut_trans0 = #revc::animation::anim_blend_sequence::key_frame_compressed_get_translation(&cut_ck0);
+  let cut_obj0 = cm_anim.objects.get(0).assume();
+  let cut_assoc0 = cut_obj0.clump.associations.get(0).assume();
+  mut_ok = check(&io, "cutscene.setup_to_start",
+    cm_anim.running and approx(cm_anim.cutscene_offset.z, 1.0, 0.001)
+    and approx(cut_obj0.position.x, cut_trans0.x, 0.001)
+    and approx(cut_obj0.position.y, cut_trans0.y, 0.001)
+    and approx(cut_obj0.position.z, cut_trans0.z + 1.0, 0.001)
+    and (cut_assoc0.flags & ASSOC_RUNNING) != 0) and mut_ok;
+
+  // Attachments (parent/frame/bone) and world-strip/save-weapons hooks.
+  let parent_cl = make_ped_skeleton();
+  cutscene_mgr_attach_object_to_parent(&cm_anim, +0, +999, &parent_cl);
+  let att1 = cm_anim.objects.get(0).assume();
+  cutscene_mgr_attach_object_to_frame(&cm_anim, +0, +999, "Head", &parent_cl);
+  let att2 = cm_anim.objects.get(0).assume();
+  cutscene_mgr_attach_object_to_bone(&cm_anim, +0, +1, +999, &parent_cl, BONE_SPINE1);
+  let att3 = cm_anim.objects.get(0).assume();
+  mut_ok = check(&io, "cutscene.attachments",
+    att1.attached and att1.attach_parent_handle == +999 and att1.attach_frame_index == +0
+    and att2.attach_frame_index == +5 and att2.attach_bone_tag == -1
+    and att3.attach_frame_index == +3 and att3.attach_bone_tag == BONE_SPINE1
+    and att3.attach_parent_object_index == +1) and mut_ok;
+  cutscene_mgr_remove_everything_for_cutscene(&cm_anim);
+  let ids: Array[I32] = Array::empty;
+  let ammo: Array[I32] = Array::empty;
+  ids.push_back(+17);
+  ammo.push_back(+30);
+  cutscene_mgr_save_weapons(&cm_anim, &ids, &ammo);
+  mut_ok = check(&io, "cutscene.world_strip_and_weapons",
+    cm_anim.everything_removed and cm_anim.streaming_disabled
+    and cm_anim.process_cutscene_only and cm_anim.cutscene_processing
+    and cm_anim.weapons_saved_count == 1
+    and cm_anim.weapons_saved_ids.get(0).assume() == +17
+    and cm_anim.weapons_saved_ammo.get(0).assume() == +30) and mut_ok;
+  cutscene_mgr_delete_cutscene_data(&cm_anim, &m_cut);
+  mut_ok = check(&io, "cutscene.delete_anim_rolls_back_manager",
+    !cm_anim.loaded and !cm_anim.anim_loaded
+    and !cm_anim.everything_removed and cm_anim.weapons_saved_count == 0
+    and m_cut.blocks.len() == 0 and m_cut.animations.len() == 0) and mut_ok;
+
+  // Shutdown helper.
+  cutscene_mgr_shutdown(&cm);
+  mut_ok = check(&io, "cutscene.shutdown_dir", cm.dir_entries.len() == 0) and mut_ok;
+
+  dir_buf.free().or_use(());
+  ifp_buf.free().or_use(());
+  mut_ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = main_impl(&io);
+  io.println("ALL_REVC_PARITY_ANIMATION ok={ok}");
+}

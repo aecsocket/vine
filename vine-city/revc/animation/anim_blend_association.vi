@@ -1,0 +1,364 @@
+/// reVC `animation/AnimBlendAssociation.cpp` / `AnimBlendAssociation.h` port.
+///
+/// Each association owns its node array and refers to a hierarchy by index in
+/// the owning `AnimManager` (the reference stores a raw pointer).  Callback
+/// function pointers become explicit callback kind + integer handle/arg plus
+/// emitted `AnimCallbackEvent` records, so no host pointers or globals are
+/// introduced.
+///
+/// Pure library code: no host IO, globals or raw pointers.
+use #root::data::Array;
+use #revc::math::{Vec3, vec3};
+use #revc::animation::anim_blend_list::AnimBlendLink;
+use #revc::animation::anim_blend_sequence::{
+  AnimBlendSequence, anim_blend_sequence_get_key_frame_compressed,
+};
+use #revc::animation::anim_blend_node::{
+  AnimBlendNode, anim_blend_node_new,
+  anim_blend_node_find_key_frame, anim_blend_node_setup_key_frame_compressed,
+};
+use #revc::animation::anim_blend_hierarchy::{
+  AnimBlendHierarchy, anim_blend_hierarchy_uncompress,
+  anim_blend_hierarchy_calc_total_time_compressed,
+};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, anim_blend_clump_find_frame, anim_blend_clump_find_bone,
+};
+
+// Association flags (AnimBlendAssociation.h).
+pub const ASSOC_RUNNING: N32 = 1;
+pub const ASSOC_REPEAT: N32 = 2;
+pub const ASSOC_DELETEFADEDOUT: N32 = 4;
+pub const ASSOC_FADEOUTWHENDONE: N32 = 8;
+pub const ASSOC_PARTIAL: N32 = 0x10;
+pub const ASSOC_MOVEMENT: N32 = 0x20;
+pub const ASSOC_HAS_TRANSLATION: N32 = 0x40;
+pub const ASSOC_HAS_X_TRANSLATION: N32 = 0x80;
+pub const ASSOC_WALK: N32 = 0x100;
+pub const ASSOC_IDLE: N32 = 0x200;
+pub const ASSOC_NOWALK: N32 = 0x400;
+pub const ASSOC_BLOCK: N32 = 0x800;
+pub const ASSOC_FRONTAL: N32 = 0x1000;
+pub const ASSOC_DRIVING: N32 = 0x2000; // new in VC
+
+// callbackType (AnimBlendAssociation.h).
+pub const CB_NONE: N32 = 0;
+pub const CB_FINISH: N32 = 1;
+pub const CB_DELETE: N32 = 2;
+
+pub struct* AnimCallbackEvent(pub {
+  kind: N32,            // CB_FINISH / CB_DELETE
+  assoc_handle: I32,
+  callback_handle: I32,
+  callback_arg: I32,
+});
+
+pub struct* AnimBlendAssociation(pub {
+  link: AnimBlendLink,
+  num_nodes: N32,
+  group_id: I32,
+  nodes: Array[AnimBlendNode],
+  hierarchy: I32, // index into AnimManager.animations (-1 nil)
+  blend_amount: F32,
+  blend_delta: F32,
+  current_time: F32,
+  speed: F32,
+  time_step: F32,
+  anim_id: I32,
+  flags: N32,
+  callback_type: N32,
+  callback_handle: I32,
+  callback_arg: I32,
+  slot_alive: Bool, // clump association-slot bookkeeping (not in C++)
+});
+
+/// CAnimBlendAssociation::CAnimBlendAssociation(void).
+pub fn anim_blend_association_new() -> AnimBlendAssociation {
+  AnimBlendAssociation({
+    link: AnimBlendLink({ next: -1, prev: -1 }),
+    num_nodes: 0,
+    group_id: -1,
+    nodes: Array::empty,
+    hierarchy: -1,
+    blend_amount: 1.0,
+    blend_delta: 0.0,
+    current_time: 0.0,
+    speed: 1.0,
+    time_step: 0.0,
+    anim_id: -1,
+    flags: 0,
+    callback_type: CB_NONE,
+    callback_handle: -1,
+    callback_arg: +0,
+    slot_alive: false,
+  })
+}
+
+/// CAnimBlendAssociation::Init(RpClump*, CAnimBlendHierarchy*): map each
+/// hierarchy sequence to a clump frame by bone name/tag, node order follows
+/// the clump frame array.
+pub fn anim_blend_association_init_clump(
+  &a: &AnimBlendAssociation,
+  &clump: &AnimBlendClumpData,
+  hierarchy_index: I32,
+  &hier: &AnimBlendHierarchy,
+) {
+  let nodes: Array[AnimBlendNode] = Array::new(clump.num_frames, anim_blend_node_new());
+  a.num_nodes = clump.num_frames;
+  a.hierarchy = hierarchy_index;
+  a.nodes = nodes;
+  let i = 0;
+  while i < hier.sequences.len() {
+    let seq = hier.sequences.get(i).assume();
+    let frame = if seq.bone_tag == -1 {
+      anim_blend_clump_find_frame(&clump, seq.name)
+    } else {
+      anim_blend_clump_find_bone(&clump, seq.bone_tag)
+    };
+    if frame >= +0 and (frame as N32) < clump.num_frames and seq.num_frames > 0 {
+      a.nodes.at(frame as N32).assume().*.sequence = i as I32;
+    }
+    i += 1;
+  }
+}
+
+/// CAnimBlendAssociation::Init(CAnimBlendAssociation &other): copies
+/// hierarchy index, numNodes, flags, animId, groupId and nodes; interpolation
+/// fields keep the copy constructor's defaults (blend 1, time 0, speed 1).
+pub fn anim_blend_association_clone(&other: &AnimBlendAssociation) -> AnimBlendAssociation {
+  let out = anim_blend_association_new();
+  out.hierarchy = other.hierarchy;
+  out.num_nodes = other.num_nodes;
+  out.flags = other.flags;
+  out.anim_id = other.anim_id;
+  out.group_id = other.group_id;
+  let nodes: Array[AnimBlendNode] = Array::new(other.num_nodes, anim_blend_node_new());
+  out.nodes = nodes;
+  let i = 0;
+  while i < other.num_nodes and i < other.nodes.len() {
+    out.nodes.at(i).assume().* = other.nodes.get(i).assume();
+    i += 1;
+  }
+  out
+}
+
+pub fn anim_blend_association_set_blend(
+  &a: &AnimBlendAssociation,
+  amount: F32,
+  delta: F32,
+) {
+  a.blend_amount = amount;
+  a.blend_delta = delta;
+}
+
+pub fn anim_blend_association_set_finish_callback(
+  &a: &AnimBlendAssociation,
+  callback_handle: I32,
+  callback_arg: I32,
+) {
+  a.callback_type = CB_FINISH;
+  a.callback_handle = callback_handle;
+  a.callback_arg = callback_arg;
+}
+
+pub fn anim_blend_association_set_delete_callback(
+  &a: &AnimBlendAssociation,
+  callback_handle: I32,
+  callback_arg: I32,
+) {
+  a.callback_type = CB_DELETE;
+  a.callback_handle = callback_handle;
+  a.callback_arg = callback_arg;
+}
+
+/// CAnimBlendAssociation::SetCurrentTime.
+pub fn anim_blend_association_set_current_time(
+  &a: &AnimBlendAssociation,
+  time: F32,
+  &hier: &AnimBlendHierarchy,
+) {
+  a.current_time = time;
+  if hier.total_length <= 0.0 {
+    a.current_time = 0.0;
+  } else {
+    let guard = 0;
+    while a.current_time >= hier.total_length and guard < 100000 {
+      guard += 1;
+      if !anim_blend_association_is_repeating(&a) {
+        a.current_time = hier.total_length;
+        break;
+      }
+      a.current_time -= hier.total_length;
+    }
+  }
+  if hier.keep_compressed {
+    if hier.total_length == 0.0 {
+      anim_blend_hierarchy_calc_total_time_compressed(&hier);
+    }
+  } else {
+    anim_blend_hierarchy_uncompress(&hier);
+  }
+  let i = 0;
+  while i < a.nodes.len() {
+    let &node = a.nodes.at(i).assume();
+    if node.sequence >= +0 and (node.sequence as N32) < hier.sequences.len() {
+      let seq = hier.sequences.get(node.sequence as N32).assume();
+      if hier.keep_compressed and seq.key_frames_compressed.len() > 0 {
+        let _ = anim_blend_node_setup_key_frame_compressed(&node, &seq);
+      } else {
+        let _ = anim_blend_node_find_key_frame(
+          &node, &seq, a.current_time, anim_blend_association_is_repeating(&a),
+        );
+      }
+    }
+    i += 1;
+  }
+}
+
+/// CAnimBlendAssociation::SyncAnimation(other).
+pub fn anim_blend_association_sync_animation(
+  &a: &AnimBlendAssociation,
+  &other: &AnimBlendAssociation,
+  &other_hier: &AnimBlendHierarchy,
+  &this_hier: &AnimBlendHierarchy,
+) {
+  let t = 0.0;
+  if other_hier.total_length > 0.0 {
+    t = other.current_time / other_hier.total_length * this_hier.total_length;
+  }
+  anim_blend_association_set_current_time(&a, t, &this_hier);
+}
+
+/// CAnimBlendAssociation::Start(time).
+pub fn anim_blend_association_start(
+  &a: &AnimBlendAssociation,
+  time: F32,
+  &hier: &AnimBlendHierarchy,
+) {
+  a.flags = a.flags | ASSOC_RUNNING;
+  anim_blend_association_set_current_time(&a, time, &hier);
+}
+
+/// CAnimBlendAssociation::UpdateTimeStep.
+pub fn anim_blend_association_update_time_step(
+  &a: &AnimBlendAssociation,
+  time_delta: F32,
+  rel_speed: F32,
+  &hier: &AnimBlendHierarchy,
+) {
+  if anim_blend_association_is_running(&a) {
+    a.time_step = if (a.flags & ASSOC_MOVEMENT) != 0 {
+      rel_speed * hier.total_length
+    } else {
+      a.speed
+    } * time_delta;
+  }
+}
+
+/// CAnimBlendAssociation::UpdateTime.  `rel_speed` is accepted for signature
+/// parity (the reference does not use it directly here either).
+pub fn anim_blend_association_update_time(
+  &a: &AnimBlendAssociation,
+  time_delta: F32,
+  rel_speed: F32,
+  &hier: &AnimBlendHierarchy,
+  assoc_handle: I32,
+  &events: &Array[AnimCallbackEvent],
+) -> Bool {
+  let _ = time_delta;
+  let _ = rel_speed;
+  if !anim_blend_association_is_running(&a) { return true; }
+  if a.current_time >= hier.total_length {
+    a.flags = a.flags & !ASSOC_RUNNING;
+    return true;
+  }
+  a.current_time += a.time_step;
+  if a.current_time >= hier.total_length {
+    if anim_blend_association_is_repeating(&a) {
+      a.current_time -= hier.total_length;
+    } else {
+      a.current_time = hier.total_length;
+      if (a.flags & ASSOC_FADEOUTWHENDONE) != 0 {
+        a.flags = a.flags | ASSOC_DELETEFADEDOUT;
+        a.blend_delta = -4.0;
+      }
+      if a.callback_type == CB_FINISH {
+        let kind = a.callback_type;
+        let cb = a.callback_handle;
+        let arg = a.callback_arg;
+        a.callback_type = CB_NONE;
+        events.push_back(AnimCallbackEvent({
+          kind,
+          assoc_handle,
+          callback_handle: cb,
+          callback_arg: arg,
+        }));
+      }
+    }
+  }
+  true
+}
+
+/// CAnimBlendAssociation::UpdateBlend.  Returns whether the association
+/// still exists after this update (C++ deletes itself and returns false).
+pub fn anim_blend_association_update_blend(
+  &a: &AnimBlendAssociation,
+  time_delta: F32,
+  assoc_handle: I32,
+  &events: &Array[AnimCallbackEvent],
+) -> Bool {
+  a.blend_amount += a.blend_delta * time_delta;
+  if a.blend_amount <= 0.0 and a.blend_delta < 0.0 {
+    a.blend_amount = 0.0;
+    a.blend_delta = if a.blend_delta > 0.0 { a.blend_delta } else { 0.0 };
+    if (a.flags & ASSOC_DELETEFADEDOUT) != 0 {
+      if a.callback_type == CB_FINISH or a.callback_type == CB_DELETE {
+        events.push_back(AnimCallbackEvent({
+          kind: a.callback_type,
+          assoc_handle,
+          callback_handle: a.callback_handle,
+          callback_arg: a.callback_arg,
+        }));
+      }
+      return false;
+    }
+  }
+  if a.blend_amount > 1.0 {
+    a.blend_amount = 1.0;
+    if a.blend_delta > 0.0 { a.blend_delta = 0.0; }
+  }
+  true
+}
+
+// Predicates / accessors (AnimBlendAssociation.h).
+pub fn anim_blend_association_is_running(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_RUNNING) != 0 }
+pub fn anim_blend_association_is_repeating(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_REPEAT) != 0 }
+pub fn anim_blend_association_is_partial(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_PARTIAL) != 0 }
+pub fn anim_blend_association_is_movement(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_MOVEMENT) != 0 }
+pub fn anim_blend_association_has_translation(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_HAS_TRANSLATION) != 0 }
+pub fn anim_blend_association_has_x_translation(&a: &AnimBlendAssociation) -> Bool { (a.flags & ASSOC_HAS_X_TRANSLATION) != 0 }
+
+pub fn anim_blend_association_get_blend_amount(
+  &a: &AnimBlendAssociation,
+  weight: F32,
+) -> F32 {
+  if anim_blend_association_is_partial(&a) { a.blend_amount } else { a.blend_amount * weight }
+}
+
+pub fn anim_blend_association_set_run(&a: &AnimBlendAssociation) {
+  a.flags = a.flags | ASSOC_RUNNING;
+}
+
+pub fn anim_blend_association_get_time_left(
+  &a: &AnimBlendAssociation,
+  &hier: &AnimBlendHierarchy,
+) -> F32 {
+  hier.total_length - a.current_time
+}
+
+pub fn anim_blend_association_get_progress(
+  &a: &AnimBlendAssociation,
+  &hier: &AnimBlendHierarchy,
+) -> F32 {
+  if hier.total_length == 0.0 { 0.0 } else { a.current_time / hier.total_length }
+}
