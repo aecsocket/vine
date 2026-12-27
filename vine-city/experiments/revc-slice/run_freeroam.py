@@ -31,6 +31,7 @@ SLICE_LIBS = CORE_LIBS + [
     "--lib", "vine-city/kernel",
     "--lib", "provider=vine-city/experiments/librw-world/asset_source.vi",
     "--lib", "backend_select=vine-city/experiments/revc-render-backend/select_vine.vi",
+    "--lib", "runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi",
 ]
 
 RUNS = [
@@ -47,6 +48,7 @@ RUNS = [
     ("tests_streaming", "tests_streaming.vi", SLICE_LIBS),
     ("tests_parity_modules", "tests_parity_modules.vi", CORE_LIBS),
     ("tests_parity_animation", "tests_parity_animation.vi", SLICE_LIBS),
+    ("tests_runtime_integration", "tests_runtime_integration.vi", SLICE_LIBS),
     ("freeroam", "freeroam.vi", SLICE_LIBS),
 ]
 

@@ -65,6 +65,7 @@ UNIT_MARKERS = [
     ("tests_streaming", "ALL_REVC_STREAMING_TESTS ok=true"),
     ("tests_parity_modules", "ALL_REVC_PARITY_MODULE_TESTS ok=true"),
     ("tests_parity_animation", "ALL_REVC_PARITY_ANIMATION ok=true"),
+    ("tests_runtime_integration", "ALL_REVC_RUNTIME_INTEGRATION ok=true"),
     ("freeroam", "ALL_REVC_FREEROAM ok=true"),
 ]
 
@@ -136,6 +137,58 @@ def check_boundary(r: Results):
     r.check("boundary.no_shared_mutable_or_threads", not bad_conc, f"files={bad_conc}")
     r.check("boundary.no_placeholder_modules", not placeholders, f"files={placeholders}")
 
+
+def check_runtime_wiring(r: Results, s: dict):
+    exp = ROOT / "vine-city/experiments"
+    freeroam = (exp / "revc-slice/freeroam.vi").read_text()
+    play = (exp / "revc-play/play.vi").read_text()
+    slice_src = (exp / "revc-slice/slice.vi").read_text()
+    bridge = (exp / "revc-play/runtime_bridge.vi").read_text()
+    r.check("runtime.no_static_frame0_pose",
+            "rig_pose_from_ifp" not in freeroam
+            and "rig_pose_from_ifp" not in play
+            and "rig_pose_from_ifp" not in slice_src,
+            "no rig_pose_from_ifp frame-0 pose in freeroam/play/slice")
+    r.check("runtime.ported_anim_camera_vehicle_wired",
+            all(tok in freeroam for tok in (
+                "player_anim_runtime_update", "player_anim_runtime_apply",
+                "player_camera_update_foot", "player_camera_update_vehicle",
+                "automobile_process_control"))
+            and all(tok in play for tok in (
+                "player_anim_runtime_update", "player_anim_runtime_apply",
+                "player_camera_update_foot", "player_camera_update_vehicle",
+                "automobile_process_control"))
+            and all(tok in bridge for tok in (
+                "anim_manager_load_anim_files_with_rig",
+                "anim_manager_blend_animation",
+                "rp_anim_blend_clump_update_animations",
+                "camera_rig_process_frame",
+                "camera_rig_avoid_the_geometry_with_hit")),
+            "ported AnimManager/CameraRig/Automobile adapters referenced")
+    r.check("runtime.legacy_camera_bypassed_in_play_freeroam",
+            "free_camera_" not in freeroam and "free_camera_" not in play,
+            "play/freeroam no longer call legacy free_camera_*")
+    r.check("runtime.slice_v0_fallback_documented",
+            "vehicle_update_slice_pad" in slice_src
+            and "PlayerPed" in slice_src
+            and "compatibility fallback" in slice_src,
+            "slice keeps frozen V0 fallback without player pose")
+    r.check("runtime.freeroam_anim_camera_stats",
+            s.get("runtime_anim_loaded") is True
+            and int(s.get("runtime_anim_updates", 0)) >= 50
+            and int(s.get("runtime_anim_switches", 0)) >= 1
+            and int(s.get("runtime_camera_frames", 0)) == int(s.get("ticks", 0))
+            and int(s.get("runtime_camera_avoid_hits", -1)) >= 0,
+            f"anim_loaded={s.get('runtime_anim_loaded')} "
+            f"anim_updates={s.get('runtime_anim_updates')} "
+            f"anim_switches={s.get('runtime_anim_switches')} "
+            f"camera_frames={s.get('runtime_camera_frames')} "
+            f"avoid_hits={s.get('runtime_camera_avoid_hits')}")
+    log = (OUT / "freeroam.log").read_text() if (OUT / "freeroam.log").exists() else ""
+    r.check("runtime.freeroam_runtime_log_marker",
+            "player_anim_runtime loaded=true" in log
+            and "freeroam_runtime anim_loaded=true" in log,
+            "freeroam runtime diagnostics present")
 
 def check_unit_logs(r: Results):
     for name, marker in UNIT_MARKERS:
@@ -329,6 +382,7 @@ def main() -> int:
     stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
     check_boundary(r)
     check_unit_logs(r)
+    check_runtime_wiring(r, stats)
     if stats:
         check_city_oracle(r, stats)
         check_streaming(r, stats)

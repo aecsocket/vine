@@ -1,0 +1,615 @@
+/// Integration bridge for the playable reVC experiments.
+///
+/// This module wires the ported reVC runtime systems into `play.vi` and
+/// `freeroam.vi`:
+///  - `PlayerAnimRuntime`: owns a real `revc::animation::AnimManager`,
+///    `AnimBlendClumpData` bridged from the librw `HAnimRig`, and drives
+///    animations through the reference association/blend/frame-update path
+///    (`anim_manager_blend_animation` + `rp_anim_blend_clump_update_animations`).
+///    The resulting quaternion/translation frame outputs are copied into a
+///    one-frame librw `Animation` for `scene_set_rig_animation`; no static
+///    frame-0 IFP pose is sampled directly in the experiment loops.
+///  - `PlayerCameraRuntime`: owns a real `revc::core::camera::CameraRig` /
+///    `CamTrack` and calls the ported `cam_track_process` /
+///    `camera_rig_process_frame` mode processors for on-foot/aim/vehicle
+///    modes.  Inputs, target transforms and collision-world avoidance are
+///    explicit.  The legacy `free_camera_*` API remains in `revc::core::cam`
+///    for compatibility/tests but is no longer the runtime camera.
+///
+/// Pure experiment adapter: may use kernel assets in callers, but this file
+/// only depends on pure `revc`/`librw` APIs.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_heading,
+  vec3_normalize, mat4_invert, cos_f32, sin_f32, tan_f32, PI, HALF_PI,
+};
+use #revc::core::pad::{
+  Pad, pad_are_player_controls_disabled, pad_get_right_stick_x, pad_get_right_stick_y,
+};
+use #revc::core::camera::{
+  CameraRig, camera_rig_new, camera_rig_init,
+  camera_rig_build_view_matrix, camera_rig_get_position, camera_rig_get_forward,
+  camera_rig_get_up,
+  MODE_FOLLOWPED, MODE_CAM_ON_A_STRING, MODE_FIXED,
+  DEFAULT_FOV, CAM_ZOOM_1, CAM_ZOOM_2,
+  CAM_MODE_ON_FOOT, CAM_MODE_AIM, CAM_MODE_VEHICLE, CAM_MODE_FIXED,
+};
+use #revc::core::cam::{
+  CamInput, cam_input_new, camera_rig_process_frame,
+  camera_rig_avoid_the_geometry_with_hit,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_line,
+};
+use #revc::peds::ped::{
+  PED_ACTION_WALK, PED_ACTION_RUN, PED_ACTION_SPRINT, PED_ACTION_CROUCH,
+  PED_ACTION_AIM, PED_ACTION_FIRE, PED_ACTION_MELEE, PED_ACTION_JUMP,
+  PED_ACTION_FALL, PED_ACTION_RELOAD,
+  PEDMOVE_STILL, PEDMOVE_WALK, PEDMOVE_JOG, PEDMOVE_RUN, PEDMOVE_SPRINT,
+};
+use #revc::peds::player_ped::PlayerPed;
+use #revc::weapons::weapon_info::WEAPONTYPE_UNARMED;
+use #revc::animation::animation_id::{
+  ANIM_STD_WALK, ANIM_STD_RUN, ANIM_STD_RUNFAST, ANIM_STD_IDLE,
+  ANIM_STD_JUMP_LAUNCH, ANIM_STD_FALL, ANIM_STD_DUCK_LOW, ANIM_STD_PUNCH,
+};
+use #revc::animation::anim_manager::{
+  AnimManager, ASSOCGRP_STD, ASSOCGRP_PLAYER, ASSOCGRP_PLAYER2ARMED,
+  anim_manager_new, anim_manager_initialise, anim_manager_load_anim_files_with_rig,
+  anim_manager_blend_animation,
+};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, anim_blend_clump_data_new, anim_blend_clump_init_from_hanim_rig,
+  anim_blend_clump_remove_associations,
+};
+use #revc::animation::anim_blend_association::{
+  AnimCallbackEvent, ASSOC_PARTIAL,
+};
+use #revc::animation::rp_anim_blend::rp_anim_blend_clump_update_animations;
+use #librw::scene;
+use #librw::render;
+use #librw::animation::anim::{
+  Animation, AnimKeyFrame, animation_create, uv6_zero, INTERP_HANIM,
+};
+use #librw::plugins::math::Vec3 as RwVec3;
+
+// ---------------------------------------------------------------------------
+// Player animation runtime (AnimManager + AnimBlendClumpData -> HAnimRig)
+// ---------------------------------------------------------------------------
+
+pub struct* PlayerAnimRuntime(pub {
+  mgr: AnimManager,
+  template_clump: AnimBlendClumpData,
+  clump: AnimBlendClumpData,
+  events: Array[AnimCallbackEvent],
+  loaded: Bool,
+  base_group: I32,
+  base_anim: I32,
+  base_handle: I32,
+  overlay_anim: I32,
+  overlay_handle: I32,
+  switches: N32,
+  updates: N32,
+  last_action: N32,
+});
+
+/// Build an animation runtime bound to the skinned player rig and load
+/// `ped.ifp` through the ported `CAnimManager::LoadAnimFiles` +
+/// `CreateAnimAssocGroups` path.
+pub fn player_anim_runtime_new(
+  &rig: &scene::HAnimRig,
+  &ifp_buf: &Buffer,
+  ifp_len: N32,
+) -> PlayerAnimRuntime {
+  let mgr = anim_manager_new();
+  anim_manager_initialise(&mgr);
+  let template = anim_blend_clump_data_new();
+  anim_blend_clump_init_from_hanim_rig(&template, &rig);
+  let clump = anim_blend_clump_data_new();
+  anim_blend_clump_init_from_hanim_rig(&clump, &rig);
+  let loaded = anim_manager_load_anim_files_with_rig(&mgr, &ifp_buf, ifp_len, &template);
+  let events: Array[AnimCallbackEvent] = Array::empty;
+  PlayerAnimRuntime({
+    mgr,
+    template_clump: template,
+    clump,
+    events,
+    loaded,
+    base_group: -1,
+    base_anim: -1,
+    base_handle: -1,
+    overlay_anim: -1,
+    overlay_handle: -1,
+    switches: 0,
+    updates: 0,
+    last_action: 0,
+  })
+}
+
+fn anim_runtime_armed(&pl: &PlayerPed) -> Bool {
+  pl.weapon.weapon_type != WEAPONTYPE_UNARMED
+}
+
+/// Choose the player's base locomotion animation group/anim id from the
+/// PlayerPed armed/action/move state.  Armed on-foot players use the reVC
+/// `player2armed` association group (`walk_armed` / `run_armed` /
+/// `idle_armed`), unarmed players use `player` (`walk_player` / `run_player` /
+/// `idle_stance`).  Standard `man` group animations supply the partial
+/// jump/fall/crouch/punch overlays.
+pub fn player_anim_select(&pl: &PlayerPed) -> (N32, N32, I32) {
+  let group = if anim_runtime_armed(&pl) { ASSOCGRP_PLAYER2ARMED } else { ASSOCGRP_PLAYER };
+  let mut_anim = ANIM_STD_IDLE;
+  let is_moving = pl.action == PED_ACTION_WALK or pl.action == PED_ACTION_RUN
+    or pl.action == PED_ACTION_SPRINT or pl.move_speed > 0.005;
+  if is_moving {
+    let ms = pl.move_state;
+    if ms == PEDMOVE_SPRINT { mut_anim = ANIM_STD_RUNFAST; }
+    else {
+      if ms == PEDMOVE_RUN or ms == PEDMOVE_JOG { mut_anim = ANIM_STD_RUN; }
+      else {
+        if ms == PEDMOVE_WALK { mut_anim = ANIM_STD_WALK; }
+        else {
+          if ms == PEDMOVE_STILL { mut_anim = ANIM_STD_IDLE; }
+          else {
+            if pl.action == PED_ACTION_SPRINT { mut_anim = ANIM_STD_RUNFAST; }
+            else {
+              if pl.action == PED_ACTION_RUN { mut_anim = ANIM_STD_RUN; }
+              else { if pl.action == PED_ACTION_WALK { mut_anim = ANIM_STD_WALK; } }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Partial action overlays from the standard association group (all loaded
+  // from the same ped.ifp block).  Weapon-specific fire/reload clips live in
+  // separate IFP blocks not present in the loose asset set; armed aim/fire
+  // keeps the armed locomotion pose.
+  let mut_overlay: I32 = -1;
+  let a = pl.action;
+  when {
+    a == PED_ACTION_JUMP { mut_overlay = ANIM_STD_JUMP_LAUNCH as I32; }
+    a == PED_ACTION_FALL { mut_overlay = ANIM_STD_FALL as I32; }
+    a == PED_ACTION_CROUCH { mut_overlay = ANIM_STD_DUCK_LOW as I32; }
+    a == PED_ACTION_MELEE { mut_overlay = ANIM_STD_PUNCH as I32; }
+    a == PED_ACTION_FIRE and !anim_runtime_armed(&pl) { mut_overlay = ANIM_STD_PUNCH as I32; }
+    _ { }
+  }
+  (group, mut_anim, mut_overlay)
+}
+
+/// Advance the ported animation manager/clump by one game tick and update the
+/// per-frame blend outputs.  `dt_s` is seconds (CTimer time step / 50).
+pub fn player_anim_runtime_update(
+  &rt: &PlayerAnimRuntime,
+  &pl: &PlayerPed,
+  dt_s: F32,
+) {
+  if !rt.loaded { return; }
+  let (group, anim_id, overlay) = player_anim_select(&pl);
+  if (group as I32) != rt.base_group or (anim_id as I32) != rt.base_anim {
+    let h = anim_manager_blend_animation(
+      &rt.mgr, &rt.clump, group, anim_id, 4.0,
+    );
+    if h >= +0 {
+      rt.base_group = group as I32;
+      rt.base_anim = anim_id as I32;
+      rt.base_handle = h;
+      rt.switches += 1;
+    }
+  }
+  if overlay != rt.overlay_anim {
+    if rt.overlay_anim >= +0 {
+      anim_blend_clump_remove_associations(&rt.clump, ASSOC_PARTIAL);
+      rt.overlay_handle = -1;
+    }
+    rt.overlay_anim = overlay;
+    if overlay >= +0 {
+      let h = anim_manager_blend_animation(
+        &rt.mgr, &rt.clump, ASSOCGRP_STD, overlay as N32, 4.0,
+      );
+      rt.overlay_handle = h;
+    }
+  }
+  rp_anim_blend_clump_update_animations(&rt.clump, &rt.mgr, dt_s, true, &rt.events);
+  rt.updates += 1;
+  rt.last_action = pl.action;
+}
+
+/// Copy the clump frame outputs (quaternion + translation, in rig node order)
+/// into a one-frame librw HAnim `Animation` and apply it to the scene rig.
+pub fn player_anim_runtime_apply(
+  &rt: &PlayerAnimRuntime,
+  &player_scene: &scene::Scene,
+  rig_idx: N32,
+) {
+  let n = rt.clump.frames.len();
+  if n == 0 { return; }
+  let anim = animation_create(INTERP_HANIM, n, 0, 1.0);
+  let i = 0;
+  while i < n {
+    let f = rt.clump.frames.get(i).assume();
+    let q = f.out_rot;
+    let p = f.out_pos;
+    anim.frames.at(i).assume().* = AnimKeyFrame({
+      time: 0.0,
+      quat: q,
+      trans: RwVec3({ x: p.x, y: p.y, z: p.z }),
+      uv: uv6_zero(),
+      prev: -1,
+    });
+    i += 1;
+  }
+  let _ = scene::scene_set_rig_animation(&player_scene, rig_idx, anim);
+}
+
+/// Current time of the base association (phase progress for tests/diagnostics).
+pub fn player_anim_runtime_base_time(&rt: &PlayerAnimRuntime) -> F32 {
+  let h = rt.base_handle;
+  if h >= +0 and (h as N32) < rt.clump.associations.len() {
+    let a = rt.clump.associations.get(h as N32).assume();
+    if a.slot_alive { return a.current_time; }
+  }
+  0.0
+}
+
+/// Active association count (base + fading/partial overlays).
+pub fn player_anim_runtime_association_count(&rt: &PlayerAnimRuntime) -> N32 {
+  let n = 0;
+  let i = 0;
+  while i < rt.clump.associations.len() {
+    if rt.clump.associations.get(i).assume().slot_alive { n += 1; }
+    i += 1;
+  }
+  n
+}
+
+pub fn player_anim_runtime_frame_quat_y(
+  &rt: &PlayerAnimRuntime,
+  frame_idx: N32,
+) -> F32 {
+  if frame_idx >= rt.clump.frames.len() { return 0.0; }
+  rt.clump.frames.get(frame_idx).assume().out_rot.y
+}
+
+// ---------------------------------------------------------------------------
+// Camera runtime (CameraRig + CamTrack processors + explicit world avoid)
+// ---------------------------------------------------------------------------
+
+pub struct* PlayerCameraRuntime(pub {
+  rig: CameraRig,
+  inp: CamInput,
+  mode: N32,
+  use_mouse: Bool,
+  need_reset: Bool,
+  frames: N32,
+  avoid_hits: N32,
+  mode_switches: N32,
+  last_shake: Vec3,
+});
+
+pub fn player_camera_new(use_mouse: Bool) -> PlayerCameraRuntime {
+  let rig = camera_rig_new();
+  camera_rig_init(&rig);
+  rig.use_mouse_3rd_person = use_mouse;
+  rig.aspect_ratio = 16.0 / 9.0;
+  rig.near_clip_z = 0.9;
+  rig.far_clip_z = 1000.0;
+  rig.ped_zoom_indicator = CAM_ZOOM_2;
+  rig.car_zoom_indicator = CAM_ZOOM_2;
+  PlayerCameraRuntime({
+    rig,
+    inp: cam_input_new(),
+    mode: CAM_MODE_ON_FOOT,
+    use_mouse,
+    need_reset: true,
+    frames: 0,
+    avoid_hits: 0,
+    mode_switches: 0,
+    last_shake: vec3(0.0, 0.0, 0.0),
+  })
+}
+
+fn camera_track_mode_for(mode: N32) -> N32 {
+  if mode == CAM_MODE_VEHICLE { MODE_CAM_ON_A_STRING }
+  else { if mode == CAM_MODE_FIXED { MODE_FIXED } else { MODE_FOLLOWPED } }
+}
+
+pub fn player_camera_mode(&rt: &PlayerCameraRuntime) -> N32 { rt.mode }
+
+pub fn player_camera_track_mode(&rt: &PlayerCameraRuntime) -> N32 {
+  let t = rt.rig.cams.get(rt.rig.active_cam).assume();
+  t.mode
+}
+
+pub fn player_camera_set_mode(&rt: &PlayerCameraRuntime, mode: N32) {
+  if mode > CAM_MODE_FIXED or mode == rt.mode { return; }
+  rt.mode = mode;
+  rt.mode_switches += 1;
+  let tm = camera_track_mode_for(mode);
+  let t = rt.rig.cams.get(rt.rig.active_cam).assume();
+  if t.mode != tm or mode == CAM_MODE_AIM {
+    rt.rig.cams.at(rt.rig.active_cam).assume().*.mode = tm;
+    rt.rig.cams.at(rt.rig.active_cam).assume().*.reset_statics = true;
+    rt.need_reset = true;
+  }
+  if mode == CAM_MODE_AIM {
+    rt.rig.ped_zoom_indicator = CAM_ZOOM_1;
+  } else {
+    if mode == CAM_MODE_ON_FOOT { rt.rig.ped_zoom_indicator = CAM_ZOOM_2; }
+  }
+  if mode == CAM_MODE_VEHICLE { rt.rig.car_zoom_indicator = CAM_ZOOM_2; }
+}
+
+fn pad_look_axis(raw: I32, mouse_cam: Bool) -> F32 {
+  let a = if raw < +0 { (-raw) as F32 } else { raw as F32 };
+  let s = if raw < +0 { 0.0 - 1.0 } else { 1.0 };
+  if a > 85.0 { s * (a - 85.0) * (127.0 / 32.0) }
+  else {
+    if mouse_cam and a > 10.0 { s * (a - 10.0) * (127.0 / 64.0) }
+    else { 0.0 }
+  }
+}
+
+fn camera_fill_input(
+  &rt: &PlayerCameraRuntime,
+  &pad: &Pad,
+  mouse_x: F32,
+  mouse_y: F32,
+  aiming: Bool,
+) {
+  rt.inp.controls_disabled_playerinfo = pad_are_player_controls_disabled(&pad);
+  rt.inp.aiming_shooting = aiming;
+  rt.inp.mouse_x = mouse_x;
+  rt.inp.mouse_y = mouse_y;
+  let mouse_active = mouse_x != 0.0 or mouse_y != 0.0;
+  if mouse_active {
+    // Keep inputs explicit and independent of pad look when mouse is active
+    // (matches reference selection; robust whether cam.vi pre- or post-H-8).
+    rt.inp.look_left_right = 0.0;
+    rt.inp.look_up_down = 0.0;
+  } else {
+    let rx = pad_get_right_stick_x(&pad);
+    let ry = pad_get_right_stick_y(&pad);
+    rt.inp.look_left_right = pad_look_axis(rx, rt.use_mouse);
+    // CPad::LookAroundUpDown applies FIX_BUGS axis negation; pad input here
+    // is already in camera look-up positive convention for CamInput.
+    rt.inp.look_up_down = pad_look_axis(-ry, rt.use_mouse);
+  }
+}
+
+fn camera_apply_world_avoid(
+  &rt: &PlayerCameraRuntime,
+  anchor: Vec3,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+) {
+  let t = rt.rig.cams.get(rt.rig.active_cam).assume();
+  let source = t.source;
+  let dvec = vec3_sub(source, anchor);
+  let dist = vec3_length(dvec);
+  if dist <= 0.01 { return; }
+  let hit = collision_world_line(&db, &w, anchor, source);
+  let hit_now = hit.hit and hit.distance < dist;
+  let safe_point = if hit_now {
+    let want = hit.distance - 0.3;
+    let safe_dist = if want < 0.15 { 0.15 } else { want };
+    let dir = vec3_scale(dvec, 1.0 / dist);
+    vec3_add(anchor, vec3_scale(dir, safe_dist))
+  } else {
+    source
+  };
+  let out = camera_rig_avoid_the_geometry_with_hit(
+    &rt.rig, source, anchor, hit_now, safe_point,
+  );
+  if hit_now {
+    rt.avoid_hits += 1;
+    let mut_t = t;
+    mut_t.source = out;
+    rt.rig.cams.at(rt.rig.active_cam).assume().* = mut_t;
+    rt.rig.view_matrix = camera_rig_build_view_matrix(&rt.rig);
+    rt.rig.camera_matrix = mat4_invert(&rt.rig.view_matrix);
+    rt.rig.game_cam_pos = out;
+  }
+}
+
+/// Advance the ported camera rig for the on-foot / aim modes.
+/// `target_heading` is the game entity heading (forward = (-sin, cos)).
+/// `time_step_sec` is seconds.  `world` contexts are used for the ported
+/// geometry-avoid hook (ray from target to computed camera source).
+pub fn player_camera_update_foot(
+  &rt: &PlayerCameraRuntime,
+  target_pos: Vec3,
+  target_heading: F32,
+  aiming: Bool,
+  moving: Bool,
+  &pad: &Pad,
+  mouse_x: F32,
+  mouse_y: F32,
+  time_step_sec: F32,
+  now_ms: N32,
+  aspect: F32,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+) {
+  if rt.mode == CAM_MODE_VEHICLE or rt.mode == CAM_MODE_FIXED {
+    player_camera_set_mode(&rt, CAM_MODE_ON_FOOT);
+  }
+  rt.rig.ped_zoom_indicator = if aiming { CAM_ZOOM_1 } else { CAM_ZOOM_2 };
+  rt.rig.aspect_ratio = aspect;
+  let target_orientation = target_heading + HALF_PI;
+  // In the camera processors TargetOrientation is atan2(forward.y, forward.x),
+  // while PlayerPed heading has forward=(-sin h, cos h): orientation = h+pi/2.
+  if rt.need_reset {
+    let t = rt.rig.cams.get(rt.rig.active_cam).assume();
+    let mut_t = t;
+    mut_t.mode = MODE_FOLLOWPED;
+    mut_t.reset_statics = true;
+    mut_t.alpha = 0.0;
+    mut_t.alpha_speed = 0.0;
+    mut_t.beta = target_orientation + PI;
+    mut_t.beta_speed = 0.0;
+    mut_t.distance = 30.0;
+    mut_t.fov = DEFAULT_FOV;
+    mut_t.front = vec3(0.0, 1.0, 0.0);
+    mut_t.up = vec3(0.0, 0.0, 1.0);
+    rt.rig.cams.at(rt.rig.active_cam).assume().* = mut_t;
+    rt.need_reset = false;
+  }
+  rt.inp.is_vehicle = false;
+  rt.inp.is_ped = true;
+  rt.inp.vehicle_is_bike = false;
+  rt.inp.vehicle_is_boat = false;
+  rt.inp.vehicle_is_heli = false;
+  rt.inp.is_vehicle_on_train = false;
+  rt.inp.in_vehicle_side = false;
+  rt.inp.target_forward = vec3(0.0 - sin_f32(target_heading), cos_f32(target_heading), 0.0);
+  rt.inp.target_right = vec3(cos_f32(target_heading), sin_f32(target_heading), 0.0);
+  rt.inp.target_up = vec3(0.0, 0.0, 1.0);
+  rt.inp.moving_state = moving;
+  camera_fill_input(&rt, &pad, mouse_x, mouse_y, aiming);
+  let shake = camera_rig_process_frame(
+    &rt.rig, target_pos, target_orientation, 0.0, &rt.inp,
+    time_step_sec, now_ms, 0,
+  );
+  rt.last_shake = shake;
+  let anchor = vec3_add(target_pos, vec3(0.0, 0.0, 1.0));
+  camera_apply_world_avoid(&rt, anchor, &db, &w);
+  rt.frames += 1;
+}
+
+/// Advance the ported camera rig for the vehicle chase mode.  `target_forward`
+/// / `right` / `up` and vehicle bounding dimensions come from the active
+/// Automobile/Vehicle instance.
+pub fn player_camera_update_vehicle(
+  &rt: &PlayerCameraRuntime,
+  target_pos: Vec3,
+  target_heading: F32,
+  forward_speed: F32,
+  &pad: &Pad,
+  mouse_x: F32,
+  mouse_y: F32,
+  time_step_sec: F32,
+  now_ms: N32,
+  aspect: F32,
+  dim_x: F32,
+  dim_y: F32,
+  dim_z: F32,
+  target_forward: Vec3,
+  target_right: Vec3,
+  target_up: Vec3,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+) {
+  if rt.mode != CAM_MODE_VEHICLE {
+    player_camera_set_mode(&rt, CAM_MODE_VEHICLE);
+  }
+  rt.rig.aspect_ratio = aspect;
+  let target_orientation = target_heading + HALF_PI;
+  let fwd_len = (target_forward.x * target_forward.x
+    + target_forward.y * target_forward.y).sqrt();
+  let fwd_flat = if fwd_len > 0.0001 {
+    vec3(target_forward.x / fwd_len, target_forward.y / fwd_len, 0.0)
+  } else {
+    vec3(0.0 - sin_f32(target_heading), cos_f32(target_heading), 0.0)
+  };
+  if rt.need_reset {
+    let base_dist = (dim_x * dim_x + dim_y * dim_y + dim_z * dim_z).sqrt() + 0.1;
+    let back = vec3_add(target_pos, vec3(0.0, 0.0, 0.8 * dim_z));
+    let src = vec3_sub(back, vec3_scale(fwd_flat, base_dist));
+    let t = rt.rig.cams.get(rt.rig.active_cam).assume();
+    let mut_t = t;
+    mut_t.mode = MODE_CAM_ON_A_STRING;
+    mut_t.reset_statics = true;
+    mut_t.alpha = 0.0;
+    mut_t.alpha_speed = 0.0;
+    mut_t.alpha_offset = 0.0;
+    mut_t.alpha_offset_speed = 0.0;
+    mut_t.fov = DEFAULT_FOV;
+    mut_t.source = src;
+    mut_t.up = vec3(0.0, 0.0, 1.0);
+    mut_t.reset_statics = true;
+    rt.rig.cams.at(rt.rig.active_cam).assume().* = mut_t;
+    rt.need_reset = false;
+  }
+  rt.inp.is_vehicle = true;
+  rt.inp.is_ped = false;
+  rt.inp.vehicle_is_bike = false;
+  rt.inp.vehicle_is_boat = false;
+  rt.inp.vehicle_is_heli = false;
+  rt.inp.is_vehicle_on_train = false;
+  rt.inp.dim_x = dim_x;
+  rt.inp.dim_y = dim_y;
+  rt.inp.dim_z = dim_z;
+  rt.inp.target_forward = target_forward;
+  rt.inp.target_right = target_right;
+  rt.inp.target_up = target_up;
+  rt.inp.seat_pos = vec3(0.0, 0.0, 0.0);
+  rt.inp.seat_forward = target_forward;
+  rt.inp.seat_up = target_up;
+  rt.inp.aiming_shooting = false;
+  rt.inp.moving_state = true;
+  camera_fill_input(&rt, &pad, mouse_x, mouse_y, false);
+  // Apply ported post-process look-left/right/behind flags (all off here;
+  // pad look input is used for rotation / orbit by the mode processor).
+  let shake = camera_rig_process_frame(
+    &rt.rig, target_pos, target_orientation, forward_speed, &rt.inp,
+    time_step_sec, now_ms, 0,
+  );
+  rt.last_shake = shake;
+  let anchor = vec3_add(target_pos, vec3(0.0, 0.0, 0.5 * dim_z));
+  camera_apply_world_avoid(&rt, anchor, &db, &w);
+  rt.frames += 1;
+}
+
+pub fn player_camera_eye(&rt: &PlayerCameraRuntime) -> Vec3 {
+  camera_rig_get_position(&rt.rig)
+}
+
+pub fn player_camera_forward(&rt: &PlayerCameraRuntime) -> Vec3 {
+  camera_rig_get_forward(&rt.rig)
+}
+
+pub fn player_camera_target(&rt: &PlayerCameraRuntime) -> Vec3 {
+  let eye = camera_rig_get_position(&rt.rig);
+  let fwd = camera_rig_get_forward(&rt.rig);
+  vec3_add(eye, vec3_scale(fwd, 10.0))
+}
+
+pub fn player_camera_up(&rt: &PlayerCameraRuntime) -> Vec3 {
+  camera_rig_get_up(&rt.rig)
+}
+
+pub fn player_camera_view_heading(&rt: &PlayerCameraRuntime) -> F32 {
+  vec3_heading(camera_rig_get_forward(&rt.rig))
+}
+
+pub fn player_camera_fov(&rt: &PlayerCameraRuntime) -> F32 {
+  rt.rig.fov
+}
+
+pub fn player_camera_focal(&rt: &PlayerCameraRuntime) -> F32 {
+  let fov = rt.rig.fov;
+  let rad = if fov > 1.0 and fov < 170.0 { fov } else { DEFAULT_FOV };
+  1.0 / tan_f32(rad * PI / 360.0)
+}
+
+/// Convert the active ported camera rig view into the librw render camera.
+pub fn player_camera_render(
+  &rt: &PlayerCameraRuntime,
+  width: N32,
+  height: N32,
+) -> render::Camera {
+  let eye = player_camera_eye(&rt);
+  let fwd = player_camera_forward(&rt);
+  let up = player_camera_up(&rt);
+  let target = vec3_add(eye, vec3_scale(fwd, 10.0));
+  let focal = player_camera_focal(&rt);
+  scene::camera_look_at_focal(
+    render::V3::new(eye.x, eye.y, eye.z),
+    render::V3::new(target.x, target.y, target.z),
+    render::V3::new(up.x, up.y, up.z),
+    focal, 0.5, 1000.0, width, height,
+  )
+}

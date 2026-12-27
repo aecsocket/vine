@@ -41,6 +41,7 @@ BASE_ARGS = [
     "--lib", "backend_select=vine-city/experiments/revc-render-backend/select_native.vi",
     "--lib", "play_input=vine-city/experiments/revc-play/play_input.vi",
     "--lib", "spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi",
+    "--lib", "runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi",
 ]
 
 
