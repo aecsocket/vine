@@ -1,0 +1,245 @@
+/// reVC `vehicles/Transmission.cpp` port: cTransmission / CAutomobile gearbox
+/// ratios, simple-car gear selection, and drive-acceleration curve.
+///
+/// Source: vine-city/references/reVC/src/vehicles/Transmission.h/.cpp.
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+
+// cTransmission::Flags bit values from HandlingMgr.h used by
+// Transmission.cpp's CalculateDriveAcceleration; re-exported by handling_mgr.
+pub const HANDLING_1G_BOOST: N32 = 1;
+pub const HANDLING_2G_BOOST: N32 = 2;
+
+// ---------------------------------------------------------------------------
+// Transmission (Transmission.h/.cpp)
+// ---------------------------------------------------------------------------
+
+pub struct* Gear(pub {
+  max_velocity: F32,
+  shift_up_velocity: F32,
+  shift_down_velocity: F32,
+});
+
+pub struct* Transmission(pub {
+  gears: Array[Gear],
+  n_drive_type: N32,   // ASCII code ('F', 'R', '4')
+  n_engine_type: N32,  // ASCII code ('P', 'D', 'E')
+  n_number_of_gears: N32,
+  flags: N32,          // cTransmission::Flags is uint8 -> low 8 bits
+  engine_acceleration: F32,
+  max_velocity: F32,
+  max_cruise_velocity: F32,
+  max_reverse_velocity: F32,
+  cur_velocity: F32,
+});
+
+fn zero_gear() -> Gear {
+  Gear({ max_velocity: 0.0, shift_up_velocity: 0.0, shift_down_velocity: 0.0 })
+}
+
+pub fn transmission_new() -> Transmission {
+  let gears: Array[Gear] = Array::new(6, zero_gear());
+  Transmission({
+    gears,
+    n_drive_type: 0,
+    n_engine_type: 0,
+    n_number_of_gears: 0,
+    flags: 0,
+    engine_acceleration: 0.0,
+    max_velocity: 0.0,
+    max_cruise_velocity: 0.0,
+    max_reverse_velocity: 0.0,
+    cur_velocity: 0.0,
+  })
+}
+
+fn transmission_gear_at(&t: &Transmission, idx: N32) -> Gear {
+  if idx < t.gears.len() { t.gears.get(idx).assume() } else { zero_gear() }
+}
+
+/// cTransmission::InitGearRatios (Transmission.cpp).  Gears[0] is reverse,
+/// Gears[1..nNumberOfGears] forward.  reVC memsets all 6 gears first.  The
+/// loop is guarded to 5 forward gears (the C++ array has 6 entries total).
+pub fn transmission_init_gear_ratios(&t: &Transmission) {
+  let i = 0;
+  while i < 6 {
+    t.gears.at(i as N32).assume().* = zero_gear();
+    i += 1;
+  }
+
+  let n = t.n_number_of_gears;
+  let last_forward: N32 = if n > 5 { 5 } else { n };
+  let gi: N32 = 1;
+  while gi <= last_forward {
+    let i_n = gi;
+    let p0 = transmission_gear_at(&t, i_n - 1);
+    let g1 = transmission_gear_at(&t, i_n);
+    g1.max_velocity = ((gi as F32) / (t.n_number_of_gears as F32)) * t.max_velocity;
+    let velocity_diff = g1.max_velocity - p0.max_velocity;
+    if gi >= t.n_number_of_gears {
+      g1.shift_up_velocity = t.max_velocity;
+    } else {
+      let g2 = transmission_gear_at(&t, i_n + 1);
+      g2.shift_down_velocity = velocity_diff * 0.42 + p0.max_velocity;
+      t.gears.at(i_n + 1).assume().* = g2;
+      g1.shift_up_velocity = velocity_diff * 0.6667 + p0.max_velocity;
+    }
+    t.gears.at(i_n).assume().* = g1;
+    gi += 1;
+  }
+
+  // Reverse gear (+ final overrides) as in Transmission.cpp.
+  let g0 = transmission_gear_at(&t, 0);
+  g0.max_velocity = t.max_reverse_velocity;
+  g0.shift_up_velocity = -0.01;
+  g0.shift_down_velocity = t.max_reverse_velocity;
+  t.gears.at(0).assume().* = g0;
+
+  let g1f = transmission_gear_at(&t, 1);
+  g1f.shift_down_velocity = -0.01;
+  t.gears.at(1).assume().* = g1f;
+}
+
+/// cTransmission::CalculateGearForSimpleCar.  The C++ `uint8 &gear` is a
+/// by-reference in/out; here the updated gear is returned and `cur_velocity`
+/// is updated on `t` exactly as the reference does.
+pub fn transmission_calculate_gear_for_simple_car(
+  &t: &Transmission, speed: F32, gear: N32,
+) -> N32 {
+  let g = gear;
+  let ratio = transmission_gear_at(&t, g);
+  t.cur_velocity = speed;
+  if speed > ratio.shift_up_velocity {
+    g = g + 1;
+  } else {
+    if speed < ratio.shift_down_velocity {
+      if (g as I32) - +1 < +0 {
+        g = 0;
+      } else {
+        g = g - 1;
+      }
+    }
+  }
+  g
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+/// cTransmission::CalculateDriveAcceleration.  `time_step` is
+/// CTimer::ms_fTimeStep; the C++ static fAcceleration/fVelocity/fCheat are
+/// made explicit in the return value + `t.cur_velocity`.  Gear shifts recurse
+/// in the C++ (passing cheat=false); implemented as an equivalent loop.
+/// Returns `(fAcceleration, new_gear)`.
+pub fn transmission_calculate_drive_acceleration(
+  &t: &Transmission,
+  gas_pedal: F32,
+  gear: N32,
+  time_step: F32,
+  velocity: F32,
+  cheat: Bool,
+) -> (F32, N32) {
+  let g = gear;
+  let ch = cheat;
+  let v = velocity;
+  let result: F32 = 0.0;
+  let done = false;
+  let guard = 0;
+
+  if v < t.max_reverse_velocity or v > t.max_velocity {
+    return (0.0, gear);
+  }
+
+  while !done and guard < 32 {
+    guard += 1;
+    let fv = v;
+    if fv < t.max_reverse_velocity or fv > t.max_velocity {
+      result = 0.0;
+      done = true;
+    } else {
+      t.cur_velocity = fv;
+      let ratio = transmission_gear_at(&t, g);
+      let shift_up = fv > ratio.shift_up_velocity;
+      let shift_down = fv < ratio.shift_down_velocity and g != 0;
+      if shift_up {
+        if g != 0 or gas_pedal > 0.0 {
+          g = g + 1;
+          ch = false;
+        } else {
+          done = true;
+          result = transmission_drive_accel_value(&t, gas_pedal, g, time_step, fv, ch);
+        }
+      } else {
+        if shift_down {
+          if g != 1 or gas_pedal < 0.0 {
+            g = g - 1;
+            ch = false;
+          } else {
+            done = true;
+            result = transmission_drive_accel_value(&t, gas_pedal, g, time_step, fv, ch);
+          }
+        } else {
+          done = true;
+          result = transmission_drive_accel_value(&t, gas_pedal, g, time_step, fv, ch);
+        }
+      }
+    }
+  }
+  (result, g)
+}
+
+fn transmission_drive_accel_value(
+  &t: &Transmission,
+  gas_pedal: F32,
+  gear: N32,
+  time_step: F32,
+  f_velocity: F32,
+  cheat: Bool,
+) -> F32 {
+  let accel_mul: F32 = 1.0;
+  let speed_mul: F32 = 1.0;
+  let ratio = transmission_gear_at(&t, gear);
+
+  if gear < 1 {
+    if (t.flags & HANDLING_2G_BOOST) != 0 { accel_mul = 2.0; } else { accel_mul = 1.0; }
+    speed_mul = -1.0;
+  } else {
+    if t.n_number_of_gears == 1 {
+      accel_mul = 1.0;
+      speed_mul = 1.0;
+    } else {
+      // C++ integer division: (gear-1)/(nNumberOfGears-1).
+      let idiv: I32 = ((gear as I32) - +1) / ((t.n_number_of_gears as I32) - +1);
+      let f = 1.0 - (idiv as F32);
+      speed_mul = 3.0 * (f * f) + 1.0;
+      if (t.flags & HANDLING_2G_BOOST) != 0 {
+        if gear == 1 {
+          if (t.flags & HANDLING_1G_BOOST) != 0 { accel_mul = 2.0; } else { accel_mul = 1.6; }
+        } else {
+          if gear == 2 {
+            accel_mul = 1.3;
+          } else {
+            accel_mul = 1.0;
+          }
+        }
+      } else {
+        if (t.flags & HANDLING_1G_BOOST) != 0 and gear == 1 {
+          accel_mul = 2.0;
+        } else {
+          accel_mul = 1.0;
+        }
+      }
+    }
+  }
+
+  let f_cheat: F32 = if cheat { 1.2 } else { 1.0 };
+  let target_velocity = ratio.max_velocity * speed_mul * f_cheat;
+  let target_abs = abs_f32(target_velocity);
+  let accel: F32 = if target_abs != 0.0 {
+    (target_velocity - f_velocity) * (t.engine_acceleration * accel_mul) / target_abs
+  } else { 0.0 };
+  if abs_f32(f_velocity) < abs_f32(ratio.max_velocity * f_cheat) {
+    gas_pedal * accel * time_step
+  } else {
+    0.0
+  }
+}

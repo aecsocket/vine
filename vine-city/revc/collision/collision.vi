@@ -1,24 +1,30 @@
-/// Collision/contact subset for the reVC Vine free-roam slice.
+/// reVC `collision/Collision.cpp` subset: collision world placements and
+/// ray/sphere/ground queries.
 ///
-/// Contract shared by vehicle/player/weapon/camera/integration workstreams:
-///  - CollisionDB owns parsed COL model payloads keyed by model name.
-///  - CollisionWorld owns map placements (model index + world Mat4) plus
+/// Contract:
+///  - `CollisionWorld` owns map placements (model index + world Mat4) plus
 ///    optional synthetic box colliders for contact tests/fallback.
-///  - ground_z returns the highest supporting solid top under (x,y) reachable
-///    from from_z within max_drop.
-///  - line returns the nearest segment hit (t in [0,1]) with outward normal.
-///  - sphere returns penetration response for a vertical capsule vs solids:
+///  - `ground_z` returns the highest supporting solid top under (x,y)
+///    reachable from from_z within max_drop.
+///  - `line` returns the nearest segment hit (t in [0,1]) with outward normal.
+///  - `sphere` returns penetration response for a vertical capsule vs solids:
 ///    hit=true, distance=penetration depth, normal=push-out direction,
 ///    point=closest surface point.
 ///
-/// Real `.col` files are parsed through `#librw::plugins::geoplg`
-/// (`parse_col_file`, with a tolerant per-entry fallback for malformed streams
-/// such as the version-stamped `peds.col`).  The collision query code follows
-/// reVC's `CCollision` model-space approach: transform the query into model
-/// space with the inverse placement matrix, test model spheres/boxes/triangles,
-/// then transform the hit point/normal back to world space.
+/// Parsed COL models live in `col_model.vi` (ColModel.cpp) and
+/// `col_store.vi` (ColStore.cpp); both are re-exported here so existing
+/// `#revc::collision::{...}` imports stay stable.
 ///
 /// Pure library code: no &IO, no file loading, no kernel/threads/globals.
+pub mod col_model;
+pub mod col_store;
+
+pub use col_model::CollisionModel;
+pub use col_store::{
+  CollisionDB, collision_db_new, collision_db_add_col_file,
+  collision_db_find, collision_db_count,
+};
+
 use #root::data::Array;
 use #root::data::Map;
 use #hivm::buffer::Buffer;
@@ -31,7 +37,6 @@ use #librw::gta::text::ascii_lower;
 use #librw::plugins::geoplg::{CColModel, parse_col_file, parse_col_model};
 use #librw::plugins::stream::{ld_u32, ld_u8};
 
-const COL_IDENT: N32 = 0x4C4C4F43; // 'COLL' little-endian
 const EPS: F32 = 0.000001;
 
 pub struct* CollisionHit(pub {
@@ -161,114 +166,8 @@ fn local_normal_to_world(&inv: &Mat4, n: Vec3) -> Vec3 {
 }
 
 // ---------------------------------------------------------------------------
-// CollisionDB: parsed COL models
+// CollisionWorld: synthetic boxes + placed COL instances
 // ---------------------------------------------------------------------------
-
-pub struct* CollisionModel(pub {
-  name: String,
-  name_lower: String,
-  model: CColModel,
-});
-
-pub struct* CollisionDB(pub {
-  models: Array[CollisionModel],
-  by_name: Map[String, I32],
-});
-
-pub fn collision_db_new() -> CollisionDB {
-  CollisionDB({
-    models: Array::empty,
-    by_name: Map::empty,
-  })
-}
-
-fn db_push_model(&db: &CollisionDB, name: String, model: CColModel) {
-  let lower = ascii_lower(name);
-  let idx = db.models.len() as I32;
-  db.models.push_back(CollisionModel({ name, name_lower: lower, model }));
-  let _ = db.by_name.insert(lower, idx);
-}
-
-fn col_name_at(&b: &Buffer, off: N32) -> String {
-  let chars = [];
-  let k = 0;
-  let stop = false;
-  while k < 24 and !stop {
-    let c = ld_u8(&b, off + k);
-    if c == 0 { stop = true; } else { chars.push_back(c as Char); k += 1; }
-  }
-  chars as String
-}
-
-pub fn collision_db_add_col_file(&db: &CollisionDB, &buf: &Buffer, len: N32) -> N32 {
-  if len < 8 { return 0; }
-  let added: N32 = 0;
-  // Fast path: complete well-formed stream through geoplg.
-  match parse_col_file(&buf, 0, len) {
-    Ok(entries) {
-      let i = 0;
-      while i < entries.len() {
-        let e = entries.get(i).assume();
-        db_push_model(&db, e.name, e.model);
-        added += 1;
-        i += 1;
-      }
-      return added;
-    }
-    Err(_) { }
-  }
-  // Tolerant fallback for a stream with a damaged entry/header (e.g. the
-  // version-stamped peds.col).  Only enter it if the buffer starts with COLL.
-  if ld_u32(&buf, 0) != COL_IDENT {
-    return 0;
-  }
-  let mut_p = 0;
-  while mut_p + 8 <= len {
-    if ld_u32(&buf, mut_p) != COL_IDENT {
-      // Resync to the next COLL header (byte scan; col files are small).
-      let mut_found = false;
-      while mut_p + 8 <= len and !mut_found {
-        mut_p += 1;
-        if ld_u32(&buf, mut_p) == COL_IDENT {
-          mut_found = true;
-        }
-      }
-      if !mut_found { mut_p = len; }
-    } else {
-      let size = ld_u32(&buf, mut_p + 4);
-      if size < 24 or mut_p + 8 + size > len {
-        mut_p += 1;
-      } else {
-        let name = col_name_at(&buf, mut_p + 8);
-        let mstart = mut_p + 32;
-        let mend = mut_p + 8 + size;
-        match parse_col_model(&buf, mstart, mend) {
-          Ok(model) {
-            db_push_model(&db, name, model);
-            added += 1;
-            mut_p = mend;
-          }
-          Err(_) {
-            mut_p += 1;
-          }
-        }
-      }
-    }
-  }
-  added
-}
-
-pub fn collision_db_find(&db: &CollisionDB, name: String) -> I32 {
-  let lower = ascii_lower(name);
-  match db.by_name.get(&lower) {
-    Some(idx) { idx }
-    None() { -1 }
-  }
-}
-
-pub fn collision_db_count(&db: &CollisionDB) -> N32 {
-  db.models.len()
-}
 
 // ---------------------------------------------------------------------------
 // CollisionWorld: synthetic boxes + placed COL instances
