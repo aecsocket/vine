@@ -115,6 +115,14 @@ expansion. See `slop/REVC_PARITY_FIX_R3_RESOLUTION.md` and
 `slop/REVC_PARITY_FIX_R3_*.md`. Freeroam golden hash is now intentionally
 `850149922`; slice stays `1848565296`.
 
+Final round-3 merged-tree verification at `ee5b1c5a`: all 16
+`tests_parity_*.vi` suites + `tests_hud_assets` + `tests_runtime_integration` +
+`tests_play_input` pass; `run.py` 45/45 PASS (`1848565296`);
+`run_freeroam.py` 78/78 PASS (`850149922`); headless Ocean Beach quick-launch
+rc=0 with 64 radar tiles, 20 weapon icons, `text=true`, `script_blips=0`,
+`play_first_frame pixels=58026 tris=43154 vis=84 status=0`,
+`ALL_REVC_PLAY ok=true`.
+
 ### Audit round-2 fix wave
 
 A follow-up audit (`slop/REVC_PARITY_AUDIT_ROUND2.md`) verified round-1 fixes

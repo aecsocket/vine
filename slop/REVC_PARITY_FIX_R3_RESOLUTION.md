@@ -40,5 +40,15 @@ vehicle physics). Base: `exp/revc-parity` @ `b7cc86c5`.
 - All 16 `tests_parity_*.vi` suites, `tests_hud_assets.vi`,
   `tests_runtime_integration.vi`, and `tests_play_input.vi` pass on merged tip
   `ee5b1c5a` (log evidence recorded in `slop/REVC_PARITY.md` §0).
-- Full `run.py`, `run_freeroam.py`, and Ocean Beach quick-launch rerun on final
-  merged tip: results appended below on completion.
+- Full `run.py` on final merged tip `ee5b1c5a` (note commit `f9a9dc42`):
+  **45/45 PASS**, `slice.golden_hash obs=1848565296 exp=1848565296`;
+  `slice.script_started cmds=12 unsupported=16712` (expanded script runtime
+  executes real startup commands).
+- Full `run_freeroam.py` on final merged tip: **78/78 PASS**, all suites green,
+  `gameplay.golden_hash obs=850149922 exp=850149922` (intentional round-3
+  vehicle physics update).
+- Headless Ocean Beach quick-launch on final merged tip
+  (`--headless --max-presents 4 --quick-launch ocean-beach`): rc=0,
+  `play_hud radar_tiles=64 count=64 weapon_icons=20 colt45_icon=true text=true`,
+  `play_first_frame pixels=58026 tris=43154 vis=84 status=0`,
+  `play_end ticks=4 frames=4 ... script_blips=0`, `ALL_REVC_PLAY ok=true`.
