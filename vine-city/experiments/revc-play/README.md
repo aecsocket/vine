@@ -26,6 +26,32 @@ playing.
 python3 vine-city/experiments/revc-play/run_play.py
 ```
 
+### Quick launch (parity branch)
+
+The parity branch exposes a documented quick-launch path that jumps straight
+into the map with the player on foot at Ocean Beach and a parked/driveable
+Infernus directly in front of them, bypassing any main-menu/frontend flow
+(there is no main menu in the play scenario yet):
+
+```sh
+# default: Ocean Beach quick launch (player (485,-115) facing +Y,
+# Infernus 5 m ahead at (485,-110); ground z ~= 9.5295)
+python3 vine-city/experiments/revc-play/run_play.py
+python3 vine-city/experiments/revc-play/run_play.py --quick-launch ocean-beach
+
+# legacy V0 slice spawn in Littleha (player (-1080,-550), car (-1080,-540))
+python3 vine-city/experiments/revc-play/run_play.py --spawn littleha
+```
+
+Spawn presets live in `spawn_presets.vi` (single source of truth for player
+and car coordinates/headings); `run_play.py` forwards `--spawn <preset>` to
+`play.vi` through HIVM's generic trailing guest arguments (`hivm ... -- ...`,
+read by `io.args()` in Vine). `play_spawn preset=...` and `play_ready
+preset=...` in the console report the active preset and ground height. The
+Ocean Beach preset is verified to load the visible road/ground tile, nearby
+buildings/palms and collision (`sectors=6 col_active=122`) with the existing
+55 m streaming radius (`play_first_frame ... status=0`).
+
 By default this opens a decorated 640x360 window (`320x180` framebuffer
 scaled 2x).  Resolution is controlled in one place — the runner's
 `--width`/`--height` flags; `play.vi` reads the actual dimensions from the
@@ -110,21 +136,26 @@ Quick controls (also printed when the scene becomes ready):
 | `R` | reload |
 | Escape | close window and quit |
 
-Spawn: player on foot at `(-1080,-550)` beside the parked Infernus at
-`(-1080,-540)` in Littleha. Press `F`/Enter to get in; `WASD` drive; `F`/Enter
-to get out.
+Spawn: default quick launch is Ocean Beach — player on foot at
+`(485,-115)` facing the parked Infernus 5 m ahead at `(485,-110)` on the
+beach road (verified collision ground z ~= 9.5295, clear 0.45 m capsule at
+player/car and ±5 m, visible road/sidewalk/hotel/palms in the opening frame).
+Use `--spawn littleha` for the legacy Littleha spawn: player `(-1080,-550)`
+beside the Infernus at `(-1080,-540)`. Press `F`/Enter to get in; `WASD`
+drive; `F`/Enter to get out.
 
 ## Tests
 
 ```sh
 ./target/release/hivm vine-city/experiments/revc-play/tests_play_input.vi \
   --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm --lib vine-city/kernel \
-  --lib play_input=vine-city/experiments/revc-play/play_input.vi --headless
+  --lib play_input=vine-city/experiments/revc-play/play_input.vi \
+  --lib spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi --headless
 ```
 
 Covers key/mouse event decoding, one-shot action edges, mouse delta
-accumulation, cap ring overflow counters, and `pad_from_input` /
-`ped_from_input` mapping.
+accumulation, cap ring overflow counters, `pad_from_input` / `ped_from_input`
+mapping, and Ocean Beach/Littleha spawn preset lookup.
 
 Rust host tests (`InputFeed`, key map, window input pump, loading progress
 state/bar/stage text):
@@ -136,7 +167,10 @@ cargo test --release -p hivm --lib
 ## Files
 
 - `play.vi` — interactive full-city free-roam scenario (capability input +
-  display/surface present + native backend selector).
+  display/surface present + native backend selector + quick-launch spawn
+  argument parsing).
+- `spawn_presets.vi` — pure spawn preset table (`ocean-beach` default,
+  `littleha` legacy) shared by `play.vi` and tests.
 - `play_input.vi` — pure input decoder and reVC `Pad`/`PedInput` builders
   over `#hivm::caps::{Keyboard, Mouse}` rings.
 - `tests_play_input.vi` — deterministic input mapping checks.
@@ -151,5 +185,6 @@ cargo test --release -p hivm --lib
   constants), `hivm/src/display.rs` (single-present polling per loop so
   input edges are never skipped; `WindowUpdate` loading -> first-present state
   machine) and `hivm/src/main.rs` (`--title`, `--windowed`, `--scale`,
-  `--max-presents`, `--no-loading-screen`, `--loading-message`; progress state
-  shared between window loop and IVM worker, also registered in headless).
+  `--max-presents`, `--no-loading-screen`, `--loading-message`, plus generic
+  trailing guest `args` forwarded via `io.args()`; progress state shared
+  between window loop and IVM worker, also registered in headless).

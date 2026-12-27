@@ -62,6 +62,10 @@ struct Cli {
   /// Message shown on the loading screen while startup runs.
   #[arg(long, default_value_t = loading::DEFAULT_MESSAGE.to_string())]
   loading_message: String,
+  /// Trailing script arguments, forwarded to the guest via `io.args()`.
+  /// Pass them after `--` (e.g. `hivm play.vi ... -- --spawn ocean-beach`).
+  #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+  args: Vec<String>,
 }
 
 fn root_source() -> PathBuf {
@@ -137,8 +141,8 @@ fn run_headless(
   compile_ms: Option<f64>,
   process_start: Instant,
   workers: usize,
+  args: &'static [String],
 ) -> Result<()> {
-  let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
   let buffers = BufferRuntime::new();
   let progress = loading::LoadingProgress::new();
@@ -199,8 +203,10 @@ fn main() -> Result<()> {
   let mut config = display::DisplayConfig::new(width, height, cli.headless, cli.screenshot.clone())
     .with_max_presents(cli.max_presents);
 
+  let guest_args: &'static [String] = Box::leak(cli.args.clone().into_boxed_slice());
+
   if cli.headless {
-    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers)?;
+    run_headless(&mut table, &nets, config, cli.bench_raw.clone(), compile_ms, process_start, workers, guest_args)?;
     return Ok(());
   }
 
@@ -233,7 +239,7 @@ fn main() -> Result<()> {
   config = config.with_window(tx_window_command);
 
   let worker = thread::spawn(move || {
-    let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
+    let args = guest_args;
     let buffers = BufferRuntime::new();
     let mut heap = Heap::new();
     let mut ivm = IVM::new();

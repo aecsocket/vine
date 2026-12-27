@@ -27,13 +27,21 @@ EXPECTED_LAYOUT = [
     "revc.vi",
     "math/math.vi", "math/vector.vi", "math/matrix.vi", "math/placeable.vi",
     "core/core.vi", "core/timer.vi", "core/clock.vi", "core/pad.vi",
-    "core/pools.vi", "core/world.vi", "core/camera.vi", "core/streaming.vi",
+    "core/pools.vi", "core/world.vi", "core/camera.vi", "core/cam.vi",
+    "core/streaming.vi",
     "control/control.vi", "control/script.vi",
-    "vehicles/vehicles.vi", "vehicles/vehicle.vi",
-    "collision/collision.vi",
-    "peds/peds.vi", "peds/ped.vi",
-    "weapons/weapons.vi", "weapons/weapon.vi",
-    "renderer/renderer.vi", "renderer/hud.vi",
+    "vehicles/vehicles.vi", "vehicles/transmission.vi",
+    "vehicles/handling_mgr.vi", "vehicles/vehicle.vi",
+    "vehicles/automobile.vi",
+    "collision/collision.vi", "collision/col_model.vi", "collision/col_store.vi",
+    "peds/peds.vi", "peds/ped.vi", "peds/player_ped.vi",
+    "weapons/weapons.vi", "weapons/weapon.vi", "weapons/weapon_info.vi",
+    "renderer/renderer.vi", "renderer/hud.vi", "renderer/radar.vi",
+    "renderer/font.vi", "renderer/draw.vi",
+    "entities/entities.vi", "entities/entity.vi", "entities/physical.vi",
+    "modelinfo/modelinfo.vi", "modelinfo/base_model_info.vi",
+    "modelinfo/model_info.vi",
+    "buildings/buildings.vi", "buildings/building.vi",
 ]
 
 UNIT_MARKERS = [
@@ -48,6 +56,7 @@ UNIT_MARKERS = [
     ("tests_camera", "ALL_REVC_CAMERA_TESTS ok=true"),
     ("tests_assets", "ALL_REVC_ASSET_TESTS ok=true"),
     ("tests_streaming", "ALL_REVC_STREAMING_TESTS ok=true"),
+    ("tests_parity_modules", "ALL_REVC_PARITY_MODULE_TESTS ok=true"),
     ("freeroam", "ALL_REVC_FREEROAM ok=true"),
 ]
 

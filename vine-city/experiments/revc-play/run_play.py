@@ -40,6 +40,7 @@ BASE_ARGS = [
     "--lib", "native_backend=vine-city/experiments/revc-render-backend/native_backend",
     "--lib", "backend_select=vine-city/experiments/revc-render-backend/select_native.vi",
     "--lib", "play_input=vine-city/experiments/revc-play/play_input.vi",
+    "--lib", "spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi",
 ]
 
 
@@ -55,10 +56,24 @@ def main() -> int:
     ap.add_argument("--screenshot", help="optional frame screenshot prefix/path for headless runs")
     ap.add_argument("--no-loading-screen", action="store_true", help="disable the host loading screen before first frame")
     ap.add_argument("--loading-message", help="custom message shown on the loading screen")
+    ap.add_argument(
+        "--spawn", choices=["ocean-beach", "littleha"], default=None,
+        help="spawn preset (default: ocean-beach)",
+    )
+    ap.add_argument(
+        "--quick-launch", nargs="?", const="ocean-beach",
+        choices=["ocean-beach", "littleha"], default=None,
+        help="quick-launch preset bypassing menus (default: ocean-beach)",
+    )
     args, extra = ap.parse_known_args()
     if not HV.exists():
         print(f"missing {HV}; run: cargo build --release --bin hivm", file=sys.stderr)
         return 2
+    if args.spawn is not None and args.quick_launch is not None and args.spawn != args.quick_launch:
+        ap.error("--spawn and --quick-launch disagree")
+    spawn = args.quick_launch if args.quick_launch is not None else args.spawn
+    if spawn is None:
+        spawn = "ocean-beach"
     cmd = [
         str(HV), *BASE_ARGS,
         "--width", str(args.width), "--height", str(args.height),
@@ -78,7 +93,7 @@ def main() -> int:
             cmd += ["--loading-message", args.loading_message]
     if args.max_presents > 0:
         cmd += ["--max-presents", str(args.max_presents)]
-    cmd += extra
+    cmd += ["--", "--spawn", spawn, *extra]
     print("+", " ".join(cmd), flush=True)
     return subprocess.run(cmd, cwd=ROOT).returncode
 
