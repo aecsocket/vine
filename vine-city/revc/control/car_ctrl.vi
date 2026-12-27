@@ -33,6 +33,10 @@ use #revc::math::{
   sin_f32, cos_f32, atan2_f32, PI, TWO_PI, HALF_PI,
 };
 use #revc::collision::collision_dist_to_line;
+use #revc::peds::ped::{
+  Ped, ped_new, ped_set_ped_state, ped_set_model_index,
+};
+use #revc::peds::ped_type::{PedTypeTable, ped_type_table_new};
 use #revc::core::pools::{
   Pool, pool_new, pool_alloc_slot, pool_free_slot, pool_handle_for_slot,
   pool_slot_for_handle, pool_slot_get, pool_entry, pool_used_count,
@@ -288,40 +292,64 @@ pub fn car_occupant_new(handle: I32) -> CarOccupant {
 }
 
 /// Explicit ped pool/context replacing CPopulation::AddPedInCar and the ped
-/// CPool.  Allocation returns real CPool handles ((slot << 8) | id7) and
-/// records attachment state (vehicle handle, seat, in_vehicle, ped_state).
-/// The four metadata fields are callback-as-data for spawn selection; real
-/// ped entity creation is the caller's hook (documented in slop note).
+/// CPool.  `peds` is a real `Pool[Ped]` (CPool<CPed> equivalent) and handles
+/// are the real CPool handles `(slot << 8) | id7`; one shared instance gives
+/// globally unique ped handles across all vehicles.  `occupants` mirrors the
+/// attachment metadata for each ped slot (vehicle, seat, state, model/type,
+/// objective/timers) and is kept in sync with the live `Ped` record.
 pub struct* ControlPedPool(pub {
-  pool: Pool[CarOccupant],
+  peds: Pool[Ped],
+  occupants: Array[CarOccupant],
+  types: PedTypeTable,
   driver_ped_type: N32,
   driver_model: I32,
   passenger_ped_type: N32,
   passenger_model: I32,
+  next_seed: N32,
 });
 
 pub fn control_ped_pool_new(size: N32) -> ControlPedPool {
+  let types = ped_type_table_new();
+  let initial = ped_new(PEDTYPE_CIVMALE, 0, &types);
+  let occupants: Array[CarOccupant] = Array::new(size, car_occupant_new(-1));
   ControlPedPool({
-    pool: pool_new(size, car_occupant_new(-1)),
+    peds: pool_new(size, initial),
+    occupants,
+    types,
     driver_ped_type: PEDTYPE_CIVMALE,
     driver_model: -1,
     passenger_ped_type: PEDTYPE_CIVMALE,
     passenger_model: -1,
+    next_seed: 1,
   })
 }
 
 pub fn control_ped_pool_used(&pool: &ControlPedPool) -> N32 {
-  pool_used_count(&pool.pool)
+  pool_used_count(&pool.peds)
 }
 
+/// Allocate a real Ped entity in the shared pool and mirror its attachment
+/// metadata.  Returns the CPool handle, or -1 when the ped pool is exhausted.
 pub fn control_ped_pool_alloc(
   &pool: &ControlPedPool,
   vehicle_handle: I32, seat: I32, is_player: Bool,
   ped_type: N32, model_index: I32,
 ) -> I32 {
-  let slot = pool_alloc_slot(&pool.pool);
+  let slot = pool_alloc_slot(&pool.peds);
   if slot < +0 { return -1; }
-  let handle = pool_handle_for_slot(&pool.pool, slot);
+  let handle = pool_handle_for_slot(&pool.peds, slot);
+  let seed = pool.next_seed;
+  pool.next_seed = seed + 1;
+  let mut_ped = ped_new(ped_type, seed, &pool.types);
+  ped_set_model_index(&mut_ped, model_index);
+  mut_ped.ped_type = ped_type;
+  mut_ped.my_vehicle = vehicle_handle;
+  mut_ped.in_vehicle = true;
+  mut_ped.render_ped_in_car = true;
+  mut_ped.objective = OBJECTIVE_NONE;
+  mut_ped.pg2.leave_car_timer = 0;
+  mut_ped.pg0.miami_vice_cop = false;
+  ped_set_ped_state(&mut_ped, PED_DRIVING);
   let occ = car_occupant_new(handle);
   occ.vehicle_handle = vehicle_handle;
   occ.seat = seat;
@@ -331,33 +359,59 @@ pub fn control_ped_pool_alloc(
   occ.ped_type = ped_type;
   occ.model_index = model_index;
   occ.render_ped_in_car = true;
-  pool.pool.entries.at(slot as N32).assume().* = occ;
+  pool.peds.entries.at(slot as N32).assume().* = mut_ped;
+  pool.occupants.at(slot as N32).assume().* = occ;
   handle
 }
 
 pub fn control_ped_pool_get(&pool: &ControlPedPool, handle: I32) -> Option[CarOccupant] {
-  let slot = pool_slot_for_handle(&pool.pool, handle);
+  let slot = pool_slot_for_handle(&pool.peds, handle);
   if slot < +0 { return None(); }
-  pool_slot_get(&pool.pool, slot)
+  Some(pool.occupants.get(slot as N32).assume())
+}
+
+/// Return the live CPed entity stored at a handle from this ped pool.
+pub fn control_ped_pool_get_ped(&pool: &ControlPedPool, handle: I32) -> Option[Ped] {
+  let slot = pool_slot_for_handle(&pool.peds, handle);
+  if slot < +0 { return None(); }
+  pool_slot_get(&pool.peds, slot)
 }
 
 pub fn control_ped_pool_slot(&pool: &ControlPedPool, handle: I32) -> I32 {
-  pool_slot_for_handle(&pool.pool, handle)
+  pool_slot_for_handle(&pool.peds, handle)
 }
 
 pub fn control_ped_pool_release(&pool: &ControlPedPool, handle: I32) -> Bool {
-  let slot = pool_slot_for_handle(&pool.pool, handle);
+  let slot = pool_slot_for_handle(&pool.peds, handle);
   if slot < +0 { return false; }
-  pool_free_slot(&pool.pool, slot);
-  pool.pool.entries.at(slot as N32).assume().* = car_occupant_new(-1);
+  let old = pool.peds.entries.get(slot as N32).assume();
+  old.my_vehicle = -1;
+  old.in_vehicle = false;
+  old.render_ped_in_car = true;
+  ped_set_ped_state(&old, PED_IDLE);
+  pool.peds.entries.at(slot as N32).assume().* = old;
+  pool.occupants.at(slot as N32).assume().* = car_occupant_new(-1);
+  pool_free_slot(&pool.peds, slot);
   true
 }
 
-/// Write an updated occupant record back into its ped pool slot.
+/// Write an updated occupant record into its slot and mirror the attachment
+/// state onto the live Ped entity (vehicle/seat/state/type/model/flags).
 pub fn control_ped_pool_update(&pool: &ControlPedPool, &occ: &CarOccupant) {
-  let slot = pool_slot_for_handle(&pool.pool, occ.handle);
+  let slot = pool_slot_for_handle(&pool.peds, occ.handle);
   if slot >= +0 {
-    pool.pool.entries.at(slot as N32).assume().* = occ;
+    pool.occupants.at(slot as N32).assume().* = occ;
+    let p = pool.peds.entries.get(slot as N32).assume();
+    p.ped_type = occ.ped_type;
+    ped_set_model_index(&p, occ.model_index);
+    p.my_vehicle = occ.vehicle_handle;
+    p.in_vehicle = occ.in_vehicle;
+    p.render_ped_in_car = occ.render_ped_in_car;
+    p.objective = occ.objective;
+    p.pg2.leave_car_timer = occ.leave_car_timer;
+    p.pg0.miami_vice_cop = occ.miami_vice_cop;
+    ped_set_ped_state(&p, occ.ped_state);
+    pool.peds.entries.at(slot as N32).assume().* = p;
   }
 }
 

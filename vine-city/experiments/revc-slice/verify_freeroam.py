@@ -21,10 +21,14 @@ OUT = HERE / "out"
 GTVC = ROOT / "vine-city/references/gtavc"
 LIB = ROOT / "vine-city/revc"
 CLEAR_RGB = (0x9F, 0xC5, 0xE8)
-# Measured free-roam scenario state hash at branch base f8bdfd02 (before HUD
-# wiring; identical with authentic HUD tiles/icon rendering). The earlier
-# 249653925 value predated the merged car/ped/camera parity branches.
-GOLDEN_FREEROAM_HASH = 3887357173
+# Measured free-roam scenario state hash. Previous values: 249653925 (pre
+# car/ped/camera parity), 3887357173 (base f8bdfd02 + HUD wiring). Updated in
+# round-2 vehicles parity because CAutomobile/CPhysical physics now uses
+# reference ProcessControl order (gravity+ApplyAirResistance -> sequential
+# spring/damper -> transmission -> biased ProcessWheel) and strict vertical
+# wheel ground/surface casts, which deliberately changes the driven trajectory
+# while preserving deterministic reproducibility.
+GOLDEN_FREEROAM_HASH = 1392906524
 
 EXPECTED_LAYOUT = [
     "revc.vi",
