@@ -76,7 +76,15 @@ pub use #revc::peds::ped_type::{
 use #revc::peds::ped_ik::{
   PedIK, ped_ik_new, ped_ik_get_flag, ped_ik_set_flag,
   ped_ik_look_in_direction, ped_ik_look_at_position, ped_ik_restore_look_at,
+  ped_ik_apply_pose,
   LOOKAROUND_HEAD_ONLY, GUN_POINTED_SUCCESSFULLY, AIMS_WITH_ARM,
+};
+use #revc::animation::anim_blend_clump_data::AnimBlendClumpData;
+use #revc::control::path_find::{
+  PathFindState, PATH_PED, path_find_find_next_node_wandering,
+  path_find_take_width_into_account_for_wandering,
+  path_find_test_for_ped_traffic_light, path_find_test_crosses_road,
+  path_node_get_position,
 };
 use #revc::weapons::weapon::{
   WeaponState, weapon_state_new, weapon_state_give, weapon_state_select_slot,
@@ -761,6 +769,7 @@ pub struct* PedNearInfo(pub {
   weapon_type: N32,
   threat_entity: I32,
   head_above_neg03: Bool,
+  line_ok: Bool, // world line-of-sight hook for OurPedCanSeeThisOne
 });
 
 // Static CPed configuration/cheats (replaces CPed::static fields).
@@ -1484,6 +1493,7 @@ pub fn ped_near_info_from_ped(&other: &Ped, handle: I32) -> PedNearInfo {
     threat_entity: other.threat_entity,
     head_above_neg03: !(other.pg1.ped_state == PED_DEAD or other.pg1.ped_state == PED_FALL
       or other.pg1.ped_state == PED_GETUP or other.pg1.ped_state == PED_DIE),
+    line_ok: true,
   })
 }
 
@@ -1639,16 +1649,95 @@ pub fn ped_set_stored_state(&p: &Ped) {
   }
 }
 
-/// SetWanderPath simplified at the path-find boundary: sets wander state and
-/// movement; path node selection itself is deferred to the CPathFind port
-/// (caller may set next_path_node/last_path_node explicitly).
+/// CPathFind-backed FindNextNodeWandering wrapper for Ped.cpp SetWanderPath /
+/// WanderPath.  Returns (-1, 0) when the path store has no ped nodes or the
+/// returned index is outside the loaded node range.
+fn ped_find_next_wander_node(
+  &p: &Ped,
+  &pf: &PathFindState,
+  last_node: I32,
+  cur_dir: N32,
+  los_clear: Bool,
+) -> (I32, N32) {
+  if pf.num_path_nodes <= pf.num_car_path_nodes { return (-1, 0); }
+  let safe_last = if last_node >= +0 and last_node < pf.num_path_nodes { last_node } else { -1 };
+  let res = path_find_find_next_node_wandering(
+    &pf, PATH_PED, ped_pos(&p), safe_last, cur_dir, los_clear,
+  );
+  if res.0 < +0 or res.0 >= pf.num_path_nodes { (-1, 0) } else { res }
+}
+
+/// Reference `CPed::SetWanderPath` path-node search/retry with an explicit
+/// CPathFind store.  `los_clear` is the world line-of-sight query hook for
+/// `CWorld::GetIsLineOfSightClear` inside FindNextNodeWandering.
+/// `time_ms` is used when SetIdle() assigns the wait timer.
+pub fn ped_set_wander_path_with_paths(
+  &p: &Ped,
+  path_state_dest: I32,
+  &rng: &PedRng,
+  &pf: &PathFindState,
+  time_ms: N32,
+  los_clear: Bool,
+) -> Bool {
+  if ped_is_player(&p) { return false; }
+  if ped_is_ped_in_control(&p) {
+    if p.kinda_stay_in_same_place {
+      ped_set_idle(&p, time_ms, &rng);
+      return false;
+    }
+    // Reference quirk: m_nPathDir is assigned the incoming argument before
+    // pathStateDest is randomized, and the retry loop compares against the
+    // randomized local value.
+    let mut_path_state_dest = path_state_dest;
+    p.pg1.path_dir = path_state_dest;
+    if path_state_dest == +0 {
+      mut_path_state_dest = ped_rng_range_i32(&rng, +1, +7);
+    }
+    let first = ped_find_next_wander_node(
+      &p, &pf, p.pg1.last_path_node, p.pg1.path_dir as N32, los_clear,
+    );
+    p.pg1.next_path_node = first.0;
+    let mut_next_state: N32 = first.1;
+    let mut_tries = 0;
+    while p.pg1.next_path_node < +0 and mut_tries < 8 {
+      p.pg1.path_dir = (p.pg1.path_dir + +1) % +8;
+      if p.pg1.path_dir == mut_path_state_dest {
+        ped_clear_all(&p);
+        ped_set_idle(&p, time_ms, &rng);
+        return false;
+      }
+      let res = ped_find_next_wander_node(
+        &p, &pf, p.pg1.last_path_node, p.pg1.path_dir as N32, los_clear,
+      );
+      p.pg1.next_path_node = res.0;
+      mut_next_state = res.1;
+      mut_tries += 1;
+    }
+    if p.pg1.next_path_node < +0 {
+      ped_clear_all(&p);
+      ped_set_idle(&p, time_ms, &rng);
+      return false;
+    }
+    p.pg1.path_dir = mut_next_state as I32;
+    ped_set_ped_state(&p, PED_WANDER_PATH);
+    ped_set_move_state(&p, PEDMOVE_WALK);
+    p.is_running = false;
+    true
+  } else {
+    p.pg1.path_dir = path_state_dest;
+    p.pg0.start_wander_path_on_foot = true;
+    false
+  }
+}
+
+/// Compatibility wrapper for callers without a CPathFind store.  Preserves
+/// the previous pathless state transition behaviour; fix-integrated callers
+/// use `ped_set_wander_path_with_paths`.
 pub fn ped_set_wander_path(&p: &Ped, path_state_dest: I32, &rng: &PedRng) -> Bool {
   if ped_is_player(&p) { return false; }
   if ped_is_ped_in_control(&p) {
     if p.kinda_stay_in_same_place {
-      p.pg1.wait_timer = p.pg1.wait_timer; // no-op; SetIdle below handles state
-      ped_set_ped_state(&p, PED_IDLE);
-      ped_set_move_state(&p, PEDMOVE_STILL);
+      ped_set_idle(&p, 0, &rng);
       return false;
     }
     let mut_dir = path_state_dest;
@@ -1663,6 +1752,128 @@ pub fn ped_set_wander_path(&p: &Ped, path_state_dest: I32, &rng: &PedRng) -> Boo
     p.pg0.start_wander_path_on_foot = true;
     false
   }
+}
+
+/// Local SetWaitState timing subset used by WanderPath.  Mirrors the wait
+/// states the reference sets from WanderPath (doubleback, traffic light,
+/// cross road); ped_ai.vi owns the full generic SetWaitState entry point.
+fn ped_wander_set_wait_state(&p: &Ped, state: N32, time_ms: N32) {
+  if !ped_is_ped_in_control(&p) { return; }
+  if p.wait_state == 32 and state != WAITSTATE_FALSE { return; }
+  if state != p.wait_state { p.wait_state = WAITSTATE_FALSE; p.pg1.wait_timer = 0; }
+  p.wait_state = state;
+  if state == WAITSTATE_TRAFFIC_LIGHTS {
+    p.pg1.wait_timer = time_ms + 500;
+    ped_set_move_state(&p, PEDMOVE_STILL);
+  } else { if state == WAITSTATE_CROSS_ROAD {
+    p.pg1.wait_timer = time_ms + 1000;
+  } else { if state == WAITSTATE_DOUBLEBACK {
+    p.pg1.heading_rate = 0.0;
+    p.pg1.wait_timer = time_ms + 3500;
+  } else { if state == WAITSTATE_CROSS_ROAD_LOOK {
+    p.pg1.wait_timer = time_ms + 3000;
+  }}}}
+}
+
+/// Reference `CPed::WanderPath` with an explicit CPathFind store.
+/// `frame_counter` replaces CTimer::GetFrameCounter(); `skater_node_ok`
+/// supplies CPopulation::IsSkateable for the candidate node.  The reference
+/// Say(SOUND_PED_WAIT_DOUBLEBACK) audio queue hook is left to the caller
+/// (p.pg2.queued_sound / ped_chat::ped_say).
+pub fn ped_wander_path_with_paths(
+  &p: &Ped,
+  &rng: &PedRng,
+  &pf: &PathFindState,
+  time_ms: N32,
+  frame_counter: N32,
+  los_clear: Bool,
+  skater_node_ok: Bool,
+) {
+  if p.pg1.next_path_node < +0 or p.pg1.next_path_node >= pf.num_path_nodes {
+    ped_set_idle(&p, time_ms, &rng);
+    return;
+  }
+  if p.wait_state == WAITSTATE_FALSE {
+    if p.move_state == PEDMOVE_STILL or p.move_state == PEDMOVE_NONE {
+      ped_set_move_state(&p, PEDMOVE_WALK);
+    }
+  }
+  let next_node = pf.path_nodes.get(p.pg1.next_path_node as N32).assume();
+  let seek_xy = path_find_take_width_into_account_for_wandering(
+    &next_node, p.physical.entity.random_seed as N32,
+  );
+  p.pg1.seek_pos = vec3(seek_xy.x, seek_xy.y, seek_xy.z + 1.0);
+  let no_node: Option[Vec3] = None();
+  if !ped_seek(&p, no_node) { return; }
+
+  let previous_last = p.pg1.last_path_node;
+  let rand_val = ((p.physical.entity.random_seed as N32) + 3 * frame_counter) % 100;
+  let mut_dir_wouldnt_prefer = p.pg1.path_dir;
+  if mut_dir_wouldnt_prefer <= +3 { mut_dir_wouldnt_prefer += +4; }
+  else { mut_dir_wouldnt_prefer -= +4; }
+  let mut_node_wouldnt: I32 = -1;
+  let mut_dir_wouldnt2: N32 = 9;
+  let mut_dir_to_set: N32 = 9;
+  let mut_try_count: N32 = 0;
+  if rand_val <= 90 {
+    if rand_val > 80 { p.pg1.path_dir = (p.pg1.path_dir + +2) % +8; }
+  } else {
+    p.pg1.path_dir -= +2;
+    if p.pg1.path_dir < +0 { p.pg1.path_dir += +8; }
+  }
+  p.pg1.last_path_node = p.pg1.next_path_node;
+  let first = ped_find_next_wander_node(
+    &p, &pf, p.pg1.last_path_node, p.pg1.path_dir as N32, los_clear,
+  );
+  p.pg1.next_path_node = first.0;
+  mut_dir_to_set = first.1;
+  if p.stats_idx == PEDSTAT_SKATER and p.pg1.next_path_node >= +0 and !skater_node_ok {
+    p.pg1.next_path_node = -1;
+  }
+  while p.pg1.next_path_node < +0 {
+    mut_try_count += 1;
+    p.pg1.path_dir = (p.pg1.path_dir + +1) % +8;
+    if mut_try_count > 7 {
+      if mut_node_wouldnt < +0 {
+        ped_clear_all(&p);
+        ped_set_idle(&p, time_ms, &rng);
+        return;
+      }
+      p.pg1.next_path_node = mut_node_wouldnt;
+      mut_dir_to_set = mut_dir_wouldnt2;
+    } else {
+      let res = ped_find_next_wander_node(
+        &p, &pf, p.pg1.last_path_node, p.pg1.path_dir as N32, los_clear,
+      );
+      p.pg1.next_path_node = res.0;
+      mut_dir_to_set = res.1;
+      if p.pg1.next_path_node >= +0 {
+        if (mut_dir_to_set as I32) == mut_dir_wouldnt_prefer {
+          mut_node_wouldnt = p.pg1.next_path_node;
+          mut_dir_wouldnt2 = mut_dir_to_set;
+          p.pg1.next_path_node = -1;
+        }
+      }
+      if p.stats_idx == PEDSTAT_SKATER and p.pg1.next_path_node >= +0 and !skater_node_ok {
+        p.pg1.next_path_node = -1;
+      }
+    }
+  }
+  p.pg1.path_dir = mut_dir_to_set as I32;
+  let last = p.pg1.last_path_node;
+  let next = p.pg1.next_path_node;
+  if last == next {
+    p.pg1.next_path_node = previous_last;
+    ped_wander_set_wait_state(&p, WAITSTATE_DOUBLEBACK, time_ms);
+  } else { if last >= +0 and next >= +0
+    and path_find_test_for_ped_traffic_light(&pf, last, next) {
+    ped_wander_set_wait_state(&p, WAITSTATE_TRAFFIC_LIGHTS, time_ms);
+  } else { if last >= +0 and next >= +0
+    and path_find_test_crosses_road(&pf, last, next) {
+    ped_wander_set_wait_state(&p, WAITSTATE_CROSS_ROAD, time_ms);
+  } else { if next == previous_last {
+    ped_wander_set_wait_state(&p, WAITSTATE_DOUBLEBACK, time_ms);
+  }}}}
 }
 
 pub fn ped_set_idle(&p: &Ped, time_ms: N32, &rng: &PedRng) {
@@ -1885,6 +2096,19 @@ pub fn ped_move_head_to_look(
       ped_clear_look_flag(&p, time_ms);
     }
   }}
+}
+
+/// Apply the ped's PedIK orientations to the animation rig/clump frame
+/// rotations.  `mode` is one of the `ped_ik::PED_IK_POSE_*` constants.
+/// Mirrors CPedIK writing hanimFrame->q and flags bDontAcceptIKLookAts.
+pub fn ped_apply_ik_pose(
+  &p: &Ped,
+  &clump: &AnimBlendClumpData,
+  mode: N32,
+) -> Bool {
+  let applied = ped_ik_apply_pose(&p.ped_ik, &clump, mode);
+  if applied { p.pg0.dont_accept_ik_look_ats = true; }
+  applied
 }
 
 pub fn ped_set_aim_flag_entity(&p: &Ped, target: I32, target_pos: Vec3, time_ms: N32) {

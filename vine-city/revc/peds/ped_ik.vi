@@ -1,17 +1,31 @@
 /// reVC `peds/PedIK.cpp` / `PedIK.h` port: limb IK orientation state,
 /// movement rate clamping (`MoveLimb`), look-at and gun-pointing torso/arm
-/// solving, extract yaw/pitch helpers and restore logic.
+/// solving, extract yaw/pitch helpers, restore logic, and application of the
+/// solved orientations to the animation clump frame rotations.
 ///
-/// The animation/clump layer is not ported yet: instead of writing RtQuat
-/// values into `m_pFrames[]->hanimFrame->q`, the solver computes and stores
-/// the exact `LimbOrientation` values and returns whether the pose converged;
-/// callers/animation integration apply the resulting rotations.  Bone basis
-/// inputs (at/right/up vectors) are explicit parameters rather than global
-/// CPed frame pointers, so this module has no dependency on `ped.vi`.
+/// The solver stores the exact `LimbOrientation` values (and derived gun arm
+/// roll/axis state) and returns whether the pose converged.  The animation
+/// module now exists: `ped_ik_apply_pose` writes the reference RtQuatRotate
+/// sequences (replace/preconcat/postconcat, including frame flag updates)
+/// into `AnimBlendClumpData` frame `out_rot` outputs for the PED_MID, PED_HEAD,
+/// PED_UPPERARMR, PED_FOREARMR and PED_HANDR frames.  Bone basis inputs
+/// (at/right/up vectors) remain explicit parameters rather than global CPed
+/// frame pointers, so the solver stays decoupled from `ped.vi`.
 ///
 /// Pure library code: no host IO, no globals, no threads.
 use #revc::math::{
   Vec3, vec3, vec3_dot, atan2_f32, sin_f32, cos_f32, PI, HALF_PI, TWO_PI,
+};
+use #librw::plugins::math::{
+  Quat, quat_identity, quat_mult, quat_normalize, quat_rotation,
+  vec3 as rw_vec3,
+};
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, FRAME_IGNORE_ROTATION, anim_blend_clump_find_bone,
+};
+use #revc::animation::bones::{
+  convert_ped_node_to_bone_tag, PED_MID, PED_HEAD,
+  PED_UPPERARMR, PED_FOREARMR, PED_HANDR,
 };
 
 pub fn deg_to_rad(d: F32) -> F32 { d * (PI / 180.0) }
@@ -85,6 +99,13 @@ pub struct* PedIK(pub {
   flags: N32,
   // AnimBlendFrameData::IGNORE_ROTATION on PED_HEAD (was out-of-band bitmap).
   head_ignore_rotation: Bool,
+  // Pose-application state captured from PointGunInDirection(UsingArm):
+  // spine-derived torso gun axis, final upper-arm/hand rolls, and whether the
+  // forearm overwrite branch ran.
+  torso_gun_axis: Vec3,
+  upper_arm_roll: F32,
+  hand_roll: F32,
+  forearm_overwritten: Bool,
 });
 
 /// CPedIK::CPedIK: all limb orientations zero, flags 0.
@@ -96,6 +117,10 @@ pub fn ped_ik_new() -> PedIK {
     lower_arm_orient: limb_orientation_new(),
     flags: 0,
     head_ignore_rotation: false,
+    torso_gun_axis: vec3(0.0, 0.0, 1.0),
+    upper_arm_roll: 45.0,
+    hand_roll: 30.0,
+    forearm_overwritten: false,
   })
 }
 
@@ -187,11 +212,198 @@ pub fn ped_ik_move_limb(
   mut_result
 }
 
-/// RotateTorso quaternion write hook: in the reference this sets
-/// bDontAcceptIKLookAts on the ped.  Kept as an explicit flag update on IK.
+/// RotateTorso quaternion write hook compatibility entry: the actual frame
+/// rotation is applied by `ped_ik_apply_pose` (PED_IK_POSE_LOOK/RESTORE or
+/// PED_IK_POSE_TORSO).  `change_roll` is unused as in the reference.
 pub fn ped_ik_rotate_torso(&ik: &PedIK, _change_roll: Bool) {
-  ik.flags = ik.flags | 0; // orientation already stored in torso_orient
-  // Caller records bDontAcceptIKLookAts = true in animation application.
+  let _ = ik;
+}
+
+// ---------------------------------------------------------------------------
+// Animation frame / rig pose application (RtQuatRotate on hanimFrame->q)
+// ---------------------------------------------------------------------------
+
+// RenderWare combine-op values mirrored by #librw::base::Quat::rotate.
+const IK_COMBINE_REPLACE: N32 = 0;
+const IK_COMBINE_PRECONCAT: N32 = 1;
+const IK_COMBINE_POSTCONCAT: N32 = 2;
+
+pub const PED_IK_POSE_LOOK: N32 = 0;
+pub const PED_IK_POSE_GUN: N32 = 1;
+pub const PED_IK_POSE_RESTORE_LOOK: N32 = 2;
+pub const PED_IK_POSE_TORSO: N32 = 3;
+
+/// RtQuatRotate: degrees -> radians with the reference fake.cpp 3.14159
+/// constant, then RenderWare combine order (REPLACE/PRECONCAT/POSTCONCAT).
+fn ped_ik_rt_quat_rotate(
+  q: Quat,
+  axis_x: F32,
+  axis_y: F32,
+  axis_z: F32,
+  angle_degrees: F32,
+  combine_op: N32,
+) -> Quat {
+  let rad = angle_degrees / 180.0 * 3.14159;
+  let r = quat_rotation(rad, rw_vec3(axis_x, axis_y, axis_z));
+  if combine_op == IK_COMBINE_REPLACE { r }
+  else { if combine_op == IK_COMBINE_PRECONCAT { quat_mult(q, r) }
+  else { quat_mult(r, q) } }
+}
+
+fn ped_ik_find_node_frame(&clump: &AnimBlendClumpData, node: N32) -> I32 {
+  let bone = convert_ped_node_to_bone_tag(node);
+  if bone < +0 { -1 } else { anim_blend_clump_find_bone(&clump, bone) }
+}
+
+fn ped_ik_frame_rot(&clump: &AnimBlendClumpData, fi: I32) -> Quat {
+  if fi < +0 or (fi as N32) >= clump.frames.len() { quat_identity() }
+  else {
+    let &f = clump.frames.at(fi as N32).assume();
+    f.out_rot
+  }
+}
+
+fn ped_ik_write_frame_rot(
+  &clump: &AnimBlendClumpData,
+  fi: I32,
+  q: Quat,
+) {
+  if fi >= +0 and (fi as N32) < clump.frames.len() {
+    let &f = clump.frames.at(fi as N32).assume();
+    f.out_rot = quat_normalize(q);
+  }
+}
+
+fn ped_ik_set_frame_ignore_rotation(
+  &clump: &AnimBlendClumpData,
+  fi: I32,
+  on: Bool,
+) {
+  if fi >= +0 and (fi as N32) < clump.frames.len() {
+    let &f = clump.frames.at(fi as N32).assume();
+    if on { f.flag = f.flag | FRAME_IGNORE_ROTATION; }
+    else { f.flag = f.flag & (0xFFFFFFFF - FRAME_IGNORE_ROTATION); }
+  }
+}
+
+fn ped_ik_apply_torso_rot(&clump: &AnimBlendClumpData, mid: I32, &ik: &PedIK) {
+  let q0 = quat_identity();
+  let q1 = ped_ik_rt_quat_rotate(
+    q0, 1.0, 0.0, 0.0, rad_to_deg(ik.torso_orient.yaw), IK_COMBINE_REPLACE,
+  );
+  let q2 = ped_ik_rt_quat_rotate(
+    q1, 0.0, 0.0, 1.0, rad_to_deg(ik.torso_orient.pitch), IK_COMBINE_PRECONCAT,
+  );
+  ped_ik_write_frame_rot(&clump, mid, q2);
+}
+
+fn ped_ik_apply_head_look(
+  &clump: &AnimBlendClumpData,
+  head: I32,
+  &ik: &PedIK,
+  restore: Bool,
+) {
+  if restore {
+    let q0 = quat_identity();
+    let q1 = ped_ik_rt_quat_rotate(q0, 1.0, 0.0, 0.0,
+      rad_to_deg(ik.head_orient.yaw), IK_COMBINE_REPLACE);
+    let q2 = ped_ik_rt_quat_rotate(q1, 0.0, 0.0, 1.0,
+      rad_to_deg(ik.head_orient.pitch), IK_COMBINE_PRECONCAT);
+    ped_ik_write_frame_rot(&clump, head, q2);
+  } else {
+    let q0 = quat_identity();
+    let q1 = ped_ik_rt_quat_rotate(q0, 0.0, 0.0, 1.0,
+      rad_to_deg(ik.head_orient.pitch), IK_COMBINE_REPLACE);
+    let q2 = ped_ik_rt_quat_rotate(q1, 1.0, 0.0, 0.0,
+      rad_to_deg(ik.head_orient.yaw), IK_COMBINE_PRECONCAT);
+    ped_ik_write_frame_rot(&clump, head, q2);
+  }
+  ped_ik_set_frame_ignore_rotation(&clump, head, ik.head_ignore_rotation);
+}
+
+/// Apply PedIK output orientations to the animation clump's frame rotations.
+/// Returns true when the reference sets bDontAcceptIKLookAts (look/restore/
+/// gun/torso writes).  Frames are looked up by PedNode -> bone tag via
+/// `AnimBlendClumpData` (skinned clumps from `anim_blend_clump_init_skinned`
+/// or `anim_blend_clump_init_from_hanim_rig`).
+pub fn ped_ik_apply_pose(
+  &ik: &PedIK,
+  &clump: &AnimBlendClumpData,
+  mode: N32,
+) -> Bool {
+  let mid = ped_ik_find_node_frame(&clump, PED_MID);
+  let head = ped_ik_find_node_frame(&clump, PED_HEAD);
+  let upper_arm = ped_ik_find_node_frame(&clump, PED_UPPERARMR);
+  let forearm = ped_ik_find_node_frame(&clump, PED_FOREARMR);
+  let hand = ped_ik_find_node_frame(&clump, PED_HANDR);
+  when {
+    mode == PED_IK_POSE_LOOK {
+      ped_ik_apply_head_look(&clump, head, &ik, false);
+      if (ik.flags & LOOKAROUND_HEAD_ONLY) == 0 {
+        ped_ik_apply_torso_rot(&clump, mid, &ik);
+      }
+      true
+    }
+    mode == PED_IK_POSE_RESTORE_LOOK {
+      ped_ik_apply_head_look(&clump, head, &ik, true);
+      if (ik.flags & LOOKAROUND_HEAD_ONLY) == 0 {
+        ped_ik_apply_torso_rot(&clump, mid, &ik);
+      }
+      true
+    }
+    mode == PED_IK_POSE_TORSO {
+      ped_ik_apply_torso_rot(&clump, mid, &ik);
+      true
+    }
+    mode == PED_IK_POSE_GUN {
+      if mid >= +0 and (mid as N32) < clump.frames.len() {
+        let base = ped_ik_frame_rot(&clump, mid);
+        let q1 = ped_ik_rt_quat_rotate(
+          base, ik.torso_gun_axis.x, ik.torso_gun_axis.y, ik.torso_gun_axis.z,
+          rad_to_deg(ik.torso_orient.pitch), IK_COMBINE_POSTCONCAT,
+        );
+        let q2 = ped_ik_rt_quat_rotate(
+          q1, 1.0, 0.0, 0.0, rad_to_deg(ik.torso_orient.yaw), IK_COMBINE_POSTCONCAT,
+        );
+        ped_ik_write_frame_rot(&clump, mid, q2);
+      }
+      if (ik.flags & AIMS_WITH_ARM) != 0 {
+        let ua0 = quat_identity();
+        let ua1 = ped_ik_rt_quat_rotate(
+          ua0, 1.0, 0.0, 0.0, ik.upper_arm_roll, IK_COMBINE_REPLACE,
+        );
+        let ua2 = ped_ik_rt_quat_rotate(
+          ua1, 0.0, 1.0, 0.0, 0.0 - rad_to_deg(ik.upper_arm_orient.pitch),
+          IK_COMBINE_POSTCONCAT,
+        );
+        let ua3 = ped_ik_rt_quat_rotate(
+          ua2, 0.0, 0.0, 1.0,
+          0.0 - rad_to_deg(ik.upper_arm_orient.yaw + HALF_PI),
+          IK_COMBINE_POSTCONCAT,
+        );
+        ped_ik_write_frame_rot(&clump, upper_arm, ua3);
+        if ik.forearm_overwritten {
+          let fa0 = quat_identity();
+          let fa1 = ped_ik_rt_quat_rotate(
+            fa0, 0.0, 0.0, 1.0, 0.0 - rad_to_deg(ik.lower_arm_orient.yaw),
+            IK_COMBINE_REPLACE,
+          );
+          let fa2 = ped_ik_rt_quat_rotate(
+            fa1, 1.0, 0.0, 0.0, 0.0 - rad_to_deg(ik.lower_arm_orient.pitch),
+            IK_COMBINE_POSTCONCAT,
+          );
+          ped_ik_write_frame_rot(&clump, forearm, fa2);
+        }
+        let hand_base = ped_ik_frame_rot(&clump, hand);
+        let hq = ped_ik_rt_quat_rotate(
+          hand_base, 1.0, 0.0, 0.0, ik.hand_roll, IK_COMBINE_PRECONCAT,
+        );
+        ped_ik_write_frame_rot(&clump, hand, hq);
+      }
+      true
+    }
+    _ { false }
+  }
 }
 
 /// CPedIK::RestoreGunPosn.
@@ -296,6 +508,7 @@ pub fn ped_ik_point_gun_direction_using_arm(
   }
 
   let lower_info = ped_ik_lower_arm_info();
+  ik.forearm_overwritten = ua_status == ANGLES_SET_TO_MAX;
   if ua_status == ANGLES_SET_TO_MAX {
     let mut_la_yaw = ua_yaw - ik.upper_arm_orient.yaw;
     let mut_la_status: N32 = ONE_ANGLE_COULDNT_BE_SET_EXACTLY;
@@ -318,8 +531,8 @@ pub fn ped_ik_point_gun_direction_using_arm(
       mut_result = true;
     }
   }
-  let _ = mut_ua_roll;
-  let _ = mut_hand_roll;
+  ik.upper_arm_roll = mut_ua_roll;
+  ik.hand_roll = mut_hand_roll;
   mut_result
 }
 
@@ -351,7 +564,8 @@ pub fn ped_ik_point_gun_in_direction(
   if mut_arm_pointed_to_gun {
     if (ik.flags & AIMS_WITH_ARM) != 0 and ik.torso_orient.yaw * ik.upper_arm_orient.yaw < 0.0 {
       let info = ped_ik_torso_info();
-      let _ = ped_ik_move_limb(&ik.torso_orient, 0.0, ik.torso_orient.pitch, &info);
+      let torso_pitch = ik.torso_orient.pitch;
+      let _ = ped_ik_move_limb(&ik.torso_orient, 0.0, torso_pitch, &info);
     }
   } else {
     if (ik.flags & AIMS_WITH_ARM) != 0 {
@@ -375,9 +589,7 @@ pub fn ped_ik_point_gun_in_direction(
   let axisangle = 0.0 - ped_ik_limit_radian_angle(
     atan2_f32(0.0 - spine_at.y, 0.0 - spine_at.x) - rotation_cur,
   );
-  let _ = sin_f32(axisangle);
-  let _ = cos_f32(axisangle);
-  // Quaternion torso concatenation performed by animation integration.
+  ik.torso_gun_axis = vec3(0.0, 0.0 - sin_f32(axisangle), cos_f32(axisangle));
   mut_result
 }
 
