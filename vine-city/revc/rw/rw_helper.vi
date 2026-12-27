@@ -1,0 +1,780 @@
+/// reVC `rw/RwHelper.h` / `RwHelper.cpp` port: RenderWare glue helpers.
+///
+/// Static flags (`gPS2alphaTest`, `gBackfaceCulling`, `bDebugRenderGroups`),
+/// debug charset state, and `saved_alphafunc/ref` become fields of an explicit
+/// `RwHelperState`.  Helper functions use existing `#librw` clump/geometry/
+/// animation/camera/immediate/render records and decoded `Buffer` windows for
+/// stream plugin chunks (`HAnim` hierarchy).
+///
+/// Faithful helpers:
+///  - first child/object/atomic/texture walk over parsed clump/txd;
+///  - skinned-clump detection, HAnim hierarchy lookup, bone-position table,
+///    hierarchy animation creation, skeleton segment extraction;
+///  - Im2DRenderQuad vertex/render path (through `RenderBackend`);
+///  - RpClumpGetBoundingSphere mean-center/max-radius math;
+///  - CameraCreate/Destroy/CameraSize (raster pointers become RasterRefs;
+///    actual raster/device allocation is caller/backend-owned);
+///  - ConvertPlatformAtomic pipeline selection/native uninstance decision;
+///  - DefinedState/SetCullMode/SetAlphaTest/RestoreAlphaTest;
+///  - debug font / OBRS buffered text capture (device render flush external).
+///
+/// Deferred hooks (documented, not faked): debug GL/D3D render-group API
+/// calls, actual skin-weight normalization and GPU uninstance execution,
+/// Charset device drawing, RasterCreate/Destroy device allocation,
+/// CameraSize's CMBlur re-open hook.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  Matrix, V3d, Sphere, Rect, ID_SKIN, ID_HANIM, ID_NATIVEDATA, ID_MATFX,
+  GEO_NATIVE, COMBINE_REPLACE,
+};
+use #librw::stream::find_chunk;
+use #librw::clump::{
+  Clump, Frame, Atomic, frame_ltm, frame_local_matrix,
+};
+use #librw::geometry::{Geometry};
+use #librw::texture::TexDictionary;
+use #librw::plugins::math::{
+  Mat4, Vec3 as PMVec3, mat_identity, mat_transform_point, mat_invert_general,
+};
+use #librw::plugins::stream::{
+  ID_TEXTURENATIVE, ID_GEOMETRY, ID_CLUMP,
+};
+use #librw::plugins::geoplg::read_nativedata_payload;
+use #librw::animation::anim::{
+  Animation, animation_create, INTERP_HANIM,
+};
+use #librw::animation::hanim::{
+  HAnimHierarchy, HAnimData, read_hanim_plugin_payload,
+  HANIM_NODE_PUSH, HANIM_NODE_POP,
+};
+use #librw::animation::skin::Skin;
+use #librw::camera::{
+  Camera, camera_create, camera_set_frame, camera_set_view_window,
+  RasterRef, raster_ref_none,
+};
+use #librw::engine::{VideoMode, VIDEOMODEEXCLUSIVE};
+use #librw::immediate::{Charset, Im2DVertex, im2d};
+use #librw::render;
+use #librw::render::RenderState;
+use #librw::render::backend::RenderBackend;
+
+pub const RW_DEBUG_FONT_FG: N32 = 0xFF80FFFF; // (255,255,128,255) RW RGBA
+pub const RW_DEBUG_FONT_BG: N32 = 0x00000000;
+
+pub struct* ObrsPrintfEntry(pub {
+  text: String,
+  x: N32,
+  y: N32,
+  hide_spaces: Bool,
+});
+
+pub struct* RwHelperState(pub {
+  debug_render_groups: Bool,
+  g_ps2_alpha_test: Bool,
+  g_backface_culling: Bool,
+  charset_open: Bool,
+  debug_charset: Option[Charset],
+  obrs_entries: Array[ObrsPrintfEntry],
+  debug_group_stack: Array[String],
+  saved_alphafunc: N32,
+  saved_alpharef: N32,
+  debug_font_created: Bool,
+});
+
+pub fn rw_helper_state_new() -> RwHelperState {
+  // PS2_ALPHA_TEST is not defined in baseline PC/reVC build; gPS2alphaTest
+  // starts false, gBackfaceCulling true, bDebugRenderGroups false.
+  RwHelperState({
+    debug_render_groups: false,
+    g_ps2_alpha_test: false,
+    g_backface_culling: true,
+    charset_open: false,
+    debug_charset: None(),
+    obrs_entries: Array::empty,
+    debug_group_stack: Array::empty,
+    saved_alphafunc: 0,
+    saved_alpharef: 0,
+    debug_font_created: false,
+  })
+}
+
+pub fn rw_get_ps2_alpha_test(&state: &RwHelperState) -> Bool { state.g_ps2_alpha_test }
+pub fn rw_set_ps2_alpha_test(&state: &RwHelperState, v: Bool) { state.g_ps2_alpha_test = v; }
+pub fn rw_get_backface_culling(&state: &RwHelperState) -> Bool { state.g_backface_culling }
+pub fn rw_set_backface_culling(&state: &RwHelperState, v: Bool) { state.g_backface_culling = v; }
+pub fn rw_get_debug_render_groups(&state: &RwHelperState) -> Bool { state.debug_render_groups }
+pub fn rw_set_debug_render_groups(&state: &RwHelperState, v: Bool) { state.debug_render_groups = v; }
+
+// ---------------------------------------------------------------------------
+// Debug font / OBRS text
+// ---------------------------------------------------------------------------
+
+pub fn open_charset_safe(&state: &RwHelperState) {
+  if !state.charset_open {
+    state.charset_open = true;
+  }
+}
+
+pub fn create_debug_font(&state: &RwHelperState) -> Bool {
+  if !state.charset_open { open_charset_safe(&state); }
+  let cs = Charset::create(RW_DEBUG_FONT_FG, RW_DEBUG_FONT_BG);
+  state.debug_charset = Some(cs);
+  state.debug_font_created = true;
+  true
+}
+
+pub fn destroy_debug_font(&state: &RwHelperState) {
+  state.debug_charset = None();
+  state.charset_open = false;
+  state.debug_font_created = false;
+}
+
+/// `ObrsPrintfString` enqueues buffered debug text at x*8, y*16 with
+/// hideSpaces=true; rendering happens when a caller drains the entries
+/// through a Charset/Device (RtCharsetBufferFlush equivalent).
+pub fn obrs_printf_string(&state: &RwHelperState, str: String, x: N32, y: N32) {
+  if !state.charset_open or !state.debug_font_created { return; }
+  state.obrs_entries.push_back(ObrsPrintfEntry({
+    text: str, x: x * 8, y: y * 16, hide_spaces: true,
+  }));
+}
+
+/// Returns and clears pending OBRS text entries (`FlushObrsPrintfs`).
+pub fn flush_obrs_printfs(&state: &RwHelperState) -> Array[ObrsPrintfEntry] {
+  let out = state.obrs_entries;
+  state.obrs_entries = Array::empty;
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Render state helpers
+// ---------------------------------------------------------------------------
+
+/// `DefinedState` (LIBRW branch).  Fog RGB comes from explicit arguments
+/// (normally CTimeCycle::GetFogRed/Green/Blue).
+pub fn defined_state(
+  &state: &RwHelperState,
+  &rs: &RenderState,
+  fog_red: N32,
+  fog_green: N32,
+  fog_blue: N32,
+) {
+  let _s = rs.set(render::RS_TEXTUREADDRESS, render::ADDRESS_WRAP);
+  // rwRENDERSTATETEXTUREPERSPECTIVE is accepted but ignored by librw.
+  let _s1 = rs.set(render::RS_ZTESTENABLE, 1);
+  let _s2 = rs.set(render::RS_ZWRITEENABLE, 1);
+  let _s3 = rs.set(render::RS_SHADEMODE, render::SHADE_SMOOTH);
+  let _s4 = rs.set(render::RS_TEXTUREFILTER, render::FILTER_LINEAR);
+  let _s5 = rs.set(render::RS_VERTEXALPHA, 0);
+  let _s6 = rs.set(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+  let _s7 = rs.set(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+  // rwRENDERSTATEBORDERCOLOR is unsupported/no-op in librw.
+  let _s8 = rs.set(render::RS_FOGENABLE, 0);
+  let fog = render::rgba(fog_red & 0xFF, fog_green & 0xFF, fog_blue & 0xFF, 255);
+  let _s9 = rs.set(render::RS_FOGCOLOR, fog);
+  let _s10 = rs.set(render::RS_FOGMODE, render::FOG_LINEAR);
+  let _s11 = rs.set(render::RS_CULLMODE, render::CULL_NONE);
+  let _s12 = rs.set(render::RS_ALPHATESTFUNC, render::ALPHA_GREATEREQUAL);
+  let _s13 = rs.set(render::RS_ALPHATESTREF, 3);
+  let _s14 = rs.set(render::RS_GSALPHATEST, if state.g_ps2_alpha_test { 1 } else { 0 });
+}
+
+/// `SetCullMode`: honors gBackfaceCulling false -> CULLNONE.
+pub fn set_cull_mode(&state: &RwHelperState, &rs: &RenderState, mode: N32) {
+  if state.g_backface_culling {
+    let _s = rs.set(render::RS_CULLMODE, mode);
+  } else {
+    let _s = rs.set(render::RS_CULLMODE, render::CULL_NONE);
+  }
+}
+
+pub fn push_render_group(&state: &RwHelperState, name: String) {
+  if !state.debug_render_groups { return; }
+  // GL/D3D debug group API is backend-specific and deferred; track nesting.
+  state.debug_group_stack.push_back(name);
+}
+
+pub fn pop_render_group(&state: &RwHelperState) {
+  if !state.debug_render_groups { return; }
+  let _ = state.debug_group_stack.pop_back();
+}
+
+pub fn render_group_depth(&state: &RwHelperState) -> N32 {
+  state.debug_group_stack.len()
+}
+
+/// `SetAlphaTest` (FIX_BUGS && GTA_PC, LIBRW branch: saves func/ref, sets
+/// ALPHAGREATEREQUAL and ref 0; the alpharef parameter is ignored by LIBRW
+/// reference code).
+pub fn set_alpha_test(&state: &RwHelperState, &rs: &RenderState, _alpharef: N32) {
+  state.saved_alphafunc = rs.get(render::RS_ALPHATESTFUNC);
+  state.saved_alpharef = rs.get(render::RS_ALPHATESTREF);
+  let _a = rs.set(render::RS_ALPHATESTFUNC, render::ALPHA_GREATEREQUAL);
+  let _b = rs.set(render::RS_ALPHATESTREF, 0);
+}
+
+/// `RestoreAlphaTest`.
+pub fn restore_alpha_test(&state: &RwHelperState, &rs: &RenderState) {
+  let _a = rs.set(render::RS_ALPHATESTFUNC, state.saved_alphafunc);
+  let _b = rs.set(render::RS_ALPHATESTREF, state.saved_alpharef);
+}
+
+// ---------------------------------------------------------------------------
+// Clump / frame / atomic / texture walkers
+// ---------------------------------------------------------------------------
+
+pub fn rw_get_first_child(&clump: &Clump, frame_idx: I32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < clump.frames.len() and found < +0 {
+    if clump.frames.get(i).assume().parent == frame_idx { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn rw_get_first_object(&clump: &Clump, frame_idx: I32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < clump.atomics.len() and found < +0 {
+    if clump.atomics.get(i).assume().frame == frame_idx as N32 { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+pub fn rw_get_first_atomic(&clump: &Clump) -> I32 {
+  if clump.atomics.len() > 0 { +0 } else { -1 }
+}
+
+pub fn rw_get_first_texture(&txd: &TexDictionary) -> I32 {
+  if txd.textures.len() > 0 { +0 } else { -1 }
+}
+
+fn geometry_has_plugin(&geo: &Geometry, id: N32) -> Bool {
+  let i = 0;
+  let found = false;
+  while i < geo.plugins.len() and !found {
+    if geo.plugins.get(i).assume().id == id { found = true; }
+    i += 1;
+  }
+  found
+}
+
+/// `IsClumpSkinned`: first atomic geometry has an ID_SKIN plugin.
+pub fn rw_is_clump_skinned(&clump: &Clump) -> Bool {
+  let ai = rw_get_first_atomic(&clump);
+  if ai < +0 { return false; }
+  let atomic = clump.atomics.get(ai as N32).assume();
+  if atomic.geometry >= clump.geometries.len() { return false; }
+  let geo = clump.geometries.get(atomic.geometry).assume();
+  geometry_has_plugin(&geo, ID_SKIN)
+}
+
+// ---------------------------------------------------------------------------
+// HAnim hierarchy helpers
+// ---------------------------------------------------------------------------
+
+pub fn rw_frame_hanim_data(&frame: &Frame, &buf: &Buffer) -> Option[HAnimData] {
+  let i = 0;
+  let found: Option[HAnimData] = None();
+  while i < frame.plugins.len() {
+    let pc = frame.plugins.get(i).assume();
+    if pc.id == ID_HANIM {
+      match found { None() {
+      match read_hanim_plugin_payload(&buf, pc.payload, pc.end) {
+        Ok(d) { found = Some(d); }
+        Err(_) {}
+      }
+      } Some(_) {} }
+    }
+    i += 1;
+  }
+  found
+}
+
+pub fn rw_frame_hanim_hierarchy(&frame: &Frame, &buf: &Buffer) -> Option[HAnimHierarchy] {
+  match rw_frame_hanim_data(&frame, &buf) {
+    Some(d) { if d.has_hierarchy { Some(d.hierarchy) } else { None() } }
+    None() { None() }
+  }
+}
+
+fn find_hierarchy_child_dfs(
+  &clump: &Clump,
+  &buf: &Buffer,
+  parent: I32,
+) -> Option[HAnimHierarchy] {
+  let i = 0;
+  let found: Option[HAnimHierarchy] = None();
+  let done = false;
+  while i < clump.frames.len() and !done {
+    let f = clump.frames.get(i).assume();
+    if f.parent == parent {
+      match rw_frame_hanim_hierarchy(&f, &buf) {
+        Some(h) { found = Some(h); done = true; }
+        None() {
+          match find_hierarchy_child_dfs(&clump, &buf, i as I32) {
+            Some(h2) { found = Some(h2); done = true; }
+            None() {}
+          }
+        }
+      }
+    }
+    if !done { i += 1; }
+  }
+  found
+}
+
+/// `GetAnimHierarchyFromClump`: depth-first search children of root frame.
+pub fn rw_get_anim_hierarchy_from_clump(
+  &clump: &Clump,
+  &buf: &Buffer,
+) -> Option[HAnimHierarchy] {
+  if clump.frames.len() == 0 { return None(); }
+  let root = 0 as I32;
+  find_hierarchy_child_dfs(&clump, &buf, root)
+}
+
+/// `GetAnimHierarchyFromSkinClump`: first atomic skin hierarchy.  In librw
+/// hierarchies live on frame HAnim plugins, so this scans from the first
+/// skinned atomic's frame (or falls back to clump traversal).
+pub fn rw_get_anim_hierarchy_from_skin_clump(
+  &clump: &Clump,
+  &buf: &Buffer,
+) -> Option[HAnimHierarchy] {
+  let ai = rw_get_first_atomic(&clump);
+  if ai >= +0 {
+    let atomic = clump.atomics.get(ai as N32).assume();
+    if atomic.frame < clump.frames.len() {
+      let f = clump.frames.get(atomic.frame).assume();
+      match rw_frame_hanim_hierarchy(&f, &buf) {
+        Some(h) { return Some(h); }
+        None() {}
+      }
+      match find_hierarchy_child_dfs(&clump, &buf, atomic.frame as I32) {
+        Some(h) { return Some(h); }
+        None() {}
+      }
+    }
+  }
+  rw_get_anim_hierarchy_from_clump(&clump, &buf)
+}
+
+fn pvec_to_v3(v: PMVec3) -> V3d { V3d({ x: v.x, y: v.y, z: v.z }) }
+
+/// `SkinGetBonePositionsToTable`: returns vector of `num_bones` positions
+/// (original writes caller `RwV3d *boneTable`; returns an Array instead).
+pub fn rw_skin_get_bone_positions_to_table(
+  &skin: &Skin,
+  &hier: &HAnimHierarchy,
+) -> Array[V3d] {
+  let nb = skin.num_bones;
+  let out: Array[V3d] = Array::new(nb, V3d({ x: 0.0, y: 0.0, z: 0.0 }));
+  if nb == 0 { return out; }
+  out.at(0).assume().* = V3d({ x: 0.0, y: 0.0, z: 0.0 });
+  let stack: Array[I32] = Array::new(32, +0);
+  stack.at(0).assume().* = +0;
+  let mut_sp: I32 = +0;
+  let mut_parent: I32 = +0;
+  let mut_i: I32 = +1;
+  while mut_i < (nb as I32) {
+    let ii = mut_i as N32;
+    let m = if ii < skin.inverse_matrices.len() {
+      skin.inverse_matrices.get(ii).assume()
+    } else { mat_identity() };
+    let inv = mat_invert_general(m);
+    let parent_u = if mut_parent >= +0 { mut_parent as N32 } else { 0 };
+    let xpar = if parent_u < skin.inverse_matrices.len() {
+      skin.inverse_matrices.get(parent_u).assume()
+    } else { mat_identity() };
+    let p = mat_transform_point(xpar, inv.pos);
+    out.at(ii).assume().* = pvec_to_v3(p);
+    let flags = if ii < hier.node_info.len() {
+      hier.node_info.get(ii).assume().flags
+    } else { +0 };
+    if (flags as N32 & HANIM_NODE_PUSH) != 0 {
+      mut_sp += +1;
+      if mut_sp < +32 { stack.at(mut_sp as N32).assume().* = mut_parent; }
+    }
+    if (flags as N32 & HANIM_NODE_POP) != 0 {
+      if mut_sp >= +0 and mut_sp < +32 { mut_parent = stack.get(mut_sp as N32).assume(); }
+      if mut_sp > +0 { mut_sp -= +1; }
+    } else {
+      mut_parent = mut_i;
+    }
+    mut_i += +1;
+  }
+  out
+}
+
+/// `HAnimAnimationCreateForHierarchy` (FIX_BUGS/LIBRW numNodes*2; reference
+/// time expression `i / hier->numNodes` uses integer division).
+pub fn rw_hanim_animation_create_for_hierarchy(&hier: &HAnimHierarchy) -> Animation {
+  let n = hier.num_nodes;
+  let num_nodes = n * 2;
+  let anim = animation_create(INTERP_HANIM, num_nodes, 0, 0.0);
+  let i = 0;
+  while i < num_nodes {
+    let t: N32 = if n > 0 { i / n } else { 0 };
+    anim.frames.at(i).assume().*.time = t as F32;
+    i += 1;
+  }
+  anim
+}
+
+/// `AtomicRemoveAnimFromSkinCB`: clears hierarchy current animation when
+/// skinned (librw current anim pointer is `interpolator.has_anim`).
+pub fn rw_atomic_remove_anim_from_skin_cb(
+  geo_has_skin: Bool,
+  hier: Option[HAnimHierarchy],
+) -> Bool {
+  if !geo_has_skin { return false; }
+  match hier {
+    Some(h) {
+      if h.interpolator.has_anim {
+        h.interpolator.has_anim = false;
+        true
+      } else { false }
+    }
+    None() { false }
+  }
+}
+
+pub struct* SkeletonSegment(pub {
+  p1: V3d,
+  p2: V3d,
+  color: N32,
+});
+
+/// `RenderSkeleton`: produce the debug line list (CDebug::AddLine external).
+pub fn rw_render_skeleton_segments(&hier: &HAnimHierarchy) -> Array[SkeletonSegment] {
+  let out: Array[SkeletonSegment] = Array::empty;
+  let num_nodes = hier.num_nodes;
+  let mats = hier.matrices;
+  if num_nodes == 0 or mats.len() == 0 { return out; }
+  let stack: Array[I32] = Array::new(32, +0);
+  let mut_sp: N32 = 0;
+  let mut_par: I32 = +0;
+  stack.at(0).assume().* = mut_par;
+  mut_sp = 1;
+  let mut_i: N32 = 1;
+  while mut_i < num_nodes {
+    let p1 = if (mut_par as N32) < mats.len() {
+      mats.get(mut_par as N32).assume().pos
+    } else { PMVec3({ x: 0.0, y: 0.0, z: 0.0 }) };
+    let p2 = if mut_i < mats.len() {
+      mats.get(mut_i).assume().pos
+    } else { PMVec3({ x: 0.0, y: 0.0, z: 0.0 }) };
+    out.push_back(SkeletonSegment({
+      p1: pvec_to_v3(p1), p2: pvec_to_v3(p2), color: 0xFFFFFFFF,
+    }));
+    let flags = if mut_i < hier.node_info.len() {
+      hier.node_info.get(mut_i).assume().flags
+    } else { +0 };
+    if (flags as N32 & HANIM_NODE_PUSH) != 0 {
+      if mut_sp < 32 {
+        stack.at(mut_sp).assume().* = mut_par;
+        mut_sp += 1;
+      }
+    }
+    mut_par = mut_i as I32;
+    if (flags as N32 & HANIM_NODE_POP) != 0 {
+      if mut_sp > 0 {
+        mut_sp -= 1;
+        mut_par = stack.get(mut_sp).assume();
+      }
+    }
+    mut_i += 1;
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Im2DRenderQuad
+// ---------------------------------------------------------------------------
+
+pub fn rw_im2d_quad_vertices(
+  x1: F32, y1: F32, x2: F32, y2: F32,
+  z: F32, recip_cam_z: F32, uv_offset: F32,
+) -> Array[Im2DVertex] {
+  let white = render::rgba(255, 255, 255, 255);
+  let v0 = Im2DVertex::new(x1, y1, z, recip_cam_z, white, uv_offset, uv_offset);
+  let v1 = Im2DVertex::new(x1, y2, z, recip_cam_z, white, uv_offset, 1.0 + uv_offset);
+  let v2 = Im2DVertex::new(x2, y1, z, recip_cam_z, white, 1.0 + uv_offset, uv_offset);
+  let v3 = Im2DVertex::new(x2, y2, z, recip_cam_z, white, 1.0 + uv_offset, 1.0 + uv_offset);
+  let out: Array[Im2DVertex] = Array::empty;
+  out.push_back(v0);
+  out.push_back(v1);
+  out.push_back(v2);
+  out.push_back(v3);
+  out
+}
+
+/// `Im2DRenderQuad` renders the 4-vertex tristrip through a RenderBackend.
+pub fn rw_im2d_render_quad[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x1: F32, y1: F32, x2: F32, y2: F32,
+  z: F32, recip_cam_z: F32, uv_offset: F32,
+) -> Bool {
+  let verts = rw_im2d_quad_vertices(x1, y1, x2, y2, z, recip_cam_z, uv_offset);
+  let _r = im2d::render_primitive(
+    &dev, &color, &depth, &stencil, render::PRIM_TRISTRIP, &verts,
+  );
+  true
+}
+
+// ---------------------------------------------------------------------------
+// RpClumpGetBoundingSphere
+// ---------------------------------------------------------------------------
+
+/// `RpClumpGetBoundingSphere(clump, sphere, useLTM)` using librw geometry
+/// bounding spheres and frame matrices.  Returns None when clump nil/no
+/// atomics (represented by empty atomics or absent sphere).
+pub fn rw_clump_get_bounding_sphere(
+  &clump: &Clump,
+  use_ltm: Bool,
+) -> Option[Sphere] {
+  let num_atomics = clump.atomics.len();
+  if num_atomics < 1 { return None(); }
+  let mut_center = V3d({ x: 0.0, y: 0.0, z: 0.0 });
+  let mut_radius: F32 = 0.0;
+  let ai = 0;
+  while ai < num_atomics {
+    let at = clump.atomics.get(ai).assume();
+    if at.geometry < clump.geometries.len() {
+      let geo = clump.geometries.get(at.geometry).assume();
+      let c = geo.bound_center;
+      let mat = if use_ltm {
+        frame_ltm(&clump, at.frame as I32)
+      } else {
+        frame_local_matrix(&clump.frames.get(at.frame).assume())
+      };
+      let w = Matrix::transform_point(mat, c);
+      mut_center = V3d({
+        x: mut_center.x + w.x,
+        y: mut_center.y + w.y,
+        z: mut_center.z + w.z,
+      });
+    }
+    ai += 1;
+  }
+  mut_center = V3d({
+    x: mut_center.x / (num_atomics as F32),
+    y: mut_center.y / (num_atomics as F32),
+    z: mut_center.z / (num_atomics as F32),
+  });
+  ai = 0;
+  while ai < num_atomics {
+    let at = clump.atomics.get(ai).assume();
+    if at.geometry < clump.geometries.len() {
+      let geo = clump.geometries.get(at.geometry).assume();
+      let mat = if use_ltm {
+        frame_ltm(&clump, at.frame as I32)
+      } else {
+        frame_local_matrix(&clump.frames.get(at.frame).assume())
+      };
+      let ap = Matrix::transform_point(mat, geo.bound_center);
+      let dx = ap.x - mut_center.x;
+      let dy = ap.y - mut_center.y;
+      let dz = ap.z - mut_center.z;
+      let radius = (dx * dx + dy * dy + dz * dz).sqrt() + geo.bound_radius;
+      if mut_radius < radius { mut_radius = radius; }
+    }
+    ai += 1;
+  }
+  // Transform mean center into clump local space by inverting root frame.
+  let root_mat = if use_ltm {
+    frame_ltm(&clump, +0)
+  } else {
+    frame_local_matrix(&clump.frames.get(0).assume())
+  };
+  let inv_pair = Matrix::invert(root_mat);
+  let (inv, _ok) = inv_pair;
+  let local_center = Matrix::transform_point(inv, mut_center);
+  Some(Sphere({ center: local_center, radius: mut_radius }))
+}
+
+// ---------------------------------------------------------------------------
+// Camera helpers
+// ---------------------------------------------------------------------------
+
+pub fn rw_camera_create(width: N32, height: N32, z_buffer: Bool) -> Option[Camera] {
+  let _u = (width, height);
+  let cam = camera_create();
+  camera_set_frame(&cam, +1);
+  cam.frame_buffer = RasterRef({ present: true, width: 0, height: 0, format: 2, id: 1 });
+  if z_buffer {
+    cam.z_buffer = RasterRef({ present: true, width: 0, height: 0, format: 1, id: 2 });
+  } else {
+    cam.z_buffer = raster_ref_none();
+  }
+  if cam.frame >= +0 and cam.frame_buffer.present
+    and (!z_buffer or cam.z_buffer.present)
+  {
+    Some(cam)
+  } else {
+    None()
+  }
+}
+
+pub fn rw_camera_destroy(&cam: &Camera) {
+  cam.frame = -1;
+  cam.frame_buffer = raster_ref_none();
+  cam.z_buffer = raster_ref_none();
+}
+
+pub struct* CameraSizeResult(pub {
+  width: N32,
+  height: N32,
+  view_window_x: F32,
+  view_window_y: F32,
+  resized: Bool,
+});
+
+/// `CameraSize(camera, rect, viewWindow, aspectRatio)`; `video_mode` carries
+/// RwEngineGetVideoModeInfo/current mode; `RsGlobal.width/height` become the
+/// returned width/height.  Actual raster destroy/create is represented by
+/// RasterRef replacement (device allocation externalized).
+pub fn rw_camera_size(
+  &cam: &Camera,
+  rect_in: Option[Rect],
+  view_window: F32,
+  aspect_ratio: F32,
+  video_mode: VideoMode,
+) -> CameraSizeResult {
+  let orig_w = cam.frame_buffer.width;
+  let orig_h = cam.frame_buffer.height;
+  let exclusive = (video_mode.flags & VIDEOMODEEXCLUSIVE) != 0;
+  let mut_x: I32 = +0;
+  let mut_y: I32 = +0;
+  let mut_w: I32 = +0;
+  let mut_h: I32 = +0;
+  match rect_in {
+    Some(r) { mut_x = r.x; mut_y = r.y; mut_w = r.w; mut_h = r.h; }
+    None() {
+      if exclusive {
+        mut_x = +0; mut_y = +0;
+        mut_w = video_mode.width as I32;
+        mut_h = video_mode.height as I32;
+      } else {
+        mut_x = +0; mut_y = +0;
+        mut_w = orig_w as I32;
+        mut_h = orig_h as I32;
+      }
+    }
+  }
+  let mut_resized = false;
+  if orig_w != mut_w as N32 or orig_h != mut_h as N32 {
+    // FIX_BUGS/LIBRW path: destroy old rasters and create new ones; if
+    // creation fails restore original rect.  Device allocation externalized,
+    // so creation succeeds with new RasterRef descriptors.
+    cam.frame_buffer = RasterRef({
+      present: true, width: mut_w as N32, height: mut_h as N32, format: 2,
+      id: cam.frame_buffer.id + 1,
+    });
+    cam.z_buffer = RasterRef({
+      present: true, width: mut_w as N32, height: mut_h as N32, format: 1,
+      id: cam.z_buffer.id + 1,
+    });
+    mut_resized = true;
+  }
+  let mut_vwx: F32 = 0.0;
+  let mut_vwy: F32 = 0.0;
+  if exclusive {
+    mut_vwx = view_window;
+    mut_vwy = view_window / aspect_ratio;
+  } else {
+    if mut_w > mut_h {
+      mut_vwx = view_window;
+      mut_vwy = ((mut_h as F32) * view_window) / (mut_w as F32);
+    } else {
+      mut_vwx = ((mut_w as F32) * view_window) / (mut_h as F32);
+      mut_vwy = view_window;
+    }
+  }
+  camera_set_view_window(&cam, #librw::plugins::math::vec2(mut_vwx, mut_vwy));
+  CameraSizeResult({
+    width: mut_w as N32,
+    height: mut_h as N32,
+    view_window_x: mut_vwx,
+    view_window_y: mut_vwy,
+    resized: mut_resized,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// ConvertPlatformAtomic (LIBRW native geometry path)
+// ---------------------------------------------------------------------------
+
+pub struct* PlatformAtomicResult(pub {
+  converted: Bool,
+  platform: N32,
+  driver_platform: N32,
+  pipeline_plugin_id: N32,
+  pipeline_platform: N32,
+  uninstanced: Bool,
+});
+
+/// `ConvertPlatformAtomic`: reads the geometry's ID_NATIVEDATA platform tag;
+/// if it differs from the active driver platform, determines the temporary
+/// attach/switch pipeline (skin or matfx) and whether NATIVE geometry would
+/// be uninstanced.  Actual atomic/geometry uninstance is a renderer hook
+/// (deferred), so the decision record is returned instead of mutating a
+/// pipeline pointer.
+pub fn rw_convert_platform_atomic(
+  &atomic: &Atomic,
+  &geo: &Geometry,
+  &buf: &Buffer,
+  driver_platform: N32,
+) -> PlatformAtomicResult {
+  let _ = atomic;
+  let mut_platform: N32 = 0;
+  let i = 0;
+  let mut_found = false;
+  while i < geo.plugins.len() and !mut_found {
+    let pc = geo.plugins.get(i).assume();
+    if pc.id == ID_NATIVEDATA {
+      let nd = read_nativedata_payload(&buf, pc.payload, pc.end);
+      mut_platform = nd.platform;
+      mut_found = true;
+    }
+    i += 1;
+  }
+  if mut_platform == 0 or mut_platform == driver_platform {
+    return PlatformAtomicResult({
+      converted: false, platform: mut_platform, driver_platform,
+      pipeline_plugin_id: 0, pipeline_platform: 0, uninstanced: false,
+    });
+  }
+  let skinned = geometry_has_plugin(&geo, ID_SKIN);
+  let mut_has_matfx = false;
+  let mi = 0;
+  while mi < geo.materials.len() and !mut_has_matfx {
+    let mat = geo.materials.get(mi).assume();
+    let pi = 0;
+    while pi < mat.plugins.len() and !mut_has_matfx {
+      if mat.plugins.get(pi).assume().id == ID_MATFX { mut_has_matfx = true; }
+      pi += 1;
+    }
+    mi += 1;
+  }
+  let mut_pipe_id: N32 = 0;
+  if skinned { mut_pipe_id = ID_SKIN; }
+  else { if mut_has_matfx { mut_pipe_id = ID_MATFX; } }
+  let uninstanced = (geo.flags & GEO_NATIVE) != 0;
+  PlatformAtomicResult({
+    converted: true,
+    platform: mut_platform,
+    driver_platform,
+    pipeline_plugin_id: mut_pipe_id,
+    pipeline_platform: mut_platform,
+    uninstanced,
+  })
+}

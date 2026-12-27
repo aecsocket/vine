@@ -1,0 +1,372 @@
+/// reVC `rw/TxdStore.h` / `TxdStore.cpp` (CTxdStore) port.
+///
+/// Static `ms_pTxdPool` / `ms_pStoredTxd` / current dictionary become fields
+/// of an explicit `TxdStore`.  The pool uses the existing reVC
+/// `core::pools::Pool` semantics (TXDSTORESIZE = 1385 slots), and
+/// `RwTexDictionary*` values are owned `Option[TexDictionary]` records.
+/// `LoadTxd(filename)` host file open is externalized; stream variants take
+/// decoded `Buffer` windows via `rw::tex_read`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #hivm::buffer::Buffer;
+use #revc::core::pools::{
+  Pool, pool_new, pool_size, pool_alloc_slot, pool_free_slot, pool_slot_get,
+  pool_slot_for_handle, pool_used_count,
+};
+use #librw::texture::TexDictionary;
+use #librw::texture::empty_txd;
+use #librw::stream::find_chunk;
+use #librw::base::ID_TEXDICTIONARY;
+use #revc::rw::tex_read::{
+  TexReadState, tex_read_dictionary, tex_read_dictionary_1, tex_read_dictionary_2,
+};
+
+pub const TXDSTORESIZE: N32 = 1385;
+pub const TXD_NAME_LEN: N32 = 20;
+
+/// `TxdDef` (RwTexDictionary* -> Option[TexDictionary], char name[20]).
+pub struct* TxdDef(pub {
+  tex_dict: Option[TexDictionary],
+  ref_count: I32,
+  name: String,
+});
+
+pub fn txd_def_new() -> TxdDef {
+  TxdDef({ tex_dict: None(), ref_count: +0, name: "" })
+}
+
+pub struct* TxdStore(pub {
+  pool: Pool[TxdDef],
+  stored_txd: Option[TexDictionary],
+  current_txd: Option[TexDictionary],
+});
+
+pub fn txd_truncate_name(name: String) -> String {
+  if name.len() >= TXD_NAME_LEN {
+    let (p, _) = name.split_at(TXD_NAME_LEN - 1);
+    p
+  } else {
+    name
+  }
+}
+
+/// CTxdStore::Initialise (`new CPool<TxdDef,TxdDef>(TXDSTORESIZE)`).
+pub fn txd_store_new() -> TxdStore {
+  TxdStore({
+    pool: pool_new(TXDSTORESIZE, txd_def_new()),
+    stored_txd: None(),
+    current_txd: None(),
+  })
+}
+
+/// CTxdStore::Shutdown (delete pool -> empty store).
+pub fn txd_store_shutdown(&store: &TxdStore) {
+  store.pool = pool_new(0, txd_def_new());
+  store.stored_txd = None();
+  store.current_txd = None();
+}
+
+fn slot_put(&store: &TxdStore, slot: N32, def: TxdDef) {
+  if slot < store.pool.entries.len() {
+    store.pool.entries.at(slot).assume().* = def;
+  }
+}
+
+/// CTxdStore::GetSlot (returns None for free/invalid slots).
+pub fn txd_store_get_slot(&store: &TxdStore, slot: I32) -> Option[TxdDef] {
+  pool_slot_get(&store.pool, slot)
+}
+
+/// CTxdStore::GameShutdown: remove all unreferenced slots.
+pub fn txd_store_game_shutdown(&store: &TxdStore) {
+  let i = 0;
+  while i < TXDSTORESIZE {
+    match slot_get_raw(&store, i) {
+      Some(def) {
+        if def.ref_count == +0 {
+          txd_store_remove_txd_slot(&store, i as I32);
+        }
+      }
+      None() {}
+    }
+    i += 1;
+  }
+}
+
+fn slot_get_raw(&store: &TxdStore, slot: N32) -> Option[TxdDef] {
+  if slot >= store.pool.entries.len() { return None(); }
+  if store.pool.is_free.get(slot).assume() { return None(); }
+  Some(store.pool.entries.get(slot).assume())
+}
+
+/// CTxdStore::AddTxdSlot: allocate a slot with nil dictionary, refCount=0,
+/// name copied (clamped to 19 chars + NUL for char[20] safety).  Returns -1
+/// if the pool is full.
+pub fn txd_store_add_txd_slot(&store: &TxdStore, name: String) -> I32 {
+  let slot = pool_alloc_slot(&store.pool);
+  if slot < +0 { return -1; }
+  let def = TxdDef({
+    tex_dict: None(),
+    ref_count: +0,
+    name: txd_truncate_name(name),
+  });
+  slot_put(&store, slot as N32, def);
+  slot
+}
+
+/// CTxdStore::RemoveTxdSlot: destroy dictionary and free pool entry.
+pub fn txd_store_remove_txd_slot(&store: &TxdStore, slot: I32) {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return; }
+  let def = store.pool.entries.get(s).assume();
+  match def.tex_dict {
+    Some(_) {
+      // RwTexDictionaryDestroy: value drop; clear slot handle.
+      slot_put(&store, s, TxdDef({ tex_dict: None(), ref_count: def.ref_count, name: def.name }));
+    }
+    None() {}
+  }
+  pool_free_slot(&store.pool, slot);
+}
+
+fn fast_stricmp(a: String, b: String) -> Bool {
+  if a.len() != b.len() { return false; }
+  let al = a as List[Char];
+  let bl = b as List[Char];
+  let ok = true;
+  let i = 0;
+  while i < al.len() and ok {
+    let ca = al.get(i).assume() as N32;
+    let cb = bl.get(i).assume() as N32;
+    let la = if ca >= 65 and ca <= 90 { ca + 32 } else { ca };
+    let lb = if cb >= 65 and cb <= 90 { cb + 32 } else { cb };
+    if la != lb { ok = false; }
+    i += 1;
+  }
+  ok
+}
+
+/// CTxdStore::FindTxdSlot: linear scan ascending slot, case-insensitive.
+pub fn txd_store_find_txd_slot(&store: &TxdStore, name: String) -> I32 {
+  let size = pool_size(&store.pool);
+  let i = 0;
+  let found: I32 = -1;
+  while i < size and found < +0 {
+    match slot_get_raw(&store, i) {
+      Some(def) {
+        if fast_stricmp(def.name, name) { found = i as I32; }
+      }
+      None() {}
+    }
+    i += 1;
+  }
+  found
+}
+
+/// CTxdStore::GetTxdName.
+pub fn txd_store_get_txd_name(&store: &TxdStore, slot: I32) -> String {
+  match pool_slot_get(&store.pool, slot) {
+    Some(def) { def.name }
+    None() { "" }
+  }
+}
+
+/// CTxdStore::PushCurrentTxd / PopCurrentTxd.
+pub fn txd_store_push_current(&store: &TxdStore) {
+  store.stored_txd = store.current_txd;
+}
+
+pub fn txd_store_pop_current(&store: &TxdStore) {
+  store.current_txd = store.stored_txd;
+  store.stored_txd = None();
+}
+
+/// CTxdStore::SetCurrentTxd.
+pub fn txd_store_set_current(&store: &TxdStore, slot: I32) {
+  match pool_slot_get(&store.pool, slot) {
+    Some(def) { store.current_txd = def.tex_dict; }
+    None() { store.current_txd = None(); }
+  }
+}
+
+pub fn txd_store_get_current(&store: &TxdStore) -> Option[TexDictionary] {
+  store.current_txd
+}
+
+/// CTxdStore::Create.
+pub fn txd_store_create(&store: &TxdStore, slot: I32) {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return; }
+  let def = store.pool.entries.get(s).assume();
+  slot_put(&store, s, TxdDef({
+    tex_dict: Some(empty_txd()), ref_count: def.ref_count, name: def.name,
+  }));
+}
+
+/// CTxdStore::GetNumRefs.
+pub fn txd_store_get_num_refs(&store: &TxdStore, slot: I32) -> I32 {
+  match pool_slot_get(&store.pool, slot) {
+    Some(def) { def.ref_count }
+    None() { +0 }
+  }
+}
+
+/// CTxdStore::AddRef.
+pub fn txd_store_add_ref(&store: &TxdStore, slot: I32) {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return; }
+  let def = store.pool.entries.get(s).assume();
+  slot_put(&store, s, TxdDef({
+    tex_dict: def.tex_dict, ref_count: def.ref_count + +1, name: def.name,
+  }));
+}
+
+/// CTxdStore::RemoveRef: decrement; if <= 0 call `txd_store_remove_txd` (the
+/// streaming `CStreaming::RemoveTxd` data effect) and return true.
+pub fn txd_store_remove_ref(&store: &TxdStore, slot: I32) -> Bool {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return false; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return false; }
+  let def = store.pool.entries.get(s).assume();
+  let newref = def.ref_count - +1;
+  slot_put(&store, s, TxdDef({
+    tex_dict: def.tex_dict, ref_count: newref, name: def.name,
+  }));
+  if newref <= +0 {
+    txd_store_remove_txd(&store, slot);
+    true
+  } else {
+    false
+  }
+}
+
+/// CTxdStore::RemoveRefWithoutDelete.
+pub fn txd_store_remove_ref_without_delete(&store: &TxdStore, slot: I32) {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return; }
+  let def = store.pool.entries.get(s).assume();
+  slot_put(&store, s, TxdDef({
+    tex_dict: def.tex_dict, ref_count: def.ref_count - +1, name: def.name,
+  }));
+}
+
+/// CTxdStore::LoadTxd(slot, stream): `start`..`end` is the stream window to
+/// search for ID_TEXDICTIONARY.
+pub fn txd_store_load_txd(
+  &store: &TxdStore,
+  slot: I32,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+) -> Bool {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return false; }
+  let td = find_chunk(&buf, start, end, ID_TEXDICTIONARY);
+  if !td.ok { return false; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return false; }
+  let def = store.pool.entries.get(s).assume();
+  match tex_read_dictionary(&buf, td.payload, td.end) {
+    Some(dict) {
+      slot_put(&store, s, TxdDef({
+        tex_dict: Some(dict), ref_count: def.ref_count, name: def.name,
+      }));
+      true
+    }
+    None() { false }
+  }
+}
+
+/// CTxdStore::StartLoadTxd(slot, stream).
+pub fn txd_store_start_load_txd(
+  &store: &TxdStore,
+  slot: I32,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &state: &TexReadState,
+) -> Bool {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return false; }
+  let td = find_chunk(&buf, start, end, ID_TEXDICTIONARY);
+  if !td.ok { return false; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return false; }
+  let def = store.pool.entries.get(s).assume();
+  match tex_read_dictionary_1(&state, &buf, td.payload, td.end) {
+    Some(dict) {
+      slot_put(&store, s, TxdDef({
+        tex_dict: Some(dict), ref_count: def.ref_count, name: def.name,
+      }));
+      true
+    }
+    None() { false }
+  }
+}
+
+/// CTxdStore::FinishLoadTxd(slot, stream).
+pub fn txd_store_finish_load_txd(
+  &store: &TxdStore,
+  slot: I32,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &state: &TexReadState,
+) -> Bool {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return false; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return false; }
+  let def = store.pool.entries.get(s).assume();
+  match def.tex_dict {
+    Some(dict) {
+      match tex_read_dictionary_2(&state, &buf, start, end, &dict) {
+        Some(d2) {
+          slot_put(&store, s, TxdDef({
+            tex_dict: Some(d2), ref_count: def.ref_count, name: def.name,
+          }));
+          true
+        }
+        None() { false }
+      }
+    }
+    None() { false }
+  }
+}
+
+/// CTxdStore::RemoveTxd: destroy dictionary and clear slot pointer.
+pub fn txd_store_remove_txd(&store: &TxdStore, slot: I32) {
+  if slot < +0 or (slot as N32) >= store.pool.entries.len() { return; }
+  let s = slot as N32;
+  if store.pool.is_free.get(s).assume() { return; }
+  let def = store.pool.entries.get(s).assume();
+  slot_put(&store, s, TxdDef({
+    tex_dict: None(), ref_count: def.ref_count, name: def.name,
+  }));
+}
+
+/// CTxdStore::isTxdLoaded (not in header body but referenced).
+pub fn txd_store_is_txd_loaded(&store: &TxdStore, slot: I32) -> Bool {
+  match pool_slot_get(&store.pool, slot) {
+    Some(def) {
+      match def.tex_dict { Some(_) { true } None() { false } }
+    }
+    None() { false }
+  }
+}
+
+pub fn txd_store_slot_of_handle(&store: &TxdStore, handle: I32) -> I32 {
+  pool_slot_for_handle(&store.pool, handle)
+}
+
+pub fn txd_store_used_slots(&store: &TxdStore) -> N32 {
+  pool_used_count(&store.pool)
+}
+
+pub fn txd_store_get_tex_dict(&store: &TxdStore, slot: I32) -> Option[TexDictionary] {
+  match pool_slot_get(&store.pool, slot) {
+    Some(def) { def.tex_dict }
+    None() { None() }
+  }
+}

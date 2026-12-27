@@ -1,0 +1,367 @@
+/// reVC `rw/ClumpRead.cpp` (.h) port: GTA split clump/geometry-list stream
+/// helpers.
+///
+/// The C++ file-static state (`numberGeometrys`, `streamPosition`, `gGeomList`,
+/// `gFrameList`, `gClumpInfo`) becomes an explicit owned `ClumpReadState`.
+/// Stream positions are byte offsets into a caller-supplied decoded `Buffer`
+/// instead of an `RwStream*`; `RpGeometryStreamRead`/frame-list parsing reuse
+/// `#librw::geometry` and `#librw::clump`.  Geometry ownership is represented
+/// as values in `GeometryList.geometries` instead of `RpGeometry**`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  ID_STRUCT, ID_FRAMELIST, ID_GEOMETRYLIST, ID_GEOMETRY, ID_ATOMIC,
+};
+use #librw::stream::{find_chunk, find_struct, u32_at, i32_at};
+use #librw::clump::{
+  Clump, Frame, Atomic, empty_clump, parse_frame_list,
+};
+use #librw::geometry::{Geometry, parse_geometry};
+
+pub struct* GeometryList(pub {
+  geometries: Array[Geometry],
+  num_geoms: N32,
+});
+
+pub fn geometry_list_new() -> GeometryList {
+  GeometryList({ geometries: Array::empty, num_geoms: 0 })
+}
+
+/// `RpClumpChunkInfo`.
+pub struct* ClumpChunkInfo(pub {
+  num_atomics: I32,
+  num_lights: I32,
+  num_cameras: I32,
+});
+
+pub fn clump_chunk_info_new() -> ClumpChunkInfo {
+  ClumpChunkInfo({ num_atomics: +0, num_lights: +0, num_cameras: +0 })
+}
+
+/// `rpAtomicBinary` fields read by `ClumpAtomicStreamRead`.
+pub struct* AtomicBinary(pub {
+  frame_index: I32,
+  geom_index: I32,
+  flags: I32,
+  unused: I32,
+});
+
+pub fn atomic_binary_new() -> AtomicBinary {
+  AtomicBinary({ frame_index: +0, geom_index: +0, flags: +0, unused: +0 })
+}
+
+pub struct* ClumpReadState(pub {
+  number_geometrys: N32,
+  stream_position: N32,
+  geometry_list_end: N32,
+  geometry_list: GeometryList,
+  frame_list: Array[Frame],
+  clump_info: ClumpChunkInfo,
+  version: N32,
+  build: N32,
+  active: Bool,
+});
+
+pub fn clump_read_state_new() -> ClumpReadState {
+  ClumpReadState({
+    number_geometrys: 0,
+    stream_position: 0,
+    geometry_list_end: 0,
+    geometry_list: geometry_list_new(),
+    frame_list: Array::empty,
+    clump_info: clump_chunk_info_new(),
+    version: 0,
+    build: 0,
+    active: false,
+  })
+}
+
+fn tex_proxy() -> (Array[String], Array[String]) {
+  let names: Array[String] = Array::empty;
+  let masks: Array[String] = Array::empty;
+  (names, masks)
+}
+
+/// `GeometryListStreamRead1`: read the GEOMETRYLIST STRUCT count and the first
+/// `numGeoms/2` geometries starting at `start`.  Returns `(ok, new_cursor)`.
+pub fn geometry_list_stream_read1(
+  &state: &ClumpReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &geomlist: &GeometryList,
+) -> (Bool, N32) {
+  state.number_geometrys = 0;
+  let gl = find_chunk(&buf, start, end, ID_GEOMETRYLIST);
+  if !gl.ok { return (false, start); }
+  let st = find_struct(&buf, gl.payload, gl.end);
+  if !st.ok or st.length < 4 { return (false, start); }
+  let num_geoms = u32_at(&buf, st.payload) as N32;
+  state.number_geometrys = num_geoms / 2;
+  geomlist.num_geoms = num_geoms;
+  geomlist.geometries = Array::empty;
+  state.geometry_list_end = gl.end;
+  let (names, masks) = tex_proxy();
+  let cursor = st.end;
+  let mut_cursor = cursor;
+  let i = 0;
+  let ok = true;
+  while i < state.number_geometrys and ok {
+    let g = find_chunk(&buf, mut_cursor, gl.end, ID_GEOMETRY);
+    if !g.ok {
+      ok = false;
+    } else {
+      let geo = parse_geometry(&buf, g, &names, &masks);
+      geomlist.geometries.push_back(geo);
+      mut_cursor = g.end;
+      i += 1;
+    }
+  }
+  (ok, mut_cursor)
+}
+
+/// `GeometryListStreamRead2`: read remaining geometries from
+/// `state.number_geometrys` to `geomlist.num_geoms`.
+pub fn geometry_list_stream_read2(
+  &state: &ClumpReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &geomlist: &GeometryList,
+) -> (Bool, N32) {
+  let (names, masks) = tex_proxy();
+  let mut_cursor = if start > 0 { start } else { state.stream_position };
+  let mut_count = state.number_geometrys;
+  let total = geomlist.num_geoms;
+  let ok = true;
+  while mut_count < total and ok {
+    let g = find_chunk(&buf, mut_cursor, end, ID_GEOMETRY);
+    if !g.ok {
+      ok = false;
+    } else {
+      let geo = parse_geometry(&buf, g, &names, &masks);
+      geomlist.geometries.push_back(geo);
+      mut_cursor = g.end;
+      mut_count += 1;
+    }
+  }
+  (ok, mut_cursor)
+}
+
+/// `GeometryListDeinitialize`: destroy geometries and clear list.
+pub fn geometry_list_deinitialize(&geomlist: &GeometryList) {
+  geomlist.geometries = Array::empty;
+  geomlist.num_geoms = 0;
+}
+
+/// `ClumpAtomicStreamRead`.  Reuses the state's frame/geometry lists.  The
+/// returned cursor is the end of the ATOMIC chunk; embedded old-format
+/// geometry chunks are appended to the geometry list.
+pub fn clump_atomic_stream_read(
+  &state: &ClumpReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &frmlist: &Array[Frame],
+  &geomlist: &GeometryList,
+) -> Option[(Atomic, N32)] {
+  state.number_geometrys = 0;
+  let ah = find_chunk(&buf, start, end, ID_ATOMIC);
+  if !ah.ok { return None(); }
+  let st = find_struct(&buf, ah.payload, ah.end);
+  if !st.ok { return None(); }
+  let a = atomic_binary_new();
+  let sz = st.length;
+  if sz >= 4 { a.frame_index = i32_at(&buf, st.payload); }
+  if sz >= 8 { a.geom_index = i32_at(&buf, st.payload + 4); }
+  if sz >= 12 { a.flags = i32_at(&buf, st.payload + 8); }
+  if sz >= 16 { a.unused = i32_at(&buf, st.payload + 12); }
+  let frame_idx = if a.frame_index >= +0 and (a.frame_index as N32) < frmlist.len() {
+    a.frame_index as N32
+  } else {
+    0
+  };
+  let mut_geom_idx = a.geom_index;
+  let atomic_end = ah.end;
+  if geomlist.num_geoms > 0 {
+    if a.geom_index >= +0 and (a.geom_index as N32) < geomlist.num_geoms {
+      mut_geom_idx = a.geom_index;
+    } else {
+      mut_geom_idx = +0;
+    }
+  } else {
+    // old/embedded geometry path
+    let gh = find_chunk(&buf, st.end, ah.end, ID_GEOMETRY);
+    if !gh.ok { return None(); }
+    let (names, masks) = tex_proxy();
+    let geo = parse_geometry(&buf, gh, &names, &masks);
+    geomlist.geometries.push_back(geo);
+    mut_geom_idx = (geomlist.geometries.len() - 1) as I32;
+    atomic_end = ah.end;
+  }
+  let anim = Atomic({
+    frame: frame_idx,
+    geometry: mut_geom_idx as N32,
+    flags: a.flags as N32,
+    plugins: Array::empty,
+  });
+  Some((anim, atomic_end))
+}
+
+/// `RpClumpGtaStreamRead1`: read CLUMP STRUCT counts, FRAMELIST, and first
+/// half of GEOMETRYLIST.  `start` is the stream position after the CLUMP chunk
+/// header (payload start); `end` is the CLUMP chunk end.
+pub fn clump_gta_stream_read1(
+  &state: &ClumpReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  version: N32,
+  build: N32,
+) -> Bool {
+  state.active = false;
+  state.version = version;
+  state.build = build;
+  let st = find_chunk(&buf, start, end, ID_STRUCT);
+  if !st.ok { return false; }
+  if st.version >= 0x33000 {
+    if st.length >= 12 {
+      state.clump_info.num_atomics = i32_at(&buf, st.payload);
+      state.clump_info.num_lights = i32_at(&buf, st.payload + 4);
+      state.clump_info.num_cameras = i32_at(&buf, st.payload + 8);
+    } else {
+      if st.length >= 4 {
+        state.clump_info.num_atomics = i32_at(&buf, st.payload);
+      }
+    }
+  } else {
+    if st.length >= 4 { state.clump_info.num_atomics = i32_at(&buf, st.payload); }
+  }
+  let fl = find_chunk(&buf, st.end, end, ID_FRAMELIST);
+  if !fl.ok { return false; }
+  state.frame_list = parse_frame_list(&buf, fl);
+  let gl = find_chunk(&buf, fl.end, end, ID_GEOMETRYLIST);
+  if !gl.ok {
+    state.frame_list = Array::empty;
+    return false;
+  }
+  let (ok, cursor) = geometry_list_stream_read1(&state, &buf, gl.start, gl.end, &state.geometry_list);
+  if !ok {
+    state.frame_list = Array::empty;
+    geometry_list_deinitialize(&state.geometry_list);
+    return false;
+  }
+  state.geometry_list_end = gl.end;
+  state.stream_position = cursor;
+  state.active = true;
+  true
+}
+
+/// `RpClumpGtaStreamRead2`: resume at `state.stream_position`, finish geometry
+/// list, set root frame, read atomics, return parsed Clump.  On failure all
+/// state lists are deinitialized just like the reference error paths.
+pub fn clump_gta_stream_read2(
+  &state: &ClumpReadState,
+  &buf: &Buffer,
+  clump_end: N32,
+) -> Option[Clump] {
+  if !state.active { return None(); }
+  let mut_cursor = state.stream_position;
+  // Finish remaining geometries.
+  let (names, masks) = tex_proxy();
+  let mut_gl_end = state.geometry_list_end;
+  let total = state.geometry_list.num_geoms;
+  let mut_i = state.geometry_list.geometries.len();
+  let ok = true;
+  while mut_i < total and ok {
+    let g = find_chunk(&buf, mut_cursor, mut_gl_end, ID_GEOMETRY);
+    if !g.ok {
+      ok = false;
+    } else {
+      let geo = parse_geometry(&buf, g, &names, &masks);
+      state.geometry_list.geometries.push_back(geo);
+      mut_cursor = g.end;
+      mut_i += 1;
+    }
+  }
+  if !ok {
+    geometry_list_deinitialize(&state.geometry_list);
+    state.frame_list = Array::empty;
+    state.active = false;
+    return None();
+  }
+  if mut_cursor < mut_gl_end { mut_cursor = mut_gl_end; }
+  let clump = empty_clump();
+  clump.version = state.version;
+  clump.build = state.build;
+  clump.frames = state.frame_list;
+  let frame_names: Array[String] = Array::empty;
+  let fi = 0;
+  while fi < clump.frames.len() {
+    frame_names.push_back(clump.frames.get(fi).assume().name);
+    fi += 1;
+  }
+  clump.frame_names = frame_names;
+  clump.geometries = state.geometry_list.geometries;
+  let atomics: Array[Atomic] = Array::empty;
+  clump.atomics = atomics;
+  let mut_at = clump.atomics;
+  let mut_cur2 = mut_cursor;
+  let count = state.clump_info.num_atomics;
+  let ai: I32 = +0;
+  let mut_bad = false;
+  while ai < count and !mut_bad {
+    let ah = find_chunk(&buf, mut_cur2, clump_end, ID_ATOMIC);
+    if !ah.ok {
+      mut_bad = true;
+    } else {
+      match clump_atomic_stream_read(
+        &state, &buf, ah.start, clump_end, &state.frame_list, &state.geometry_list,
+      ) {
+        None() { mut_bad = true; }
+        Some(v) {
+          let (at, aend) = v;
+          mut_at.push_back(at);
+          mut_cur2 = aend;
+          ai += +1;
+        }
+      }
+    }
+  }
+  if mut_bad {
+    geometry_list_deinitialize(&state.geometry_list);
+    state.frame_list = Array::empty;
+    state.active = false;
+    return None();
+  }
+  let final_geoms = state.geometry_list.geometries;
+  geometry_list_deinitialize(&state.geometry_list);
+  state.frame_list = Array::empty;
+  state.active = false;
+  clump.atomics = mut_at;
+  clump.geometries = final_geoms;
+  Some(clump)
+}
+
+/// `RpClumpGtaCancelStream`.
+pub fn clump_gta_cancel_stream(&state: &ClumpReadState) {
+  geometry_list_deinitialize(&state.geometry_list);
+  state.frame_list = Array::empty;
+  state.active = false;
+}
+
+pub fn clump_read_stream_position(&state: &ClumpReadState) -> N32 {
+  state.stream_position
+}
+
+pub fn clump_read_number_geometries(&state: &ClumpReadState) -> N32 {
+  state.number_geometrys
+}
+
+pub fn clump_read_clump_info(&state: &ClumpReadState) -> ClumpChunkInfo {
+  state.clump_info
+}
+
+pub fn geometry_list_count(&list: &GeometryList) -> N32 { list.num_geoms }
