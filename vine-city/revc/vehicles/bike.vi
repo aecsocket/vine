@@ -38,7 +38,7 @@ use #revc::vehicles::vehicle::{
   DOOR_REAR_LEFT, DOOR_REAR_RIGHT,
   CAR_PIECE_WHEEL_LF, CAR_PIECE_WHEEL_LR, CAR_PIECE_WHEEL_RF,
   CAR_PIECE_WHEEL_RR, CAR_PIECE_BONNET, CAR_PIECE_BOOT,
-  CAR_DOOR_LF, CAR_DOOR_RF, CAR_DOOR_LR, CAR_DOOR_RR,
+  CAR_DOOR_LF, CAR_DOOR_RF, CAR_DOOR_LR, CAR_DOOR_RR, CAR_WINDSCREEN,
   WHEEL_STATE_NORMAL, WHEEL_STATE_SPINNING, WHEEL_STATE_SKIDDING,
   WHEEL_STATE_FIXED, WHEEL_STATUS_OK, WHEEL_STATUS_BURST,
   WHEEL_STATUS_MISSING, BIKE_WHEELSPEC_0, BIKE_WHEELSPEC_1,
@@ -169,6 +169,13 @@ pub struct* Bike(pub {
   rear_wheel_center: Vec3,
   bbox_min: Vec3,
   bbox_max: Vec3,
+  // Explicit CVehicleModelInfo/CPed animation geometry inputs for
+  // GetPositionToOpenCarDoor / IsRoomForPedToLeaveCar (no model/anim globals).
+  front_seat_pos: Vec3,
+  back_seat_pos: Vec3,
+  door_anim_offset: Vec3,
+  kick_anim_offset: Vec3,
+  seat_offset_distance: F32,
   spawned_components: Array[N32],
   rng_state: N32,
 });
@@ -337,6 +344,11 @@ pub fn bike_new_geometry(
     rear_wheel_center,
     bbox_min,
     bbox_max,
+    front_seat_pos: vec3(0.0, 0.0, bbox_max.z * 0.4),
+    back_seat_pos: vec3(0.0, -0.35, bbox_max.z * 0.35),
+    door_anim_offset: vec3(0.0, 0.0, 0.0),
+    kick_anim_offset: vec3(0.0, 0.0, 0.0),
+    seat_offset_distance: h.seat_offset_distance,
     spawned_components: Array::empty,
     rng_state: seed,
   });
@@ -1056,39 +1068,151 @@ pub fn bike_get_bike_door_flag_incl_jump_front(carnode: N32) -> I32 {
   }
 }
 
-/// CBike::IsRoomForPedToLeaveCar simplified world test using collision line
-/// and sphere; explicit seat/door local offsets replace CPed/model lookup.
-pub fn bike_is_room_for_ped_to_leave_car(
+/// Explicit seat/door-animation geometry setter (replaces CVehicleModelInfo
+/// m_positions[] and CPed animation translation globals).
+pub fn bike_set_occupant_geometry(
+  &b: &Bike, front_seat: Vec3, back_seat: Vec3,
+  door_anim_offset: Vec3, kick_anim_offset: Vec3,
+) {
+  b.front_seat_pos = front_seat;
+  b.back_seat_pos = back_seat;
+  b.door_anim_offset = door_anim_offset;
+  b.kick_anim_offset = kick_anim_offset;
+}
+
+/// CBike::GetCorrectedWorldDoorPosition (Bike.cpp:2908-2921).
+pub fn bike_get_corrected_world_door_position(&b: &Bike, p1: Vec3, p2: Vec3) -> Vec3 {
+  let m = b.vehicle.matrix;
+  let fwd = m.forward;
+  let right_world = vec3_cross(fwd, vec3(0.0, 0.0, 1.0));
+  let up_world = vec3_cross(right_world, fwd);
+  let on_side = vec3_dot(m.up, right_world);
+  let diff_raw = b.bbox_max.z - b.bbox_max.x;
+  let diff = if diff_raw > 0.0 { diff_raw } else { 0.0 };
+  let y = p2.y - p1.y;
+  let x = on_side * diff + p2.x + p1.x;
+  let z = p2.z - p1.z;
+  vec3(
+    x * right_world.x + y * fwd.x + z * up_world.x + b.vehicle.pos.x,
+    x * right_world.y + y * fwd.y + z * up_world.y + b.vehicle.pos.y,
+    x * right_world.z + y * fwd.z + z * up_world.z + b.vehicle.pos.z,
+  )
+}
+
+/// CPed::GetPositionToOpenCarDoor bike branch (PedAI.cpp:5777-5802).
+/// `seat_offset_mult` is the overload offset argument (default 0.0 in
+/// reference `GetPositionToOpenCarDoor(veh, component)`).
+pub fn bike_get_position_to_open_car_door(
+  &b: &Bike, component: N32, seat_offset_mult: F32,
+) -> Vec3 {
+  let m = b.vehicle.matrix;
+  let mut_door_pos = b.front_seat_pos;
+  if component == CAR_WINDSCREEN {
+    let offset = vec3(
+      0.0 - b.kick_anim_offset.x,
+      b.kick_anim_offset.y,
+      0.0 - b.kick_anim_offset.z,
+    );
+    return mat4_transform_point_local(&m, vec3_add(mut_door_pos, offset));
+  }
+  let mut_veh_door_offset = b.door_anim_offset;
+  mut_veh_door_offset.x = mut_veh_door_offset.x
+    + seat_offset_mult * b.seat_offset_distance;
+  if component == CAR_DOOR_LR or component == CAR_DOOR_RR {
+    mut_door_pos = b.back_seat_pos;
+  }
+  if component == CAR_DOOR_LR or component == CAR_DOOR_LF {
+    mut_veh_door_offset.x = 0.0 - mut_veh_door_offset.x;
+  }
+  bike_get_corrected_world_door_position(&b, mut_veh_door_offset, mut_door_pos)
+}
+
+/// Full CBike::IsRoomForPedToLeaveCar (Bike.cpp:2492-2538) with explicit
+/// geometry and optional door offset.  Collision checks use collision_world_line
+/// and collision_world_sphere over the shared CollisionDB/CollisionWorld.
+pub fn bike_is_room_for_ped_to_leave_car_ex(
   &b: &Bike, &db: &CollisionDB, &w: &CollisionWorld,
-  component: N32, seat_local: Vec3, door_local: Vec3, door_offset: Vec3,
+  component: N32, has_door_offset: Bool, door_offset: Vec3,
 ) -> Bool {
   let m = b.vehicle.matrix;
-  let mut_seat = seat_local;
-  if component == CAR_DOOR_LF or component == CAR_DOOR_LR { mut_seat.x = 0.0 - mut_seat.x; }
-  let seat_pos = mat4_transform_point_local(&m, mut_seat);
-  let mut_door = door_local;
-  if component == CAR_DOOR_RF or component == CAR_DOOR_RR { mut_door.x = 0.0 - mut_door.x; }
-  let mut_door_pos = mat4_transform_point_local(&m, vec3_add(mut_door, door_offset));
+  let mut_seat = if component == CAR_DOOR_RR or component == CAR_DOOR_LR {
+    b.back_seat_pos
+  } else { b.front_seat_pos };
+  if component == CAR_DOOR_LR or component == CAR_DOOR_LF {
+    mut_seat.x = 0.0 - mut_seat.x;
+  }
+  let mut_seat_pos = mat4_transform_point_local(&m, mut_seat);
+
+  let mut_door_pos = bike_get_position_to_open_car_door(&b, component, 0.0);
+  let mut_chest_pos = mut_door_pos;
+  if has_door_offset {
+    let mut_off = if component == CAR_DOOR_RF or component == CAR_DOOR_RR {
+      vec3(0.0 - door_offset.x, door_offset.y, door_offset.z)
+    } else { door_offset };
+    mut_chest_pos = vec3_add(mut_chest_pos, mat4_multiply3x3(&m, mut_off));
+  }
+
   if m.up.z < 0.0 {
-    mut_seat.z += 0.5;
-    mut_door_pos.z += 0.5;
+    mut_seat_pos.z += 0.5;
+    mut_chest_pos.z += 0.5;
   }
-  let dist = vec3_sub(mut_door_pos, mut_seat);
-  let len = vec3_length(dist);
-  if len < 0.0001 { return false; }
-  let ped_pos = vec3_add(mut_seat, vec3_scale(dist, (len + 0.6) / len));
-  let los = collision_world_line(&db, &w, mut_seat, ped_pos);
+
+  let dist = vec3_sub(mut_chest_pos, mut_seat_pos);
+  // Reference comment: removing this makes the function return false for van
+  // doors; doorPos.z += 0.5f happens after dist is captured.
+  mut_chest_pos.z += 0.5;
+  let length = vec3_length(dist);
+  if length <= 0.000001 { return false; }
+  let ped_pos = vec3_add(
+    mut_seat_pos, vec3_scale(dist, (length + 0.6) / length),
+  );
+
+  // GetIsLineOfSightClear(seatPos, pedPos, buildings/objects true, others false).
+  let los = collision_world_line(&db, &w, mut_seat_pos, ped_pos);
   if los.hit { return false; }
-  let sph_hit = collision_world_sphere_local(&db, &w, mut_door_pos, 0.6);
-  if sph_hit { return false; }
-  let down = collision_world_ground_z(&db, &w, mut_door_pos.x, mut_door_pos.y, mut_door_pos.z + 1000.0, 2000.0);
-  match down {
-    Some(z) {
-      if z > mut_door_pos.z and z < mut_door_pos.z + 0.6 { return false; }
+  // TestSphereAgainstWorld(doorPos, 0.6, this, ...).
+  let sph = #revc::collision::collision_world_sphere(&db, &w, mut_chest_pos, 0.6, 0.0);
+  if sph.hit { return false; }
+  // ProcessVerticalLine(doorPos, 1000.0f, ...) upward low-ceiling check.
+  let up_hit = collision_world_line(
+    &db, &w, mut_chest_pos, vec3(mut_chest_pos.x, mut_chest_pos.y, 1000.0),
+  );
+  let mut_upper_z: F32 = 0.0;
+  if up_hit.hit {
+    if up_hit.point.z > mut_chest_pos.z and up_hit.point.z < mut_chest_pos.z + 0.6 {
+      return false;
     }
-    None() { return false; }
+    mut_upper_z = up_hit.point.z;
   }
+  // ProcessVerticalLine(doorPos, -1000.0f, ...) grounded check.
+  let down_hit = collision_world_line(
+    &db, &w, mut_chest_pos, vec3(mut_chest_pos.x, mut_chest_pos.y, -1000.0),
+  );
+  if !down_hit.hit { return false; }
+  if mut_upper_z != 0.0 and mut_upper_z < down_hit.point.z { return false; }
   true
+}
+
+/// Compatibility geometry-parameter entry point.  Parameters map to the
+/// explicit model/anim geometry inputs: front seat, back seat, door animation
+/// offset.  No optional door offset (reference nil overload).
+pub fn bike_is_room_for_ped_to_leave_car(
+  &b: &Bike, &db: &CollisionDB, &w: &CollisionWorld,
+  component: N32, seat_local: Vec3, back_seat_local: Vec3, door_anim_offset: Vec3,
+) -> Bool {
+  let old_front = b.front_seat_pos;
+  let old_back = b.back_seat_pos;
+  let old_door = b.door_anim_offset;
+  b.front_seat_pos = seat_local;
+  b.back_seat_pos = back_seat_local;
+  b.door_anim_offset = door_anim_offset;
+  let r = bike_is_room_for_ped_to_leave_car_ex(
+    &b, &db, &w, component, false, vec3(0.0, 0.0, 0.0),
+  );
+  b.front_seat_pos = old_front;
+  b.back_seat_pos = old_back;
+  b.door_anim_offset = old_door;
+  r
 }
 
 fn mat4_transform_point_local(&m: &Mat4, p: Vec3) -> Vec3 {
@@ -1097,10 +1221,6 @@ fn mat4_transform_point_local(&m: &Mat4, p: Vec3) -> Vec3 {
     m.right.y * p.x + m.forward.y * p.y + m.up.y * p.z + m.pos.y,
     m.right.z * p.x + m.forward.z * p.y + m.up.z * p.z + m.pos.z,
   )
-}
-fn collision_world_sphere_local(&db: &CollisionDB, &w: &CollisionWorld, p: Vec3, r: F32) -> Bool {
-  let hit = #revc::collision::collision_world_sphere(&db, &w, p, r, 1.8);
-  hit.hit
 }
 
 // Local surface adhesion used by bike wheel traction (matches automobile's
