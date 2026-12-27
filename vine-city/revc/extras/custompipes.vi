@@ -1,0 +1,722 @@
+/// reVC `extras/custompipes.cpp` / `custompipes.h` portable tweak/registry
+/// logic.
+///
+/// Ports Color/InterpolatedFloat/InterpolatedColor/InterpolatedLight,
+/// `ReadTweakValueTable` parsing + Read/Get interpolation (weather/clock
+/// passed explicitly), all tweak parameters and lifecycle booleans/pipe
+/// registry state (neoTxd/genericTxd handles, material plugin ext
+/// constructor/copy, env map sizes/textures, vehicle/world/gloss/rim pipe
+/// defaults and attach rules, custom glossy texture cache).
+///
+/// D3D9/GL3 device-specific shader creation/render callbacks live in
+/// `custompipes_d3d9.vi` / `custompipes_gl.vi` as documented deferred
+/// hardware details; `CustomPipeInit/Shutdown` parse/replicate registry state
+/// while actual texture/raster/pipeline object creation is backend deferred.
+
+use #root::data::Array;
+
+pub const NUMWEATHERS: N32 = 7;
+pub const NUMHOURS: N32 = 24;
+pub const NUM_EXTRADIRECTIONALS: N32 = 4; // Lights.h baseline
+
+pub const VEHICLEPIPE_MATFX: I32 = +0;
+pub const VEHICLEPIPE_NEO: I32 = +1;
+
+pub const CUSTOMPIPE_TARGET_VEHICLE: I32 = +0;
+pub const CUSTOMPIPE_TARGET_WORLD: I32 = +1;
+pub const CUSTOMPIPE_TARGET_GLOSS: I32 = +2;
+pub const CUSTOMPIPE_TARGET_RIM: I32 = +3;
+pub const CUSTOMPIPE_TARGET_RIM_SKIN: I32 = +4;
+
+pub struct* Color(pub {
+  r: F32,
+  g: F32,
+  b: F32,
+  a: F32,
+});
+
+pub fn color_new(r: F32, g: F32, b: F32, a: F32) -> Color {
+  Color({ r, g, b, a })
+}
+
+pub fn color_black() -> Color { color_new(0.0, 0.0, 0.0, 0.0) }
+
+pub struct* InterpolatedFloat(pub {
+  data: Array[F32],
+  cur_interpolator: F32,
+  cur_val: F32,
+});
+
+/// InterpolatedFloat::InterpolatedFloat(init): curInterpolator=61, all
+/// 24*7 data entries = init.
+pub fn interpolated_float_new(init: F32) -> InterpolatedFloat {
+  let data: Array[F32] = Array::empty;
+  let i: N32 = 0;
+  while i < NUMHOURS * NUMWEATHERS {
+    data.push_back(init);
+    i += 1;
+  }
+  InterpolatedFloat({ data, cur_interpolator: 61.0, cur_val: 0.0 })
+}
+
+fn parse_f32_prefix(s: String) -> F32 {
+  let chars: List[Char] = s as List[Char];
+  let n = chars.len();
+  let i: N32 = 0;
+  while i < n {
+    let c = chars.get(i).assume() as N32;
+    if c == 32 or c == 9 or c == 10 or c == 13 { i += 1; } else { break; }
+  }
+  let neg = false;
+  if i < n {
+    let c = chars.get(i).assume() as N32;
+    if c == 45 { neg = true; i += 1; }
+    else { if c == 43 { i += 1; } }
+  }
+  let mut_val: F32 = 0.0;
+  while i < n {
+    let c = chars.get(i).assume() as N32;
+    if c >= 48 and c <= 57 {
+      mut_val = mut_val * 10.0 + ((c - 48) as F32);
+      i += 1;
+    } else { break; }
+  }
+  if i < n and (chars.get(i).assume() as N32) == 46 {
+    i += 1;
+    let scale: F32 = 0.1;
+    while i < n {
+      let c = chars.get(i).assume() as N32;
+      if c >= 48 and c <= 57 {
+        mut_val = mut_val + ((c - 48) as F32) * scale;
+        scale = scale * 0.1;
+        i += 1;
+      } else { break; }
+    }
+  }
+  if i < n {
+    let e = chars.get(i).assume() as N32;
+    if e == 101 or e == 69 {
+      i += 1;
+      let eneg = false;
+      if i < n {
+        let sc = chars.get(i).assume() as N32;
+        if sc == 45 { eneg = true; i += 1; }
+        else { if sc == 43 { i += 1; } }
+      }
+      let mut_exp: I32 = +0;
+      while i < n {
+        let c = chars.get(i).assume() as N32;
+        if c >= 48 and c <= 57 {
+          mut_exp = mut_exp * +10 + ((c - 48) as I32);
+          i += 1;
+        } else { break; }
+      }
+      let mut_mul: F32 = 1.0;
+      let k: I32 = +0;
+      while k < mut_exp {
+        mut_mul = mut_mul * 10.0;
+        k += +1;
+      }
+      if eneg { mut_val = mut_val / mut_mul; } else { mut_val = mut_val * mut_mul; }
+    }
+  }
+  if neg { -mut_val } else { mut_val }
+}
+
+pub fn interpolated_float_read(&f: &InterpolatedFloat, s: String, line: I32, field: I32) {
+  if line >= +0 and line < (NUMHOURS as I32)
+     and field >= +0 and field < (NUMWEATHERS as I32) {
+    let idx = (line as N32) * NUMWEATHERS + (field as N32);
+    let _ = f.data.at(idx).assume().* = parse_f32_prefix(s);
+  }
+}
+
+fn interp_setup(
+  hours: N32,
+  seconds: N32,
+  minutes: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interp: F32,
+) -> (N32, N32, N32, N32, F32, F32, F32, F32) {
+  let h1 = hours % NUMHOURS;
+  let h2 = (h1 + 1) % NUMHOURS;
+  let w1 = old_weather % NUMWEATHERS;
+  let w2 = new_weather % NUMWEATHERS;
+  let time_interp = ((seconds as F32) / 60.0 + (minutes as F32)) / 60.0;
+  let c0 = (1.0 - time_interp) * (1.0 - weather_interp);
+  let c1 = time_interp * (1.0 - weather_interp);
+  let c2 = (1.0 - time_interp) * weather_interp;
+  let c3 = time_interp * weather_interp;
+  (h1, h2, w1, w2, c0, c1, c2, c3)
+}
+
+/// InterpolatedFloat::Get: recompute only when curInterpolator != clock
+/// seconds (reference cache check), with explicit clock/weather inputs.
+pub fn interpolated_float_get(
+  &f: &InterpolatedFloat,
+  hours: N32,
+  seconds: N32,
+  minutes: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interp: F32,
+) -> F32 {
+  if f.cur_interpolator != (seconds as F32) {
+    let (h1, h2, w1, w2, c0, c1, c2, c3) = interp_setup(
+      hours, seconds, minutes, old_weather, new_weather, weather_interp,
+    );
+    let v00 = f.data.get(h1 * NUMWEATHERS + w1).assume();
+    let v10 = f.data.get(h2 * NUMWEATHERS + w1).assume();
+    let v01 = f.data.get(h1 * NUMWEATHERS + w2).assume();
+    let v11 = f.data.get(h2 * NUMWEATHERS + w2).assume();
+    f.cur_val = v00 * c0 + v10 * c1 + v01 * c2 + v11 * c3;
+    f.cur_interpolator = seconds as F32;
+  }
+  f.cur_val
+}
+
+pub struct* InterpolatedColor(pub {
+  data: Array[Color],
+  cur_interpolator: F32,
+  cur_val: Color,
+});
+
+pub fn interpolated_color_new(init: Color) -> InterpolatedColor {
+  let data: Array[Color] = Array::empty;
+  let i: N32 = 0;
+  while i < NUMHOURS * NUMWEATHERS {
+    data.push_back(color_new(init.r, init.g, init.b, init.a));
+    i += 1;
+  }
+  let cv = color_new(init.r, init.g, init.b, init.a);
+  InterpolatedColor({ data, cur_interpolator: 61.0, cur_val: cv })
+}
+
+fn parse_csv4_ints(s: String) -> (I32, I32, I32, I32) {
+  let chars: List[Char] = s as List[Char];
+  let n = chars.len();
+  let i: N32 = 0;
+  let vals: List[I32] = [];
+  let k: N32 = 0;
+  while k < 4 {
+    while i < n {
+      let c = chars.get(i).assume() as N32;
+      if c == 32 or c == 9 { i += 1; } else { break; }
+    }
+    let neg = false;
+    if i < n {
+      let c = chars.get(i).assume() as N32;
+      if c == 45 { neg = true; i += 1; }
+      else { if c == 43 { i += 1; } }
+    }
+    let mut_v: I32 = +0;
+    while i < n {
+      let c = chars.get(i).assume() as N32;
+      if c >= 48 and c <= 57 {
+        mut_v = mut_v * +10 + ((c - 48) as I32);
+        i += 1;
+      } else { break; }
+    }
+    if neg { mut_v = -mut_v; }
+    vals.push_back(mut_v);
+    // consume separator up to next comma
+    while i < n {
+      let c = chars.get(i).assume() as N32;
+      i += 1;
+      if c == 44 { break; }
+    }
+    k += 1;
+  }
+  let v0 = if vals.len() > 0 { vals.get(0).assume() } else { +0 };
+  let v1 = if vals.len() > 1 { vals.get(1).assume() } else { +0 };
+  let v2 = if vals.len() > 2 { vals.get(2).assume() } else { +0 };
+  let v3 = if vals.len() > 3 { vals.get(3).assume() } else { +0 };
+  (v0, v1, v2, v3)
+}
+
+/// InterpolatedColor::Read: sscanf("%i, %i, %i, %i") / 255.
+pub fn interpolated_color_read(&c: &InterpolatedColor, s: String, line: I32, field: I32) {
+  if line >= +0 and line < (NUMHOURS as I32)
+     and field >= +0 and field < (NUMWEATHERS as I32) {
+    let (r, g, b, a) = parse_csv4_ints(s);
+    let idx = (line as N32) * NUMWEATHERS + (field as N32);
+    let _ = c.data.at(idx).assume().* = color_new(
+      (r as F32) / 255.0, (g as F32) / 255.0,
+      (b as F32) / 255.0, (a as F32) / 255.0,
+    );
+  }
+}
+
+pub fn interpolated_color_get(
+  &c: &InterpolatedColor,
+  hours: N32,
+  seconds: N32,
+  minutes: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interp: F32,
+) -> Color {
+  if c.cur_interpolator != (seconds as F32) {
+    let (h1, h2, w1, w2, c0, c1, c2, c3) = interp_setup(
+      hours, seconds, minutes, old_weather, new_weather, weather_interp,
+    );
+    let a = c.data.get(h1 * NUMWEATHERS + w1).assume();
+    let b = c.data.get(h2 * NUMWEATHERS + w1).assume();
+    let d = c.data.get(h1 * NUMWEATHERS + w2).assume();
+    let e = c.data.get(h2 * NUMWEATHERS + w2).assume();
+    c.cur_val = color_new(
+      a.r * c0 + b.r * c1 + d.r * c2 + e.r * c3,
+      a.g * c0 + b.g * c1 + d.g * c2 + e.g * c3,
+      a.b * c0 + b.b * c1 + d.b * c2 + e.b * c3,
+      a.a * c0 + b.a * c1 + d.a * c2 + e.a * c3,
+    );
+    c.cur_interpolator = seconds as F32;
+  }
+  color_new(c.cur_val.r, c.cur_val.g, c.cur_val.b, c.cur_val.a)
+}
+
+/// InterpolatedLight: identical layout to InterpolatedColor; only Read scales
+/// alpha by 100 instead of 255.
+pub struct* InterpolatedLight(pub {
+  inner: InterpolatedColor,
+});
+
+pub fn interpolated_light_new(init: Color) -> InterpolatedLight {
+  InterpolatedLight({ inner: interpolated_color_new(init) })
+}
+
+pub fn interpolated_light_read(&l: &InterpolatedLight, s: String, line: I32, field: I32) {
+  if line >= +0 and line < (NUMHOURS as I32)
+     and field >= +0 and field < (NUMWEATHERS as I32) {
+    let (r, g, b, a) = parse_csv4_ints(s);
+    let idx = (line as N32) * NUMWEATHERS + (field as N32);
+    let _ = l.inner.data.at(idx).assume().* = color_new(
+      (r as F32) / 255.0, (g as F32) / 255.0,
+      (b as F32) / 255.0, (a as F32) / 100.0,
+    );
+  }
+}
+
+pub fn interpolated_light_get(
+  &l: &InterpolatedLight,
+  hours: N32,
+  seconds: N32,
+  minutes: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interp: F32,
+) -> Color {
+  interpolated_color_get(
+    &l.inner, hours, seconds, minutes, old_weather, new_weather, weather_interp,
+  )
+}
+
+pub struct* TweakTable(pub {
+  cells: Array[String],
+  next_offset: N32,
+});
+
+/// Port of `ReadTweakValueTable` line/field parser: up to 24 non-comment
+/// lines, up to NUMWEATHERS tab-separated fields per line.  Returns cells in
+/// row-major [line*NUMWEATHERS + field] and the next string offset (`fp-1`).
+pub fn custompipes_read_tweak_value_table(s: String, start_offset: N32) -> TweakTable {
+  let cells: Array[String] = Array::empty;
+  let i: N32 = 0;
+  while i < NUMHOURS * NUMWEATHERS {
+    cells.push_back("");
+    i += 1;
+  }
+  let chars: List[Char] = s as List[Char];
+  let n = chars.len();
+  let cursor = start_offset;
+  let c: N32 = 0;
+  if cursor < n {
+    c = chars.get(cursor).assume() as N32;
+    cursor += 1;
+  }
+  let line: I32 = +0;
+  while c != 0 and line < (NUMHOURS as I32) {
+    let mut_c = c;
+    let mut_line = line;
+    let mut_field: I32 = +0;
+    if mut_c != 0 and mut_c != ('#' as N32) {
+      while mut_c != 0 and mut_c != ('\n' as N32) and mut_field < (NUMWEATHERS as I32) {
+        while mut_c != 0 and mut_c == ('\t' as N32) {
+          if cursor < n {
+            mut_c = chars.get(cursor).assume() as N32;
+            cursor += 1;
+          } else { mut_c = 0; }
+        }
+        let field_chars: List[Char] = [];
+        field_chars.push_back(mut_c as Char);
+        if cursor < n {
+          mut_c = chars.get(cursor).assume() as N32;
+          cursor += 1;
+        } else { mut_c = 0; }
+        while mut_c != 0 and mut_c != ('\t' as N32) and mut_c != ('\n' as N32) {
+          field_chars.push_back(mut_c as Char);
+          if cursor < n {
+            mut_c = chars.get(cursor).assume() as N32;
+            cursor += 1;
+          } else { mut_c = 0; }
+        }
+        let cell_str = field_chars as String;
+        let pos = (mut_line as N32) * NUMWEATHERS + (mut_field as N32);
+        if pos < cells.len() {
+          let _ = cells.at(pos).assume().* = cell_str;
+        }
+        mut_field += +1;
+      }
+      mut_line += +1;
+      line = mut_line;
+    }
+    while mut_c != 0 and mut_c != ('\n' as N32) {
+      if cursor < n {
+        mut_c = chars.get(cursor).assume() as N32;
+        cursor += 1;
+      } else { mut_c = 0; }
+    }
+    if cursor < n {
+      mut_c = chars.get(cursor).assume() as N32;
+      cursor += 1;
+    } else { mut_c = 0; }
+    c = mut_c;
+  }
+  let next_offset = if c != 0 and cursor > 0 { cursor - 1 } else { cursor };
+  TweakTable({ cells, next_offset })
+}
+
+pub fn custompipes_read_tweak_table_float(
+  s: String,
+  start_offset: N32,
+  &f: &InterpolatedFloat,
+) -> N32 {
+  let t = custompipes_read_tweak_value_table(s, start_offset);
+  let line: N32 = 0;
+  while line < NUMHOURS {
+    let field: N32 = 0;
+    while field < NUMWEATHERS {
+      let cell = t.cells.get(line * NUMWEATHERS + field).assume();
+      if cell != "" { interpolated_float_read(&f, cell, line as I32, field as I32); }
+      field += 1;
+    }
+    line += 1;
+  }
+  t.next_offset
+}
+
+pub fn custompipes_read_tweak_table_color(
+  s: String,
+  start_offset: N32,
+  &c: &InterpolatedColor,
+) -> N32 {
+  let t = custompipes_read_tweak_value_table(s, start_offset);
+  let line: N32 = 0;
+  while line < NUMHOURS {
+    let field: N32 = 0;
+    while field < NUMWEATHERS {
+      let cell = t.cells.get(line * NUMWEATHERS + field).assume();
+      if cell != "" { interpolated_color_read(&c, cell, line as I32, field as I32); }
+      field += 1;
+    }
+    line += 1;
+  }
+  t.next_offset
+}
+
+pub fn custompipes_read_tweak_table_light(
+  s: String,
+  start_offset: N32,
+  &l: &InterpolatedLight,
+) -> N32 {
+  let t = custompipes_read_tweak_value_table(s, start_offset);
+  let line: N32 = 0;
+  while line < NUMHOURS {
+    let field: N32 = 0;
+    while field < NUMWEATHERS {
+      let cell = t.cells.get(line * NUMWEATHERS + field).assume();
+      if cell != "" { interpolated_light_read(&l, cell, line as I32, field as I32); }
+      field += 1;
+    }
+    line += 1;
+  }
+  t.next_offset
+}
+
+/// CustomMatExt (reVC PLUGINOFFSET custom material extension).
+pub struct* CustomMatExt(pub {
+  gloss_tex: String,
+  have_gloss: Bool,
+});
+
+pub fn custom_mat_ext_ctor() -> CustomMatExt {
+  CustomMatExt({ gloss_tex: "", have_gloss: false })
+}
+
+pub fn custom_mat_ext_copy(&src: &CustomMatExt) -> CustomMatExt {
+  CustomMatExt({ gloss_tex: src.gloss_tex, have_gloss: src.have_gloss })
+}
+
+pub struct* CustomMatEntry(pub {
+  material_id: I32,
+  ext: CustomMatExt,
+});
+
+/// Explicit replacement for CustomPipes global state/tables.
+pub struct* CustomPipesState(pub {
+  neotxd_handle: I32,
+  neotxd_textures: Array[String],
+  generic_txd_handle: I32,
+  custom_mat_offset: I32,
+  registered: Bool,
+  b_rendering_env_map: Bool,
+  env_map_size: N32,
+  env_map_cam_handle: I32,
+  env_map_tex_handle: I32,
+  env_mask_tex_handle: I32,
+  env_map_cam_created: Bool,
+  env_map_tex_created: Bool,
+  env_map_mask_found: Bool,
+  vehicle_pipe_switch: I32,
+  vehicle_shininess: F32,
+  vehicle_specularity: F32,
+  fresnel: InterpolatedFloat,
+  power: InterpolatedFloat,
+  diff_color: InterpolatedLight,
+  spec_color: InterpolatedLight,
+  vehicle_pipe_created: Bool,
+  lightmap_enable: Bool,
+  lightmap_mult: F32,
+  world_lightmap_blend: InterpolatedFloat,
+  world_pipe_created: Bool,
+  gloss_enable: Bool,
+  gloss_mult: F32,
+  gloss_pipe_created: Bool,
+  rimlight_enable: Bool,
+  rimlight_mult: F32,
+  ramp_start: InterpolatedColor,
+  ramp_end: InterpolatedColor,
+  offset: InterpolatedFloat,
+  scale: InterpolatedFloat,
+  scaling: InterpolatedFloat,
+  rim_pipe_created: Bool,
+  rim_skin_pipe_created: Bool,
+  mat_exts: Array[CustomMatEntry],
+});
+
+/// Constructor inline initializers from custompipes.cpp: EnvMapSize=128,
+/// VehiclePipeSwitch=MATFX, shininess/specularity=1, Fresnel=0.4, Power=18,
+/// DiffColor(0,0,0,0), SpecColor(0.7,0.7,0.7,1), LightmapMult=1,
+/// WorldLightmapBlend=1, GlossMult=1, RimlightMult=1,
+/// RampStart(0,0,0,1), RampEnd(1,1,1,1), Offset=0.5, Scale=1.5, Scaling=2.
+pub fn custompipes_new() -> CustomPipesState {
+  CustomPipesState({
+    neotxd_handle: -1,
+    neotxd_textures: Array::empty,
+    generic_txd_handle: -1,
+    custom_mat_offset: -1,
+    registered: false,
+    b_rendering_env_map: false,
+    env_map_size: 128,
+    env_map_cam_handle: -1,
+    env_map_tex_handle: -1,
+    env_mask_tex_handle: -1,
+    env_map_cam_created: false,
+    env_map_tex_created: false,
+    env_map_mask_found: false,
+    vehicle_pipe_switch: VEHICLEPIPE_MATFX,
+    vehicle_shininess: 1.0,
+    vehicle_specularity: 1.0,
+    fresnel: interpolated_float_new(0.4),
+    power: interpolated_float_new(18.0),
+    diff_color: interpolated_light_new(color_new(0.0, 0.0, 0.0, 0.0)),
+    spec_color: interpolated_light_new(color_new(0.7, 0.7, 0.7, 1.0)),
+    vehicle_pipe_created: false,
+    lightmap_enable: false,
+    lightmap_mult: 1.0,
+    world_lightmap_blend: interpolated_float_new(1.0),
+    world_pipe_created: false,
+    gloss_enable: false,
+    gloss_mult: 1.0,
+    gloss_pipe_created: false,
+    rimlight_enable: false,
+    rimlight_mult: 1.0,
+    ramp_start: interpolated_color_new(color_new(0.0, 0.0, 0.0, 1.0)),
+    ramp_end: interpolated_color_new(color_new(1.0, 1.0, 1.0, 1.0)),
+    offset: interpolated_float_new(0.5),
+    scale: interpolated_float_new(1.5),
+    scaling: interpolated_float_new(2.0),
+    rim_pipe_created: false,
+    rim_skin_pipe_created: false,
+    mat_exts: Array::empty,
+  })
+}
+
+pub fn custompipes_register(&st: &CustomPipesState) {
+  st.registered = true;
+  st.custom_mat_offset = +0;
+}
+
+/// Load a neo texture dictionary in explicit form (replaces host file load
+/// "neo/neo.txd" stream parse; handle -1 when empty/missing).
+pub fn custompipes_set_neotxd(&st: &CustomPipesState, texture_names: Array[String]) {
+  st.neotxd_textures = texture_names;
+  st.neotxd_handle = if st.neotxd_textures.len() > 0 { +1 } else { -1 };
+}
+
+/// EnvMapInit: finds "CarReflectionMask" if neoTxd exists, creates env map
+/// camera/texture state (actual raster/frame/camera creation deferred).
+pub fn custompipes_env_map_init(&st: &CustomPipesState) {
+  st.env_mask_tex_handle = -1;
+  st.env_map_mask_found = false;
+  if st.neotxd_handle >= +0 {
+    let i: N32 = 0;
+    while i < st.neotxd_textures.len() {
+      if st.neotxd_textures.get(i).assume() == "CarReflectionMask" {
+        st.env_mask_tex_handle = i as I32;
+        st.env_map_mask_found = true;
+        break;
+      }
+      i += 1;
+    }
+  }
+  st.env_map_cam_created = true;
+  st.env_map_tex_created = true;
+  st.env_map_cam_handle = +1;
+  st.env_map_tex_handle = +2;
+}
+
+pub fn custompipes_env_map_shutdown(&st: &CustomPipesState) {
+  st.env_map_cam_created = false;
+  st.env_map_tex_created = false;
+  st.env_map_cam_handle = -1;
+  st.env_map_tex_handle = -1;
+  st.env_mask_tex_handle = -1;
+  st.env_map_mask_found = false;
+}
+
+/// CreateVehiclePipe: parses carTweakingTable.dat sequentially for
+/// Fresnel/Power/DiffColor/SpecColor when table text is non-empty; always
+/// marks the pipe created (shader/pipeline creation backend deferred).
+pub fn custompipes_create_vehicle_pipe(&st: &CustomPipesState, table_text: String) {
+  let next: N32 = 0;
+  if table_text != "" {
+    next = custompipes_read_tweak_table_float(table_text, next, &st.fresnel);
+    next = custompipes_read_tweak_table_float(table_text, next, &st.power);
+    next = custompipes_read_tweak_table_light(table_text, next, &st.diff_color);
+    next = custompipes_read_tweak_table_light(table_text, next, &st.spec_color);
+  }
+  st.vehicle_pipe_created = true;
+}
+
+pub fn custompipes_destroy_vehicle_pipe(&st: &CustomPipesState) {
+  st.vehicle_pipe_created = false;
+}
+pub fn custompipes_create_world_pipe(&st: &CustomPipesState) { st.world_pipe_created = true; }
+pub fn custompipes_destroy_world_pipe(&st: &CustomPipesState) { st.world_pipe_created = false; }
+pub fn custompipes_create_gloss_pipe(&st: &CustomPipesState) { st.gloss_pipe_created = true; }
+pub fn custompipes_destroy_gloss_pipe(&st: &CustomPipesState) { st.gloss_pipe_created = false; }
+pub fn custompipes_create_rim_light_pipes(&st: &CustomPipesState) {
+  st.rim_pipe_created = true;
+  st.rim_skin_pipe_created = true;
+}
+pub fn custompipes_destroy_rim_light_pipes(&st: &CustomPipesState) {
+  st.rim_pipe_created = false;
+  st.rim_skin_pipe_created = false;
+}
+
+/// CustomPipeInit portable flow: optional neo txd list + tweak table text +
+/// env map and all four pipe sets.  Actual neo/neo.txd/carTweakingTable.dat
+/// loading and pixel/vertex shader creation are host/backend deferred.
+pub fn custompipes_init(
+  &st: &CustomPipesState,
+  neo_texture_names: Array[String],
+  car_tweaking_table: String,
+) {
+  custompipes_set_neotxd(&st, neo_texture_names);
+  custompipes_env_map_init(&st);
+  custompipes_create_vehicle_pipe(&st, car_tweaking_table);
+  custompipes_create_world_pipe(&st);
+  custompipes_create_gloss_pipe(&st);
+  custompipes_create_rim_light_pipes(&st);
+}
+
+pub fn custompipes_shutdown(&st: &CustomPipesState) {
+  custompipes_destroy_vehicle_pipe(&st);
+  custompipes_destroy_world_pipe(&st);
+  custompipes_destroy_gloss_pipe(&st);
+  custompipes_destroy_rim_light_pipes(&st);
+  custompipes_env_map_shutdown(&st);
+  st.neotxd_textures = Array::empty;
+  st.neotxd_handle = -1;
+}
+
+/// AttachVehiclePipe decision (MATFX vs custom Neo pipe handled by renderer).
+pub fn custompipes_vehicle_render_uses_matfx(&st: &CustomPipesState) -> Bool {
+  st.vehicle_pipe_switch == VEHICLEPIPE_MATFX
+}
+
+fn find_mat_ext_index(&st: &CustomPipesState, material_id: I32) -> I32 {
+  let i: N32 = 0;
+  while i < st.mat_exts.len() {
+    if st.mat_exts.get(i).assume().material_id == material_id { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+pub fn custompipes_set_mat_ext(&st: &CustomPipesState, material_id: I32, ext: CustomMatExt) {
+  let idx = find_mat_ext_index(&st, material_id);
+  if idx >= +0 {
+    st.mat_exts.at(idx as N32).assume().*.ext = custom_mat_ext_copy(&ext);
+  } else {
+    st.mat_exts.push_back(CustomMatEntry({ material_id, ext: custom_mat_ext_copy(&ext) }));
+  }
+}
+
+/// GetGlossTex: caches gloss lookup per material; builds "<texname>_gloss"
+/// and searches neoTxd texture names.  Returns "" when neoTxd nil/not found.
+pub fn custompipes_get_gloss_tex(
+  &st: &CustomPipesState,
+  material_id: I32,
+  material_texture_name: String,
+) -> String {
+  if st.neotxd_handle < +0 { return ""; }
+  let idx = find_mat_ext_index(&st, material_id);
+  if idx < +0 {
+    custompipes_set_mat_ext(&st, material_id, custom_mat_ext_ctor());
+  }
+  let mi = find_mat_ext_index(&st, material_id);
+  let mut_ext = st.mat_exts.at(mi as N32).assume().*.ext;
+  if !mut_ext.have_gloss {
+    let candidate = "{material_texture_name}_gloss";
+    let found: String = "";
+    let i: N32 = 0;
+    while i < st.neotxd_textures.len() {
+      if st.neotxd_textures.get(i).assume() == candidate { found = candidate; break; }
+      i += 1;
+    }
+    mut_ext.gloss_tex = found;
+    mut_ext.have_gloss = true;
+    let snap = custom_mat_ext_copy(&mut_ext);
+    st.mat_exts.at(mi as N32).assume().*.ext = snap;
+  }
+  mut_ext.gloss_tex
+}
+
+/// AttachRimPipe decision: Skin geometry uses rimSkinPipe else rimPipe.
+pub fn custompipes_attach_rim_decision(has_skin: Bool) -> I32 {
+  if has_skin { CUSTOMPIPE_TARGET_RIM_SKIN } else { CUSTOMPIPE_TARGET_RIM }
+}
+
+/// GetGlossTex in reference has a typo in AttachGlossPipe(clump): it calls
+/// AttachWorldPipe for each atomic instead of AttachGlossPipe.  Preserve the
+/// decision semantics explicitly (atomic target world vs gloss).
+pub fn custompipes_attach_gloss_atomic_decision() -> I32 {
+  CUSTOMPIPE_TARGET_GLOSS
+}
+pub fn custompipes_attach_gloss_clump_atomic_decision() -> I32 {
+  // Reference bug: AttachWorldPipe called inside AttachGlossPipe(clump).
+  CUSTOMPIPE_TARGET_WORLD
+}

@@ -1,0 +1,1157 @@
+/// reVC `extras/debugmenu.cpp` / `debugmenu.h` (DEBUGMENU).
+///
+/// Ports the menu/entry data model and option/action logic as explicit owned
+/// state: Menu, MenuEntry/MenuEntry_Sub/MenuEntry_Var/MenuEntry_Int/Cmd,
+/// findMenu path creation (`|` submenus, sorted in toplevel / append below),
+/// insert/append/findEntry, scroll/changeSelection, entry processInput
+/// (int8/16/32/64, uint8/16/32/64, float32/64, cmd, wrapping/clamping,
+/// mouse/selected dispatch), getValStr (string tables, ERROR out-of-range,
+/// numeric formatting, cmd "<"), trigger callback log replacing TriggerFunc
+/// pointers, and DebugMenuInit/Shutdown/Process gating state.
+///
+/// Raw `void*` variable pointers become explicit per-entry values (with
+/// setters/getters and callback trigger ids); linked-list pointers become
+/// indices (-1 nil); font/GPU rendering (`DebugMenuRender`, RtCharset,
+/// cursor/arrow rasters, drawMouse/drawArrow) and keyboard/mouse repeat input
+/// polling are deferred to backend/input wiring.  Integer 64-bit edits are
+/// represented with N64; signed 64 comparisons are explicit bit helpers.
+
+use #root::data::Array;
+
+// EntryType (debugmenu.cpp)
+pub const MENUEMPTY: I32 = +0;
+pub const MENUSUB: I32 = +1;
+pub const MENUVAR: I32 = +2;
+pub const MENUVAR_INT: I32 = +3;
+pub const MENUVAR_FLOAT: I32 = +4;
+pub const MENUVAR_CMD: I32 = +5;
+pub const MENUSCROLL: I32 = +6;
+
+// Integer subtype kinds (macro INTTYPES order)
+pub const DEBUG_INT8: I32 = +0;
+pub const DEBUG_INT16: I32 = +1;
+pub const DEBUG_INT32: I32 = +2;
+pub const DEBUG_INT64: I32 = +3;
+pub const DEBUG_UINT8: I32 = +4;
+pub const DEBUG_UINT16: I32 = +5;
+pub const DEBUG_UINT32: I32 = +6;
+pub const DEBUG_UINT64: I32 = +7;
+
+pub const DEBUG_FLOAT32: I32 = +0;
+pub const DEBUG_FLOAT64: I32 = +1;
+
+pub const DEBUG_REPEATDELAY: I32 = +700;
+pub const DEBUG_REPEATINTERVAL: I32 = +50;
+pub const DEBUG_FIRST_BORDER: I32 = +10;
+pub const DEBUG_TOP_BORDER: I32 = +40;
+pub const DEBUG_LEADING: I32 = +4;
+pub const DEBUG_GAP: I32 = +10;
+pub const DEBUG_MINWIDTH: I32 = +100;
+
+pub struct* DebugRect(pub {
+  x: I32,
+  y: I32,
+  w: I32,
+  h: I32,
+});
+
+pub fn debug_rect_new() -> DebugRect { DebugRect({ x: +0, y: +0, w: +0, h: +0 }) }
+
+/// MenuEntry fields merged from MenuEntry_Sub/Var/Int/Cmd variants.
+pub struct* DebugMenuEntry(pub {
+  entry_type: I32,
+  name: String,
+  next: I32,
+  x: I32, y: I32, w: I32, h: I32,
+  menu: I32,
+  submenu: I32,
+  // MenuEntry_Var
+  vartype: I32,
+  maxvallen: I32,
+  wrap_around: Bool,
+  // integer subtype
+  int_kind: I32,
+  value_i: I32,
+  value_n32: N32,
+  value_i64: N64,
+  lower_i: I32,
+  upper_i: I32,
+  step_i: I32,
+  lower_u: N32,
+  upper_u: N32,
+  step_u: N32,
+  lower_i64: N64,
+  upper_i64: N64,
+  step_i64: N64,
+  strings_id: I32,
+  // float subtype
+  float_kind: I32,
+  value_f: F32,
+  value_d: F64,
+  lower_f: F32,
+  upper_f: F32,
+  step_f: F32,
+  lower_d: F64,
+  upper_d: F64,
+  step_d: F64,
+  // trigger callback handle (-1 nil); invocation appends to trigger log
+  trigger_id: I32,
+  // DebugMenuEntrySetAddress handle (raw pointer replaced by opaque id)
+  address_handle: I32,
+});
+
+pub fn debug_menu_entry_new(name: String) -> DebugMenuEntry {
+  DebugMenuEntry({
+    entry_type: MENUEMPTY,
+    name,
+    next: -1,
+    x: +0, y: +0, w: +0, h: +0,
+    menu: -1,
+    submenu: -1,
+    vartype: -1,
+    maxvallen: +0,
+    wrap_around: false,
+    int_kind: DEBUG_INT32,
+    value_i: +0,
+    value_n32: 0,
+    value_i64: 0[N64],
+    lower_i: +0,
+    upper_i: +0,
+    step_i: +0,
+    lower_u: 0,
+    upper_u: 0,
+    step_u: 0,
+    lower_i64: 0[N64],
+    upper_i64: 0[N64],
+    step_i64: 0[N64],
+    strings_id: -1,
+    float_kind: DEBUG_FLOAT32,
+    value_f: 0.0,
+    value_d: 0.0[F64],
+    lower_f: 0.0,
+    upper_f: 0.0,
+    step_f: 0.0,
+    lower_d: 0.0[F64],
+    upper_d: 0.0[F64],
+    step_d: 0.0[F64],
+    trigger_id: -1,
+    address_handle: -1,
+  })
+}
+
+pub struct* DebugMenu(pub {
+  parent: I32,
+  x: I32, y: I32, w: I32, h: I32,
+  head: I32,
+  num_entries: I32,
+  max_name_width: I32,
+  max_val_width: I32,
+  is_scrolling_up: Bool,
+  is_scrolling_down: Bool,
+  scroll_start: I32,
+  num_visible: I32,
+  scroll_up_x: I32, scroll_up_y: I32, scroll_up_w: I32, scroll_up_h: I32,
+  scroll_down_x: I32, scroll_down_y: I32, scroll_down_w: I32, scroll_down_h: I32,
+  selection: I32,
+  selected_entry: I32,
+});
+
+pub fn debug_menu_new() -> DebugMenu {
+  DebugMenu({
+    parent: -1,
+    x: +0, y: +0, w: +0, h: +0,
+    head: -1,
+    num_entries: +0,
+    max_name_width: +0,
+    max_val_width: +0,
+    is_scrolling_up: false,
+    is_scrolling_down: false,
+    scroll_start: +0,
+    num_visible: +0,
+    scroll_up_x: +0, scroll_up_y: +0, scroll_up_w: +0, scroll_up_h: +0,
+    scroll_down_x: +0, scroll_down_y: +0, scroll_down_w: +0, scroll_down_h: +0,
+    selection: +0,
+    selected_entry: -1,
+  })
+}
+
+/// Explicit owned state replacing global toplevel/activeMenu/etc and
+/// CTweakVar registrations.  `trigger_log` records invoked TriggerFunc ids in
+/// order (callback pointer replacement).
+pub struct* DebugMenuStore(pub {
+  menus: Array[DebugMenu],
+  entries: Array[DebugMenuEntry],
+  string_tables: Array[Array[String]],
+  trigger_log: Array[I32],
+  active_menu: I32,
+  deepest_menu: I32,
+  mouse_over_menu: I32,
+  mouse_over_entry: I32,
+  menu_on: Bool,
+  menu_initialized: Bool,
+  mouse_x: F32,
+  mouse_y: F32,
+  screen_width: I32,
+  screen_height: I32,
+  font_width: I32,
+  font_height: I32,
+  font_scale: I32,
+  // input state (processInput explicit fields)
+  left_just_down: Bool,
+  right_just_down: Bool,
+  up_just_down: Bool,
+  down_just_down: Bool,
+  pgup_just_down: Bool,
+  pgdn_just_down: Bool,
+  button1_just_down: Bool,
+  button2_just_down: Bool,
+  button3_just_down: Bool,
+  last_keydown: I32,
+  last_buttondown: I32,
+  downtime: I32,
+  repeattime: I32,
+  mouse_button_down: Array[Bool],
+});
+
+pub fn debug_menu_store_new() -> DebugMenuStore {
+  let menus: Array[DebugMenu] = Array::empty;
+  menus.push_back(debug_menu_new());
+  DebugMenuStore({
+    menus,
+    entries: Array::empty,
+    string_tables: Array::empty,
+    trigger_log: Array::empty,
+    active_menu: +0,
+    deepest_menu: +0,
+    mouse_over_menu: -1,
+    mouse_over_entry: -1,
+    menu_on: false,
+    menu_initialized: false,
+    mouse_x: 0.0,
+    mouse_y: 0.0,
+    screen_width: +0,
+    screen_height: +0,
+    font_width: +8,
+    font_height: +14,
+    font_scale: +1,
+    left_just_down: false,
+    right_just_down: false,
+    up_just_down: false,
+    down_just_down: false,
+    pgup_just_down: false,
+    pgdn_just_down: false,
+    button1_just_down: false,
+    button2_just_down: false,
+    button3_just_down: false,
+    last_keydown: +0,
+    last_buttondown: +0,
+    downtime: +0,
+    repeattime: +0,
+    mouse_button_down: Array::new(3, false),
+  })
+}
+
+/// DebugMenuInit portable part: marks initialized; font rasters/cursor/arrow
+/// creation deferred GPU side.
+pub fn debug_menu_init(&st: &DebugMenuStore) {
+  st.menu_initialized = true;
+}
+
+/// DebugMenuShutdown: resets menus/entries and active pointers exactly like
+/// reference toplevel.~Menu()/new Menu() plus state resets; font/GPU destroy
+/// deferred.
+pub fn debug_menu_shutdown(&st: &DebugMenuStore) {
+  if st.menu_initialized {
+    st.menus = Array::empty;
+    st.menus.push_back(debug_menu_new());
+    st.entries = Array::empty;
+    st.string_tables = Array::empty;
+    st.active_menu = +0;
+    st.deepest_menu = +0;
+    st.mouse_over_menu = -1;
+    st.mouse_over_entry = -1;
+  }
+  st.menu_initialized = false;
+}
+
+fn new_entry(&st: &DebugMenuStore, name: String) -> I32 {
+  let idx = st.entries.len() as I32;
+  st.entries.push_back(debug_menu_entry_new(name));
+  idx
+}
+
+fn new_menu(&st: &DebugMenuStore, parent: I32) -> I32 {
+  let idx = st.menus.len() as I32;
+  st.menus.push_back(debug_menu_new());
+  let &m = st.menus.at(idx as N32).assume();
+  m.parent = parent;
+  idx
+}
+
+pub fn debug_menu_find_entry(&st: &DebugMenuStore, menu_idx: I32, name: String) -> I32 {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return -1; }
+  let mut_e = st.menus.get(menu_idx as N32).assume().head;
+  while mut_e >= +0 {
+    let e = st.entries.get(mut_e as N32).assume();
+    if e.name == name { return mut_e; }
+    mut_e = e.next;
+  }
+  -1
+}
+
+fn strcmp_less(a: String, b: String) -> Bool {
+  let ca: List[Char] = a as List[Char];
+  let cb: List[Char] = b as List[Char];
+  let n = if ca.len() < cb.len() { ca.len() } else { cb.len() };
+  let i: N32 = 0;
+  while i < n {
+    let va = ca.get(i).assume() as N32;
+    let vb = cb.get(i).assume() as N32;
+    if va != vb { return va < vb; }
+    i += 1;
+  }
+  ca.len() < cb.len()
+}
+
+pub fn debug_menu_append_entry(&st: &DebugMenuStore, menu_idx: I32, entry_idx: I32) {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return; }
+  let &m = st.menus.at(menu_idx as N32).assume();
+  if m.head < +0 {
+    m.head = entry_idx;
+  } else {
+    let mut_e = m.head;
+    let done = false;
+    while !done {
+      let &e = st.entries.at(mut_e as N32).assume();
+      if e.next < +0 {
+        e.next = entry_idx;
+        break;
+      }
+      mut_e = e.next;
+    }
+  }
+  let &en = st.entries.at(entry_idx as N32).assume();
+  en.menu = menu_idx;
+  en.next = -1;
+  m.num_entries += +1;
+}
+
+pub fn debug_menu_insert_entry_sorted(&st: &DebugMenuStore, menu_idx: I32, entry_idx: I32) {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return; }
+  let &m = st.menus.at(menu_idx as N32).assume();
+  let &en = st.entries.at(entry_idx as N32).assume();
+  let mut_prev: I32 = -1;
+  let mut_cur = m.head;
+  let inserted = false;
+  while mut_cur >= +0 and !inserted {
+    let ce = st.entries.get(mut_cur as N32).assume();
+    if en.name == ce.name {
+      return; // duplicate: reference returns without linking
+    }
+    if strcmp_less(en.name, ce.name) {
+      // insert before cur
+      if mut_prev < +0 { m.head = entry_idx; }
+      else { st.entries.at(mut_prev as N32).assume().*.next = entry_idx; }
+      en.next = mut_cur;
+      en.menu = menu_idx;
+      en.next = mut_cur;
+      m.num_entries += +1;
+      inserted = true;
+    } else {
+      mut_prev = mut_cur;
+      mut_cur = ce.next;
+    }
+  }
+  if !inserted {
+    if mut_prev < +0 {
+      m.head = entry_idx;
+    } else {
+      st.entries.at(mut_prev as N32).assume().*.next = entry_idx;
+    }
+    en.next = -1;
+    en.menu = menu_idx;
+    m.num_entries += +1;
+  }
+}
+
+fn substring_from_chars(&chars: &List[Char], start: N32, end: N32) -> String {
+  let out: List[Char] = [];
+  let i = start;
+  while i < end and i < chars.len() {
+    out.push_back(chars.get(i).assume());
+    i += 1;
+  }
+  out as String
+}
+
+/// findMenu(path): creates missing submenus; sorted insert at toplevel,
+/// append below; returns -1 if an existing non-sub entry has a path component.
+pub fn debug_menu_find_menu(&st: &DebugMenuStore, path: String) -> I32 {
+  let chars: List[Char] = path as List[Char];
+  let n = chars.len();
+  let mut_cur: I32 = +0;
+  let start: N32 = 0;
+  while start < n {
+    let end = start;
+    let mut_end = end;
+    while mut_end < n and (chars.get(mut_end).assume() as N32) != ('|' as N32) {
+      mut_end += 1;
+    }
+    let comp = substring_from_chars(&chars, start, mut_end);
+    let e = debug_menu_find_entry(&st, mut_cur, comp);
+    if e >= +0 {
+      let en = st.entries.get(e as N32).assume();
+      if en.entry_type != MENUSUB { return -1; }
+      mut_cur = en.submenu;
+    } else {
+      let sub = new_menu(&st, mut_cur);
+      let me = new_entry(&st, comp);
+      let &men = st.entries.at(me as N32).assume();
+      men.entry_type = MENUSUB;
+      men.submenu = sub;
+      if mut_cur == +0 {
+        debug_menu_insert_entry_sorted(&st, mut_cur, me);
+      } else {
+        debug_menu_append_entry(&st, mut_cur, me);
+      }
+      mut_cur = sub;
+    }
+    start = if mut_end < n { mut_end + 1 } else { n };
+  }
+  mut_cur
+}
+
+pub fn debug_menu_scroll(&st: &DebugMenuStore, menu_idx: I32, off: I32) {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return; }
+  let &m = st.menus.at(menu_idx as N32).assume();
+  if m.is_scrolling_up and off < +0 { m.scroll_start += off; }
+  if m.is_scrolling_down and off > +0 { m.scroll_start += off; }
+  if m.scroll_start < +0 { m.scroll_start = +0; }
+  let max_start = m.num_entries - m.num_visible;
+  if m.scroll_start > max_start { m.scroll_start = max_start; }
+}
+
+pub fn debug_menu_change_selection(&st: &DebugMenuStore, menu_idx: I32, newsel: I32) {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return; }
+  let &m = st.menus.at(menu_idx as N32).assume();
+  m.selection = newsel;
+  if m.selection < +0 { m.selection = +0; }
+  if m.selection >= m.num_entries { m.selection = m.num_entries - +1; }
+  if m.selection < m.scroll_start { m.scroll_start = m.selection; }
+  if m.selection >= m.scroll_start + m.num_visible {
+    m.scroll_start = m.selection - m.num_visible + +1;
+  }
+}
+
+pub fn debug_menu_change_selection_entry(
+  &st: &DebugMenuStore,
+  menu_idx: I32,
+  entry_idx: I32,
+) {
+  if menu_idx < +0 or (menu_idx as N32) >= st.menus.len() { return; }
+  let &m = st.menus.at(menu_idx as N32).assume();
+  let mut_e = m.head;
+  let mut_i: I32 = +0;
+  while mut_e >= +0 {
+    if mut_e == entry_idx {
+      m.selection = mut_i;
+      m.selected_entry = entry_idx;
+      return;
+    }
+    mut_e = st.entries.get(mut_e as N32).assume().next;
+    mut_i += +1;
+  }
+}
+
+// Helpers for integer wrapping.
+fn wrap_i8(v: I32) -> I32 { ((v + +128) & +255) - +128 }
+fn wrap_i16(v: I32) -> I32 { ((v + +32768) & +65535) - +32768 }
+fn wrap_i32(v: I32) -> I32 { v } // Vine I32 arithmetic wraps at 32 bits
+fn wrap_u8(v: N32) -> N32 { v & 255 }
+fn wrap_u16(v: N32) -> N32 { v & 65535 }
+fn wrap_u32(v: N32) -> N32 { v }
+fn wrap_i64_bits(v: N64) -> N64 { v }
+
+fn i64_sign(bits: N64) -> Bool {
+  let N64(_, hi) = bits;
+  (hi & 0x80000000) != 0
+}
+fn i64_neg(bits: N64) -> N64 { 0[N64] - bits }
+fn i64_abs(bits: N64) -> N64 { if i64_sign(bits) { i64_neg(bits) } else { bits } }
+fn i64_lt_signed(a: N64, b: N64) -> Bool {
+  let sa = i64_sign(a);
+  let sb = i64_sign(b);
+  if sa != sb { sa } else { a < b }
+}
+fn i64_gt_signed(a: N64, b: N64) -> Bool { i64_lt_signed(b, a) }
+fn i64_le_signed(a: N64, b: N64) -> Bool { !i64_gt_signed(a, b) }
+fn i64_ge_signed(a: N64, b: N64) -> Bool { !i64_lt_signed(a, b) }
+
+fn i64_to_string_signed(bits: N64) -> String {
+  if i64_sign(bits) { "-{i64_abs(bits)}" } else { "{bits}" }
+}
+
+fn debug_trigger(&st: &DebugMenuStore, entry_idx: I32) {
+  let &e = st.entries.at(entry_idx as N32).assume();
+  if e.trigger_id >= +0 {
+    st.trigger_log.push_back(e.trigger_id);
+  }
+}
+
+/// MenuEntry::processInput.  For int/float entries the value is updated in
+/// the entry record and trigger id appended if changed; command entries
+/// invoke trigger on selected left/right or mouse-over button1.
+pub fn debug_menu_entry_process_input(
+  &st: &DebugMenuStore,
+  entry_idx: I32,
+  mouse_over: Bool,
+  selected: Bool,
+  left_just_down: Bool,
+  right_just_down: Bool,
+  button1_just_down: Bool,
+  button3_just_down: Bool,
+) {
+  if entry_idx < +0 or (entry_idx as N32) >= st.entries.len() { return; }
+  let &e = st.entries.at(entry_idx as N32).assume();
+  if e.entry_type != MENUVAR { return; }
+  if e.vartype == MENUVAR_CMD {
+    let tid = e.trigger_id;
+    if tid >= +0 and ((selected and (left_just_down or right_just_down))
+        or (mouse_over and button1_just_down)) {
+      st.trigger_log.push_back(tid);
+    }
+    return;
+  }
+  if e.vartype == MENUVAR_INT {
+    debug_menu_process_int(&st, entry_idx, mouse_over, selected,
+      left_just_down, right_just_down, button1_just_down, button3_just_down);
+  } else {
+    if e.vartype == MENUVAR_FLOAT {
+      debug_menu_process_float(&st, entry_idx, mouse_over, selected,
+        left_just_down, right_just_down, button1_just_down, button3_just_down);
+    }
+  }
+}
+
+fn debug_menu_process_int(
+  &st: &DebugMenuStore,
+  entry_idx: I32,
+  mouse_over: Bool,
+  selected: Bool,
+  left_just_down: Bool,
+  right_just_down: Bool,
+  button1_just_down: Bool,
+  button3_just_down: Bool,
+) {
+  let &e = st.entries.at(entry_idx as N32).assume();
+  let dec = (selected and left_just_down) or (mouse_over and button3_just_down);
+  let inc = (selected and right_just_down) or (mouse_over and button1_just_down);
+  when {
+    e.int_kind == DEBUG_INT8 or e.int_kind == DEBUG_INT16 or e.int_kind == DEBUG_INT32 {
+      let old = e.value_i;
+      let mut_v = old;
+      let overflow = false;
+      let underflow = false;
+      if dec {
+        mut_v = wrap_for_signed_kind(e.int_kind, mut_v - e.step_i);
+        if mut_v > old { underflow = true; }
+      }
+      if inc {
+        mut_v = wrap_for_signed_kind(e.int_kind, mut_v + e.step_i);
+        if mut_v < old { overflow = true; }
+      }
+      if e.wrap_around {
+        if mut_v > e.upper_i or overflow { mut_v = e.lower_i; }
+        if mut_v < e.lower_i or underflow { mut_v = e.upper_i; }
+      } else {
+        if mut_v > e.upper_i or overflow { mut_v = e.upper_i; }
+        if mut_v < e.lower_i or underflow { mut_v = e.lower_i; }
+      }
+      e.value_i = mut_v;
+      if old != mut_v { debug_trigger(&st, entry_idx); }
+    }
+    e.int_kind == DEBUG_UINT8 or e.int_kind == DEBUG_UINT16 or e.int_kind == DEBUG_UINT32 {
+      let old = e.value_n32;
+      let mut_v = old;
+      let overflow = false;
+      let underflow = false;
+      if dec {
+        mut_v = wrap_for_unsigned_kind(e.int_kind, mut_v - e.step_u);
+        if mut_v > old { underflow = true; }
+      }
+      if inc {
+        mut_v = wrap_for_unsigned_kind(e.int_kind, mut_v + e.step_u);
+        if mut_v < old { overflow = true; }
+      }
+      if e.wrap_around {
+        if mut_v > e.upper_u or overflow { mut_v = e.lower_u; }
+        if mut_v < e.lower_u or underflow { mut_v = e.upper_u; }
+      } else {
+        if mut_v > e.upper_u or overflow { mut_v = e.upper_u; }
+        if mut_v < e.lower_u or underflow { mut_v = e.lower_u; }
+      }
+      e.value_n32 = mut_v;
+      if old != mut_v { debug_trigger(&st, entry_idx); }
+    }
+    e.int_kind == DEBUG_INT64 {
+      let old = e.value_i64;
+      let mut_v = old;
+      let overflow = false;
+      let underflow = false;
+      if dec {
+        mut_v = old - e.step_i64;
+        if i64_gt_signed(mut_v, old) { underflow = true; }
+      }
+      if inc {
+        mut_v = mut_v + e.step_i64;
+        if i64_lt_signed(mut_v, old) { overflow = true; }
+      }
+      if e.wrap_around {
+        if i64_gt_signed(mut_v, e.upper_i64) or overflow { mut_v = e.lower_i64; }
+        if i64_lt_signed(mut_v, e.lower_i64) or underflow { mut_v = e.upper_i64; }
+      } else {
+        if i64_gt_signed(mut_v, e.upper_i64) or overflow { mut_v = e.upper_i64; }
+        if i64_lt_signed(mut_v, e.lower_i64) or underflow { mut_v = e.lower_i64; }
+      }
+      e.value_i64 = mut_v;
+      if old != mut_v { debug_trigger(&st, entry_idx); }
+    }
+    e.int_kind == DEBUG_UINT64 {
+      let old = e.value_i64;
+      let mut_v = old;
+      let overflow = false;
+      let underflow = false;
+      if dec {
+        mut_v = old - e.step_i64;
+        if mut_v > old { underflow = true; }
+      }
+      if inc {
+        mut_v = mut_v + e.step_i64;
+        if mut_v < old { overflow = true; }
+      }
+      if e.wrap_around {
+        if mut_v > e.upper_i64 or overflow { mut_v = e.lower_i64; }
+        if mut_v < e.lower_i64 or underflow { mut_v = e.upper_i64; }
+      } else {
+        if mut_v > e.upper_i64 or overflow { mut_v = e.upper_i64; }
+        if mut_v < e.lower_i64 or underflow { mut_v = e.lower_i64; }
+      }
+      e.value_i64 = mut_v;
+      if old != mut_v { debug_trigger(&st, entry_idx); }
+    }
+  }
+}
+
+fn wrap_for_signed_kind(kind: I32, v: I32) -> I32 {
+  if kind == DEBUG_INT8 { return wrap_i8(v); }
+  if kind == DEBUG_INT16 { return wrap_i16(v); }
+  wrap_i32(v)
+}
+
+fn wrap_for_unsigned_kind(kind: I32, v: N32) -> N32 {
+  if kind == DEBUG_UINT8 { return wrap_u8(v); }
+  if kind == DEBUG_UINT16 { return wrap_u16(v); }
+  wrap_u32(v)
+}
+
+fn debug_menu_process_float(
+  &st: &DebugMenuStore,
+  entry_idx: I32,
+  mouse_over: Bool,
+  selected: Bool,
+  left_just_down: Bool,
+  right_just_down: Bool,
+  button1_just_down: Bool,
+  button3_just_down: Bool,
+) {
+  let &e = st.entries.at(entry_idx as N32).assume();
+  let dec = (selected and left_just_down) or (mouse_over and button3_just_down);
+  let inc = (selected and right_just_down) or (mouse_over and button1_just_down);
+  if e.float_kind == DEBUG_FLOAT32 {
+    let old = e.value_f;
+    let mut_v = old;
+    let overflow = false;
+    let underflow = false;
+    if dec {
+      mut_v = mut_v - e.step_f;
+      if mut_v > old { underflow = true; }
+    }
+    if inc {
+      mut_v = mut_v + e.step_f;
+      if mut_v < old { overflow = true; }
+    }
+    if e.wrap_around {
+      if mut_v > e.upper_f or overflow { mut_v = e.lower_f; }
+      if mut_v < e.lower_f or underflow { mut_v = e.upper_f; }
+    } else {
+      if mut_v > e.upper_f or overflow { mut_v = e.upper_f; }
+      if mut_v < e.lower_f or underflow { mut_v = e.lower_f; }
+    }
+    e.value_f = mut_v;
+    if old != mut_v { debug_trigger(&st, entry_idx); }
+  } else {
+    let old = e.value_d;
+    let mut_v = old;
+    let overflow = false;
+    let underflow = false;
+    if dec {
+      mut_v = mut_v - e.step_d;
+      if mut_v > old { underflow = true; }
+    }
+    if inc {
+      mut_v = mut_v + e.step_d;
+      if mut_v < old { overflow = true; }
+    }
+    if e.wrap_around {
+      if mut_v > e.upper_d or overflow { mut_v = e.lower_d; }
+      if mut_v < e.lower_d or underflow { mut_v = e.upper_d; }
+    } else {
+      if mut_v > e.upper_d or overflow { mut_v = e.upper_d; }
+      if mut_v < e.lower_d or underflow { mut_v = e.lower_d; }
+    }
+    e.value_d = mut_v;
+    if old != mut_v { debug_trigger(&st, entry_idx); }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Value-to-string (getValStr)
+// ---------------------------------------------------------------------------
+
+fn pad_left(s: String, width: I32) -> String {
+  let chars: List[Char] = s as List[Char];
+  if (chars.len() as I32) >= width { return s; }
+  let out: List[Char] = [];
+  let n = width - (chars.len() as I32);
+  let i: I32 = +0;
+  while i < n { out.push_back(' '); i += +1; }
+  let j: N32 = 0;
+  while j < chars.len() { out.push_back(chars.get(j).assume()); j += 1; }
+  out as String
+}
+
+fn truncate_str(s: String, len: I32) -> String {
+  if len <= +0 { return ""; }
+  let chars: List[Char] = s as List[Char];
+  if (chars.len() as I32) < len { return s; }
+  substring_from_chars(&chars, 0, (len - +1) as N32)
+}
+
+fn format_f32_3(v: F32) -> String {
+  let neg = v < 0.0;
+  let a = if neg { -v } else { v };
+  let scaled = (a * 1000.0 + 0.5) as I32;
+  let ip = scaled / +1000;
+  let fp = scaled % +1000;
+  let frac = if fp < +10 { "00{fp}" } else { if fp < +100 { "0{fp}" } else { "{fp}" } };
+  if neg { "-{ip}.{frac}" } else { "{ip}.{frac}" }
+}
+
+fn debug_strings_for_entry(&st: &DebugMenuStore, &e: &DebugMenuEntry) -> Option[Array[String]] {
+  if e.strings_id >= +0 and (e.strings_id as N32) < st.string_tables.len() {
+    Some(st.string_tables.get(e.strings_id as N32).assume())
+  } else {
+    None()
+  }
+}
+
+/// getValStr: strings table mapping with ERROR out-of-range, numeric format
+/// with default maxval widths, float 3-decimal formatting, cmd "<".
+pub fn debug_menu_entry_get_val_str(&st: &DebugMenuStore, entry_idx: I32) -> String {
+  if entry_idx < +0 or (entry_idx as N32) >= st.entries.len() { return ""; }
+  let e = st.entries.get(entry_idx as N32).assume();
+  if e.entry_type == MENUVAR and e.vartype == MENUVAR_CMD {
+    return "<";
+  }
+  if e.vartype == MENUVAR_FLOAT {
+    if e.float_kind == DEBUG_FLOAT32 {
+      return pad_left(format_f32_3(e.value_f), e.maxvallen);
+    } else {
+      // F64 -> F32 conversion for fixed 3-decimal display; reference uses
+      // "%11.3lf".  Preserve precision as far as F32.
+      return pad_left(format_f32_3(e.value_d as F32), e.maxvallen);
+    }
+  }
+  if e.vartype == MENUVAR_INT {
+    match debug_strings_for_entry(&st, &e) {
+      Some(strings) {
+        let out_of_range = if e.int_kind == DEBUG_INT8 or e.int_kind == DEBUG_INT16
+            or e.int_kind == DEBUG_INT32 {
+          e.value_i < e.lower_i or e.value_i > e.upper_i
+        } else {
+          if e.int_kind == DEBUG_UINT8 or e.int_kind == DEBUG_UINT16
+              or e.int_kind == DEBUG_UINT32 {
+            e.value_n32 < e.lower_u or e.value_n32 > e.upper_u
+          } else {
+            if e.int_kind == DEBUG_INT64 {
+              i64_lt_signed(e.value_i64, e.lower_i64) or i64_gt_signed(e.value_i64, e.upper_i64)
+            } else {
+              e.value_i64 < e.lower_i64 or e.value_i64 > e.upper_i64
+            }
+          }
+        };
+        if out_of_range { return "ERROR"; }
+        let sidx: I32 = if e.int_kind == DEBUG_INT8 or e.int_kind == DEBUG_INT16
+            or e.int_kind == DEBUG_INT32 {
+          e.value_i - e.lower_i
+        } else {
+          if e.int_kind == DEBUG_UINT8 or e.int_kind == DEBUG_UINT16
+              or e.int_kind == DEBUG_UINT32 {
+            (e.value_n32 - e.lower_u) as I32
+          } else {
+            let d = e.value_i64 - e.lower_i64;
+            d as N32 as I32
+          }
+        };
+        let txt: String = if sidx >= +0 and (sidx as N32) < strings.len() {
+          strings.get(sidx as N32).assume()
+        } else {
+          ""
+        };
+        pad_left(txt, e.maxvallen)
+      }
+      None() {
+        // no strings -> format number using fmt widths
+        let txt: String = when {
+          e.int_kind == DEBUG_INT8 or e.int_kind == DEBUG_INT16
+            or e.int_kind == DEBUG_INT32 { "{e.value_i}" }
+          e.int_kind == DEBUG_UINT8 or e.int_kind == DEBUG_UINT16
+            or e.int_kind == DEBUG_UINT32 { "{e.value_n32}" }
+          e.int_kind == DEBUG_INT64 { i64_to_string_signed(e.value_i64) }
+          _ { "{e.value_i64}" }
+        };
+        pad_left(txt, e.maxvallen)
+      }
+    }
+  } else {
+    ""
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Registration API (DebugMenuAdd* / helpers)
+// ---------------------------------------------------------------------------
+
+fn debug_int_maxlen(kind: I32) -> I32 {
+  when {
+    kind == DEBUG_INT8 or kind == DEBUG_UINT8 { +4 }
+    kind == DEBUG_INT16 or kind == DEBUG_UINT16 { +6 }
+    kind == DEBUG_INT32 or kind == DEBUG_UINT32 { +11 }
+    kind == DEBUG_INT64 or kind == DEBUG_UINT64 { +21 }
+    _ { +11 }
+  }
+}
+
+fn add_strings_table(&st: &DebugMenuStore, strings: Array[String], lower_i: I32, upper_i: I32,
+  is_unsigned: Bool, lower_u: N32, upper_u: N32) -> (I32, I32) {
+  if strings.len() == 0 { return (-1, +0); }
+  let max_len: I32 = +0;
+  let mut_max = max_len;
+  let i: N32 = 0;
+  while i < strings.len() {
+    let l = (strings.get(i).assume() as List[Char]).len() as I32;
+    if l > mut_max { mut_max = l; }
+    i += 1;
+  }
+  let id = st.string_tables.len() as I32;
+  st.string_tables.push_back(strings);
+  (id, mut_max)
+}
+
+pub fn debug_menu_add_int_kind(
+  &st: &DebugMenuStore,
+  path: String,
+  name: String,
+  kind: I32,
+  initial_i: I32,
+  step_i: I32,
+  lower_i: I32,
+  upper_i: I32,
+  initial_u: N32,
+  step_u: N32,
+  lower_u: N32,
+  upper_u: N32,
+  strings: Array[String],
+  trigger_id: I32,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_INT;
+  e.int_kind = kind;
+  let maxlen = debug_int_maxlen(kind);
+  e.maxvallen = maxlen;
+  e.trigger_id = trigger_id;
+  e.lower_i = wrap_for_signed_kind(kind, lower_i);
+  e.upper_i = wrap_for_signed_kind(kind, upper_i);
+  e.step_i = wrap_for_signed_kind(kind, step_i);
+  e.value_i = wrap_for_signed_kind(kind, initial_i);
+  e.lower_u = wrap_for_unsigned_kind(kind, lower_u);
+  e.upper_u = wrap_for_unsigned_kind(kind, upper_u);
+  e.step_u = wrap_for_unsigned_kind(kind, step_u);
+  e.value_n32 = wrap_for_unsigned_kind(kind, initial_u);
+  if strings.len() > 0 {
+    let (sid, mlen) = add_strings_table(&st, strings, lower_i, upper_i, false, lower_u, upper_u);
+    e.strings_id = sid;
+    e.maxvallen = mlen;
+  }
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+pub fn debug_menu_add_int8(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32, step: I32, lower: I32, upper: I32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_INT8, initial, step, lower, upper,
+    initial as N32, step as N32, lower as N32, upper as N32, strings, trigger_id)
+}
+pub fn debug_menu_add_int16(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32, step: I32, lower: I32, upper: I32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_INT16, initial, step, lower, upper,
+    initial as N32, step as N32, lower as N32, upper as N32, strings, trigger_id)
+}
+pub fn debug_menu_add_int32(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32, step: I32, lower: I32, upper: I32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_INT32, initial, step, lower, upper,
+    initial as N32, step as N32, lower as N32, upper as N32, strings, trigger_id)
+}
+pub fn debug_menu_add_uint8(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: N32, trigger_id: I32, step: N32, lower: N32, upper: N32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_UINT8, initial as I32, step as I32,
+    lower as I32, upper as I32, initial, step, lower, upper, strings, trigger_id)
+}
+pub fn debug_menu_add_uint16(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: N32, trigger_id: I32, step: N32, lower: N32, upper: N32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_UINT16, initial as I32, step as I32,
+    lower as I32, upper as I32, initial, step, lower, upper, strings, trigger_id)
+}
+pub fn debug_menu_add_uint32(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: N32, trigger_id: I32, step: N32, lower: N32, upper: N32,
+  strings: Array[String],
+) -> I32 {
+  debug_menu_add_int_kind(&st, path, name, DEBUG_UINT32, initial as I32, step as I32,
+    lower as I32, upper as I32, initial, step, lower, upper, strings, trigger_id)
+}
+
+pub fn debug_menu_add_int64(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: N64, trigger_id: I32, step: N64, lower: N64, upper: N64,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_INT;
+  e.int_kind = DEBUG_INT64;
+  e.maxvallen = debug_int_maxlen(DEBUG_INT64);
+  e.trigger_id = trigger_id;
+  e.value_i64 = initial;
+  e.lower_i64 = lower;
+  e.upper_i64 = upper;
+  e.step_i64 = step;
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+pub fn debug_menu_add_uint64(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: N64, trigger_id: I32, step: N64, lower: N64, upper: N64,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_INT;
+  e.int_kind = DEBUG_UINT64;
+  e.maxvallen = debug_int_maxlen(DEBUG_UINT64);
+  e.trigger_id = trigger_id;
+  e.value_i64 = initial;
+  e.lower_i64 = lower;
+  e.upper_i64 = upper;
+  e.step_i64 = step;
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+pub fn debug_menu_add_float32(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: F32, trigger_id: I32, step: F32, lower: F32, upper: F32,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_FLOAT;
+  e.float_kind = DEBUG_FLOAT32;
+  e.maxvallen = +11;
+  e.trigger_id = trigger_id;
+  e.value_f = initial;
+  e.lower_f = lower;
+  e.upper_f = upper;
+  e.step_f = step;
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+pub fn debug_menu_add_float64(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: F64, trigger_id: I32, step: F64, lower: F64, upper: F64,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_FLOAT;
+  e.float_kind = DEBUG_FLOAT64;
+  e.maxvallen = +11;
+  e.trigger_id = trigger_id;
+  e.value_d = initial;
+  e.lower_d = lower;
+  e.upper_d = upper;
+  e.step_d = step;
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+pub fn debug_menu_add_cmd(
+  &st: &DebugMenuStore, path: String, name: String, trigger_id: I32,
+) -> I32 {
+  let m = debug_menu_find_menu(&st, path);
+  if m < +0 { return -1; }
+  let idx = new_entry(&st, name);
+  let &e = st.entries.at(idx as N32).assume();
+  e.entry_type = MENUVAR;
+  e.vartype = MENUVAR_CMD;
+  e.maxvallen = +1;
+  e.trigger_id = trigger_id;
+  debug_menu_append_entry(&st, m, idx);
+  idx
+}
+
+/// DebugMenuEntrySetWrap (applies when entry type MENUVAR).
+pub fn debug_menu_entry_set_wrap(&st: &DebugMenuStore, entry_idx: I32, wrap: Bool) {
+  if entry_idx >= +0 and (entry_idx as N32) < st.entries.len() {
+    let &e = st.entries.at(entry_idx as N32).assume();
+    if e.entry_type == MENUVAR { e.wrap_around = wrap; }
+  }
+}
+
+/// DebugMenuEntrySetStrings.  Reference checks `e->type == MENUVAR_INT`,
+/// but normal entries have `type == MENUVAR`; preserve that guarded behavior
+/// (no-op on regular entries) and expose `debug_menu_entry_force_set_strings`
+/// for callers wanting the intended update.
+pub fn debug_menu_entry_set_strings(&st: &DebugMenuStore, entry_idx: I32, strings: Array[String]) {
+  if entry_idx >= +0 and (entry_idx as N32) < st.entries.len() {
+    let &e = st.entries.at(entry_idx as N32).assume();
+    if e.entry_type == MENUVAR_INT {
+      debug_menu_entry_force_set_strings(&st, entry_idx, strings);
+    }
+  }
+}
+
+pub fn debug_menu_entry_force_set_strings(
+  &st: &DebugMenuStore,
+  entry_idx: I32,
+  strings: Array[String],
+) {
+  if entry_idx < +0 or (entry_idx as N32) >= st.entries.len() { return; }
+  let &e = st.entries.at(entry_idx as N32).assume();
+  if strings.len() == 0 {
+    e.strings_id = -1;
+    return;
+  }
+  let id = st.string_tables.len() as I32;
+  let mut_max: I32 = +0;
+  let i: N32 = 0;
+  while i < strings.len() {
+    let l = (strings.get(i).assume() as List[Char]).len() as I32;
+    if l > mut_max { mut_max = l; }
+    i += 1;
+  }
+  st.string_tables.push_back(strings);
+  e.strings_id = id;
+  e.maxvallen = mut_max;
+}
+
+/// DebugMenuEntrySetAddress: reference assignment-bug sets vartype=MENUVAR_INT
+/// and rebinds variable pointer; here address_handle stores caller id and we
+/// also preserve the vartype overwrite when entry is MENUVAR.
+pub fn debug_menu_entry_set_address(&st: &DebugMenuStore, entry_idx: I32, addr_handle: I32) {
+  if entry_idx >= +0 and (entry_idx as N32) < st.entries.len() {
+    let &e = st.entries.at(entry_idx as N32).assume();
+    if e.entry_type == MENUVAR {
+      e.address_handle = addr_handle;
+      e.vartype = MENUVAR_INT;
+    }
+  }
+}
+
+/// DebugMenuProcess gating: ctrl+M toggles menu_on; when active marks
+/// initialized and sets pad DisablePlayerControls boundary boolean; input
+/// polling/mouse update deferred to input backend.
+pub fn debug_menu_process_toggle(&st: &DebugMenuStore, ctrl_m_just_down: Bool) -> Bool {
+  if ctrl_m_just_down { st.menu_on = !st.menu_on; }
+  if !st.menu_on { return false; }
+  if !st.menu_initialized { debug_menu_init(&st); }
+  true
+}
+
+pub fn debug_menu_add_var_bool32(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32,
+) -> I32 {
+  let outs: Array[String] = Array::empty;
+  outs.push_back("Off");
+  outs.push_back("On");
+  let idx = debug_menu_add_int32(&st, path, name, initial, trigger_id, +1, +0, +1, outs);
+  if idx >= +0 { debug_menu_entry_set_wrap(&st, idx, true); }
+  idx
+}
+
+pub fn debug_menu_add_var_bool16(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32,
+) -> I32 {
+  let outs: Array[String] = Array::empty;
+  outs.push_back("Off");
+  outs.push_back("On");
+  let idx = debug_menu_add_int16(&st, path, name, initial, trigger_id, +1, +0, +1, outs);
+  if idx >= +0 { debug_menu_entry_set_wrap(&st, idx, true); }
+  idx
+}
+
+pub fn debug_menu_add_var_bool8(
+  &st: &DebugMenuStore, path: String, name: String,
+  initial: I32, trigger_id: I32,
+) -> I32 {
+  let outs: Array[String] = Array::empty;
+  outs.push_back("Off");
+  outs.push_back("On");
+  let idx = debug_menu_add_int8(&st, path, name, initial, trigger_id, +1, +0, +1, outs);
+  if idx >= +0 { debug_menu_entry_set_wrap(&st, idx, true); }
+  idx
+}
+
+pub const DEBUGMENU_GPU_RENDER_DEFERRED: Bool = true;
+pub const DEBUGMENU_INPUT_POLL_DEFERRED: Bool = true;
