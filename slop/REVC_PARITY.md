@@ -103,6 +103,18 @@ player=(485.0,-115.0,9.52950859) heading=0.0 car=(485.0,-110.0,9.52950859)
 vis=83 status=0`, `play_end ticks=1 frames=1 ... key_dropped=0
 mouse_dropped=0`, `ALL_REVC_PLAY ok=true`.
 
+### Round-3 partial-gap fix wave
+
+Five round-3 fix branches were merged into `exp/revc-parity` @ `ee5b1c5a`:
+active script command coverage expanded from 680/1024 to **1016/1024** (only
+8 `COMMAND_SPECIAL_*` remain); live `ScriptRuntime` blip sync + radar
+legend/menu/waypoint hooks wired into play/freeroam; remaining camera dispatch
+modes and geometry hooks implemented; vehicle multibody/contact/filtered
+collision/special control expansion; PlayerPed/weapon runtime ProcessControl
+expansion. See `slop/REVC_PARITY_FIX_R3_RESOLUTION.md` and
+`slop/REVC_PARITY_FIX_R3_*.md`. Freeroam golden hash is now intentionally
+`850149922`; slice stays `1848565296`.
+
 ### Audit round-2 fix wave
 
 A follow-up audit (`slop/REVC_PARITY_AUDIT_ROUND2.md`) verified round-1 fixes
