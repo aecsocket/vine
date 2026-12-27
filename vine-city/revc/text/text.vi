@@ -1,0 +1,477 @@
+/// reVC `text/Text.cpp` / `Text.h` (CText, CKeyArray, CData,
+/// CMissionTextOffsets) + GXT chunk parsing + language/encoding tables.
+///
+/// Pure library code over decoded `Buffer` payloads; no host IO/globals.
+/// Wide strings use Vine `String` with each Char carrying one UCS-2/wchar code
+/// unit (0..65535). GXT TKEY entries use the FIX_BUGS `uint32 valueOffset`
+/// layout (12 bytes: offset + 8-byte NUL-padded key).
+pub mod messages;
+pub mod pager;
+
+pub use messages::{
+  NUMBRIEFMESSAGES, NUMBIGMESSAGES, BIGMESSAGE_STACK_SIZE, NUMPREVIOUSBRIEFS,
+  Message, message_empty, PreviousBrief, previous_brief_empty, KeyAction,
+  MessagesState, messages_new, messages_brief_count, messages_big_count,
+  messages_previous_brief_count, messages_brief_at, messages_big_at,
+  messages_previous_brief_at, messages_init,
+  messages_get_wide_string_length, messages_wide_string_copy,
+  messages_wide_string_copy_nil, messages_wide_string_compare,
+  messages_add_to_previous_brief_array, messages_process,
+  messages_insert_number_in_string, messages_insert_string_in_string,
+  messages_insert_player_control_keys_with,
+  messages_insert_player_control_keys_in_string, messages_add_message,
+  messages_add_message_jump_q, messages_add_message_soon,
+  messages_clear_messages, messages_clear_small_messages_only,
+  messages_add_big_message, messages_add_big_message_q,
+  messages_add_message_with_number, messages_add_message_jump_q_with_number,
+  messages_add_message_soon_with_number, messages_add_big_message_with_number,
+  messages_add_big_message_with_number_q, messages_add_message_with_string,
+  messages_add_message_jump_q_with_string, messages_clear_this_print,
+  messages_clear_this_big_print, messages_clear_all_messages_displayed_by_game,
+  messages_format_big, messages_format_big_with_actions,
+  messages_format_brief, messages_format_brief_with_actions,
+};
+
+pub use pager::{
+  NUMPAGERMESSAGES, PagerMessage, pager_message_empty, Pager, pager_new,
+  pager_message_at, pager_num_display_letters, pager_init,
+  pager_clear_messages, pager_restart_current_message, pager_display,
+  pager_process, pager_add_message, pager_add_message_with_number,
+};
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+
+pub const MAX_MISSION_TEXTS: N32 = 90;
+pub const KEY_ENTRY_SIZE: N32 = 12;
+
+pub struct* TextKeyEntry(pub {
+  value_offset: N32,
+  key: String,
+});
+
+pub struct* MissionTextOffset(pub {
+  name: String,
+  offset: N32,
+});
+
+pub struct* Text(pub {
+  key_entries: Array[TextKeyEntry],
+  data_chars: Array[N32],
+  mission_key_entries: Array[TextKeyEntry],
+  mission_data_chars: Array[N32],
+  encoding: N32,
+  has_mission_text_offsets: Bool,
+  is_mission_text_loaded: Bool,
+  mission_table_name: String,
+  mission_offsets: Array[MissionTextOffset],
+});
+
+pub fn text_new() -> Text {
+  Text({
+    key_entries: Array::empty,
+    data_chars: Array::empty,
+    mission_key_entries: Array::empty,
+    mission_data_chars: Array::empty,
+    encoding: 101, // 'e'
+    has_mission_text_offsets: false,
+    is_mission_text_loaded: false,
+    mission_table_name: "",
+    mission_offsets: Array::empty,
+  })
+}
+
+pub fn text_set_encoding(&t: &Text, encoding: N32) { t.encoding = encoding; }
+pub fn text_get_encoding(&t: &Text) -> N32 { t.encoding }
+pub fn text_key_count(&t: &Text) -> N32 { t.key_entries.len() }
+pub fn text_mission_key_count(&t: &Text) -> N32 { t.mission_key_entries.len() }
+pub fn text_data_char_count(&t: &Text) -> N32 { t.data_chars.len() }
+pub fn text_mission_offset_count(&t: &Text) -> N32 { t.mission_offsets.len() }
+
+fn buf_u8(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn buf_u16(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u16_le(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn buf_u32(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u32_le(off) { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_cstr_fixed(&b: &Buffer, off: N32, max_len: N32) -> String {
+  let chars: List[Char] = [];
+  let i: N32 = 0;
+  let stop = false;
+  while i < max_len and !stop {
+    let v = buf_u8(&b, off + i);
+    if v == 0 { stop = true; } else { chars.push_back(v as Char); i += 1; }
+  }
+  chars as String
+}
+
+fn read_chunk_magic(&b: &Buffer, off: N32) -> String {
+  let chars: List[Char] = [];
+  let i: N32 = 0;
+  while i < 4 {
+    chars.push_back(buf_u8(&b, off + i) as Char);
+    i += 1;
+  }
+  chars as String
+}
+
+fn text_key_array_load(&b: &Buffer, start: N32, length: N32) -> Array[TextKeyEntry] {
+  let entries: Array[TextKeyEntry] = Array::empty;
+  let n = length / KEY_ENTRY_SIZE;
+  let i: N32 = 0;
+  while i < n {
+    let base = start + i * KEY_ENTRY_SIZE;
+    let off = buf_u32(&b, base);
+    let key = read_cstr_fixed(&b, base + 4, 8);
+    entries.push_back(TextKeyEntry({ value_offset: off, key }));
+    i += 1;
+  }
+  entries
+}
+
+fn text_data_load(&b: &Buffer, start: N32, length: N32) -> Array[N32] {
+  let chars: Array[N32] = Array::empty;
+  let n = length / 2;
+  let i: N32 = 0;
+  while i < n {
+    chars.push_back(buf_u16(&b, start + i * 2));
+    i += 1;
+  }
+  chars
+}
+
+fn text_mission_offsets_load(&b: &Buffer, start: N32, table_size: N32) -> Array[MissionTextOffset] {
+  let out: Array[MissionTextOffset] = Array::empty;
+  let num = table_size / 12;
+  let cap = if num > MAX_MISSION_TEXTS { MAX_MISSION_TEXTS } else { num };
+  let i: N32 = 0;
+  while i < cap {
+    let base = start + i * 12;
+    let name = read_cstr_fixed(&b, base, 8);
+    let off = buf_u32(&b, base + 8);
+    out.push_back(MissionTextOffset({ name, offset: off }));
+    i += 1;
+  }
+  out
+}
+
+/// CText::Load over a decoded GXT buffer (no host file IO).
+pub fn text_load_gxt(&t: &Text, &b: &Buffer, len: N32) -> Bool {
+  t.is_mission_text_loaded = false;
+  t.has_mission_text_offsets = false;
+  t.key_entries = Array::empty;
+  t.data_chars = Array::empty;
+  t.mission_key_entries = Array::empty;
+  t.mission_data_chars = Array::empty;
+  t.mission_offsets = Array::empty;
+  t.mission_table_name = "";
+
+  let mut_tkey_loaded = false;
+  let mut_tdat_loaded = false;
+  let mut_off: N32 = 0;
+  let guard: N32 = 0;
+  while (!mut_tkey_loaded or !mut_tdat_loaded) and mut_off + 8 <= len and guard < 100000 {
+    let magic = read_chunk_magic(&b, mut_off);
+    let size_u = buf_u32(&b, mut_off + 4);
+    let size = size_u as I32;
+    let data_start = mut_off + 8;
+    if size > +0 and data_start + (size as N32) <= len {
+      if magic == "TABL" {
+        t.mission_offsets = text_mission_offsets_load(&b, data_start, size as N32);
+        t.has_mission_text_offsets = true;
+      } else {
+        if magic == "TKEY" {
+          t.key_entries = text_key_array_load(&b, data_start, size as N32);
+          mut_tkey_loaded = true;
+        } else {
+          if magic == "TDAT" {
+            t.data_chars = text_data_load(&b, data_start, size as N32);
+            mut_tdat_loaded = true;
+          }
+        }
+      }
+      mut_off = data_start + (size as N32);
+    } else {
+      mut_off = len;
+    }
+  }
+  mut_tkey_loaded and mut_tdat_loaded
+}
+
+/// CText::LoadMissionText equivalent over a decoded GXT buffer.
+pub fn text_load_mission_text(
+  &t: &Text,
+  &b: &Buffer,
+  len: N32,
+  mission_table_name: String,
+) -> Bool {
+  t.mission_key_entries = Array::empty;
+  t.mission_data_chars = Array::empty;
+  t.is_mission_text_loaded = false;
+
+  let found: I32 = -1;
+  let i: N32 = 0;
+  while i < t.mission_offsets.len() and found < +0 {
+    let e = t.mission_offsets.get(i).assume();
+    if mission_table_name.starts_with(&e.name) {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  if found < +0 { return false; }
+  let entry = t.mission_offsets.get(found as N32).assume();
+  let mut_off = entry.offset + 8;
+  let mut_tkey_loaded = false;
+  let mut_tdat_loaded = false;
+  let guard: N32 = 0;
+  while (!mut_tkey_loaded or !mut_tdat_loaded) and mut_off + 8 <= len and guard < 100000 {
+    let magic = read_chunk_magic(&b, mut_off);
+    let size_u = buf_u32(&b, mut_off + 4);
+    let size = size_u as I32;
+    let data_start = mut_off + 8;
+    if size > +0 and data_start + (size as N32) <= len {
+      if magic == "TKEY" {
+        t.mission_key_entries = text_key_array_load(&b, data_start, size as N32);
+        mut_tkey_loaded = true;
+      } else {
+        if magic == "TDAT" {
+          t.mission_data_chars = text_data_load(&b, data_start, size as N32);
+          mut_tdat_loaded = true;
+        }
+      }
+      mut_off = data_start + (size as N32);
+    } else {
+      mut_off = len;
+    }
+  }
+  if mut_tkey_loaded and mut_tdat_loaded {
+    t.mission_table_name = mission_table_name;
+    t.is_mission_text_loaded = true;
+    true
+  } else {
+    false
+  }
+}
+
+pub fn text_unload(&t: &Text) {
+  t.key_entries = Array::empty;
+  t.data_chars = Array::empty;
+  t.mission_key_entries = Array::empty;
+  t.mission_data_chars = Array::empty;
+  t.is_mission_text_loaded = false;
+  t.mission_table_name = "";
+}
+
+fn key_array_search(&entries: &Array[TextKeyEntry], key: String) -> Option[N32] {
+  let low: I32 = +0;
+  let high: I32 = (entries.len() as I32) - +1;
+  let done = false;
+  let result: Option[N32] = None();
+  while low <= high and !done {
+    let mid = (low + high) / +2;
+    let e = entries.get(mid as N32).assume();
+    if key == e.key {
+      result = Some(e.value_offset);
+      done = true;
+    } else {
+      if key < e.key { high = mid - +1; }
+      else { low = mid + +1; }
+    }
+  }
+  result
+}
+
+fn data_string_at(&data: &Array[N32], char_offset: N32) -> String {
+  let chars: List[Char] = [];
+  let idx = char_offset;
+  let stop = false;
+  while idx < data.len() and !stop {
+    let v = data.get(idx).assume();
+    if v == 0 { stop = true; }
+    else {
+      chars.push_back(v as Char);
+      idx += 1;
+    }
+  }
+  chars as String
+}
+
+pub fn text_get_opt(&t: &Text, key: String) -> Option[String] {
+  match key_array_search(&t.key_entries, key) {
+    Some(off) { Some(data_string_at(&t.data_chars, off / 2)) }
+    None() {
+      if t.has_mission_text_offsets and t.is_mission_text_loaded {
+        match key_array_search(&t.mission_key_entries, key) {
+          Some(off) { Some(data_string_at(&t.mission_data_chars, off / 2)) }
+          None() { None() }
+        }
+      } else { None() }
+    }
+  }
+}
+
+pub fn text_get(&t: &Text, key: String) -> String {
+  match text_get_opt(&t, key) {
+    Some(s) { s }
+    None() { "{key} missing" }
+  }
+}
+
+pub const UPPER_CASE_TABLE: List[N32] = [0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0xad, 0xad, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff];
+pub const FRENCH_UPPER_CASE_TABLE: List[N32] = [0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x41, 0x41, 0x41, 0x41, 0x84, 0x85, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49, 0x4f, 0x4f, 0x4f, 0x4f, 0x55, 0x55, 0x55, 0x55, 0xad, 0xad, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff];
+
+pub fn text_get_upper_case_c(&t: &Text, c: N32) -> N32 {
+  when {
+    t.encoding == 101 {
+      if c >= 97 and c <= 122 { c - 32 } else { c }
+    }
+    t.encoding == 102 {
+      if c >= 97 and c <= 122 { c - 32 }
+      else { if c >= 128 and c <= 255 { FRENCH_UPPER_CASE_TABLE.get(c - 128).assume() } else { c } }
+    }
+    t.encoding == 103 or t.encoding == 105 or t.encoding == 115 {
+      if c >= 97 and c <= 122 { c - 32 }
+      else { if c >= 128 and c <= 255 { UPPER_CASE_TABLE.get(c - 128).assume() } else { c } }
+    }
+    _ { c }
+  }
+}
+
+pub fn text_get_upper_case(&t: &Text, c: Char) -> Char {
+  text_get_upper_case_c(&t, c as N32) as Char
+}
+
+pub fn text_upper_case(&t: &Text, s: String) -> String {
+  let out: List[Char] = [];
+  let stop = false;
+  for c in s {
+    if !stop {
+      if c == '\0' { stop = true; }
+      else { out.push_back(text_get_upper_case(&t, c)); }
+    }
+  }
+  out as String
+}
+
+pub fn text_unicode_to_ascii(src: String) -> String {
+  let out: List[Char] = [];
+  let n: N32 = 0;
+  let stop = false;
+  for c in src {
+    if !stop {
+      let v = c as N32;
+      if v == 0 or n >= 255 { stop = true; }
+      else {
+        let a = if v < 128 { v }
+          else { if v <= 131 { v + 64 }
+          else { if v <= 141 { v + 66 }
+          else { if v <= 145 { v + 68 }
+          else { if v <= 149 { v + 71 }
+          else { if v <= 154 { v + 73 }
+          else { if v <= 164 { v + 75 }
+          else { if v <= 168 { v + 77 }
+          else { if v <= 204 { v + 80 }
+          else { if v == 205 { 209 }
+          else { if v == 206 { 241 }
+          else { if v == 207 { 191 } else { 35 } } } } } } } } } } } };
+        out.push_back(a as Char);
+        n += 1;
+      }
+    }
+  }
+  out as String
+}
+
+pub fn text_unicode_to_ascii_save_load(src: String) -> String {
+  let out: List[Char] = [];
+  let n: N32 = 0;
+  let stop = false;
+  for c in src {
+    if !stop {
+      let v = c as N32;
+      if v == 0 or n >= 255 { stop = true; }
+      else {
+        out.push_back((if v < 256 { v } else { 35 }) as Char);
+        n += 1;
+      }
+    }
+  }
+  out as String
+}
+
+pub fn text_unicode_to_ascii_memory_card(src: String) -> String {
+  text_unicode_to_ascii_save_load(src)
+}
+
+pub fn text_copy(src: String) -> String {
+  let out: List[Char] = [];
+  let stop = false;
+  for c in src {
+    if !stop {
+      if c == '\0' { stop = true; } else { out.push_back(c); }
+    }
+  }
+  out as String
+}
+
+pub fn text_get_name_of_loaded_mission_text(&t: &Text) -> String {
+  t.mission_table_name
+}
+
+pub const LANGUAGE_AMERICAN: N32 = 0;
+pub const LANGUAGE_FRENCH: N32 = 1;
+pub const LANGUAGE_GERMAN: N32 = 2;
+pub const LANGUAGE_ITALIAN: N32 = 3;
+pub const LANGUAGE_SPANISH: N32 = 4;
+
+pub fn text_filename_for_language(language: N32) -> String {
+  when {
+    language == LANGUAGE_AMERICAN { "AMERICAN.GXT" }
+    language == LANGUAGE_FRENCH { "FRENCH.GXT" }
+    language == LANGUAGE_GERMAN { "GERMAN.GXT" }
+    language == LANGUAGE_ITALIAN { "ITALIAN.GXT" }
+    language == LANGUAGE_SPANISH { "SPANISH.GXT" }
+    _ { "AMERICAN.GXT" }
+  }
+}
+
+pub struct* TextColor(pub { r: N32, g: N32, b: N32, a: N32 });
+
+pub fn text_color(r: N32, g: N32, b: N32, a: N32) -> TextColor {
+  TextColor({ r, g, b, a })
+}
+
+pub fn text_color_for_token(code: N32) -> Option[TextColor] {
+  when {
+    code == 98 { Some(text_color(27, 89, 130, 255)) }
+    code == 103 { Some(text_color(255, 150, 225, 255)) }
+    code == 104 { Some(text_color(225, 225, 225, 255)) }
+    code == 108 { Some(text_color(0, 0, 0, 255)) }
+    code == 111 { Some(text_color(229, 125, 126, 255)) }
+    code == 112 { Some(text_color(168, 110, 252, 255)) }
+    code == 113 { Some(text_color(199, 144, 203, 255)) }
+    code == 114 { Some(text_color(255, 150, 225, 255)) }
+    code == 116 { Some(text_color(86, 212, 146, 255)) }
+    code == 119 { Some(text_color(175, 175, 175, 255)) }
+    code == 120 { Some(text_color(0, 255, 255, 255)) }
+    code == 121 { Some(text_color(255, 227, 79, 255)) }
+    _ { None() }
+  }
+}
+
+pub fn text_filter_out_tokens(s: String) -> String {
+  let out: List[Char] = [];
+  let in_tok = false;
+  for c in s {
+    if in_tok {
+      if c == '~' { in_tok = false; }
+    } else {
+      if c == '~' { in_tok = true; } else { out.push_back(c); }
+    }
+  }
+  out as String
+}
