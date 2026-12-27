@@ -1,0 +1,946 @@
+/// reVC `control/CarAI.cpp` / `CarAI.h` (CCarAI).
+///
+/// Explicit-state port: `CVehicle*` becomes `ControlVehicle`/handles, global
+/// player/wanted/zone/timer state lives in `CarCtrlWorld` and `CarCtrlState`,
+/// and PRNG state is an explicit `GeneralRand`.  Missions, pull-over/exit
+/// logic, occupant generation/leave/flee, police mission/speed selection,
+/// mellow-out chase speed, and siren make-way behavior follow CarAI.cpp.
+/// Audio cues (`Say`/`PlayCarHorn`) and ped pool side effects are represented
+/// only by control-state updates (no audio subsystem yet); `gAccidentManager`/
+/// `gFireManager` nearest-find results are explicit `CarCtrlWorld` flags.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Vec2, vec2, vec3, vec3_add, vec3_sub, vec3_dot, vec3_length,
+  abs_f32,
+};
+use #revc::entities::entity::{
+  STATUS_PLAYER, STATUS_PLAYER_PLAYBACKFROMBUFFER, STATUS_SIMPLE, STATUS_PHYSICS,
+  STATUS_ABANDONED, STATUS_WRECKED, STATUS_TRAIN_MOVING, STATUS_TRAIN_NOT_MOVING,
+  STATUS_HELI, STATUS_PLANE, STATUS_PLAYER_REMOTE, STATUS_PLAYER_DISABLED,
+};
+use #revc::control::path_find::{PathFindState, GeneralRand, general_rand_get, general_rand_range_i32};
+use #revc::control::auto_pilot::{
+  auto_pilot_get_cruise_speed,
+  MISSION_NONE, MISSION_CRUISE, MISSION_RAMPLAYER_FARAWAY, MISSION_RAMPLAYER_CLOSE,
+  MISSION_BLOCKPLAYER_FARAWAY, MISSION_BLOCKPLAYER_CLOSE,
+  MISSION_BLOCKPLAYER_HANDBRAKESTOP, MISSION_GOTOCOORDS,
+  MISSION_GOTOCOORDS_STRAIGHT, MISSION_EMERGENCYVEHICLE_STOP,
+  MISSION_STOP_FOREVER, MISSION_GOTOCOORDS_ACCURATE,
+  MISSION_GOTO_COORDS_STRAIGHT_ACCURATE, MISSION_GOTOCOORDS_ASTHECROWSWIMS,
+  MISSION_RAMCAR_FARAWAY, MISSION_RAMCAR_CLOSE, MISSION_BLOCKCAR_FARAWAY,
+  MISSION_BLOCKCAR_CLOSE, MISSION_BLOCKCAR_HANDBRAKESTOP,
+  MISSION_ATTACKPLAYER, MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_1,
+  MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_2, MISSION_BLOCKPLAYER_FORWARDANDBACK,
+  TEMPACT_NONE, TEMPACT_WAIT, TEMPACT_REVERSE, TEMPACT_TURNLEFT, TEMPACT_TURNRIGHT,
+  TEMPACT_SWERVELEFT, TEMPACT_SWERVERIGHT,
+  DRIVINGSTYLE_STOP_FOR_CARS, DRIVINGSTYLE_AVOID_CARS,
+  DRIVINGSTYLE_STOP_FOR_CARS_IGNORE_LIGHTS,
+};
+use #revc::control::traffic_lights::{
+  traffic_lights_should_car_stop_for_bridge,
+};
+use #revc::control::car_ctrl::{
+  ControlVehicle, CarCtrlWorld, CarCtrlState, CarModelIds, CarWantedState,
+  CarNeighbor, GAME_SPEED_TO_CARAI_SPEED, TIME_COPS_WAIT_TO_EXIT_AFTER_STOPPING,
+  OBJECTIVE_NONE, OBJECTIVE_LEAVE_CAR, OBJECTIVE_FLEE_ON_FOOT_TILL_SAFE,
+  OBJECTIVE_KILL_CHAR_ANY_MEANS,
+  VEHICLE_APPEARANCE_BIKE, VEHICLE_APPEARANCE_BOAT, VEHICLE_APPEARANCE_CAR,
+  VEHICLE_TYPE_BOAT, VEHICLE_TYPE_CAR, VEHICLE_TYPE_BIKE,
+  RANDOM_VEHICLE, MISSION_VEHICLE,
+  control_vehicle_uses_siren, control_vehicle_is_upside_down,
+  control_vehicle_get_has_collided_with, control_vehicle_setup_driver,
+  control_vehicle_setup_passenger, control_vehicle_tell_occupants_leave,
+  car_ctrl_join_car_with_road_system, car_ctrl_join_car_with_road_system_goto_coors,
+  car_ctrl_switch_vehicle_to_real_physics, car_ctrl_find_speed_multiplier_with_speed_from_nodes,
+  car_ctrl_neighbor_lookup,
+};
+
+/// CCarAI::FindSwitchDistanceClose.
+pub fn car_ai_find_switch_distance_close(&v: &ControlVehicle) -> F32 {
+  v.autopilot.switch_distance as F32
+}
+
+/// CCarAI::FindSwitchDistanceFarNormalVehicle.
+pub fn car_ai_find_switch_distance_far_normal_vehicle(&v: &ControlVehicle) -> F32 {
+  car_ai_find_switch_distance_close(&v) + 5.0
+}
+
+/// CCarAI::FindSwitchDistanceFar.
+pub fn car_ai_find_switch_distance_far(&v: &ControlVehicle) -> F32 {
+  if v.is_law_enforcer { 50.0 } else {
+    car_ai_find_switch_distance_far_normal_vehicle(&v)
+  }
+}
+
+fn dist2d(a: Vec3, b: Vec3) -> F32 {
+  let dx = a.x - b.x;
+  let dy = a.y - b.y;
+  (dx * dx + dy * dy).sqrt()
+}
+
+fn dist3d(a: Vec3, b: Vec3) -> F32 {
+  vec3_length(vec3_sub(a, b))
+}
+
+fn max_i32(a: I32, b: I32) -> I32 { if a > b { a } else { b } }
+fn min_i32(a: I32, b: I32) -> I32 { if a < b { a } else { b } }
+
+/// CCarAI::BackToCruisingIfNoWantedLevel.
+pub fn car_ai_back_to_cruising_if_no_wanted_level(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) {
+  let no_wanted = world.player_ignored_by_everyone
+    or (v.is_law_enforcer
+      and (world.player_wanted_level == 0
+        or world.player_ignored_by_cops or world.no_police));
+  if no_wanted {
+    car_ctrl_join_car_with_road_system(&v, &pf, &rand, &ids);
+    v.autopilot.car_mission = MISSION_CRUISE;
+    v.autopilot.driving_style = DRIVINGSTYLE_STOP_FOR_CARS;
+    v.siren_or_alarm = false;
+    if world.no_police {
+      v.autopilot.car_mission = MISSION_NONE;
+    }
+  }
+}
+
+/// CCarAI::CarHasReasonToStop.
+pub fn car_ai_car_has_reason_to_stop(&v: &ControlVehicle, time_ms: N32) {
+  v.autopilot.anti_reverse_timer = time_ms;
+}
+
+/// CCarAI::UpdateCarAI.
+pub fn car_ai_update_car_ai(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &ctrl: &CarCtrlState, &rand: &GeneralRand, &ids: &CarModelIds,
+) {
+  if v.is_law_enforcer {
+    let mission = v.autopilot.car_mission;
+    if mission == MISSION_BLOCKCAR_FARAWAY
+      or mission == MISSION_RAMPLAYER_FARAWAY
+      or mission == MISSION_BLOCKPLAYER_CLOSE
+      or mission == MISSION_RAMPLAYER_CLOSE {
+      v.autopilot.cruise_speed =
+        car_ai_find_police_car_speed_for_wanted_level(&v, &world, &ids, &rand) as N32;
+    }
+  }
+  let status = v.status;
+  let skip_status = status == STATUS_PLAYER
+    or status == STATUS_PLAYER_PLAYBACKFROMBUFFER
+    or status == STATUS_TRAIN_MOVING or status == STATUS_TRAIN_NOT_MOVING
+    or status == STATUS_HELI or status == STATUS_PLANE
+    or status == STATUS_PLAYER_REMOTE or status == STATUS_PLAYER_DISABLED;
+  if !skip_status {
+    if status == STATUS_SIMPLE or status == STATUS_PHYSICS {
+      let mission = v.autopilot.car_mission;
+      if mission == MISSION_RAMPLAYER_FARAWAY {
+        if car_ai_find_switch_distance_close(&v)
+            > dist2d(world.player_pos, v.pos)
+          or v.autopilot.ignore_pathfinding {
+          v.autopilot.car_mission = MISSION_RAMPLAYER_CLOSE;
+          if control_vehicle_uses_siren(&v, &ids) { v.siren_or_alarm = true; }
+        }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_RAMPLAYER_CLOSE {
+        if car_ai_find_switch_distance_far(&v) >= dist2d(world.player_pos, v.pos)
+          or v.autopilot.ignore_pathfinding {
+          if world.player_vehicle >= +0 {
+            if control_vehicle_get_has_collided_with(&v, world.player_vehicle) {
+              let ta = v.autopilot.temp_action;
+              if ta != TEMPACT_TURNLEFT and ta != TEMPACT_TURNRIGHT {
+                if vec3_length(world.player_vehicle_speed) < 0.05 {
+                  v.autopilot.temp_action = TEMPACT_REVERSE;
+                  v.autopilot.time_temp_action = world.time_ms + 800;
+                } else {
+                  v.autopilot.temp_action = TEMPACT_REVERSE;
+                  v.autopilot.time_temp_action = world.time_ms + 50;
+                }
+              }
+            }
+          }
+          if world.player_vehicle >= +0
+            and vec3_length(world.player_vehicle_speed) < 0.05 {
+            v.time_blocked = (v.time_blocked + (world.time_step_ms as N32)) & 0xFFFF;
+          } else {
+            v.time_blocked = 0;
+          }
+          if world.player_vehicle < +0 or world.player_vehicle_upside_down
+            or (vec3_length(world.player_vehicle_speed) < 0.05
+              and (v.time_blocked as I32) > (TIME_COPS_WAIT_TO_EXIT_AFTER_STOPPING as I32)) {
+            if v.is_law_enforcer
+              and (v.model_index != ids.rhino or v.random_seed > 10000)
+              and dist2d(world.player_pos, v.pos) < 10.0 {
+              control_vehicle_tell_occupants_leave(&v, &rand);
+              v.autopilot.cruise_speed = 0;
+              v.autopilot.car_mission = MISSION_NONE;
+              if world.player_wanted_level <= 1 { v.siren_or_alarm = false; }
+            }
+          }
+        } else {
+          if !car_ctrl_join_car_with_road_system_goto_coors(&v, &pf, &rand, world.player_pos) {
+            v.autopilot.car_mission = MISSION_RAMPLAYER_FARAWAY;
+            v.siren_or_alarm = false;
+            v.car_horn_timer = 0;
+          }
+        }
+        if v.is_law_enforcer { car_ai_mellow_out_chase_speed(&v, &world); }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_BLOCKPLAYER_FARAWAY {
+        if car_ai_find_switch_distance_close(&v)
+            > dist2d(world.player_pos, v.pos)
+          or v.autopilot.ignore_pathfinding {
+          v.autopilot.car_mission = MISSION_BLOCKPLAYER_CLOSE;
+          if control_vehicle_uses_siren(&v, &ids) { v.siren_or_alarm = true; }
+        }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_BLOCKPLAYER_CLOSE {
+        if car_ai_find_switch_distance_far(&v) >= dist2d(world.player_pos, v.pos)
+          or v.autopilot.ignore_pathfinding {
+          if world.player_vehicle >= +0
+            and vec3_length(world.player_vehicle_speed) < 0.04 {
+            v.time_blocked = (v.time_blocked + (world.time_step_ms as N32)) & 0xFFFF;
+          } else {
+            v.time_blocked = 0;
+          }
+          if world.player_vehicle < +0 or world.player_vehicle_upside_down
+            or (vec3_length(world.player_vehicle_speed) < 0.04
+              and (v.time_blocked as I32) > (TIME_COPS_WAIT_TO_EXIT_AFTER_STOPPING as I32)) {
+            if v.is_law_enforcer
+              and (v.model_index != ids.rhino or v.random_seed > 10000)
+              and dist2d(world.player_pos, v.pos) < 10.0 {
+              control_vehicle_tell_occupants_leave(&v, &rand);
+              v.autopilot.cruise_speed = 0;
+              v.autopilot.car_mission = MISSION_NONE;
+              if world.player_wanted_level <= 1 { v.siren_or_alarm = false; }
+            }
+          }
+        } else {
+          if !car_ctrl_join_car_with_road_system_goto_coors(&v, &pf, &rand, world.player_pos) {
+            v.autopilot.car_mission = MISSION_BLOCKPLAYER_FARAWAY;
+            v.siren_or_alarm = false;
+            v.car_horn_timer = 0;
+          }
+        }
+        if v.is_law_enforcer { car_ai_mellow_out_chase_speed(&v, &world); }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_GOTOCOORDS {
+        if dist2d(v.autopilot.destination_coors, v.pos)
+            < car_ai_find_switch_distance_close(&v)
+          or v.autopilot.ignore_pathfinding {
+          v.autopilot.car_mission = MISSION_GOTOCOORDS_STRAIGHT;
+        }
+      } else {
+if mission == MISSION_GOTOCOORDS_STRAIGHT {
+        let distance = dist2d(v.autopilot.destination_coors, v.pos);
+        if (v.is_ambulance_on_duty or v.is_firetruck_on_duty) and distance < 20.0 {
+          v.autopilot.car_mission = MISSION_EMERGENCYVEHICLE_STOP;
+        }
+        if distance < 3.0 {
+          v.autopilot.car_mission = MISSION_NONE;
+          v.autopilot.temp_action = TEMPACT_NONE;
+          if v.parking {
+            control_vehicle_tell_occupants_leave(&v, &rand);
+            v.parking = false;
+          }
+        } else {
+if distance > car_ai_find_switch_distance_far_normal_vehicle(&v)
+          and !v.autopilot.ignore_pathfinding and (world.frame_counter & 7) == 0 {
+          v.autopilot.temp_action = TEMPACT_NONE;
+          let joined = car_ctrl_join_car_with_road_system_goto_coors(
+            &v, &pf, &rand, v.autopilot.destination_coors,
+          );
+          v.autopilot.car_mission = if joined {
+            MISSION_GOTOCOORDS_STRAIGHT
+          } else { MISSION_GOTOCOORDS };
+        }
+}
+      } else {
+if mission == MISSION_EMERGENCYVEHICLE_STOP {
+        if (v.move_speed.x * v.move_speed.x + v.move_speed.y * v.move_speed.y).sqrt() < 0.01 {
+          if v.is_ambulance_on_duty {
+            if world.nearest_accident_found {
+              control_vehicle_tell_occupants_leave(&v, &rand);
+              v.autopilot.car_mission = MISSION_STOP_FOREVER;
+            } else {
+              car_ctrl_join_car_with_road_system(&v, &pf, &rand, &ids);
+              v.autopilot.car_mission = MISSION_CRUISE;
+              v.siren_or_alarm = false;
+              v.autopilot.cruise_speed = 17;
+              if v.is_ambulance_on_duty {
+                v.is_ambulance_on_duty = false;
+                if ctrl.num_ambulances_on_duty > +0 {
+                  ctrl.num_ambulances_on_duty -= +1;
+                }
+              }
+            }
+          }
+          if v.is_firetruck_on_duty {
+            if world.nearest_fire_found {
+              control_vehicle_tell_occupants_leave(&v, &rand);
+              v.autopilot.car_mission = MISSION_STOP_FOREVER;
+            } else {
+              car_ctrl_join_car_with_road_system(&v, &pf, &rand, &ids);
+              v.autopilot.car_mission = MISSION_CRUISE;
+              v.siren_or_alarm = false;
+              v.autopilot.cruise_speed = 17;
+              if v.is_firetruck_on_duty {
+                v.is_firetruck_on_duty = false;
+                if ctrl.num_firetrucks_on_duty > +0 {
+                  ctrl.num_firetrucks_on_duty -= +1;
+                }
+              }
+            }
+          }
+        }
+      } else {
+if mission == MISSION_GOTOCOORDS_ACCURATE {
+        if dist2d(v.autopilot.destination_coors, v.pos)
+            < car_ai_find_switch_distance_close(&v)
+          or v.autopilot.ignore_pathfinding {
+          v.autopilot.car_mission = MISSION_GOTO_COORDS_STRAIGHT_ACCURATE;
+        }
+      } else {
+if mission == MISSION_GOTO_COORDS_STRAIGHT_ACCURATE {
+        let distance = dist2d(v.autopilot.destination_coors, v.pos);
+        if distance < 1.0 {
+          v.autopilot.car_mission = MISSION_NONE;
+          v.autopilot.temp_action = TEMPACT_NONE;
+          if v.parking {
+            control_vehicle_tell_occupants_leave(&v, &rand);
+            v.parking = false;
+          }
+        } else {
+if distance > car_ai_find_switch_distance_far_normal_vehicle(&v)
+          and !v.autopilot.ignore_pathfinding and (world.frame_counter & 7) == 0 {
+          v.autopilot.temp_action = TEMPACT_NONE;
+          let joined = car_ctrl_join_car_with_road_system_goto_coors(
+            &v, &pf, &rand, v.autopilot.destination_coors,
+          );
+          v.autopilot.car_mission = if joined {
+            MISSION_GOTO_COORDS_STRAIGHT_ACCURATE
+          } else { MISSION_GOTOCOORDS_ACCURATE };
+        }
+}
+      } else {
+if mission == MISSION_RAMCAR_FARAWAY {
+        if v.autopilot.target_car >= +0 {
+          match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+            Some(t) {
+              if dist2d(v.pos, t.pos) < car_ai_find_switch_distance_close(&v)
+                or v.autopilot.ignore_pathfinding {
+                v.autopilot.car_mission = MISSION_RAMCAR_CLOSE;
+              }
+            }
+            None() { v.autopilot.car_mission = MISSION_NONE; }
+          }
+        } else { v.autopilot.car_mission = MISSION_NONE; }
+      } else {
+if mission == MISSION_RAMCAR_CLOSE {
+        if v.autopilot.target_car >= +0 {
+          let mut_has_target = false;
+          let mut_tpos = vec3(0.0, 0.0, 0.0);
+          let mut_tspeed = vec3(0.0, 0.0, 0.0);
+          match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+            Some(t) {
+              mut_has_target = true; mut_tpos = t.pos; mut_tspeed = t.move_speed;
+            }
+            None() {}
+          }
+          if mut_has_target {
+            if world.player_vehicle == v.autopilot.target_car {
+              car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+            }
+            if dist2d(mut_tpos, v.pos) <= car_ai_find_switch_distance_far(&v)
+              or v.autopilot.ignore_pathfinding {
+              if control_vehicle_get_has_collided_with(&v, v.autopilot.target_car) {
+                if vec3_length(v.move_speed) < 0.04 {
+                  v.autopilot.temp_action = TEMPACT_REVERSE;
+                  v.autopilot.time_temp_action = world.time_ms + 800;
+                }
+              }
+            } else {
+              v.autopilot.car_mission = MISSION_RAMCAR_FARAWAY;
+              car_ctrl_join_car_with_road_system(&v, &pf, &rand, &ids);
+            }
+          } else {
+            v.autopilot.car_mission = MISSION_NONE;
+          }
+          let _ = (mut_tspeed,);
+        } else { v.autopilot.car_mission = MISSION_NONE; }
+      } else {
+if mission == MISSION_BLOCKCAR_FARAWAY {
+        if v.autopilot.target_car >= +0 {
+          match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+            Some(t) {
+              if dist2d(t.pos, v.pos) < car_ai_find_switch_distance_close(&v)
+                or v.autopilot.ignore_pathfinding {
+                v.autopilot.car_mission = MISSION_BLOCKCAR_CLOSE;
+                if control_vehicle_uses_siren(&v, &ids) { v.siren_or_alarm = true; }
+              }
+            }
+            None() { v.autopilot.car_mission = MISSION_NONE; }
+          }
+        } else { v.autopilot.car_mission = MISSION_NONE; }
+      } else {
+if mission == MISSION_BLOCKCAR_CLOSE {
+        if v.autopilot.target_car >= +0 {
+          match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+            Some(t) {
+              if dist2d(t.pos, v.pos) > car_ai_find_switch_distance_far(&v)
+                and !v.autopilot.ignore_pathfinding {
+                v.autopilot.car_mission = MISSION_BLOCKCAR_FARAWAY;
+                v.siren_or_alarm = false;
+                v.car_horn_timer = 0;
+                car_ctrl_join_car_with_road_system(&v, &pf, &rand, &ids);
+              }
+            }
+            None() { v.autopilot.car_mission = MISSION_NONE; }
+          }
+        } else { v.autopilot.car_mission = MISSION_NONE; }
+      } else {
+if mission == MISSION_ATTACKPLAYER {
+        if v.is_law_enforcer { car_ai_mellow_out_chase_speed_boat(&v, &world); }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_1 {
+        if dist2d(v.autopilot.destination_coors, v.pos) < 1.5 {
+          v.autopilot.car_mission = MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_2;
+        }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+if mission == MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_2 {
+        let distance = dist2d(world.player_pos, v.pos);
+        if distance < 13.0 {
+          control_vehicle_tell_occupants_leave(&v, &rand);
+          v.autopilot.cruise_speed = 0;
+          v.autopilot.car_mission = MISSION_STOP_FOREVER;
+        }
+        if distance > 70.0 or world.player_ignored_by_everyone
+          or world.player_wanted_level == 0 or world.player_ignored_by_cops
+          or world.no_police {
+          control_vehicle_tell_occupants_leave(&v, &rand);
+          v.autopilot.cruise_speed = 0;
+          v.autopilot.car_mission = MISSION_STOP_FOREVER;
+        }
+      } else {
+if mission == MISSION_BLOCKPLAYER_FORWARDANDBACK {
+        let diff = vec2(world.player_pos.x - v.pos.x, world.player_pos.y - v.pos.y);
+        let mut_distance = (diff.x * diff.x + diff.y * diff.y).sqrt();
+        if mut_distance < 0.001 { mut_distance = 0.001; }
+        let dir = vec2(diff.x / mut_distance, diff.y / mut_distance);
+        let pspeed = vec2(world.player_speed.x, world.player_speed.y);
+        if world.player_vehicle < +0 or (dir.x * pspeed.x + dir.y * pspeed.y) > 0.05 {
+          v.autopilot.car_mission = MISSION_BLOCKPLAYER_CLOSE;
+        }
+        car_ai_back_to_cruising_if_no_wanted_level(&v, &world, &pf, &rand, &ids);
+      } else {
+        if v.is_law_enforcer and world.player_wanted_level > 0 and !world.no_police {
+          if abs_f32(world.player_pos.x - v.pos.x) > 10.0
+            or abs_f32(world.player_pos.y - v.pos.y) > 10.0 {
+            v.autopilot.cruise_speed =
+              car_ai_find_police_car_speed_for_wanted_level(&v, &world, &ids, &rand) as N32;
+            v.status = STATUS_PHYSICS;
+            v.autopilot.car_mission = if v.appearance == VEHICLE_APPEARANCE_BOAT {
+              car_ai_find_police_boat_mission_for_wanted_level(&world)
+            } else { car_ai_find_police_car_mission_for_wanted_level(&world, &rand) };
+            v.autopilot.temp_action = TEMPACT_NONE;
+            v.autopilot.driving_style = DRIVINGSTYLE_AVOID_CARS;
+          } else {
+if v.autopilot.car_mission == MISSION_CRUISE {
+            v.status = STATUS_PHYSICS;
+            control_vehicle_tell_occupants_leave(&v, &rand);
+            v.autopilot.cruise_speed = 0;
+            v.autopilot.car_mission = MISSION_NONE;
+            if world.player_wanted_level <= 1 { v.siren_or_alarm = false; }
+          }
+}
+        }
+      }
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+    } else {
+if status == STATUS_ABANDONED or status == STATUS_WRECKED {
+      v.autopilot.car_mission = MISSION_NONE;
+      v.autopilot.cruise_speed = 0;
+    }
+}
+  }
+  if v.is_law_enforcer and world.player_wanted_level >= 1
+    and world.police_abandon_cars {
+    control_vehicle_tell_occupants_leave(&v, &rand);
+    v.autopilot.cruise_speed = 0;
+    v.autopilot.car_mission = MISSION_NONE;
+  }
+  let mut_flat_speed = v.move_speed.x * v.move_speed.x + v.move_speed.y * v.move_speed.y;
+  if mut_flat_speed > 0.018 * 0.018 {
+    v.autopilot.time_to_start_mission = world.time_ms;
+    v.autopilot.anti_reverse_timer = world.time_ms;
+  }
+  if v.status == STATUS_PHYSICS and v.autopilot.temp_action == TEMPACT_NONE {
+    if v.autopilot.car_mission != MISSION_NONE {
+      let mission = v.autopilot.car_mission;
+      if mission != MISSION_STOP_FOREVER
+        and mission != MISSION_BLOCKPLAYER_HANDBRAKESTOP
+        and v.autopilot.cruise_speed != 0
+        and (v.created_by != RANDOM_VEHICLE or mission != MISSION_CRUISE) {
+        if (v.autopilot.driving_style != DRIVINGSTYLE_STOP_FOR_CARS
+            and v.autopilot.driving_style != DRIVINGSTYLE_STOP_FOR_CARS_IGNORE_LIGHTS)
+          or v.created_by == MISSION_VEHICLE {
+          if world.time_ms >= v.last_time_collided
+            and (world.time_ms - v.last_time_collided) > 500 {
+            v.autopilot.anti_reverse_timer = world.time_ms;
+          }
+          if mut_flat_speed < 0.018 * 0.018
+            and world.time_ms >= v.autopilot.anti_reverse_timer
+            and (world.time_ms - v.autopilot.anti_reverse_timer) > 2000 {
+            v.autopilot.temp_action = TEMPACT_REVERSE;
+            if (mission != MISSION_NONE and mission != MISSION_CRUISE)
+              or v.created_by == MISSION_VEHICLE {
+              v.autopilot.time_temp_action = world.time_ms + 1500;
+            } else {
+              v.autopilot.time_temp_action = world.time_ms + 750;
+            }
+            v.autopilot.anti_reverse_timer = world.time_ms;
+            if v.created_by == RANDOM_VEHICLE {
+              v.autopilot.driving_style = max_i32(
+                DRIVINGSTYLE_AVOID_CARS as I32,
+                v.autopilot.driving_style as I32,
+              ) as N32;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (v.random_seed & 7) == 0 {
+    let since_start = world.time_ms - v.autopilot.time_to_start_mission;
+    let prev_since = world.prev_time_ms - v.autopilot.time_to_start_mission;
+    if world.time_ms >= v.autopilot.time_to_start_mission
+      and since_start > 30000
+      and world.prev_time_ms >= v.autopilot.time_to_start_mission
+      and prev_since <= 30000
+      and v.autopilot.car_mission == MISSION_CRUISE
+      and !traffic_lights_should_car_stop_for_bridge(&pf, &v.autopilot) {
+      v.status = STATUS_PHYSICS;
+      car_ctrl_switch_vehicle_to_real_physics(&v, world.time_ms);
+      v.autopilot.driving_style = DRIVINGSTYLE_AVOID_CARS;
+      v.autopilot.temp_action = TEMPACT_REVERSE;
+      v.autopilot.time_temp_action = world.time_ms + 400;
+    }
+  }
+  if v.is_law_enforcer {
+    let mission = v.autopilot.car_mission;
+    if mission == MISSION_RAMPLAYER_FARAWAY or mission == MISSION_RAMPLAYER_CLOSE {
+      if world.player_vehicle >= +0
+        and world.player_vehicle_appearance == VEHICLE_APPEARANCE_BIKE {
+        v.autopilot.car_mission = MISSION_BLOCKPLAYER_FARAWAY;
+      }
+    }
+  }
+  if v.up.z < -0.7 {
+    v.autopilot.temp_action = TEMPACT_WAIT;
+    v.autopilot.time_temp_action = world.time_ms + 1000;
+  }
+  if v.autopilot.temp_action == TEMPACT_NONE {
+    let mission = v.autopilot.car_mission;
+    if mission == MISSION_RAMPLAYER_FARAWAY or mission == MISSION_RAMPLAYER_CLOSE
+      or mission == MISSION_BLOCKPLAYER_FARAWAY or mission == MISSION_BLOCKPLAYER_CLOSE {
+      if world.player_vehicle >= +0
+        and vec3_length(world.player_speed) > vec3_length(v.move_speed) {
+        if vec3_length(world.player_speed) > 0.1 {
+          if vec3_dot(world.player_vehicle_forward, v.forward) > 0.0 {
+            let dist = vec2(v.pos.x - world.player_pos.x, v.pos.y - world.player_pos.y);
+            let speed = vec2(world.player_speed.x, world.player_speed.y);
+            let dmag = (dist.x * dist.x + dist.y * dist.y).sqrt();
+            let smag = (speed.x * speed.x + speed.y * speed.y).sqrt();
+            if 0.5 * dmag * smag < (dist.x * speed.x + dist.y * speed.y) {
+              if dist3d(world.player_pos, v.pos) > 12.0 {
+                v.autopilot.temp_action = TEMPACT_WAIT;
+                v.autopilot.time_temp_action = world.time_ms + 500;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if v.has_driver and v.driver.objective == OBJECTIVE_KILL_CHAR_ANY_MEANS {
+    if dist3d(v.pos, world.player_pos) < 15.0 {
+      if world.player_vehicle < +0
+        or control_vehicle_get_has_collided_with(&v, world.player_vehicle) {
+        v.autopilot.temp_action = TEMPACT_WAIT;
+        v.autopilot.time_temp_action = world.time_ms + 3000;
+      }
+    }
+  }
+  if v.siren_or_alarm {
+    let r = general_rand_get(&rand) & 0xFF;
+    if ((v.random_seed ^ r) & 0xFF) == 0xAD { v.car_horn_timer = 45; }
+  }
+  let mut_target: F32 = 1.0;
+  if v.autopilot.car_mission == MISSION_CRUISE {
+    mut_target = car_ctrl_find_speed_multiplier_with_speed_from_nodes(
+      v.autopilot.cruise_speed_multiplier_type as I32,
+    );
+  }
+  let change = world.time_step * 0.01;
+  if abs_f32(v.autopilot.cruise_speed_multiplier - mut_target) < change {
+    v.autopilot.cruise_speed_multiplier = mut_target;
+  } else {
+if v.autopilot.cruise_speed_multiplier > mut_target {
+    v.autopilot.cruise_speed_multiplier -= change;
+  } else {
+    v.autopilot.cruise_speed_multiplier += change;
+  }
+}
+  if v.is_law_enforcer and world.player_wanted_level > 0 {
+    if world.player_vehicle < +0
+      or world.player_vehicle_appearance == VEHICLE_APPEARANCE_CAR
+      or world.player_vehicle_appearance == VEHICLE_APPEARANCE_BIKE {
+      if v.appearance == VEHICLE_APPEARANCE_BOAT {
+        v.autopilot.temp_action = TEMPACT_WAIT;
+        v.autopilot.time_temp_action = world.time_ms + 1000;
+      }
+    } else {
+if world.player_vehicle_appearance == VEHICLE_APPEARANCE_BOAT {
+      if v.appearance == VEHICLE_APPEARANCE_CAR
+        or v.appearance == VEHICLE_APPEARANCE_BIKE {
+        v.autopilot.temp_action = TEMPACT_WAIT;
+        v.autopilot.time_temp_action = world.time_ms + 1000;
+      }
+    }
+}
+  }
+}
+
+/// CCarAI::GetCarToGoToCoors.
+pub fn car_ai_get_car_to_go_to_coors(
+  &v: &ControlVehicle, target: Vec3, &world: &CarCtrlWorld,
+  &pf: &PathFindState, &rand: &GeneralRand, &ids: &CarModelIds,
+) -> F32 {
+  let mission = v.autopilot.car_mission;
+  if mission != MISSION_GOTOCOORDS and mission != MISSION_GOTOCOORDS_STRAIGHT {
+    v.autopilot.driving_style = DRIVINGSTYLE_AVOID_CARS;
+    v.autopilot.temp_action = TEMPACT_NONE;
+    v.autopilot.cruise_speed = 20;
+    v.autopilot.anti_reverse_timer = world.time_ms;
+    v.status = STATUS_PHYSICS;
+    let joined = car_ctrl_join_car_with_road_system_goto_coors(&v, &pf, &rand, target);
+    v.autopilot.car_mission = if joined {
+      MISSION_GOTOCOORDS_STRAIGHT
+    } else { MISSION_GOTOCOORDS };
+  } else {
+if abs_f32(target.x - v.autopilot.destination_coors.x) > 2.0
+    or abs_f32(target.y - v.autopilot.destination_coors.y) > 2.0 {
+    v.autopilot.destination_coors = target;
+  }
+}
+  let _ = ids;
+  dist2d(v.pos, target)
+}
+
+/// CCarAI::GetCarToParkAtCoors.
+pub fn car_ai_get_car_to_park_at_coors(
+  &v: &ControlVehicle, target: Vec3, &world: &CarCtrlWorld,
+  &pf: &PathFindState, &rand: &GeneralRand, &ids: &CarModelIds,
+) -> F32 {
+  let d = car_ai_get_car_to_go_to_coors(&v, target, &world, &pf, &rand, &ids);
+  v.parking = true;
+  v.autopilot.cruise_speed = 10;
+  d
+}
+
+/// CCarAI::AddPoliceCarOccupants.
+pub fn car_ai_add_police_car_occupants(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &ctrl: &CarCtrlState, &ids: &CarModelIds,
+) {
+  if v.occupants_have_been_generated { return; }
+  v.occupants_have_been_generated = true;
+  let m = v.model_index;
+  if m == ids.fbi_ranch or m == ids.enforcer {
+    let _ = control_vehicle_setup_driver(&v);
+    let i: I32 = +0;
+    while i < +3 {
+      let _ = control_vehicle_setup_passenger(&v, i);
+      i += +1;
+    }
+  } else {
+if m == ids.police or m == ids.rhino or m == ids.barracks {
+    let _ = control_vehicle_setup_driver(&v);
+    if world.player_wanted_level > 1 {
+      let _ = control_vehicle_setup_passenger(&v, +0);
+    }
+  } else {
+if m == ids.predator {
+    let _ = control_vehicle_setup_driver(&v);
+  } else {
+if m == ids.vicechee {
+    let _ = control_vehicle_setup_driver(&v);
+    if v.has_driver { v.driver.miami_vice_cop = true; }
+    let _ = control_vehicle_setup_passenger(&v, +0);
+    if v.passengers.len() > 0 {
+      let p = v.passengers.get(0).assume();
+      p.miami_vice_cop = true;
+      v.passengers.at(0).assume().* = p;
+    }
+    v.miami_vice_cop_count += 2;
+    ctrl.miami_vice_cycle = (ctrl.miami_vice_cycle + +1) % +4;
+    ctrl.last_time_miami_vice_generated = world.time_ms;
+  }
+}
+}
+}
+}
+
+/// CCarAI::AddAmbulanceOccupants.
+pub fn car_ai_add_ambulance_occupants(&v: &ControlVehicle) {
+  let _ = control_vehicle_setup_driver(&v);
+  let _ = control_vehicle_setup_passenger(&v, +1);
+}
+
+/// CCarAI::AddFiretruckOccupants.
+pub fn car_ai_add_firetruck_occupants(&v: &ControlVehicle) {
+  let _ = control_vehicle_setup_driver(&v);
+  let _ = control_vehicle_setup_passenger(&v, +0);
+}
+
+/// CCarAI::TellOccupantsToLeaveCar.
+pub fn car_ai_tell_occupants_to_leave_car(&v: &ControlVehicle, &rand: &GeneralRand) {
+  if v.has_driver {
+    v.driver.objective = OBJECTIVE_LEAVE_CAR;
+  }
+  let mut_timer: N32 = 100;
+  let i: I32 = +0;
+  while i < (v.max_passengers as I32) {
+    if (i as N32) < v.passengers.len() {
+      let p = v.passengers.get(i as N32).assume();
+      if p.handle >= +0 {
+        p.leave_car_timer = mut_timer;
+        p.objective = OBJECTIVE_LEAVE_CAR;
+        v.passengers.at(i as N32).assume().* = p;
+        let inc = general_rand_range_i32(&rand, +200, +400) as N32;
+        mut_timer += inc;
+      }
+    }
+    i += +1;
+  }
+}
+
+/// CCarAI::TellOccupantsToFleeCar.
+pub fn car_ai_tell_occupants_to_flee_car(&v: &ControlVehicle, &rand: &GeneralRand) {
+  if v.has_driver and !v.driver.is_player {
+    v.driver.objective = OBJECTIVE_FLEE_ON_FOOT_TILL_SAFE;
+  }
+  let mut_timer: N32 = 100;
+  let i: I32 = +0;
+  while i < (v.max_passengers as I32) {
+    if (i as N32) < v.passengers.len() {
+      let p = v.passengers.get(i as N32).assume();
+      if p.handle >= +0 {
+        p.leave_car_timer = mut_timer;
+        p.objective = OBJECTIVE_FLEE_ON_FOOT_TILL_SAFE;
+        v.passengers.at(i as N32).assume().* = p;
+        let inc = general_rand_range_i32(&rand, +200, +400) as N32;
+        mut_timer += inc;
+      }
+    }
+    i += +1;
+  }
+}
+
+/// CCarAI::TellCarToRamOtherCar.
+pub fn car_ai_tell_car_to_ram_other_car(&v: &ControlVehicle, target_handle: I32) {
+  v.autopilot.target_car = target_handle;
+  v.autopilot.car_mission = MISSION_RAMCAR_FARAWAY;
+  v.engine_on = true;
+  v.autopilot.cruise_speed = max_i32(+6, v.autopilot.cruise_speed as I32) as N32;
+}
+
+/// CCarAI::TellCarToBlockOtherCar.
+pub fn car_ai_tell_car_to_block_other_car(&v: &ControlVehicle, target_handle: I32) {
+  v.autopilot.target_car = target_handle;
+  v.autopilot.car_mission = MISSION_BLOCKCAR_FARAWAY;
+  v.engine_on = true;
+  v.autopilot.cruise_speed = max_i32(+6, v.autopilot.cruise_speed as I32) as N32;
+}
+
+/// CCarAI::FindPoliceCarMissionForWantedLevel.
+pub fn car_ai_find_police_car_mission_for_wanted_level(
+  &world: &CarCtrlWorld, &rand: &GeneralRand,
+) -> N32 {
+  let w = world.player_wanted_level;
+  if w <= 1 { MISSION_BLOCKPLAYER_FARAWAY } else {
+if w == 2 {
+    if (general_rand_get(&rand) & 3) >= 3 { MISSION_RAMPLAYER_FARAWAY } else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else {
+if w == 3 {
+    if (general_rand_get(&rand) & 3) >= 2 { MISSION_RAMPLAYER_FARAWAY } else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else {
+if w >= 4 and w <= 6 {
+    if (general_rand_get(&rand) & 3) >= 1 { MISSION_RAMPLAYER_FARAWAY } else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else { MISSION_BLOCKPLAYER_FARAWAY }
+}
+}
+}
+}
+
+/// CCarAI::FindPoliceBoatMissionForWantedLevel.
+pub fn car_ai_find_police_boat_mission_for_wanted_level(&world: &CarCtrlWorld) -> N32 {
+  let w = world.player_wanted_level;
+  if w <= 1 { MISSION_BLOCKPLAYER_FARAWAY } else {
+if w >= 2 and w <= 6 { MISSION_ATTACKPLAYER } else { MISSION_BLOCKPLAYER_FARAWAY }
+}
+}
+
+/// CCarAI::FindPoliceCarSpeedForWantedLevel.
+pub fn car_ai_find_police_car_speed_for_wanted_level(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &_ids: &CarModelIds, &rand: &GeneralRand,
+) -> I32 {
+  let w = world.player_wanted_level;
+  if w == 0 { general_rand_range_i32(&rand, +12, +16) } else {
+if w == 1 { +25 } else {
+if w == 2 { +34 } else {
+if w == 3 { (GAME_SPEED_TO_CARAI_SPEED * v.max_velocity * 0.9) as I32 } else {
+if w == 4 { (GAME_SPEED_TO_CARAI_SPEED * v.max_velocity * 1.2) as I32 } else {
+if w == 5 { (GAME_SPEED_TO_CARAI_SPEED * v.max_velocity * 1.25) as I32 } else {
+if w == 6 { (GAME_SPEED_TO_CARAI_SPEED * v.max_velocity * 1.3) as I32 } else { +0 }
+}
+}
+}
+}
+}
+}
+}
+
+/// CCarAI::MellowOutChaseSpeed.
+pub fn car_ai_mellow_out_chase_speed(&v: &ControlVehicle, &world: &CarCtrlWorld) {
+  let w = world.player_wanted_level;
+  if w == 1 {
+    let distance = dist3d(v.pos, world.player_pos);
+    if world.player_vehicle >= +0 {
+      if distance < 10.0 { v.autopilot.cruise_speed = 15; } else {
+if distance < 20.0 { v.autopilot.cruise_speed = 22; } else { v.autopilot.cruise_speed = 25; }
+}
+    } else {
+      if distance < 20.0 { v.autopilot.cruise_speed = 5; } else {
+if distance < 40.0 { v.autopilot.cruise_speed = 13; } else { v.autopilot.cruise_speed = 25; }
+}
+    }
+  } else {
+if w == 2 {
+    let distance = dist3d(v.pos, world.player_pos);
+    if world.player_vehicle >= +0 {
+      if distance < 10.0 { v.autopilot.cruise_speed = 27; } else {
+if distance < 20.0 { v.autopilot.cruise_speed = 30; } else { v.autopilot.cruise_speed = 34; }
+}
+    } else {
+      if distance < 20.0 { v.autopilot.cruise_speed = 5; } else {
+if distance < 40.0 { v.autopilot.cruise_speed = 18; } else { v.autopilot.cruise_speed = 34; }
+}
+    }
+  }
+}
+  if world.player_vehicle < +0 and world.player_ped_moving_speed < 0.07 {
+    if dist3d(world.player_pos, v.pos) < 30.0 {
+      v.autopilot.cruise_speed = min_i32(+10, v.autopilot.cruise_speed as I32) as N32;
+    }
+  }
+}
+
+/// CCarAI::MellowOutChaseSpeedBoat.
+pub fn car_ai_mellow_out_chase_speed_boat(&v: &ControlVehicle, &world: &CarCtrlWorld) {
+  let w = world.player_wanted_level;
+  if w == 0 { v.autopilot.cruise_speed = 8; } else {
+if w == 1 { v.autopilot.cruise_speed = 10; } else {
+if w == 2 { v.autopilot.cruise_speed = 15; } else {
+if w == 3 { v.autopilot.cruise_speed = 20; } else {
+if w == 4 { v.autopilot.cruise_speed = 25; } else {
+if w == 5 { v.autopilot.cruise_speed = 30; } else {
+if w == 6 { v.autopilot.cruise_speed = 40; }
+}
+}
+}
+}
+}
+}
+}
+
+/// CCarAI::MakeWayForCarWithSiren.  `vehicles` is an explicit vehicle store;
+/// other vehicles' AutoPilot temp actions/status are mutated in place.
+pub fn car_ai_make_way_for_car_with_siren(
+  &v: &ControlVehicle, &vehicles: &Array[ControlVehicle], time_ms: N32,
+) {
+  let flat_speed = (v.move_speed.x * v.move_speed.x + v.move_speed.y * v.move_speed.y).sqrt();
+  if flat_speed < 0.1 { return; }
+  let forward = vec2(v.move_speed.x / flat_speed, v.move_speed.y / flat_speed);
+  let projection = flat_speed * 45.0 + 20.0;
+  let mut_i = vehicles.len() as I32 - +1;
+  while mut_i >= +0 {
+    let other = vehicles.get(mut_i as N32).assume();
+    let is_car_or_bike = other.veh_type == VEHICLE_TYPE_CAR
+      or other.veh_type == VEHICLE_TYPE_BIKE;
+    let mut_skip = !is_car_or_bike
+      or (other.status != STATUS_SIMPLE and other.status != STATUS_PHYSICS)
+      or other.created_by != RANDOM_VEHICLE
+      or other.is_law_enforcer or other.is_ambulance_on_duty
+      or other.is_firetruck_on_duty
+      or other.handle == v.handle;
+    if !mut_skip {
+      if other.autopilot.driving_style == DRIVINGSTYLE_AVOID_CARS {
+        return;
+      }
+      if abs_f32(v.pos.z - other.pos.z) < 5.0 {
+        let distance = vec2(other.pos.x - v.pos.x, other.pos.y - v.pos.y);
+        let dmag = (distance.x * distance.x + distance.y * distance.y).sqrt();
+        let ospeed = (other.move_speed.x * other.move_speed.x
+          + other.move_speed.y * other.move_speed.y).sqrt();
+        if dmag < projection and ospeed > 0.05 and dmag > 0.0 {
+          let correlation = (forward.x * distance.x + forward.y * distance.y) / dmag;
+          if correlation > 0.0 {
+            if correlation > 0.8
+              and (forward.x * other.forward.x + forward.y * other.forward.y) > 0.7 {
+              let ta = other.autopilot.temp_action;
+              if ta != TEMPACT_SWERVELEFT and ta != TEMPACT_SWERVERIGHT {
+                let cross = distance.x * forward.y - distance.y * forward.x;
+                other.autopilot.temp_action = if cross > 0.0 {
+                  TEMPACT_SWERVELEFT
+                } else { TEMPACT_SWERVERIGHT };
+                other.autopilot.time_temp_action = time_ms + 2000;
+              }
+              other.status = STATUS_PHYSICS;
+              vehicles.at(mut_i as N32).assume().* = other;
+            } else {
+              let dot_speed_dist = other.move_speed.x * distance.x
+                + other.move_speed.y * distance.y;
+              if dot_speed_dist < 0.0 and other.autopilot.temp_action != TEMPACT_WAIT {
+                other.autopilot.temp_action = TEMPACT_WAIT;
+                other.autopilot.time_temp_action = time_ms + 2000;
+                vehicles.at(mut_i as N32).assume().* = other;
+              }
+            }
+          }
+        }
+      }
+    }
+    mut_i -= +1;
+  }
+}

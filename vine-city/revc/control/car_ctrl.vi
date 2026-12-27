@@ -1,0 +1,3386 @@
+/// reVC `control/CarCtrl.cpp` / `CarCtrl.h` (CCarCtrl traffic/driving AI).
+///
+/// Explicit-state port of the traffic control subsystem:
+///  - `CarCtrlState` replaces static counters/rating arrays/interesting-car
+///    list; `ControlVehicle` holds the CVehicle/CAutoPilot fields required by
+///    control/AI with explicit vehicle handles and path node/link indices.
+///  - model selection/rating arrays, car-array/loaded-array management, model
+///    choice for zones/police/boats, per-creation counters (`+Init/ReInit`,
+///    `+UpdateCarCount`, `+Register/IsInteresting/...`)
+///  - road-system joining, path following/chasing/random node selection with
+///    exact lane/curve timing (`JoinCarWithRoadSystem*`, `PickNextNode*`,
+///    `FindPathDirection`, `FindLinksToGoWithTheseNodes`)
+///  - traffic speed/avoidance (`FindMaximumSpeedForThisCarInTraffic`,
+///    `SlowCarOnRailsDownForTrafficAndLights`, `SlowCarDownFor*`,
+///    `TestCollisionBetween2MovingRects`, `FindAngleToWeaveThroughTraffic`,
+///    `UpdateCarOnRails`, `DragCarToPoint` core geometry)
+///  - steering (`SteerAICarWithPhysics` + mission/follow/heading/block/stop/
+///    boat/plane/heli helpers, `FindMaxSteerAngle`, `FindSpeedMultiplier`).
+///
+/// Pure library code: no host IO, no globals, no threads.  World scans take
+/// explicit neighbor arrays (`CarNeighbor`/`CarPedNeighbor`/`CarObjectNeighbor`)
+/// instead of CWorld sector lists; timers/wind/cheat flags are supplied through
+/// `CarCtrlWorld`.  Deferred: full GenerateOneRandomCar vehicle construction
+/// (needs streaming/model/pool/ped population), emergency services car
+/// creation, full ped evasive/flee/look reactions in SlowCarDownForPeds,
+/// collision-poly vertical ground queries in DragCarToPoint (caller supplies
+/// ahead/behind ground heights), heli/plane model-specific fields beyond the
+/// control math, save format.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Vec2, vec2, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
+  vec3_length, vec3_length_2d, vec3_length_sq_2d, vec2_dot, abs_f32,
+  sin_f32, cos_f32, atan2_f32, PI, TWO_PI, HALF_PI,
+};
+use #revc::collision::collision_dist_to_line;
+use #revc::entities::entity::{
+  STATUS_PLAYER, STATUS_PLAYER_PLAYBACKFROMBUFFER, STATUS_SIMPLE, STATUS_PHYSICS,
+  STATUS_ABANDONED, STATUS_WRECKED, STATUS_TRAIN_MOVING, STATUS_TRAIN_NOT_MOVING,
+  STATUS_HELI, STATUS_PLANE, STATUS_PLAYER_REMOTE, STATUS_PLAYER_DISABLED,
+};
+use #revc::control::path_find::{
+  PathFindState, GeneralRand, LANE_WIDTH,
+  PATH_CAR,
+  general_get_atan_of_xy, general_limit_radian_angle,
+  general_get_radian_angle_between_points, general_limit_angle,
+  general_rand_seed, general_rand_get, general_rand_true_false,
+  general_rand_range_i32,
+  path_find_connected_node, path_find_get_car_link,
+  path_find_find_node_closest_to_coors, path_find_find_node_closest_to_coors_favour_direction,
+  path_find_find_node_coors_for_script,
+  path_find_do_path_search, path_find_test_coors_closeness,
+  path_find_generate_car_creation_coors,
+  path_find_remove_bad_start_node,
+  path_find_connected_node as pf_connected,
+  path_node_get_position, path_node_get_x, path_node_get_y, path_node_get_z,
+  car_path_link_get_x, car_path_link_get_y, car_path_link_get_dir_x,
+  car_path_link_get_dir_y, car_path_link_get_position, car_path_link_get_direction,
+  car_path_link_one_way_lane_offset,
+};
+use #revc::control::auto_pilot::{
+  AutoPilot, auto_pilot_new, auto_pilot_get_cruise_speed, auto_pilot_modify_speed,
+  auto_pilot_remove_one_path_node,
+  MISSION_NONE, MISSION_CRUISE, MISSION_RAMPLAYER_FARAWAY, MISSION_RAMPLAYER_CLOSE,
+  MISSION_BLOCKPLAYER_FARAWAY, MISSION_BLOCKPLAYER_CLOSE,
+  MISSION_BLOCKPLAYER_HANDBRAKESTOP, MISSION_WAITFORDELETION,
+  MISSION_GOTOCOORDS, MISSION_GOTOCOORDS_STRAIGHT,
+  MISSION_EMERGENCYVEHICLE_STOP, MISSION_STOP_FOREVER,
+  MISSION_GOTOCOORDS_ACCURATE, MISSION_GOTO_COORDS_STRAIGHT_ACCURATE,
+  MISSION_GOTOCOORDS_ASTHECROWSWIMS, MISSION_RAMCAR_FARAWAY,
+  MISSION_RAMCAR_CLOSE, MISSION_BLOCKCAR_FARAWAY, MISSION_BLOCKCAR_CLOSE,
+  MISSION_BLOCKCAR_HANDBRAKESTOP, MISSION_HELI_FLYTOCOORS,
+  MISSION_ATTACKPLAYER, MISSION_PLANE_FLYTOCOORS, MISSION_HELI_LAND,
+  MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_1, MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_2,
+  MISSION_BLOCKPLAYER_FORWARDANDBACK,
+  TEMPACT_NONE, TEMPACT_WAIT, TEMPACT_REVERSE,
+  TEMPACT_HANDBRAKETURNLEFT, TEMPACT_HANDBRAKETURNRIGHT,
+  TEMPACT_HANDBRAKESTRAIGHT, TEMPACT_TURNLEFT, TEMPACT_TURNRIGHT,
+  TEMPACT_GOFORWARD, TEMPACT_SWERVELEFT, TEMPACT_SWERVERIGHT,
+  DRIVINGSTYLE_STOP_FOR_CARS, DRIVINGSTYLE_SLOW_DOWN_FOR_CARS,
+  DRIVINGSTYLE_AVOID_CARS, DRIVINGSTYLE_PLOUGH_THROUGH,
+  DRIVINGSTYLE_STOP_FOR_CARS_IGNORE_LIGHTS,
+};
+use #revc::control::curves::{curves_calc_curve_point, curves_calc_speed_scale_factor};
+use #revc::control::traffic_lights::{
+  TrafficLightModelIds, traffic_lights_light_for_cars1,
+  traffic_lights_light_for_cars2, traffic_lights_should_car_stop_for_light,
+  traffic_lights_should_car_stop_for_bridge,
+};
+
+// ---------------------------------------------------------------------------
+// Constants / enums (CarCtrl.h, CarCtrl.cpp, config.h)
+// ---------------------------------------------------------------------------
+
+pub const GAME_SPEED_TO_METERS_PER_SECOND: F32 = 50.0;
+pub const METERS_PER_SECOND_TO_GAME_SPEED: F32 = 1.0 / 50.0;
+pub const GAME_SPEED_TO_CARAI_SPEED: F32 = 60.0;
+pub const TIME_COPS_WAIT_TO_EXIT_AFTER_STOPPING: N32 = 2500;
+
+pub const MAX_CARS_TO_KEEP: N32 = 2;
+pub const MAX_CAR_MODELS_IN_ARRAY: N32 = 25;
+
+// CCarCtrl::eCarClass exact values.
+pub const CAR_CLASS_NORMAL: N32 = 0;
+pub const CAR_CLASS_POOR: N32 = 1;
+pub const CAR_CLASS_RICH: N32 = 2;
+pub const CAR_CLASS_EXEC: N32 = 3;
+pub const CAR_CLASS_WORKER: N32 = 4;
+pub const CAR_CLASS_BIG: N32 = 5;
+pub const CAR_CLASS_TAXI: N32 = 6;
+pub const CAR_CLASS_MOPED: N32 = 7;
+pub const CAR_CLASS_MOTORBIKE: N32 = 8;
+pub const CAR_CLASS_LEISUREBOAT: N32 = 9;
+pub const CAR_CLASS_WORKERBOAT: N32 = 10;
+pub const CAR_CLASS_COPS: N32 = 11;
+pub const CAR_CLASS_CUBAN: N32 = 12;
+pub const CAR_CLASS_HAITIAN: N32 = 13;
+pub const CAR_CLASS_STREET: N32 = 14;
+pub const CAR_CLASS_DIAZ: N32 = 15;
+pub const CAR_CLASS_BIKER: N32 = 16;
+pub const CAR_CLASS_SECURITY: N32 = 17;
+pub const CAR_CLASS_PLAYER: N32 = 18;
+pub const CAR_CLASS_GOLFERS: N32 = 19;
+pub const CAR_CLASS_GANG9: N32 = 20;
+pub const CAR_CLASS_COPS_BOAT: N32 = 21;
+
+pub const FIRST_CAR_RATING: N32 = CAR_CLASS_NORMAL;
+pub const FIRST_BOAT_RATING: N32 = CAR_CLASS_LEISUREBOAT;
+pub const FIRST_GANG_CAR_RATING: N32 = CAR_CLASS_CUBAN;
+pub const NUM_CAR_CLASSES: N32 = 9;
+pub const NUM_BOAT_CLASSES: N32 = 2;
+pub const NUM_GANG_CAR_CLASSES: N32 = 10;
+pub const TOTAL_CUSTOM_CLASSES: N32 = 11;
+pub const NUM_GANGS: N32 = 10;
+
+// Vehicle creation sources (Vehicle.h).
+pub const RANDOM_VEHICLE: N32 = 1;
+pub const MISSION_VEHICLE: N32 = 2;
+pub const PARKED_VEHICLE: N32 = 3;
+pub const PERMANENT_VEHICLE: N32 = 4;
+
+// eVehicleType (VehicleModelInfo.h).
+pub const VEHICLE_TYPE_CAR: N32 = 0;
+pub const VEHICLE_TYPE_BOAT: N32 = 1;
+pub const VEHICLE_TYPE_TRAIN: N32 = 2;
+pub const VEHICLE_TYPE_HELI: N32 = 3;
+pub const VEHICLE_TYPE_PLANE: N32 = 4;
+pub const VEHICLE_TYPE_BIKE: N32 = 5;
+
+// eVehicleAppearance.
+pub const VEHICLE_APPEARANCE_NONE: N32 = 0;
+pub const VEHICLE_APPEARANCE_CAR: N32 = 1;
+pub const VEHICLE_APPEARANCE_BIKE: N32 = 2;
+pub const VEHICLE_APPEARANCE_HELI: N32 = 3;
+pub const VEHICLE_APPEARANCE_BOAT: N32 = 4;
+pub const VEHICLE_APPEARANCE_PLANE: N32 = 5;
+
+// Ped objectives (Ped.h) used by CarAI occupant control.
+pub const OBJECTIVE_NONE: N32 = 0;
+pub const OBJECTIVE_FLEE_ON_FOOT_TILL_SAFE: N32 = 3;
+pub const OBJECTIVE_KILL_CHAR_ANY_MEANS: N32 = 9;
+pub const OBJECTIVE_LEAVE_CAR: N32 = 16;
+
+// CarCtrl.cpp local defines.
+pub const DISTANCE_TO_SPAWN_ROADBLOCK_PEDS: F32 = 51.0;
+pub const DISTANCE_TO_SCAN_FOR_DANGER: F32 = 14.0;
+pub const DISTANCE_TO_SCAN_FOR_PED_DANGER: F32 = 11.0;
+pub const SAFE_DISTANCE_TO_PED: F32 = 3.0;
+pub const INFINITE_Z: F32 = 1000000000.0;
+pub const VEHICLE_HEIGHT_DIFF_TO_CONSIDER_WEAVING: F32 = 4.0;
+pub const PED_HEIGHT_DIFF_TO_CONSIDER_WEAVING: F32 = 4.0;
+pub const OBJECT_HEIGHT_DIFF_TO_CONSIDER_WEAVING: F32 = 8.0;
+pub const WIDTH_COEF_TO_WEAVE_SAFELY: F32 = 1.2;
+pub const OBJECT_WIDTH_TO_WEAVE: F32 = 0.3;
+pub const PED_WIDTH_TO_WEAVE: F32 = 0.8;
+pub const PATH_DIRECTION_NONE: N32 = 0;
+pub const PATH_DIRECTION_STRAIGHT: N32 = 1;
+pub const PATH_DIRECTION_RIGHT: N32 = 2;
+pub const PATH_DIRECTION_LEFT: N32 = 4;
+pub const ATTEMPTS_TO_FIND_NEXT_NODE: N32 = 15;
+pub const DISTANCE_TO_SWITCH_FROM_BLOCK_TO_STOP: F32 = 5.0;
+pub const DISTANCE_TO_SWITCH_FROM_STOP_TO_BLOCK: F32 = 10.0;
+pub const MAX_SPEED_TO_ACCOUNT_IN_INTERCEPTING: F32 = 0.13;
+pub const DISTANCE_TO_NEXT_NODE_TO_CONSIDER_SLOWING_DOWN: F32 = 40.0;
+pub const MAX_ANGLE_TO_STEER_AT_HIGH_SPEED: F32 = 0.2;
+pub const MIN_SPEED_TO_START_LIMITING_STEER: F32 = 0.45;
+pub const DISTANCE_TO_NEXT_NODE_TO_SELECT_NEW: F32 = 5.0;
+pub const DISTANCE_TO_FACING_NEXT_NODE_TO_SELECT_NEW: F32 = 8.0;
+pub const DEFAULT_MAX_STEER_ANGLE: F32 = 0.5;
+pub const MIN_LOWERING_SPEED_COEFFICIENT: F32 = 0.4;
+pub const MAX_ANGLE_FOR_SPEED_LIMITING: F32 = 1.2;
+pub const MIN_ANGLE_FOR_SPEED_LIMITING: F32 = 0.4;
+pub const MIN_ANGLE_FOR_SPEED_LIMITING_BETWEEN_NODES: F32 = 0.1;
+pub const MIN_ANGLE_TO_APPLY_HANDBRAKE: F32 = 0.7;
+pub const MIN_SPEED_TO_APPLY_HANDBRAKE: F32 = 0.3;
+pub const ONSCREEN_DESPAWN_RANGE: F32 = 120.0;
+pub const MINIMAL_DISTANCE_TO_SPAWN_ONSCREEN: F32 = 100.0;
+pub const REQUEST_ONSCREEN_DISTANCE: F32 = 110.0;
+pub const OFFSCREEN_DESPAWN_RANGE: F32 = 40.0;
+pub const EXTENDED_RANGE_DESPAWN_MULTIPLIER: F32 = 1.5;
+pub const DEFAULT_MAX_NUMBER_OF_CARS: I32 = +12; // core/config.h MAXVEHICLESLOADED? default see config
+pub const DISTANCE_TO_SWITCH_DISTANCE_GOTO: F32 = 20.0;
+
+// ModelIndices handles used by control (resolved by runtime model matching).
+pub struct* CarModelIds(pub {
+  firetruck: I32,
+  ambulan: I32,
+  fbi_car: I32,
+  mr_whoop: I32,
+  police: I32,
+  enforcer: I32,
+  predator: I32,
+  fbi_ranch: I32,
+  vicechee: I32,
+  rhino: I32,
+  barracks: I32,
+  army: I32,
+  caddy: I32,
+  marquis: I32,
+  rio: I32,
+  tropic: I32,
+  rcbandit: I32,
+  vice1: I32, vice2: I32, vice3: I32, vice4: I32,
+  vice5: I32, vice6: I32, vice7: I32, vice8: I32,
+  trafficlights: I32,
+  singlestreetlights1: I32, singlestreetlights2: I32,
+  singlestreetlights3: I32, doublestreetlights: I32,
+  streetlamp1: I32, streetlamp2: I32,
+  bridgelift: I32, bridgeroadsegment: I32, bridgeweight: I32,
+});
+
+pub fn car_model_ids_new() -> CarModelIds {
+  CarModelIds({
+    firetruck: -1, ambulan: -1, fbi_car: -1, mr_whoop: -1,
+    police: -1, enforcer: -1, predator: -1, fbi_ranch: -1,
+    vicechee: -1, rhino: -1, barracks: -1, army: -1,
+    caddy: -1, marquis: -1, rio: -1, tropic: -1, rcbandit: -1,
+    vice1: -1, vice2: -1, vice3: -1, vice4: -1,
+    vice5: -1, vice6: -1, vice7: -1, vice8: -1,
+    trafficlights: -1,
+    singlestreetlights1: -1, singlestreetlights2: -1,
+    singlestreetlights3: -1, doublestreetlights: -1,
+    streetlamp1: -1, streetlamp2: -1,
+    bridgelift: -1, bridgeroadsegment: -1, bridgeweight: -1,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Control vehicle / occupants records
+// ---------------------------------------------------------------------------
+
+pub struct* CarOccupant(pub {
+  handle: I32,
+  is_player: Bool,
+  objective: N32,
+  leave_car_timer: N32,
+  miami_vice_cop: Bool,
+});
+
+pub fn car_occupant_new(handle: I32) -> CarOccupant {
+  CarOccupant({
+    handle, is_player: false, objective: OBJECTIVE_NONE,
+    leave_car_timer: 0, miami_vice_cop: false,
+  })
+}
+
+pub struct* ControlVehicle(pub {
+  handle: I32,
+  model_index: I32,
+  status: N32,
+  created_by: N32,
+  pos: Vec3,
+  forward: Vec3,
+  right: Vec3,
+  up: Vec3,
+  move_speed: Vec3,
+  bbox_max: Vec3,
+  bbox_min: Vec3,
+  bounding_radius: F32,
+  appearance: N32,
+  veh_type: N32,
+  random_seed: N32,
+  route_seed: I32,
+  max_velocity: F32,
+  occupants_have_been_generated: Bool,
+  miami_vice_cop_count: N32,
+  is_law_enforcer: Bool,
+  is_ambulance_on_duty: Bool,
+  is_firetruck_on_duty: Bool,
+  siren_or_alarm: Bool,
+  parking: Bool,
+  engine_on: Bool,
+  uses_collision: Bool,
+  is_part_of_convoy: Bool,
+  is_locked: Bool,
+  can_be_deleted: Bool,
+  is_on_screen: Bool,
+  extended_range: Bool,
+  fade_out: Bool,
+  create_roadblock_peds: Bool,
+  time_blocked: N32,
+  last_time_collided: N32,
+  car_horn_timer: N32,
+  time_of_death: N32,
+  set_piece_extended_range_time: N32,
+  // SteerAICarWithPhysics outputs (CAutomobile pedal/steer state).
+  steer_angle: F32,
+  gas_pedal: F32,
+  brake_pedal: F32,
+  handbrake_on: Bool,
+  // Vehicle control math helpers (heli/plane).
+  wheel_speed1: F32,
+  orientation: F32,
+  heli_orientation: F32,
+  plane_steer: F32,
+  heli_destroyed: Bool,
+  heli_minimum_tilt: Bool,
+  turn_speed: Vec3,
+  map_object_height_ahead: F32,
+  map_object_height_behind: F32,
+  // Occupants.
+  driver: CarOccupant,
+  has_driver: Bool,
+  max_passengers: N32,
+  passengers: Array[CarOccupant],
+  // Target collision tracking (replaces CPhysical collision records lookup).
+  collided_handle: I32,
+  collided_flag: Bool,
+  // Autopilot.
+  autopilot: AutoPilot,
+});
+
+/// Create a control vehicle with reVC forward/right/up convention (heading 0
+/// faces +Y: forward=(0,1,0), right=(1,0,0), up=(0,0,1)).  Model dimensions
+/// default to a 2m x 4m x 1.4m car bounding box/bounding sphere radius 2.0.
+pub fn control_vehicle_new(
+  handle: I32, model_index: I32, created_by: N32, pos: Vec3, time_ms: N32,
+) -> ControlVehicle {
+  let passengers: Array[CarOccupant] = Array::empty;
+  ControlVehicle({
+    handle, model_index, status: STATUS_SIMPLE, created_by,
+    pos,
+    forward: vec3(0.0, 1.0, 0.0),
+    right: vec3(1.0, 0.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    move_speed: vec3(0.0, 0.0, 0.0),
+    bbox_max: vec3(1.0, 2.0, 0.7),
+    bbox_min: vec3(-1.0, -2.0, 0.0),
+    bounding_radius: 2.0,
+    appearance: VEHICLE_APPEARANCE_CAR,
+    veh_type: VEHICLE_TYPE_CAR,
+    random_seed: 0,
+    route_seed: +0,
+    max_velocity: 0.5,
+    occupants_have_been_generated: false,
+    miami_vice_cop_count: 0,
+    is_law_enforcer: false,
+    is_ambulance_on_duty: false,
+    is_firetruck_on_duty: false,
+    siren_or_alarm: false,
+    parking: false,
+    engine_on: true,
+    uses_collision: true,
+    is_part_of_convoy: false,
+    is_locked: false,
+    can_be_deleted: true,
+    is_on_screen: false,
+    extended_range: false,
+    fade_out: false,
+    create_roadblock_peds: false,
+    time_blocked: 0,
+    last_time_collided: 0,
+    car_horn_timer: 0,
+    time_of_death: 0,
+    set_piece_extended_range_time: 0,
+    steer_angle: 0.0,
+    gas_pedal: 0.0,
+    brake_pedal: 0.0,
+    handbrake_on: false,
+    wheel_speed1: 0.0,
+    orientation: 0.0,
+    heli_orientation: -1.0,
+    plane_steer: 0.0,
+    heli_destroyed: false,
+    heli_minimum_tilt: false,
+    turn_speed: vec3(0.0, 0.0, 0.0),
+    map_object_height_ahead: 0.0,
+    map_object_height_behind: 0.0,
+    driver: car_occupant_new(-1),
+    has_driver: false,
+    max_passengers: 1,
+    passengers,
+    collided_handle: -1,
+    collided_flag: false,
+    autopilot: auto_pilot_new(time_ms),
+  })
+}
+
+/// CVehicle::UsesSiren model switch.
+pub fn control_vehicle_uses_siren(&v: &ControlVehicle, &ids: &CarModelIds) -> Bool {
+  let m = v.model_index;
+  m == ids.firetruck or m == ids.ambulan or m == ids.fbi_car
+    or m == ids.mr_whoop or m == ids.police or m == ids.enforcer
+    or m == ids.predator or m == ids.fbi_ranch or m == ids.vicechee
+}
+
+pub fn control_vehicle_is_upside_down(&v: &ControlVehicle) -> Bool {
+  v.up.z <= -0.9
+}
+
+pub fn control_vehicle_get_has_collided_with(&v: &ControlVehicle, other: I32) -> Bool {
+  (v.collided_flag and v.collided_handle == other) or (v.collided_handle == other and other >= +0)
+}
+
+/// CVehicle::SetUpDriver (pure stub of ped creation; marks occupant slot).
+pub fn control_vehicle_setup_driver(&v: &ControlVehicle) -> I32 {
+  v.has_driver = true;
+  v.driver = car_occupant_new(v.handle * +100 + +1);
+  v.driver.handle
+}
+
+/// CVehicle::SetupPassenger(seat).  Returns created occupant handle (-1 if
+/// seat out of range) and records it in `passengers`.
+pub fn control_vehicle_setup_passenger(&v: &ControlVehicle, seat: I32) -> I32 {
+  if seat < +0 or seat >= (v.max_passengers as I32) { return -1; }
+  while v.passengers.len() <= seat as N32 {
+    v.passengers.push_back(car_occupant_new(-1));
+  }
+  let h = v.handle * +100 + +2 + seat;
+  v.passengers.at(seat as N32).assume().* = car_occupant_new(h);
+  h
+}
+
+// ---------------------------------------------------------------------------
+// CarCtrlState (static globals replacement)
+// ---------------------------------------------------------------------------
+
+pub struct* CarCtrlState(pub {
+  mad_drivers_cheat: Bool,
+  num_law_enforcer_cars: I32,
+  num_ambulances_on_duty: I32,
+  num_firetrucks_on_duty: I32,
+  num_random_cars: I32,
+  num_mission_cars: I32,
+  num_parked_cars: I32,
+  num_permanent_cars: I32,
+  cars_generated_around_camera: Bool,
+  car_density_multiplier: F32,
+  count_down_to_cars_at_start: I32,
+  max_number_of_cars_in_use: I32,
+  last_time_law_enforcer_created: N32,
+  last_time_firetruck_created: N32,
+  last_time_ambulance_created: N32,
+  miami_vice_cycle: I32,
+  last_time_miami_vice_generated: N32,
+  total_num_of_cars_of_rating: Array[N32],
+  // flattened [rating * MAX_CAR_MODELS_IN_ARRAY + slot]
+  car_arrays: Array[N32],
+  num_requests_of_car_rating: Array[N32],
+  num_of_loaded_cars_of_rating: Array[N32],
+  car_freq_arrays: Array[N32],
+  loaded_cars_array: Array[I32],
+  cars_to_keep: Array[I32],
+  cars_to_keep_time: Array[N32],
+});
+
+pub fn car_ctrl_state_new() -> CarCtrlState {
+  let st = CarCtrlState({
+    mad_drivers_cheat: false,
+    num_law_enforcer_cars: +0,
+    num_ambulances_on_duty: +0,
+    num_firetrucks_on_duty: +0,
+    num_random_cars: +0,
+    num_mission_cars: +0,
+    num_parked_cars: +0,
+    num_permanent_cars: +0,
+    cars_generated_around_camera: false,
+    car_density_multiplier: 1.0,
+    count_down_to_cars_at_start: +2,
+    max_number_of_cars_in_use: DEFAULT_MAX_NUMBER_OF_CARS,
+    last_time_law_enforcer_created: 0,
+    last_time_firetruck_created: 0,
+    last_time_ambulance_created: 0,
+    miami_vice_cycle: +0,
+    last_time_miami_vice_generated: 0,
+    total_num_of_cars_of_rating: Array::new(TOTAL_CUSTOM_CLASSES, 0),
+    car_arrays: Array::new(TOTAL_CUSTOM_CLASSES * MAX_CAR_MODELS_IN_ARRAY, 0),
+    num_requests_of_car_rating: Array::new(TOTAL_CUSTOM_CLASSES, 0),
+    num_of_loaded_cars_of_rating: Array::new(TOTAL_CUSTOM_CLASSES, 0),
+    car_freq_arrays: Array::new(TOTAL_CUSTOM_CLASSES * MAX_CAR_MODELS_IN_ARRAY, 0),
+    loaded_cars_array: Array::new(TOTAL_CUSTOM_CLASSES * MAX_CAR_MODELS_IN_ARRAY, -1),
+    cars_to_keep: Array::new(MAX_CARS_TO_KEEP, -1),
+    cars_to_keep_time: Array::new(MAX_CARS_TO_KEEP, 0),
+  });
+  car_ctrl_init(&st);
+  st
+}
+
+/// CCarCtrl::Init.
+pub fn car_ctrl_init(&st: &CarCtrlState) {
+  st.num_random_cars = +0;
+  st.num_law_enforcer_cars = +0;
+  st.num_mission_cars = +0;
+  st.num_parked_cars = +0;
+  st.num_permanent_cars = +0;
+  st.num_ambulances_on_duty = +0;
+  st.num_firetrucks_on_duty = +0;
+  st.last_time_firetruck_created = 0;
+  st.last_time_ambulance_created = 0;
+  st.last_time_law_enforcer_created = 0;
+  st.last_time_miami_vice_generated = 0;
+  st.cars_generated_around_camera = false;
+  st.count_down_to_cars_at_start = +2;
+  st.car_density_multiplier = 1.0;
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    st.cars_to_keep.at(i).assume().* = -1;
+    i += 1;
+  }
+  let r = 0;
+  while r < TOTAL_CUSTOM_CLASSES {
+    let j = 0;
+    while j < MAX_CAR_MODELS_IN_ARRAY {
+      st.loaded_cars_array.at(r * MAX_CAR_MODELS_IN_ARRAY + j).assume().* = -1;
+      j += 1;
+    }
+    st.num_of_loaded_cars_of_rating.at(r).assume().* = 0;
+    st.num_requests_of_car_rating.at(r).assume().* = 0;
+    st.total_num_of_cars_of_rating.at(r).assume().* = 0;
+    r += 1;
+  }
+}
+
+/// CCarCtrl::ReInit.
+pub fn car_ctrl_reinit(&st: &CarCtrlState) {
+  st.num_random_cars = +0;
+  st.num_law_enforcer_cars = +0;
+  st.num_mission_cars = +0;
+  st.num_parked_cars = +0;
+  st.num_permanent_cars = +0;
+  st.num_ambulances_on_duty = +0;
+  st.num_firetrucks_on_duty = +0;
+  st.last_time_firetruck_created = 0;
+  st.last_time_ambulance_created = 0;
+  st.last_time_law_enforcer_created = 0;
+  st.last_time_miami_vice_generated = 0;
+  st.count_down_to_cars_at_start = +2;
+  st.car_density_multiplier = 1.0;
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    st.cars_to_keep.at(i).assume().* = -1;
+    i += 1;
+  }
+  let r = 0;
+  while r < TOTAL_CUSTOM_CLASSES {
+    st.num_requests_of_car_rating.at(r).assume().* = 0;
+    r += 1;
+  }
+}
+
+/// CCarCtrl::AddToCarArray.
+pub fn car_ctrl_add_to_car_array(&st: &CarCtrlState, id: N32, vehclass: N32) -> Bool {
+  if vehclass >= TOTAL_CUSTOM_CLASSES { return false; }
+  let n = st.total_num_of_cars_of_rating.get(vehclass).assume();
+  if n >= MAX_CAR_MODELS_IN_ARRAY { return false; }
+  st.car_arrays.at(vehclass * MAX_CAR_MODELS_IN_ARRAY + n).assume().* = id;
+  st.total_num_of_cars_of_rating.at(vehclass).assume().* = n + 1;
+  true
+}
+
+/// CCarCtrl::AddToLoadedVehicleArray (assert mi>=130 is caller contract).
+pub fn car_ctrl_add_to_loaded_vehicle_array(
+  &st: &CarCtrlState, mi: I32, rating: N32, freq: N32,
+) {
+  if rating >= TOTAL_CUSTOM_CLASSES { return; }
+  let n = st.num_of_loaded_cars_of_rating.get(rating).assume();
+  if n >= MAX_CAR_MODELS_IN_ARRAY { return; }
+  let idx = rating * MAX_CAR_MODELS_IN_ARRAY + n;
+  st.loaded_cars_array.at(idx).assume().* = mi;
+  let mut_freq = freq;
+  if n > 0 {
+    mut_freq += st.car_freq_arrays.get(idx - 1).assume();
+  }
+  st.car_freq_arrays.at(idx).assume().* = mut_freq;
+  st.num_of_loaded_cars_of_rating.at(rating).assume().* = n + 1;
+}
+
+/// CCarCtrl::RemoveFromLoadedVehicleArray.
+pub fn car_ctrl_remove_from_loaded_vehicle_array(
+  &st: &CarCtrlState, mi: I32, rating: N32,
+) {
+  if rating >= TOTAL_CUSTOM_CLASSES { return; }
+  let base = rating * MAX_CAR_MODELS_IN_ARRAY;
+  let mut_index: N32 = 0;
+  let found = false;
+  while !found and mut_index < MAX_CAR_MODELS_IN_ARRAY {
+    if st.loaded_cars_array.get(base + mut_index).assume() == mi {
+      found = true;
+    } else {
+      mut_index += 1;
+    }
+  }
+  if !found { return; }
+  let mut_freq = st.car_freq_arrays.get(base + mut_index).assume();
+  if mut_index > 0 {
+    mut_freq -= st.car_freq_arrays.get(base + mut_index - 1).assume();
+  }
+  let mut_index2 = mut_index;
+  while mut_index2 + 1 < MAX_CAR_MODELS_IN_ARRAY
+    and st.loaded_cars_array.get(base + mut_index2 + 1).assume() != -1 {
+    let next_loaded = st.loaded_cars_array.get(base + mut_index2 + 1).assume();
+    st.loaded_cars_array.at(base + mut_index2).assume().* = next_loaded;
+    let next_freq = st.car_freq_arrays.get(base + mut_index2 + 1).assume();
+    st.car_freq_arrays.at(base + mut_index2).assume().* = next_freq - mut_freq;
+    mut_index2 += 1;
+  }
+  let n = st.num_of_loaded_cars_of_rating.get(rating).assume();
+  if n > 0 {
+    st.num_of_loaded_cars_of_rating.at(rating).assume().* = n - 1;
+  }
+}
+
+/// CCarCtrl::ChooseCarModel.
+pub fn car_ctrl_choose_car_model(
+  &st: &CarCtrlState, &rand: &GeneralRand, vehclass: N32,
+) -> I32 {
+  if vehclass >= TOTAL_CUSTOM_CLASSES { return -1; }
+  let req = st.num_requests_of_car_rating.get(vehclass).assume();
+  st.num_requests_of_car_rating.at(vehclass).assume().* = req + 1;
+  let n = st.num_of_loaded_cars_of_rating.get(vehclass).assume();
+  if n == 0 { return -1; }
+  let base = vehclass * MAX_CAR_MODELS_IN_ARRAY;
+  let maxf = st.car_freq_arrays.get(base + n - 1).assume();
+  let rnd = general_rand_range_i32(&rand, +0, maxf as I32);
+  let index: N32 = 0;
+  while rnd > (st.car_freq_arrays.get(base + index).assume() as I32)
+    and index < n {
+    index += 1;
+  }
+  if index >= n { return -1; }
+  st.loaded_cars_array.get(base + index).assume()
+}
+
+/// CCarCtrl::ChooseCarModelToLoad.
+pub fn car_ctrl_choose_car_model_to_load(
+  &st: &CarCtrlState, &rand: &GeneralRand, rating: N32,
+) -> N32 {
+  if rating >= TOTAL_CUSTOM_CLASSES { return 0; }
+  let total = st.total_num_of_cars_of_rating.get(rating).assume();
+  if total == 0 { return 0; }
+  let idx = general_rand_range_i32(&rand, +0, total as I32) as N32;
+  st.car_arrays.get(rating * MAX_CAR_MODELS_IN_ARRAY + idx).assume()
+}
+
+/// CCarCtrl::ChooseBoatModel.
+pub fn car_ctrl_choose_boat_model(
+  &st: &CarCtrlState, &rand: &GeneralRand, rating: N32,
+) -> I32 {
+  let req = st.num_requests_of_car_rating.get(rating).assume();
+  st.num_requests_of_car_rating.at(rating).assume().* = req + 1;
+  car_ctrl_choose_car_model(&st, &rand, rating)
+}
+
+/// CZoneInfo thresholds view (Zones.h).
+pub struct* CarZoneInfo(pub {
+  car_threshold: Array[N32], // NUM_CAR_CLASSES
+  boat_threshold: Array[N32], // NUM_BOAT_CLASSES
+  gang_threshold: Array[N32], // NUM_GANGS
+  cop_threshold: N32,
+});
+
+pub fn car_zone_info_new() -> CarZoneInfo {
+  CarZoneInfo({
+    car_threshold: Array::new(NUM_CAR_CLASSES, 0),
+    boat_threshold: Array::new(NUM_BOAT_CLASSES, 0),
+    gang_threshold: Array::new(NUM_GANGS, 0),
+    cop_threshold: 0,
+  })
+}
+
+/// CCarCtrl::ChooseBoatRating.
+pub fn car_ctrl_choose_boat_rating(&zone: &CarZoneInfo, &rand: &GeneralRand) -> N32 {
+  let rnd = general_rand_range_i32(&rand, +0, +1000);
+  let i = 0;
+  while i < NUM_BOAT_CLASSES - 1 {
+    if rnd < (zone.boat_threshold.get(i).assume() as I32) {
+      return FIRST_BOAT_RATING + i;
+    }
+    i += 1;
+  }
+  FIRST_BOAT_RATING + NUM_BOAT_CLASSES - 1
+}
+
+/// CCarCtrl::ChooseCarRating.
+pub fn car_ctrl_choose_car_rating(&zone: &CarZoneInfo, &rand: &GeneralRand) -> N32 {
+  let rnd = general_rand_range_i32(&rand, +0, +1000);
+  let i = 0;
+  while i < NUM_CAR_CLASSES - 1 {
+    if rnd < (zone.car_threshold.get(i).assume() as I32) {
+      return i;
+    }
+    i += 1;
+  }
+  FIRST_CAR_RATING + NUM_CAR_CLASSES - 1
+}
+
+/// CCarCtrl::BoatWithTallMast.
+pub fn car_ctrl_boat_with_tall_mast(mi: I32, &ids: &CarModelIds) -> Bool {
+  mi == ids.rio or mi == ids.tropic or mi == ids.marquis
+}
+
+/// CCarCtrl::ThisRoadObjectCouldMove (GTA_BRIDGE branch).
+pub fn car_ctrl_this_road_object_could_move(mi: I32, &ids: &CarModelIds) -> Bool {
+  mi == ids.bridgelift or mi == ids.bridgeroadsegment
+}
+
+/// CCarCtrl::MapCouldMoveInThisArea (GTA_BRIDGE branch).
+pub fn car_ctrl_map_could_move_in_this_area(x: F32, y: F32) -> Bool {
+  x > -342.0 and x < -219.0 and y > -677.0 and y < -580.0
+}
+
+/// CCarCtrl::FindSpeedMultiplierWithSpeedFromNodes.
+pub fn car_ctrl_find_speed_multiplier_with_speed_from_nodes(speed_type: I32) -> F32 {
+  if speed_type == +1 { 1.5 } else { if speed_type == +2 { 2.0 } else { 1.0 } }
+}
+
+/// CCarCtrl::GetPositionAlongCurrentCurve.
+pub fn car_ctrl_get_position_along_current_curve(&v: &ControlVehicle, time_ms: N32) -> F32 {
+  let &ap = &v.autopilot;
+  let mut_in_curve = if time_ms >= ap.time_entered_curve {
+    time_ms - ap.time_entered_curve
+  } else {
+    (time_ms + (0xFFFFFFFF - ap.time_entered_curve) + 1) & 0xFFFFFFFF
+  };
+  (mut_in_curve as F32) / (ap.time_to_spend_on_current_curve as F32)
+}
+
+/// CCarCtrl::LimitRadianAngle (CarCtrl.h version without clamp: wraps PI).
+pub fn car_ctrl_limit_radian_angle(angle_in: F32) -> F32 {
+  let mut_angle = angle_in;
+  let guard = 0;
+  while mut_angle < -PI and guard < 1000 {
+    mut_angle += TWO_PI;
+    guard += 1;
+  }
+  let guard2 = 0;
+  while mut_angle > PI and guard2 < 1000 {
+    mut_angle -= TWO_PI;
+    guard2 += 1;
+  }
+  mut_angle
+}
+
+// ---------------------------------------------------------------------------
+// Interest list / counts
+// ---------------------------------------------------------------------------
+
+/// CCarCtrl::RegisterVehicleOfInterest.
+pub fn car_ctrl_register_vehicle_of_interest(
+  &st: &CarCtrlState, handle: I32, time_ms: N32,
+) {
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    if st.cars_to_keep.get(i).assume() == handle {
+      st.cars_to_keep_time.at(i).assume().* = time_ms;
+      return;
+    }
+    i += 1;
+  }
+  let j = 0;
+  while j < MAX_CARS_TO_KEEP {
+    if st.cars_to_keep.get(j).assume() < +0 {
+      st.cars_to_keep.at(j).assume().* = handle;
+      st.cars_to_keep_time.at(j).assume().* = time_ms;
+      return;
+    }
+    j += 1;
+  }
+  let oldest_time: N32 = 0xFFFFFFFF;
+  let oldest_index: N32 = 0;
+  let k = 0;
+  while k < MAX_CARS_TO_KEEP {
+    let h = st.cars_to_keep.get(k).assume();
+    let t = st.cars_to_keep_time.get(k).assume();
+    if h >= +0 and t < oldest_time {
+      oldest_time = t;
+      oldest_index = k;
+    }
+    k += 1;
+  }
+  st.cars_to_keep.at(oldest_index).assume().* = handle;
+  st.cars_to_keep_time.at(oldest_index).assume().* = time_ms;
+}
+
+/// CCarCtrl::IsThisVehicleInteresting.
+pub fn car_ctrl_is_this_vehicle_interesting(&st: &CarCtrlState, handle: I32) -> Bool {
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    if st.cars_to_keep.get(i).assume() == handle { return true; }
+    i += 1;
+  }
+  false
+}
+
+/// CCarCtrl::RemoveFromInterestingVehicleList.
+pub fn car_ctrl_remove_from_interesting_vehicle_list(
+  &st: &CarCtrlState, handle: I32,
+) {
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    if st.cars_to_keep.get(i).assume() == handle {
+      st.cars_to_keep.at(i).assume().* = -1;
+    }
+    i += 1;
+  }
+}
+
+/// CCarCtrl::ClearInterestingVehicleList.
+pub fn car_ctrl_clear_interesting_vehicle_list(&st: &CarCtrlState) {
+  let i = 0;
+  while i < MAX_CARS_TO_KEEP {
+    st.cars_to_keep.at(i).assume().* = -1;
+    i += 1;
+  }
+}
+
+/// CCarCtrl::UpdateCarCount.
+pub fn car_ctrl_update_car_count(
+  &st: &CarCtrlState, created_by: N32, is_law_enforcer: Bool, remove: Bool,
+) {
+  if remove {
+    if created_by == RANDOM_VEHICLE {
+      if is_law_enforcer {
+        st.num_law_enforcer_cars -= +1;
+        if st.num_law_enforcer_cars < +0 { st.num_law_enforcer_cars = +0; }
+      }
+      st.num_random_cars -= +1;
+      if st.num_random_cars < +0 { st.num_random_cars = +0; }
+    } else {
+if created_by == MISSION_VEHICLE {
+      st.num_mission_cars -= +1;
+      if st.num_mission_cars < +0 { st.num_mission_cars = +0; }
+    } else {
+if created_by == PARKED_VEHICLE {
+      st.num_parked_cars -= +1;
+      if st.num_parked_cars < +0 { st.num_parked_cars = +0; }
+    } else {
+if created_by == PERMANENT_VEHICLE {
+      st.num_permanent_cars -= +1;
+      if st.num_permanent_cars < +0 { st.num_permanent_cars = +0; }
+    }
+}
+}
+}
+  } else {
+    if created_by == RANDOM_VEHICLE {
+      if is_law_enforcer { st.num_law_enforcer_cars += +1; }
+      st.num_random_cars += +1;
+    } else {
+if created_by == MISSION_VEHICLE {
+      st.num_mission_cars += +1;
+    } else {
+if created_by == PARKED_VEHICLE {
+      st.num_parked_cars += +1;
+    } else {
+if created_by == PERMANENT_VEHICLE {
+      st.num_permanent_cars += +1;
+    }
+}
+}
+}
+  }
+}
+
+/// CCarCtrl::ChoosePoliceCarModel (wanted flags + loaded model bits).
+pub struct* CarWantedState(pub {
+  level: N32,
+  miami_vice_required: Bool,
+  swat_required: Bool,
+  fbi_required: Bool,
+  army_required: Bool,
+});
+
+pub fn car_wanted_state_new() -> CarWantedState {
+  CarWantedState({
+    level: 0, miami_vice_required: false, swat_required: false,
+    fbi_required: false, army_required: false,
+  })
+}
+
+fn car_model_loaded(&loaded: &Array[Bool], mi: I32) -> Bool {
+  if mi < +0 or (mi as N32) >= loaded.len() { false } else { loaded.get(mi as N32).assume() }
+}
+
+/// CCarCtrl::ChoosePoliceCarModel. `loaded` is indexed by model id; missing
+/// ids are treated as not loaded.
+pub fn car_ctrl_choose_police_car_model(
+  &st: &CarCtrlState,
+  &ids: &CarModelIds,
+  &wanted: &CarWantedState,
+  &loaded: &Array[Bool],
+  time_ms: N32,
+  &rand: &GeneralRand,
+) -> I32 {
+  let vice_ok = wanted.miami_vice_required
+    and (time_ms > st.last_time_miami_vice_generated + 120000
+      or st.last_time_miami_vice_generated == 0)
+    and car_model_loaded(&loaded, ids.vicechee);
+  if vice_ok {
+    let mut_hit = false;
+    if st.miami_vice_cycle == +0 {
+      mut_hit = car_model_loaded(&loaded, ids.vice1) and car_model_loaded(&loaded, ids.vice2);
+    } else {
+if st.miami_vice_cycle == +1 {
+      mut_hit = car_model_loaded(&loaded, ids.vice3) and car_model_loaded(&loaded, ids.vice4);
+    } else {
+if st.miami_vice_cycle == +2 {
+      mut_hit = car_model_loaded(&loaded, ids.vice5) and car_model_loaded(&loaded, ids.vice6);
+    } else {
+if st.miami_vice_cycle == +3 {
+      mut_hit = car_model_loaded(&loaded, ids.vice7) and car_model_loaded(&loaded, ids.vice8);
+    }
+}
+}
+}
+    if mut_hit { return ids.vicechee; }
+  }
+  if wanted.swat_required
+    and car_model_loaded(&loaded, ids.enforcer)
+    and car_model_loaded(&loaded, ids.police) {
+    if (general_rand_get(&rand) & 0xF) == 0 { return ids.enforcer; }
+    return ids.police;
+  }
+  if wanted.fbi_required
+    and car_model_loaded(&loaded, ids.fbi_ranch)
+    and car_model_loaded(&loaded, ids.fbi_car) {
+    return ids.fbi_ranch;
+  }
+  if wanted.army_required
+    and car_model_loaded(&loaded, ids.rhino)
+    and car_model_loaded(&loaded, ids.barracks)
+    and car_model_loaded(&loaded, ids.army) {
+    if general_rand_true_false(&rand) { return ids.barracks; }
+    return ids.rhino;
+  }
+  ids.police
+}
+
+/// CCarCtrl::ChooseModel: returns (model, class); uses explicit loaded-model
+/// predicate bitset/array and gang vehicle model resolver array. Returns -1
+/// after 10 tries when nothing loaded.
+pub fn car_ctrl_choose_model(
+  &st: &CarCtrlState,
+  &zone: &CarZoneInfo,
+  &loaded: &Array[Bool],
+  &gang_models: &Array[I32],
+  &gang_loaded: &Array[Bool],
+  &ids: &CarModelIds,
+  &wanted: &CarWantedState,
+  time_ms: N32,
+  &rand: &GeneralRand,
+  out_class_initial: N32,
+) -> (I32, N32) {
+  let mut_model: I32 = -1;
+  let mut_class = out_class_initial;
+  let i = 10;
+  let mut_i = i;
+  while mut_i > 0 and (mut_model == -1 or !car_model_loaded(&loaded, mut_model)) {
+    let rnd = general_rand_range_i32(&rand, +0, +1000);
+    if rnd < (zone.cop_threshold as I32) {
+      mut_class = CAR_CLASS_COPS;
+      mut_model = car_ctrl_choose_police_car_model(
+        &st, &ids, &wanted, &loaded, time_ms, &rand,
+      );
+      mut_i -= 1;
+      continue;
+    }
+    let mut_j = 0;
+    let matched_gang = false;
+    while mut_j < NUM_GANG_CAR_CLASSES and !matched_gang {
+      if rnd < (zone.gang_threshold.get(mut_j).assume() as I32) {
+        mut_class = mut_j + FIRST_GANG_CAR_RATING;
+        let g = gang_models.get(mut_j).assume();
+        if g >= +0 and (g as N32) < gang_loaded.len()
+          and gang_loaded.get(g as N32).assume() {
+          mut_model = g;
+        } else {
+          mut_model = -1;
+        }
+        matched_gang = true;
+      }
+      mut_j += 1;
+    }
+    if mut_j != NUM_GANG_CAR_CLASSES {
+      mut_i -= 1;
+      continue;
+    }
+    mut_class = car_ctrl_choose_car_rating(&zone, &rand);
+    mut_model = car_ctrl_choose_car_model(&st, &rand, mut_class);
+    mut_i -= 1;
+  }
+  if mut_i == 0 and mut_model != -1 and !car_model_loaded(&loaded, mut_model) {
+    return (-1, mut_class);
+  }
+  if mut_i == 0 { return (-1, mut_class); }
+  (mut_model, mut_class)
+}
+
+/// CCarCtrl::GenerateRandomCars countdown/emergency trigger policy.
+/// Returns number of random car creation requests (0, 1 or 100) and updates
+/// state counters; emergency-service trigger is exposed via
+/// `car_ctrl_emergency_due`.
+pub fn car_ctrl_generate_random_cars(
+  &st: &CarCtrlState, timer_ms: N32, cutscene_running: Bool,
+) -> I32 {
+  if cutscene_running {
+    st.count_down_to_cars_at_start = +2;
+    return +0;
+  }
+  let mut_requests: I32 = +0;
+  if st.num_random_cars < +30 {
+    if st.count_down_to_cars_at_start == +0 {
+      mut_requests = +1;
+    } else {
+      st.count_down_to_cars_at_start -= +1;
+      if st.count_down_to_cars_at_start == +0 {
+        mut_requests = +100;
+      }
+    }
+  }
+  let _ = timer_ms;
+  mut_requests
+}
+
+/// CCarCtrl::GenerateRandomCars emergency trigger condition (4ms page tick).
+pub fn car_ctrl_emergency_due(timer_ms: N32, prev_time_ms: N32) -> Bool {
+  (timer_ms & 0xFFFFF000) != (prev_time_ms & 0xFFFFF000)
+}
+
+// ---------------------------------------------------------------------------
+// Neighbor views / CarCtrlWorld
+// ---------------------------------------------------------------------------
+
+pub struct* CarNeighbor(pub {
+  handle: I32,
+  model_index: I32,
+  status: N32,
+  created_by: N32,
+  pos: Vec3,
+  forward: Vec3,
+  move_speed: Vec3,
+  bbox_max: Vec3,
+  bbox_min: Vec3,
+  bounding_radius: F32,
+  driving_style: N32,
+  time_to_start_mission: N32,
+  is_bike: Bool,
+  uses_collision: Bool,
+  is_law_enforcer: Bool,
+  is_ambulance_on_duty: Bool,
+  is_firetruck_on_duty: Bool,
+  part_of_convoy: Bool,
+});
+
+pub fn car_neighbor_from_vehicle(&v: &ControlVehicle) -> CarNeighbor {
+  CarNeighbor({
+    handle: v.handle, model_index: v.model_index, status: v.status,
+    created_by: v.created_by, pos: v.pos, forward: v.forward,
+    move_speed: v.move_speed, bbox_max: v.bbox_max, bbox_min: v.bbox_min,
+    bounding_radius: v.bounding_radius,
+    driving_style: v.autopilot.driving_style,
+    time_to_start_mission: v.autopilot.time_to_start_mission,
+    is_bike: v.veh_type == VEHICLE_TYPE_BIKE or v.appearance == VEHICLE_APPEARANCE_BIKE,
+    uses_collision: v.uses_collision,
+    is_law_enforcer: v.is_law_enforcer,
+    is_ambulance_on_duty: v.is_ambulance_on_duty,
+    is_firetruck_on_duty: v.is_firetruck_on_duty,
+    part_of_convoy: v.is_part_of_convoy,
+  })
+}
+
+pub struct* CarPedNeighbor(pub {
+  handle: I32,
+  pos: Vec3,
+  forward: Vec3,
+  move_speed: Vec3,
+  uses_collision: Bool,
+  ped_state: N32,
+  created_by: N32,
+  is_player: Bool,
+  moving_speed: F32, // player ped m_fMoveSpeed
+  heading_rate: F32,
+  is_looking: Bool,
+  look_timer: N32,
+  weapon_type: N32,
+});
+
+pub struct* CarObjectNeighbor(pub {
+  handle: I32,
+  model_index: I32,
+  pos: Vec3,
+  right: Vec3,
+  forward: Vec3,
+  up: Vec3,
+  uses_collision: Bool,
+  is_tree: Bool,
+});
+
+pub struct* CarCtrlWorld(pub {
+  time_ms: N32,
+  prev_time_ms: N32,
+  frame_counter: N32,
+  time_step: F32,
+  time_step_ms: F32,
+  wind: F32,
+  green_lights_cheat: Bool,
+  vehicles: Array[CarNeighbor],
+  peds: Array[CarPedNeighbor],
+  objects: Array[CarObjectNeighbor],
+  // Player context (FindPlayer*).
+  player_pos: Vec3,
+  player_speed: Vec3,
+  player_heading: F32,
+  player_forward: Vec3,
+  player_entity_forward: Vec3,
+  player_ped_forward: Vec3,
+  player_ped_move_speed: Vec3,
+  player_ped_moving_speed: F32,
+  player_ped_is_looking: Bool,
+  player_ped_look_timer: N32,
+  player_ped_weapon_type: N32,
+  player_ped_in_control: Bool,
+  player_ped_heading_rate: F32,
+  player_ped_is_in_vehicle: Bool,
+  player_wanted_level: N32,
+  player_ignored_by_everyone: Bool,
+  player_ignored_by_cops: Bool,
+  player_vehicle: I32,
+  player_vehicle_model: I32,
+  player_vehicle_status: N32,
+  player_vehicle_appearance: N32,
+  player_vehicle_speed: Vec3,
+  player_vehicle_forward: Vec3,
+  player_vehicle_right: Vec3,
+  player_vehicle_up: Vec3,
+  player_vehicle_bbox_max: Vec3,
+  player_vehicle_is_bike: Bool,
+  player_vehicle_upside_down: Bool,
+  no_police: Bool,
+  police_abandon_cars: Bool,
+  inside_interior: Bool,
+  nearest_accident_found: Bool,
+  nearest_fire_found: Bool,
+  player_ped_objective_kill_char_any_means: Bool,
+  player_ped_pos: Vec3,
+  // Tuning flags.
+  use_weaving: Bool,
+});
+
+pub fn car_ctrl_world_new() -> CarCtrlWorld {
+  CarCtrlWorld({
+    time_ms: 0, prev_time_ms: 0, frame_counter: 0,
+    time_step: 1.0, time_step_ms: 20.0,
+    wind: 0.0, green_lights_cheat: false,
+    vehicles: Array::empty, peds: Array::empty, objects: Array::empty,
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_speed: vec3(0.0, 0.0, 0.0),
+    player_heading: 0.0,
+    player_forward: vec3(0.0, 1.0, 0.0),
+    player_entity_forward: vec3(0.0, 1.0, 0.0),
+    player_ped_forward: vec3(0.0, 1.0, 0.0),
+    player_ped_move_speed: vec3(0.0, 0.0, 0.0),
+    player_ped_moving_speed: 0.0,
+    player_ped_is_looking: false,
+    player_ped_look_timer: 0,
+    player_ped_weapon_type: 0,
+    player_ped_in_control: true,
+    player_ped_heading_rate: 0.0,
+    player_ped_is_in_vehicle: false,
+    player_wanted_level: 0,
+    player_ignored_by_everyone: false,
+    player_ignored_by_cops: false,
+    player_vehicle: -1,
+    player_vehicle_model: -1,
+    player_vehicle_status: STATUS_SIMPLE,
+    player_vehicle_appearance: VEHICLE_APPEARANCE_CAR,
+    player_vehicle_speed: vec3(0.0, 0.0, 0.0),
+    player_vehicle_forward: vec3(0.0, 1.0, 0.0),
+    player_vehicle_right: vec3(1.0, 0.0, 0.0),
+    player_vehicle_up: vec3(0.0, 0.0, 1.0),
+    player_vehicle_bbox_max: vec3(1.0, 2.0, 0.7),
+    player_vehicle_is_bike: false,
+    player_vehicle_upside_down: false,
+    no_police: false,
+    police_abandon_cars: false,
+    inside_interior: false,
+    nearest_accident_found: false,
+    nearest_fire_found: false,
+    player_ped_objective_kill_char_any_means: false,
+    player_ped_pos: vec3(0.0, 0.0, 0.0),
+    use_weaving: true,
+  })
+}
+
+pub fn car_ctrl_neighbor_lookup(&world: &CarCtrlWorld, handle: I32) -> Option[CarNeighbor] {
+  let i = 0;
+  while i < world.vehicles.len() {
+    let n = world.vehicles.get(i).assume();
+    if n.handle == handle { return Some(n); }
+    i += 1;
+  }
+  None()
+}
+
+// ---------------------------------------------------------------------------
+// Road-system join / path node selection
+// ---------------------------------------------------------------------------
+
+fn set_rand_route_seed(&v: &ControlVehicle, &rand: &GeneralRand) {
+  if v.route_seed != +0 {
+    general_rand_seed(&rand, v.route_seed);
+  }
+}
+
+/// CCarCtrl::FindPathDirection.
+pub fn car_ctrl_find_path_direction(
+  &pf: &PathFindState, prev_node: I32, cur_node: I32, next_node: I32,
+) -> N32 {
+  let pn = pf.path_nodes.get(prev_node as N32).assume();
+  let cn = pf.path_nodes.get(cur_node as N32).assume();
+  let nn = pf.path_nodes.get(next_node as N32).assume();
+  let prev_to_cur = vec2(
+    path_node_get_x(&cn) - path_node_get_x(&pn),
+    path_node_get_y(&cn) - path_node_get_y(&pn),
+  );
+  let cur_to_next = vec2(
+    path_node_get_x(&nn) - path_node_get_x(&cn),
+    path_node_get_y(&nn) - path_node_get_y(&cn),
+  );
+  let dist_prev_to_cur = vec2_len_local(prev_to_cur);
+  if dist_prev_to_cur == 0.0 { return PATH_DIRECTION_NONE; }
+  let sin_a = prev_to_cur.x / dist_prev_to_cur;
+  let cos_a = prev_to_cur.y / dist_prev_to_cur;
+  let dist_cur_to_next = vec2_len_local(cur_to_next);
+  if dist_cur_to_next == 0.0 { return PATH_DIRECTION_NONE; }
+  let sin_b = cur_to_next.y / dist_cur_to_next;
+  let cos_b = cur_to_next.x / dist_cur_to_next;
+  let sin_direction = sin_a * sin_b - cos_a * cos_b;
+  if sin_direction > 0.77 { PATH_DIRECTION_LEFT } else { if sin_direction < -0.77 { PATH_DIRECTION_RIGHT } else { PATH_DIRECTION_STRAIGHT } }
+}
+
+fn vec2_len_local(v: Vec2) -> F32 { (v.x * v.x + v.y * v.y).sqrt() }
+
+/// CCarCtrl::FindLinksToGoWithTheseNodes.
+pub fn car_ctrl_find_links_to_go_with_these_nodes(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+) {
+  set_rand_route_seed(&v, &rand);
+  let &ap = &v.autopilot;
+  let cur_node = ap.current_route_node;
+  let next_route = ap.next_route_node;
+  if cur_node < +0 or (cur_node as N32) >= pf.path_nodes.len() { return; }
+  let cur = pf.path_nodes.get(cur_node as N32).assume();
+  let mut_next_link: I32 = +0;
+  while mut_next_link < +12
+    and path_find_connected_node(&pf, mut_next_link + cur.first_link) != next_route {
+    mut_next_link += +1;
+  }
+  if mut_next_link >= +12 { return; }
+  let next_conn = pf.car_path_connections
+    .get((mut_next_link + cur.first_link) as N32).assume();
+  ap.next_path_node_info = next_conn as N32;
+  ap.next_direction = if cur_node >= next_route { +1 } else { -1 };
+  let mut_cur_link: I32 = +0;
+  let mut_cur_connection: I32 = -1;
+  if cur.num_links == 1 {
+    mut_cur_link = +0;
+    mut_cur_connection = pf.car_path_connections.get(cur.first_link as N32).assume();
+  } else {
+    let mut_closest_link: I32 = -1;
+    let mut_md: F32 = 999999.9;
+    mut_cur_link = +0;
+    while mut_cur_link < (cur.num_links as I32) {
+      let node = path_find_connected_node(&pf, mut_cur_link + cur.first_link);
+      if node != next_route {
+        let np = pf.path_nodes.get(node as N32).assume();
+        let dist = collision_dist_to_line(
+          path_node_get_position(&cur), path_node_get_position(&np), v.pos,
+        );
+        if dist < mut_md {
+          mut_md = dist;
+          mut_closest_link = mut_cur_link;
+        }
+      }
+      mut_cur_link += +1;
+    }
+    if mut_closest_link >= +0 {
+      mut_cur_connection = pf.car_path_connections
+        .get((mut_closest_link + cur.first_link) as N32).assume();
+    }
+  }
+  if mut_cur_connection >= +0 {
+    ap.current_path_node_info = mut_cur_connection as N32;
+  }
+  let con_node = path_find_connected_node(&pf, mut_cur_link + cur.first_link);
+  ap.current_direction = if con_node >= cur_node { +1 } else { -1 };
+}
+
+/// CCarCtrl::JoinCarWithRoadSystem.
+pub fn car_ctrl_join_car_with_road_system(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+  &ids: &CarModelIds,
+) {
+  let &ap = &v.autopilot;
+  ap.prev_route_node = +0;
+  ap.current_route_node = +0;
+  ap.next_route_node = +0;
+  ap.current_path_node_info = 0;
+  ap.previous_path_node_info = 0;
+  ap.next_path_node_info = 0;
+  let mut_node_id = path_find_find_node_closest_to_coors_favour_direction(
+    &pf, v.pos, PATH_CAR, v.forward.x, v.forward.y,
+  );
+  if mut_node_id < +0 { return; }
+  let pnode = pf.path_nodes.get(mut_node_id as N32).assume();
+  let mut_prev_id: I32 = -1;
+  let mut_min_dist: F32 = 999999.9;
+  let i: I32 = +0;
+  while i < (pnode.num_links as I32) {
+    let cand_id = path_find_connected_node(&pf, (i + pnode.first_link) as I32);
+    let cand = pf.path_nodes.get(cand_id as N32).assume();
+    let dvec = vec3_sub(path_node_get_position(&cand), path_node_get_position(&pnode));
+    let dist = vec3_length_2d(dvec);
+    if dist < mut_min_dist {
+      mut_min_dist = dist;
+      mut_prev_id = cand_id;
+    }
+    i += +1;
+  }
+  if mut_prev_id < +0 { return; }
+  let mut_fwd_x = v.forward.x;
+  let mut_fwd_y = v.forward.y;
+  if mut_fwd_x == 0.0 and mut_fwd_y == 0.0 { mut_fwd_x = 1.0; }
+  let prev_node = pf.path_nodes.get(mut_prev_id as N32).assume();
+  let cur_node = pf.path_nodes.get(mut_node_id as N32).assume();
+  let diff = vec3_sub(path_node_get_position(&cur_node), path_node_get_position(&prev_node));
+  if diff.x * mut_fwd_x + diff.y * mut_fwd_y < 0.0 {
+    let tmp = mut_prev_id;
+    mut_prev_id = mut_node_id;
+    mut_node_id = tmp;
+  }
+  ap.prev_route_node = +0;
+  ap.current_route_node = mut_prev_id;
+  ap.next_route_node = mut_node_id;
+  ap.path_find_nodes_count = 0;
+  car_ctrl_find_links_to_go_with_these_nodes(&v, &pf, &rand);
+  ap.next_lane = +0;
+  ap.current_lane = +0;
+  let _ = ids;
+}
+
+/// CCarCtrl::JoinCarWithRoadSystemGotoCoors. Returns true when already
+/// within 2 nodes of destination (straight mission), false otherwise.
+pub fn car_ctrl_join_car_with_road_system_goto_coors(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+  target: Vec3,
+) -> Bool {
+  let &ap = &v.autopilot;
+  ap.destination_coors = target;
+  let res = path_find_do_path_search(
+    &pf, PATH_CAR, v.pos, -1, target, +8, 999999.9, -1,
+  );
+  let count: I32 = res.num_nodes;
+  let nodes: Array[I32] = Array::empty;
+  let i: I32 = +0;
+  while i < res.num_nodes and i < +8 {
+    nodes.push_back(res.nodes.get(i as N32).assume());
+    i += +1;
+  }
+  // RemoveBadStartNode mutates array and returns new count.
+  let new_count = path_find_remove_bad_start_node(&pf, v.pos, &nodes, count);
+  // copy (up to 8) into autopilot buffer
+  let cap: I32 = if new_count > +8 { +8 } else { new_count };
+  let c: I32 = +0;
+  while c < cap {
+    ap.path_find_nodes_info.at(c as N32).assume().* = nodes.get(c as N32).assume();
+    c += +1;
+  }
+  ap.path_find_nodes_count = cap as N32;
+  if new_count < +2 {
+    ap.prev_route_node = +0;
+    ap.current_route_node = +0;
+    ap.next_route_node = +0;
+    ap.path_find_nodes_count = 0;
+    return true;
+  }
+  ap.prev_route_node = +0;
+  ap.current_route_node = ap.path_find_nodes_info.get(0).assume();
+  auto_pilot_remove_one_path_node(&ap);
+  ap.next_route_node = ap.path_find_nodes_info.get(0).assume();
+  auto_pilot_remove_one_path_node(&ap);
+  car_ctrl_find_links_to_go_with_these_nodes(&v, &pf, &rand);
+  ap.next_lane = +0;
+  ap.current_lane = +0;
+  false
+}
+
+/// CCarCtrl::PickNextNodeRandomly.
+pub fn car_ctrl_pick_next_node_randomly(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand, time_ms: N32,
+) {
+  set_rand_route_seed(&v, &rand);
+  let &ap = &v.autopilot;
+  let prev_node = ap.current_route_node;
+  let cur_node = ap.next_route_node;
+  let pcur = pf.path_nodes.get(cur_node as N32).assume();
+  let total_links = pcur.num_links;
+  if total_links == 0 { return; }
+  let cur_link = pf.car_path_links.get(ap.next_path_node_info).assume();
+  let mut_lanes: N32 = 0;
+  let mut_oneway = false;
+  if cur_link.path_node_index == cur_node {
+    mut_lanes = cur_link.num_left_lanes as N32;
+    mut_oneway = cur_link.num_right_lanes == +0;
+  } else {
+    mut_lanes = cur_link.num_right_lanes as N32;
+    mut_oneway = cur_link.num_left_lanes == +0;
+  }
+  let mut_allowed: N32 = PATH_DIRECTION_NONE;
+  let next_lane = ap.next_lane;
+  if next_lane == +0 { mut_allowed |= PATH_DIRECTION_LEFT; }
+  if next_lane == (mut_lanes as I32) - +1 { mut_allowed |= PATH_DIRECTION_RIGHT; }
+  if mut_lanes < 3 or mut_allowed == PATH_DIRECTION_NONE {
+    mut_allowed |= PATH_DIRECTION_STRAIGHT;
+  }
+  ap.prev_route_node = ap.current_route_node;
+  ap.current_route_node = ap.next_route_node;
+  let pprev = pf.path_nodes.get(prev_node as N32).assume();
+  let pcur2 = pf.path_nodes.get(cur_node as N32).assume();
+  let mut_direction: N32 = 0;
+  let mut_going_against = false;
+  let mut_next_oneway = false;
+  let mut_next_link: I32 = +0;
+  let mut_attempt: I32 = +0;
+  let mut_done = false;
+  while !mut_done and mut_attempt < (ATTEMPTS_TO_FIND_NEXT_NODE as I32) {
+    if mut_attempt != +0 and ap.next_route_node != prev_node {
+      if (mut_direction & mut_allowed) != 0 {
+        let next_path = pf.path_nodes.get(ap.next_route_node as N32).assume();
+        let ok_dead = !next_path.b_dead_end or pprev.b_dead_end;
+        let ok_dis = !next_path.b_disabled or pprev.b_disabled;
+        let ok_between = !next_path.b_between_levels or pprev.b_between_levels
+          or !ap.stay_in_current_level;
+        if ok_dead and ok_dis and ok_between and !mut_going_against
+          and (!lanes_one_way_guard(mut_oneway, mut_next_oneway)) {
+          mut_done = true;
+        }
+      }
+    }
+    if !mut_done {
+      mut_next_link = (general_rand_get(&rand) % total_links) as I32;
+      ap.next_route_node = path_find_connected_node(&pf, mut_next_link + pcur2.first_link);
+      mut_direction = car_ctrl_find_path_direction(
+        &pf, prev_node, cur_node, ap.next_route_node,
+      );
+      let next_link_idx = pf.car_path_connections
+        .get((mut_next_link + pcur2.first_link) as N32).assume();
+      let pnext_link = pf.car_path_links.get(next_link_idx as N32).assume();
+      mut_going_against = if pnext_link.path_node_index == cur_node {
+        pnext_link.num_right_lanes == +0
+      } else { pnext_link.num_left_lanes == +0 };
+      mut_next_oneway = if pnext_link.path_node_index == cur_node {
+        pnext_link.num_left_lanes == +0
+      } else { pnext_link.num_right_lanes == +0 };
+      mut_attempt += +1;
+    }
+  }
+  if !mut_done {
+    // 15 failed: drop dead end, one way and current lane limitations.
+    mut_attempt = +0;
+    while !mut_done and mut_attempt < (ATTEMPTS_TO_FIND_NEXT_NODE as I32) {
+      if mut_attempt != +0 and ap.next_route_node != prev_node {
+        let next_path = pf.path_nodes.get(ap.next_route_node as N32).assume();
+        let ok_dis = !next_path.b_disabled or pprev.b_disabled;
+        let ok_between = !next_path.b_between_levels or pprev.b_between_levels
+          or !ap.stay_in_current_level;
+        if ok_dis and ok_between and !mut_going_against {
+          mut_done = true;
+        }
+      }
+      if !mut_done {
+        mut_next_link = (general_rand_get(&rand) % total_links) as I32;
+        ap.next_route_node = path_find_connected_node(&pf, mut_next_link + pcur2.first_link);
+        let next_link_idx = pf.car_path_connections
+          .get((mut_next_link + pcur2.first_link) as N32).assume();
+        let pnext_link = pf.car_path_links.get(next_link_idx as N32).assume();
+        mut_going_against = if pnext_link.path_node_index == cur_node {
+          pnext_link.num_right_lanes == +0
+        } else { pnext_link.num_left_lanes == +0 };
+        mut_attempt += +1;
+      }
+    }
+  }
+  if !mut_done {
+    // Remove no U-turn limitation and randomness.
+    let mut_idx: I32 = +0;
+    let mut_found_ok = false;
+    while mut_idx < (total_links as I32) and !mut_found_ok {
+      ap.next_route_node = path_find_connected_node(&pf, mut_idx + pcur2.first_link);
+      let next_link_idx = pf.car_path_connections
+        .get((mut_idx + pcur2.first_link) as N32).assume();
+      let pnext_link = pf.car_path_links.get(next_link_idx as N32).assume();
+      mut_going_against = if pnext_link.path_node_index == cur_node {
+        pnext_link.num_right_lanes == +0
+      } else { pnext_link.num_left_lanes == +0 };
+      if !mut_going_against {
+        let next_path = pf.path_nodes.get(ap.next_route_node as N32).assume();
+        let ok_dis = !next_path.b_disabled or pprev.b_disabled;
+        let ok_between = !next_path.b_between_levels or pprev.b_between_levels
+          or !ap.stay_in_current_level;
+        if ok_dis and ok_between {
+          mut_next_link = +1000;
+          mut_found_ok = true;
+        }
+      }
+      mut_idx += +1;
+    }
+    if !mut_found_ok and mut_next_link < +999 {
+      ap.next_route_node = prev_node;
+    }
+  }
+  let next_path_node = pf.path_nodes.get(ap.next_route_node as N32).assume();
+  let next_link_idx: I32 = if mut_next_link >= +999 { +0 } else {
+    pf.car_path_connections
+      .get((mut_next_link + pcur2.first_link) as N32).assume()
+  };
+  if next_link_idx < +0 { return; }
+  let pnext_link = pf.car_path_links.get(next_link_idx as N32).assume();
+  if prev_node == ap.next_route_node {
+    v.status = STATUS_PHYSICS;
+    car_ctrl_switch_vehicle_to_real_physics(&v, time_ms);
+  }
+  ap.time_entered_curve =
+    (ap.time_entered_curve + (ap.time_to_spend_on_current_curve as N32)) & 0xFFFFFFFF;
+  ap.previous_path_node_info = ap.current_path_node_info;
+  ap.current_path_node_info = ap.next_path_node_info;
+  ap.previous_direction = ap.current_direction;
+  ap.current_direction = ap.next_direction;
+  ap.current_lane = ap.next_lane;
+  ap.next_path_node_info = next_link_idx as N32;
+  let mut_lanes_next: I32 = +0;
+  if cur_node >= ap.next_route_node {
+    ap.next_direction = +1;
+    mut_lanes_next = pnext_link.num_left_lanes;
+  } else {
+    ap.next_direction = -1;
+    mut_lanes_next = pnext_link.num_right_lanes;
+  }
+  let cur_fx = (ap.current_direction as F32) * car_path_link_get_dir_x(&cur_link);
+  let cur_fy = (ap.current_direction as F32) * car_path_link_get_dir_y(&cur_link);
+  let nxt_fx = (ap.next_direction as F32) * car_path_link_get_dir_x(&pnext_link);
+  let nxt_fy = (ap.next_direction as F32) * car_path_link_get_dir_y(&pnext_link);
+  if mut_lanes_next >= +0 {
+    if (general_rand_get(&rand) & 0x600) == 0 {
+      let pn_pos = path_node_get_position(&next_path_node);
+      let pc_pos = path_node_get_position(&pcur2);
+      let d = vec3_sub(pn_pos, pc_pos);
+      if vec3_length_sq_2d(d) >= 14.0 * 14.0 {
+        if general_rand_true_false(&rand) { ap.next_lane += +1; } else { ap.next_lane -= +1; }
+      }
+    }
+    let max_lane = mut_lanes_next - +1;
+    if ap.next_lane > max_lane { ap.next_lane = max_lane; }
+    if ap.next_lane < +0 { ap.next_lane = +0; }
+  } else {
+    ap.next_lane = ap.current_lane;
+  }
+  if ap.stay_in_fast_lane { ap.next_lane = +0; }
+  let pos_cur_x = car_path_link_get_x(&cur_link)
+    + (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&cur_link)) * LANE_WIDTH) * cur_fy;
+  let pos_cur_y = car_path_link_get_y(&cur_link)
+    - (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&cur_link)) * LANE_WIDTH) * cur_fx;
+  let _ = pos_cur_y;
+  let pos_nxt_x = car_path_link_get_x(&pnext_link)
+    + (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fy;
+  let pos_nxt_y = car_path_link_get_y(&pnext_link)
+    - (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fx;
+  let scale = curves_calc_speed_scale_factor(
+    pos_cur_x, pos_cur_y, pos_nxt_x, pos_nxt_y,
+    cur_fx, cur_fy, nxt_fx, nxt_fy,
+  );
+  let mut_time = (scale * (1000.0 / ap.max_traffic_speed)) as I32;
+  if mut_time < +10 { mut_time = +10; }
+  ap.time_to_spend_on_current_curve = mut_time;
+}
+
+
+fn lanes_one_way_guard(a: Bool, b: Bool) -> Bool { a and b }
+
+// ---------------------------------------------------------------------------
+// Traffic speed / avoidance
+// ---------------------------------------------------------------------------
+
+fn vec3_length_sq_local(v: Vec3) -> F32 { v.x * v.x + v.y * v.y + v.z * v.z }
+fn vec3_len2d_local(v: Vec3) -> F32 { (v.x * v.x + v.y * v.y).sqrt() }
+fn vec3_norm_local(v: Vec3) -> Vec3 {
+  let l = vec3_length(v);
+  if l > 0.0 { vec3(v.x / l, v.y / l, v.z / l) } else { v }
+}
+fn vec2_norm_local(v: Vec2) -> Vec2 {
+  let l = vec2_len_local(v);
+  if l > 0.0 { vec2(v.x / l, v.y / l) } else { v }
+}
+fn pow_local(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+fn clamp_local(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+/// CCarCtrl::TestCollisionBetween2MovingRects.
+pub fn car_ctrl_test_collision_between_2_moving_rects(
+  &v_a: &ControlVehicle, &v_b: &ControlVehicle,
+  projection_x: F32, projection_y: F32,
+  forward_a: Vec3, forward_b: Vec3, id: N32,
+) -> F32 {
+  let vec_b_to_a = vec2(v_a.pos.x - v_b.pos.x, v_a.pos.y - v_b.pos.y);
+  let len_b = v_b.bbox_max.y;
+  let width_b = v_b.bbox_max.x;
+  let back_len_b = -v_b.bbox_min.y;
+  let len_a = v_a.bbox_max.y;
+  let width_a = v_a.bbox_max.x;
+  let back_len_a = -v_a.bbox_min.y;
+  let mut_proximity: F32 = 1.0;
+  let full_width_b = 2.0 * width_b;
+  let full_len_b = len_b + back_len_b;
+  let mut_i = 0;
+  while mut_i < 4 {
+    let mut_tested_x: F32 = 0.0;
+    let mut_tested_y: F32 = 0.0;
+    if mut_i == 0 {
+      mut_tested_x = vec_b_to_a.x + width_a * forward_b.y + len_a * forward_b.x;
+      mut_tested_y = vec_b_to_a.y + len_a * forward_b.y - width_a * forward_b.x;
+    } else {
+if mut_i == 1 {
+      mut_tested_x = vec_b_to_a.x + -width_a * forward_b.x + len_a * forward_b.x;
+      mut_tested_y = vec_b_to_a.y + len_a * forward_b.y + width_a * forward_b.x;
+    } else {
+if mut_i == 2 {
+      mut_tested_x = vec_b_to_a.x + width_a * forward_b.y - back_len_a * forward_b.x;
+      mut_tested_y = vec_b_to_a.y - back_len_a * forward_b.y - width_a * forward_b.x;
+    } else {
+      mut_tested_x = vec_b_to_a.x - width_a * forward_b.y - back_len_a * forward_b.x;
+      mut_tested_y = vec_b_to_a.y - back_len_a * forward_b.y + width_a * forward_b.x;
+    }
+}
+}
+    // width collision
+    let mut_base_width: F32 = 0.0;
+    let mut_full_width: F32 = 1.0;
+    let width_distance = mut_tested_x * forward_a.y - mut_tested_y * forward_a.x;
+    let width_projection = projection_x * forward_a.y - projection_y * forward_a.x;
+    if width_distance > width_b {
+      if width_projection < 0.0 {
+        let proximity_width = -(width_distance - width_b) / width_projection;
+        if proximity_width < 1.0 {
+          mut_base_width = proximity_width;
+          mut_full_width = min_f32_local(1.0, proximity_width - full_width_b / width_projection);
+        } else { mut_base_width = 1.0; }
+      } else { mut_base_width = 1.0; mut_full_width = 1.0; }
+    } else {
+if width_distance < -width_b {
+      if width_projection > 0.0 {
+        let proximity_width = -(width_distance + width_b) / width_projection;
+        if proximity_width < 1.0 {
+          mut_base_width = proximity_width;
+          mut_full_width = min_f32_local(1.0, proximity_width + full_width_b / width_projection);
+        } else { mut_base_width = 1.0; }
+      } else { mut_base_width = 1.0; mut_full_width = 1.0; }
+    } else {
+if width_projection > 0.0 {
+      mut_full_width = (width_b - width_distance) / width_projection;
+    } else {
+if width_projection < 0.0 {
+      mut_full_width = -(width_b + width_distance) / width_projection;
+    }
+}
+}
+}
+    // length collision
+    let mut_base_len: F32 = 0.0;
+    let mut_full_len: F32 = 1.0;
+    let len_distance = mut_tested_x * forward_a.x + mut_tested_y * forward_a.y;
+    let len_projection = projection_x * forward_a.x + projection_y * forward_a.y;
+    if len_distance > len_b {
+      if len_projection < 0.0 {
+        let proximity_len = -(len_distance - len_b) / len_projection;
+        if proximity_len < 1.0 {
+          mut_base_len = proximity_len;
+          mut_full_len = min_f32_local(1.0, proximity_len - full_len_b / len_projection);
+        } else { mut_base_len = 1.0; }
+      } else { mut_base_len = 1.0; mut_full_len = 1.0; }
+    } else {
+if len_distance < -back_len_b {
+      if len_projection > 0.0 {
+        let proximity_len = -(len_distance + back_len_b) / len_projection;
+        if proximity_len < 1.0 {
+          mut_base_len = proximity_len;
+          mut_full_len = min_f32_local(1.0, proximity_len + full_len_b / len_projection);
+        } else { mut_base_len = 1.0; }
+      } else { mut_base_len = 1.0; mut_full_len = 1.0; }
+    } else {
+if len_projection > 0.0 {
+      mut_full_len = (len_b - len_distance) / len_projection;
+    } else {
+if len_projection < 0.0 {
+      mut_full_len = -(back_len_b + len_distance) / len_projection;
+    }
+}
+}
+}
+    let base_proximity = max_f32_local(mut_base_width, mut_base_len);
+    if base_proximity < mut_full_width and base_proximity < mut_full_len {
+      mut_proximity = min_f32_local(mut_proximity, base_proximity);
+    }
+    mut_i += 1;
+  }
+  let _ = id;
+  mut_proximity
+}
+
+fn min_f32_local(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32_local(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+
+/// CCarCtrl::SlowCarDownForOtherCar (applies speed reduction and updates
+/// `driving_style`/`time_temp_action` on `v` without sector list wrappers).
+pub fn car_ctrl_slow_car_down_for_other_car(
+  &v: &ControlVehicle, &other: &CarNeighbor, &world: &CarCtrlWorld,
+  speed_in: F32, cur_speed: F32,
+) -> F32 {
+  let mut_speed = speed_in;
+  let mut_forward_a = vec3_norm_local(vec2_to_vec3(vec2(v.forward.x, v.forward.y)));
+  let rel = vec3_sub(other.pos, v.pos);
+  if (rel.x * mut_forward_a.x + rel.y * mut_forward_a.y) < 0.0 {
+    return mut_speed;
+  }
+  let mut_forward_b = vec3_norm_local(vec2_to_vec3(vec2(other.forward.x, other.forward.y)));
+  mut_forward_a.z = 0.0;
+  mut_forward_b.z = 0.0;
+  let speed_other_x = GAME_SPEED_TO_CARAI_SPEED * other.move_speed.x;
+  let speed_other_y = GAME_SPEED_TO_CARAI_SPEED * other.move_speed.y;
+  let projection_x = speed_other_x - mut_forward_a.x * cur_speed;
+  let projection_y = speed_other_y - mut_forward_a.y * cur_speed;
+  // Build lightweight synthetic ControlVehicle views for rectangle test.
+  let a_view = vehicle_rect_view(&v, mut_forward_a);
+  let b_view = neighbor_rect_view(&other, mut_forward_b);
+  let proximity_a = car_ctrl_test_collision_between_2_moving_rects(
+    &b_view, &a_view, projection_x, projection_y, mut_forward_a, mut_forward_b, 0,
+  );
+  let proximity_b = car_ctrl_test_collision_between_2_moving_rects(
+    &a_view, &b_view, -projection_x, -projection_y, mut_forward_b, mut_forward_a, 1,
+  );
+  let mut_min = min_f32_local(proximity_a, proximity_b);
+  if mut_min >= 0.0 and mut_min < 1.5 {
+    mut_min = max_f32_local(0.0, (mut_min - 0.2) / 1.3);
+    v.autopilot.slowed_down_because_of_cars = true;
+    mut_speed = min_f32_local(mut_speed, mut_min * cur_speed);
+  }
+  if mut_min >= 0.0 and mut_min < 0.5
+    and world.time_ms >= v.autopilot.time_to_start_mission
+    and (world.time_ms - v.autopilot.time_to_start_mission) > 15000
+    and (world.time_ms - other.time_to_start_mission) > 15000
+    and other.handle != world.player_vehicle
+    and (v.forward.x * other.forward.x + v.forward.y * other.forward.y) < -0.5
+    and v.handle < other.handle {
+    mut_speed = max_f32_local(cur_speed / 5.0, mut_speed);
+    if v.status == STATUS_SIMPLE {
+      v.status = STATUS_PHYSICS;
+      car_ctrl_switch_vehicle_to_real_physics(&v, world.time_ms);
+    }
+    v.autopilot.driving_style = DRIVINGSTYLE_AVOID_CARS;
+    v.autopilot.time_temp_action = world.time_ms + 1000;
+  }
+  mut_speed
+}
+
+fn vec2_to_vec3(v: Vec2) -> Vec3 { vec3(v.x, v.y, 0.0) }
+
+fn vehicle_rect_view(&v: &ControlVehicle, forward: Vec3) -> ControlVehicle {
+  let tmp = control_vehicle_new(v.handle, v.model_index, v.created_by, v.pos, 0);
+  tmp.bbox_max = v.bbox_max;
+  tmp.bbox_min = v.bbox_min;
+  tmp.forward = forward;
+  tmp
+}
+
+fn neighbor_rect_view(&n: &CarNeighbor, forward: Vec3) -> ControlVehicle {
+  let tmp = control_vehicle_new(n.handle, n.model_index, n.created_by, n.pos, 0);
+  tmp.bbox_max = n.bbox_max;
+  tmp.bbox_min = n.bbox_min;
+  tmp.forward = forward;
+  tmp.bounding_radius = n.bounding_radius;
+  tmp
+}
+
+/// CCarCtrl::SlowCarDownForCarsSectorList over explicit neighbor array.
+pub fn car_ctrl_slow_car_down_for_cars(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+  x_inf: F32, y_inf: F32, x_sup: F32, y_sup: F32,
+  speed_in: F32, cur_speed: F32,
+) -> F32 {
+  let mut_speed = speed_in;
+  let i = 0;
+  while i < world.vehicles.len() {
+    let other = world.vehicles.get(i).assume();
+    let skip = other.handle == v.handle or !other.uses_collision
+      or other.pos.x < x_inf or other.pos.x > x_sup
+      or other.pos.y < y_inf or other.pos.y > y_sup;
+    if !skip and abs_f32(other.pos.z - v.pos.z) < 5.0 {
+      mut_speed = car_ctrl_slow_car_down_for_other_car(
+        &v, &other, &world, mut_speed, cur_speed,
+      );
+    }
+    i += 1;
+  }
+  mut_speed
+}
+
+/// CCarCtrl::SlowCarDownForPedsSectorList (traffic slow-down/WAIT portion;
+/// ped evasive/flee/look reactions deferred).
+pub fn car_ctrl_slow_car_down_for_peds(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+  x_inf: F32, y_inf: F32, x_sup: F32, y_sup: F32,
+  speed_in: F32, cur_speed: F32,
+) -> F32 {
+  let mut_speed = speed_in;
+  let front_offset = v.bbox_max.y;
+  let i = 0;
+  while i < world.peds.len() {
+    let ped = world.peds.get(i).assume();
+    let skip = !ped.uses_collision
+      or ped.pos.x < x_inf or ped.pos.x > x_sup
+      or ped.pos.y < y_inf or ped.pos.y > y_sup
+      or abs_f32(ped.pos.z - v.pos.z) >= 4.0;
+    if !skip {
+      let vec_to_ped = vec3_sub(ped.pos, v.pos);
+      let dot_direction = vec3_dot(v.forward, vec_to_ped);
+      let dot_velocity = vec3_dot(v.forward, v.move_speed);
+      if dot_direction > front_offset {
+        let distance_until_hit = dot_direction - front_offset;
+        let movement_towards_ped_per_second = GAME_SPEED_TO_METERS_PER_SECOND * dot_velocity;
+        if 4.0 * movement_towards_ped_per_second > distance_until_hit {
+          let sideways_distance = abs_f32(vec3_dot(v.right, vec_to_ped));
+          let mut_side_length = v.bbox_max.x;
+          if v.veh_type == VEHICLE_TYPE_BIKE { mut_side_length *= 1.6; }
+          if mut_side_length + 0.5 >= sideways_distance {
+            if distance_until_hit < 10.0 {
+              if v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS
+                or v.autopilot.driving_style == DRIVINGSTYLE_SLOW_DOWN_FOR_CARS {
+                let factor = abs_f32(distance_until_hit - 1.0) / 10.0 * cur_speed;
+                mut_speed = min_f32_local(mut_speed, factor);
+                v.autopilot.slowed_down_because_of_peds = true;
+                if distance_until_hit < 2.0 {
+                  v.autopilot.temp_action = TEMPACT_WAIT;
+                  v.autopilot.time_temp_action = world.time_ms + 3000;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+  mut_speed
+}
+
+/// CCarCtrl::FindMaximumSpeedForThisCarInTraffic.
+pub fn car_ctrl_find_maximum_speed_for_this_car_in_traffic(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+) -> F32 {
+  if v.autopilot.driving_style == DRIVINGSTYLE_AVOID_CARS
+    or v.autopilot.driving_style == DRIVINGSTYLE_PLOUGH_THROUGH {
+    return auto_pilot_get_cruise_speed(&v.autopilot);
+  }
+  let left = v.pos.x - DISTANCE_TO_SCAN_FOR_DANGER;
+  let right = v.pos.x + DISTANCE_TO_SCAN_FOR_DANGER;
+  let top = v.pos.y - DISTANCE_TO_SCAN_FOR_DANGER;
+  let bottom = v.pos.y + DISTANCE_TO_SCAN_FOR_DANGER;
+  let cur_speed = auto_pilot_get_cruise_speed(&v.autopilot);
+  let mut_max = car_ctrl_slow_car_down_for_cars(&v, &world, left, top, right, bottom, cur_speed, cur_speed);
+  mut_max = car_ctrl_slow_car_down_for_peds(&v, &world, left, top, right, bottom, mut_max, cur_speed);
+  if v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS
+    or v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS_IGNORE_LIGHTS {
+    return mut_max;
+  }
+  (mut_max + cur_speed) / 2.0
+}
+
+/// CCarCtrl::ScanForPedDanger (traffic slow-down; saved flag restored).
+pub fn car_ctrl_scan_for_ped_danger(&v: &ControlVehicle, &world: &CarCtrlWorld) {
+  let stored_flag = v.autopilot.slowed_down_because_of_peds;
+  let left = v.pos.x - DISTANCE_TO_SCAN_FOR_PED_DANGER;
+  let right = v.pos.x + DISTANCE_TO_SCAN_FOR_PED_DANGER;
+  let top = v.pos.y - DISTANCE_TO_SCAN_FOR_PED_DANGER;
+  let bottom = v.pos.y + DISTANCE_TO_SCAN_FOR_PED_DANGER;
+  let cur_speed = v.autopilot.cruise_speed as F32;
+  let _ = car_ctrl_slow_car_down_for_peds(&v, &world, left, top, right, bottom, cur_speed, cur_speed);
+  v.autopilot.slowed_down_because_of_peds = stored_flag;
+}
+
+/// CCarCtrl::SlowCarOnRailsDownForTrafficAndLights.
+pub fn car_ctrl_slow_car_on_rails_down_for_traffic_and_lights(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+) {
+  let mut_max_speed: F32 = 0.0;
+  if traffic_lights_should_car_stop_for_light(
+    &pf, &v.autopilot, v.pos, v.status,
+    world.time_ms, world.wind, world.green_lights_cheat, false,
+  ) or traffic_lights_should_car_stop_for_bridge(&pf, &v.autopilot) {
+    v.autopilot.anti_reverse_timer = world.time_ms;
+    mut_max_speed = 0.0;
+  } else {
+    mut_max_speed = car_ctrl_find_maximum_speed_for_this_car_in_traffic(&v, &world);
+  }
+  let cur_speed = v.autopilot.max_traffic_speed;
+  if mut_max_speed >= cur_speed {
+    if mut_max_speed > cur_speed {
+      auto_pilot_modify_speed(
+        &v.autopilot, &pf,
+        min_f32_local(mut_max_speed, cur_speed + 0.05 * world.time_step),
+        world.time_ms,
+      );
+    }
+  } else {
+if cur_speed != 0.0 {
+    if cur_speed < 0.1 {
+      auto_pilot_modify_speed(&v.autopilot, &pf, 0.0, world.time_ms);
+    } else {
+      auto_pilot_modify_speed(
+        &v.autopilot, &pf,
+        max_f32_local(mut_max_speed, cur_speed - 0.7 * world.time_step),
+        world.time_ms,
+      );
+    }
+  }
+}
+}
+
+// ---------------------------------------------------------------------------
+// Weaving
+// ---------------------------------------------------------------------------
+
+fn weave_update_angles(
+  angle_between: F32, length_to_evade: F32,
+  angle_left_in: F32, angle_right_in: F32,
+) -> (F32, F32) {
+  let mut_left = angle_left_in;
+  let mut_right = angle_right_in;
+  let diff_left = abs_f32(car_ctrl_limit_radian_angle(angle_between - mut_left));
+  let angle_to_weave = length_to_evade / 2.0;
+  if diff_left < angle_to_weave {
+    mut_left = angle_between - angle_to_weave;
+    while mut_left < -PI { mut_left += TWO_PI; }
+  }
+  let diff_right = abs_f32(car_ctrl_limit_radian_angle(angle_between - mut_right));
+  if diff_right < angle_to_weave {
+    mut_right = angle_between + angle_to_weave;
+    while mut_right > PI { mut_right -= TWO_PI; }
+  }
+  (mut_left, mut_right)
+}
+
+/// CCarCtrl::WeaveForOtherCar (explicit neighbor + mission target handle).
+pub fn car_ctrl_weave_for_other_car(
+  &v: &ControlVehicle, &other: &CarNeighbor, handle_as_target: Bool,
+  angle_left_in: F32, angle_right_in: F32,
+) -> (F32, F32) {
+  let mut_left = angle_left_in;
+  let mut_right = angle_right_in;
+  if v.autopilot.car_mission == MISSION_RAMPLAYER_CLOSE and handle_as_target {
+    return (mut_left, mut_right);
+  }
+  if v.autopilot.car_mission == MISSION_RAMCAR_CLOSE
+    and other.handle == v.autopilot.target_car {
+    return (mut_left, mut_right);
+  }
+  let vec_diff = vec2(other.pos.x - v.pos.x, other.pos.y - v.pos.y);
+  let angle_between = general_get_atan_of_xy(vec_diff.x, vec_diff.y);
+  let distance = vec2_len_local(vec_diff);
+  if distance < 1.0 { return (mut_left, mut_right); }
+  let rel_speed = vec3_sub(v.move_speed, other.move_speed);
+  let dot_speed = rel_speed.x * vec_diff.x + rel_speed.y * vec_diff.y;
+  if dot_speed * 110.0 - other.bounding_radius - v.bounding_radius < distance {
+    return (mut_left, mut_right);
+  }
+  let forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let forward_angle = general_get_atan_of_xy(forward.x, forward.y);
+  let angle_diff = angle_between - forward_angle;
+  let len_projection = abs_f32(other.bbox_max.y * sin_f32(angle_diff));
+  let width_projection = abs_f32(other.bbox_max.x * cos_f32(angle_diff));
+  let length_to_evade = (2.0 * (len_projection + width_projection)
+    + WIDTH_COEF_TO_WEAVE_SAFELY * 2.0 * v.bbox_max.x) / distance;
+  let r = weave_update_angles(angle_between, length_to_evade, mut_left, mut_right);
+  mut_left = r.0; mut_right = r.1;
+  (mut_left, mut_right)
+}
+
+/// CCarCtrl::WeaveForPed.
+pub fn car_ctrl_weave_for_ped(
+  &v: &ControlVehicle, &ped: &CarPedNeighbor, is_target: Bool,
+  angle_left_in: F32, angle_right_in: F32,
+) -> (F32, F32) {
+  if v.autopilot.car_mission == MISSION_RAMPLAYER_CLOSE and is_target {
+    return (angle_left_in, angle_right_in);
+  }
+  let vec_diff = vec2(ped.pos.x - v.pos.x, ped.pos.y - v.pos.y);
+  let angle_between = general_get_atan_of_xy(vec_diff.x, vec_diff.y);
+  let distance = vec2_len_local(vec_diff);
+  if distance < 0.0001 { return (angle_left_in, angle_right_in); }
+  let length_to_evade = (WIDTH_COEF_TO_WEAVE_SAFELY * 2.0 * v.bbox_max.x
+    + PED_WIDTH_TO_WEAVE) / distance;
+  weave_update_angles(angle_between, length_to_evade, angle_left_in, angle_right_in)
+}
+
+/// CCarCtrl::WeaveForObject.
+pub fn car_ctrl_weave_for_object(
+  &v: &ControlVehicle, &obj: &CarObjectNeighbor,
+  &ids: &CarModelIds,
+  angle_left_in: F32, angle_right_in: F32,
+) -> (F32, F32) {
+  let mut_right_coef: F32 = 0.0;
+  let mut_forward_coef: F32 = 0.0;
+  let mut_known = true;
+  if obj.model_index == ids.trafficlights {
+    mut_right_coef = 2.957; mut_forward_coef = 0.147;
+  } else {
+if obj.model_index == ids.singlestreetlights1 {
+    mut_right_coef = 0.744; mut_forward_coef = 0.0;
+  } else {
+if obj.model_index == ids.singlestreetlights2 {
+    mut_right_coef = 0.043; mut_forward_coef = 0.0;
+  } else {
+if obj.model_index == ids.singlestreetlights3 {
+    mut_right_coef = 1.143; mut_forward_coef = 0.145;
+  } else {
+if obj.model_index == ids.doublestreetlights {
+    mut_right_coef = 0.0; mut_forward_coef = -0.048;
+  } else {
+if obj.is_tree {
+    mut_right_coef = 0.0; mut_forward_coef = 0.0;
+  } else {
+if obj.model_index == ids.streetlamp1 or obj.model_index == ids.streetlamp2 {
+    mut_right_coef = 0.0; mut_forward_coef = 0.0;
+  } else {
+    mut_known = false;
+  }
+}
+}
+}
+}
+}
+}
+  if !mut_known { return (angle_left_in, angle_right_in); }
+  let vec_diff = vec2(
+    obj.pos.x + mut_right_coef * obj.right.x + mut_forward_coef * obj.forward.x - v.pos.x,
+    obj.pos.y + mut_right_coef * obj.right.y + mut_forward_coef * obj.forward.y - v.pos.y,
+  );
+  let angle_between = general_get_atan_of_xy(vec_diff.x, vec_diff.y);
+  let distance = vec2_len_local(vec_diff);
+  if distance < 0.0001 { return (angle_left_in, angle_right_in); }
+  let length_to_evade = (WIDTH_COEF_TO_WEAVE_SAFELY * 2.0 * v.bbox_max.x
+    + OBJECT_WIDTH_TO_WEAVE) / distance;
+  weave_update_angles(angle_between, length_to_evade, angle_left_in, angle_right_in)
+}
+
+/// CCarCtrl::FindAngleToWeaveThroughTraffic.
+pub fn car_ctrl_find_angle_to_weave_through_traffic(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, target_handle: I32,
+  angle_to_target: F32, angle_forward: F32, &ids: &CarModelIds,
+) -> F32 {
+  let distance_to_test = min_f32_local(
+    2.0, vec3_len2d_local(v.move_speed) / 0.4 + 1.0,
+  ) * 12.0;
+  let left = v.pos.x - distance_to_test;
+  let right = v.pos.x + distance_to_test;
+  let top = v.pos.y - distance_to_test;
+  let bottom = v.pos.y + distance_to_test;
+  let mut_left = angle_to_target;
+  let mut_right = angle_to_target;
+  let last_left: F32 = -9999.9;
+  let last_right: F32 = -9999.9;
+  let pass_guard = 0;
+  while (mut_left != last_left or mut_right != last_right) and pass_guard < 16 {
+    let prev_left = mut_left;
+    let prev_right = mut_right;
+    let i = 0;
+    while i < world.vehicles.len() {
+      let other = world.vehicles.get(i).assume();
+      let skip = !other.uses_collision
+        or other.handle == target_handle
+        or other.pos.x < left or other.pos.x > right
+        or other.pos.y < top or other.pos.y > bottom
+        or abs_f32(other.pos.z - v.pos.z) >= VEHICLE_HEIGHT_DIFF_TO_CONSIDER_WEAVING;
+      if !skip and other.handle != v.handle
+        and (!v.is_part_of_convoy or !other.part_of_convoy) {
+        let is_target = (v.autopilot.car_mission == MISSION_RAMPLAYER_CLOSE
+            and other.handle == world.player_vehicle)
+          or (v.autopilot.car_mission == MISSION_RAMCAR_CLOSE
+            and other.handle == v.autopilot.target_car);
+        let r = car_ctrl_weave_for_other_car(&v, &other, is_target, mut_left, mut_right);
+        mut_left = r.0; mut_right = r.1;
+      }
+      i += 1;
+    }
+    let pi = 0;
+    while pi < world.peds.len() {
+      let ped = world.peds.get(pi).assume();
+      let skip = !ped.uses_collision
+        or ped.pos.x < left or ped.pos.x > right
+        or ped.pos.y < top or ped.pos.y > bottom
+        or abs_f32(ped.pos.z - v.pos.z) >= PED_HEIGHT_DIFF_TO_CONSIDER_WEAVING;
+      if !skip {
+        let is_target = v.autopilot.car_mission == MISSION_RAMPLAYER_CLOSE
+          and ped.is_player;
+        let r = car_ctrl_weave_for_ped(&v, &ped, is_target, mut_left, mut_right);
+        mut_left = r.0; mut_right = r.1;
+      }
+      pi += 1;
+    }
+    let oi = 0;
+    while oi < world.objects.len() {
+      let obj = world.objects.get(oi).assume();
+      let skip = !obj.uses_collision
+        or obj.pos.x < left or obj.pos.x > right
+        or obj.pos.y < top or obj.pos.y > bottom
+        or abs_f32(obj.pos.z - v.pos.z) >= OBJECT_HEIGHT_DIFF_TO_CONSIDER_WEAVING
+        or obj.up.z <= 0.9;
+      if !skip {
+        let r = car_ctrl_weave_for_object(&v, &obj, &ids, mut_left, mut_right);
+        mut_left = r.0; mut_right = r.1;
+      }
+      oi += 1;
+    }
+    if mut_left == prev_left and mut_right == prev_right { break; }
+  }
+  let angle_diff_from_actual_to_target =
+    car_ctrl_limit_radian_angle(angle_forward - angle_to_target);
+  let angle_to_bisect = car_ctrl_limit_radian_angle(
+    angle_to_target + angle_diff_from_actual_to_target / 2.0,
+  );
+  let angle_diff_left = abs_f32(car_ctrl_limit_radian_angle(mut_left - angle_to_bisect));
+  let angle_diff_right = abs_f32(car_ctrl_limit_radian_angle(mut_right - angle_to_bisect));
+  if angle_diff_left > HALF_PI and angle_diff_right > HALF_PI {
+    return angle_to_bisect;
+  }
+  if abs_f32(angle_diff_left - angle_diff_right) < 0.08 {
+    return mut_right;
+  }
+  if angle_diff_left < angle_diff_right { mut_left } else { mut_right }
+}
+
+// ---------------------------------------------------------------------------
+// Steering functions
+// ---------------------------------------------------------------------------
+
+/// CCarCtrl::FindSpeedMultiplier.
+pub fn car_ctrl_find_speed_multiplier(
+  angle_change: F32, min_angle: F32, max_angle: F32, coef: F32,
+) -> F32 {
+  let angle = abs_f32(car_ctrl_limit_radian_angle(angle_change));
+  let mut_n = angle - min_angle;
+  if mut_n < 0.0 { mut_n = 0.0; }
+  let d = max_angle - min_angle;
+  let mult = 1.0 - mut_n / d * (1.0 - coef);
+  if mut_n > d { return coef; }
+  mult
+}
+
+/// CCarCtrl::FindMaxSteerAngle.
+pub fn car_ctrl_find_max_steer_angle(&v: &ControlVehicle, &ids: &CarModelIds) -> F32 {
+  if v.model_index == ids.enforcer { 0.7 } else { DEFAULT_MAX_STEER_ANGLE }
+}
+
+/// CCarCtrl::SwitchVehicleToRealPhysics.
+pub fn car_ctrl_switch_vehicle_to_real_physics(&v: &ControlVehicle, time_ms: N32) {
+  v.autopilot.car_mission = MISSION_CRUISE;
+  v.autopilot.temp_action = TEMPACT_NONE;
+  v.autopilot.anti_reverse_timer = time_ms;
+  v.autopilot.time_temp_action = time_ms;
+}
+
+/// CCarCtrl::GetPositionAlongCurrentCurve helper uses current timer.
+
+// Occupant leave helper shared with CarAI (sound hook deferred).
+pub fn control_vehicle_tell_occupants_leave(
+  &v: &ControlVehicle, &rand: &GeneralRand,
+) {
+  if v.has_driver {
+    v.driver.objective = OBJECTIVE_LEAVE_CAR;
+  }
+  let mut_timer: N32 = 100;
+  let i: I32 = +0;
+  while i < (v.max_passengers as I32) {
+    if (i as N32) < v.passengers.len() {
+      let p = v.passengers.get(i as N32).assume();
+      if p.handle >= +0 {
+        p.leave_car_timer = mut_timer;
+        p.objective = OBJECTIVE_LEAVE_CAR;
+        v.passengers.at(i as N32).assume().* = p;
+        let inc = general_rand_range_i32(&rand, +200, +400);
+        mut_timer += inc as N32;
+      }
+    }
+    i += +1;
+  }
+}
+
+/// CCarCtrl::SteerAICarWithPhysics.
+pub fn car_ctrl_steer_ai_car_with_physics(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) {
+  let mut_swerve: F32 = 0.0;
+  let mut_accel: F32 = 0.0;
+  let mut_brake: F32 = 0.0;
+  let mut_handbrake = false;
+  let temp = v.autopilot.temp_action;
+  if temp == TEMPACT_WAIT {
+    mut_swerve = 0.0; mut_accel = 0.0; mut_brake = 0.2; mut_handbrake = false;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+      v.autopilot.anti_reverse_timer = world.time_ms;
+      v.autopilot.time_temp_action = world.time_ms;
+    }
+  } else {
+if temp == TEMPACT_REVERSE {
+    let r = steer_only_mission(&v, &world, &pf, &rand, &ids);
+    mut_swerve = -r.0; mut_accel = r.1; mut_brake = r.2; mut_handbrake = false;
+    if vec3_dot(v.move_speed, v.forward) > 0.04 {
+      mut_accel = 0.0; mut_brake = 0.5;
+    } else {
+      mut_accel = -0.5; mut_brake = 0.0;
+    }
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_HANDBRAKETURNLEFT {
+    mut_swerve = 1.0; mut_accel = 0.0; mut_brake = 0.0; mut_handbrake = true;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_HANDBRAKETURNRIGHT {
+    mut_swerve = -1.0; mut_accel = 0.0; mut_brake = 0.0; mut_handbrake = true;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_HANDBRAKESTRAIGHT {
+    mut_swerve = 0.0; mut_accel = 0.0; mut_brake = 0.0; mut_handbrake = true;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_TURNLEFT {
+    mut_swerve = 1.0; mut_accel = 1.0; mut_brake = 0.0; mut_handbrake = false;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_TURNRIGHT {
+    mut_swerve = -1.0; mut_accel = 1.0; mut_brake = 0.0; mut_handbrake = false;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_GOFORWARD {
+    mut_swerve = 0.0; mut_accel = 0.5; mut_brake = 0.0; mut_handbrake = false;
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+if temp == TEMPACT_SWERVELEFT or temp == TEMPACT_SWERVERIGHT {
+    mut_swerve = if temp == TEMPACT_SWERVERIGHT { 0.15 } else { -0.15 };
+    mut_accel = 0.0; mut_brake = 0.001; mut_handbrake = false;
+    if world.time_ms > v.autopilot.time_temp_action - 1000 {
+      mut_swerve = -mut_swerve;
+    }
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+    }
+  } else {
+    let r = steer_only_mission(&v, &world, &pf, &rand, &ids);
+    mut_swerve = r.0; mut_accel = r.1; mut_brake = r.2; mut_handbrake = r.3;
+  }
+}
+}
+}
+}
+}
+}
+}
+}
+  v.steer_angle = mut_swerve;
+  v.handbrake_on = mut_handbrake;
+  v.gas_pedal = mut_accel;
+  v.brake_pedal = mut_brake;
+}
+
+fn steer_only_mission(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) -> (F32, F32, F32, Bool) {
+  let mission = v.autopilot.car_mission;
+  if mission == MISSION_NONE {
+    return (0.0, 0.0, 0.5, true);
+  }
+  if mission == MISSION_CRUISE or mission == MISSION_RAMPLAYER_FARAWAY
+    or mission == MISSION_BLOCKPLAYER_FARAWAY or mission == MISSION_GOTOCOORDS
+    or mission == MISSION_GOTOCOORDS_ACCURATE or mission == MISSION_RAMCAR_FARAWAY
+    or mission == MISSION_BLOCKCAR_FARAWAY {
+    if v.autopilot.ignore_pathfinding {
+      return (0.0, 1.0, 0.0, false);
+    }
+    return steer_follow_path(&v, &world, &pf, &rand, &ids);
+  }
+  if mission == MISSION_RAMPLAYER_CLOSE {
+    let mut_target = world.player_pos;
+    if world.player_vehicle >= +0 {
+      if (v.random_seed & 1) != 0
+        and vec3_dot(world.player_vehicle_forward, v.forward) > 0.5 {
+        let target_width = world.player_vehicle_bbox_max.x;
+        let own_width = v.bbox_max.x;
+        if (v.random_seed & 2) != 0 {
+          mut_target = vec3_add(mut_target, vec3_scale(
+            world.player_vehicle_right, target_width + own_width - 0.2,
+          ));
+        } else {
+          mut_target = vec3_sub(mut_target, vec3_scale(
+            world.player_vehicle_right, target_width + own_width - 0.2,
+          ));
+        }
+        let target_speed = vec3_length(world.player_vehicle_speed);
+        let d = vec2(mut_target.x - v.pos.x, mut_target.y - v.pos.y);
+        let distance_to_target = vec2_len_local(d);
+        if 12.0 * target_speed + 2.0 > distance_to_target
+          and v.autopilot.temp_action == TEMPACT_NONE {
+          v.autopilot.temp_action = if (v.random_seed & 2) != 0 {
+            TEMPACT_TURNLEFT
+          } else { TEMPACT_TURNRIGHT };
+          v.autopilot.time_temp_action = world.time_ms + 250;
+        }
+      } else {
+        let off = ((v.random_seed & 0xFF) as F32) - 128.0;
+        mut_target = vec3_add(mut_target, vec3_scale(world.player_vehicle_right, off / 160.0));
+      }
+    }
+    return steer_heading_for_target(
+      &v, &world, &ids, world.player_vehicle, mut_target.x, mut_target.y,
+    );
+  }
+  if mission == MISSION_BLOCKPLAYER_CLOSE {
+    return steer_trying_to_block_target(
+      &v, &world, &ids, world.player_pos.x, world.player_pos.y,
+      world.player_speed.x, world.player_speed.y,
+    );
+  }
+  if mission == MISSION_BLOCKPLAYER_HANDBRAKESTOP {
+    return steer_trying_to_block_target_stop(
+      &v, &world, &rand, &ids, world.player_pos.x, world.player_pos.y,
+      world.player_speed.x, world.player_speed.y,
+    );
+  }
+  if mission == MISSION_WAITFORDELETION or mission == MISSION_HELI_LAND {
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_GOTOCOORDS_STRAIGHT or mission == MISSION_GOTO_COORDS_STRAIGHT_ACCURATE {
+    return steer_heading_for_target(
+      &v, &world, &ids, -1,
+      v.autopilot.destination_coors.x, v.autopilot.destination_coors.y,
+    );
+  }
+  if mission == MISSION_EMERGENCYVEHICLE_STOP or mission == MISSION_STOP_FOREVER {
+    return (0.0, 0.0, 0.5, true);
+  }
+  if mission == MISSION_GOTOCOORDS_ASTHECROWSWIMS {
+    let r = steer_boat_heading_for_target(
+      &v, v.autopilot.destination_coors.x, v.autopilot.destination_coors.y,
+    );
+    return (r.0, r.1, r.2, false);
+  }
+  if mission == MISSION_RAMCAR_CLOSE {
+    if v.autopilot.target_car >= +0 {
+      match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+        Some(t) {
+          return steer_heading_for_target(
+            &v, &world, &ids, t.handle, t.pos.x, t.pos.y,
+          );
+        }
+        None() {}
+      }
+    }
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_BLOCKCAR_CLOSE {
+    if v.autopilot.target_car >= +0 {
+      match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+        Some(t) {
+          return steer_trying_to_block_target(
+            &v, &world, &ids, t.pos.x, t.pos.y, t.move_speed.x, t.move_speed.y,
+          );
+        }
+        None() {}
+      }
+    }
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_BLOCKCAR_HANDBRAKESTOP {
+    if v.autopilot.target_car >= +0 {
+      match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+        Some(t) {
+          return steer_trying_to_block_target_stop(
+            &v, &world, &rand, &ids, t.pos.x, t.pos.y, t.move_speed.x, t.move_speed.y,
+          );
+        }
+        None() {}
+      }
+    }
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_HELI_FLYTOCOORS {
+    car_ctrl_steer_ai_heli_towards_target_coors(&v, &world);
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_ATTACKPLAYER {
+    return steer_boat_attacking_player(&v, &world, &rand, &ids);
+  }
+  if mission == MISSION_PLANE_FLYTOCOORS {
+    car_ctrl_steer_ai_plane_towards_target_coors(&v, &world);
+    return (0.0, 0.0, 0.0, false);
+  }
+  if mission == MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_1 {
+    return steer_heading_for_target(
+      &v, &world, &ids, -1,
+      v.autopilot.destination_coors.x, v.autopilot.destination_coors.y,
+    );
+  }
+  if mission == MISSION_SLOWLY_DRIVE_TOWARDS_PLAYER_2 {
+    return steer_heading_for_target(
+      &v, &world, &ids, -1, world.player_pos.x, world.player_pos.y,
+    );
+  }
+  if mission == MISSION_BLOCKPLAYER_FORWARDANDBACK {
+    return car_ctrl_steer_ai_blocking_player_forward_and_back(&v, &world);
+  }
+  (0.0, 0.0, 0.0, false)
+}
+
+fn steer_heading_for_target(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &ids: &CarModelIds,
+  target_handle: I32, target_x: F32, target_y: F32,
+) -> (F32, F32, F32, Bool) {
+  let mut_handbrake = false;
+  let forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let mut_angle_to_target =
+    general_get_atan_of_xy(target_x - v.pos.x, target_y - v.pos.y);
+  let angle_forward = general_get_atan_of_xy(forward.x, forward.y);
+  if v.autopilot.driving_style == DRIVINGSTYLE_AVOID_CARS and world.use_weaving {
+    mut_angle_to_target = car_ctrl_find_angle_to_weave_through_traffic(
+      &v, &world, target_handle, mut_angle_to_target, angle_forward, &ids,
+    );
+  }
+  let mut_steer = car_ctrl_limit_radian_angle(mut_angle_to_target - angle_forward);
+  if vec3_length(v.move_speed) > MIN_SPEED_TO_APPLY_HANDBRAKE {
+    if abs_f32(mut_steer) > MIN_ANGLE_TO_APPLY_HANDBRAKE { mut_handbrake = true; }
+  }
+  let max_angle = car_ctrl_find_max_steer_angle(&v, &ids);
+  mut_steer = clamp_local(mut_steer, -max_angle, max_angle);
+  let speed_mult = car_ctrl_find_speed_multiplier(
+    general_get_atan_of_xy(target_x - v.pos.x, target_y - v.pos.y) - angle_forward,
+    MIN_ANGLE_FOR_SPEED_LIMITING, MAX_ANGLE_FOR_SPEED_LIMITING,
+    MIN_LOWERING_SPEED_COEFFICIENT,
+  );
+  let speed_target = (v.autopilot.cruise_speed as F32) * speed_mult;
+  let current_speed = vec3_length(v.move_speed) * GAME_SPEED_TO_CARAI_SPEED;
+  let speed_diff = speed_target - current_speed;
+  let mut_accel: F32 = 0.0;
+  let mut_brake: F32 = 0.0;
+  if speed_diff <= 0.0 {
+    mut_accel = 0.0;
+    mut_brake = min_f32_local(0.5, -speed_diff / 20.0);
+  } else {
+if current_speed < 25.0 {
+    mut_accel = min_f32_local(1.0, speed_diff * 0.1);
+    mut_brake = 0.0;
+  } else {
+    mut_accel = 1.0;
+    mut_brake = 0.0;
+  }
+}
+  (mut_steer, mut_accel, mut_brake, mut_handbrake)
+}
+
+fn steer_trying_to_block_target(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &ids: &CarModelIds,
+  target_x: F32, target_y: F32, target_speed_x: F32, target_speed_y: F32,
+) -> (F32, F32, F32, Bool) {
+  let mut_target = vec2(target_x, target_y);
+  let mut_offset = vec2(target_speed_x, target_speed_y);
+  let trajectory_len = vec2_len_local(mut_offset);
+  if trajectory_len > MAX_SPEED_TO_ACCOUNT_IN_INTERCEPTING {
+    let scale = MAX_SPEED_TO_ACCOUNT_IN_INTERCEPTING / trajectory_len;
+    mut_offset = vec2(mut_offset.x * scale, mut_offset.y * scale);
+  }
+  let mut_target2 = vec2(
+    mut_target.x + mut_offset.x * GAME_SPEED_TO_CARAI_SPEED,
+    mut_target.y + mut_offset.y * GAME_SPEED_TO_CARAI_SPEED,
+  );
+  v.autopilot.driving_style = DRIVINGSTYLE_AVOID_CARS;
+  let r = steer_heading_for_target(&v, &world, &ids, -1, mut_target2.x, mut_target2.y);
+  let dx = mut_target2.x - v.pos.x;
+  let dy = mut_target2.y - v.pos.y;
+  if dx * dx + dy * dy < DISTANCE_TO_SWITCH_FROM_BLOCK_TO_STOP * DISTANCE_TO_SWITCH_FROM_BLOCK_TO_STOP {
+    v.autopilot.car_mission = if v.autopilot.car_mission == MISSION_BLOCKCAR_CLOSE {
+      MISSION_BLOCKCAR_HANDBRAKESTOP
+    } else { MISSION_BLOCKPLAYER_HANDBRAKESTOP };
+  }
+  r
+}
+
+fn steer_trying_to_block_target_stop(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &rand: &GeneralRand, &ids: &CarModelIds,
+  target_x: F32, target_y: F32, target_speed_x: F32, target_speed_y: F32,
+) -> (F32, F32, F32, Bool) {
+  let dx = target_x - v.pos.x;
+  let dy = target_y - v.pos.y;
+  let distance_to_target_sqr = dx * dx + dy * dy;
+  if distance_to_target_sqr > DISTANCE_TO_SWITCH_FROM_STOP_TO_BLOCK * DISTANCE_TO_SWITCH_FROM_STOP_TO_BLOCK {
+    v.autopilot.car_mission = if v.autopilot.car_mission == MISSION_BLOCKCAR_HANDBRAKESTOP {
+      MISSION_BLOCKCAR_CLOSE
+    } else { MISSION_BLOCKPLAYER_CLOSE };
+    return (0.0, 0.0, 1.0, true);
+  }
+  if v.autopilot.car_mission == MISSION_BLOCKCAR_HANDBRAKESTOP {
+    let move_sq = v.move_speed.x * v.move_speed.x + v.move_speed.y * v.move_speed.y;
+    let tgt_sq = target_speed_x * target_speed_x + target_speed_y * target_speed_y;
+    if move_sq < 0.01 * 0.01 and tgt_sq < 0.02 * 0.02 and v.is_law_enforcer {
+      control_vehicle_tell_occupants_leave(&v, &rand);
+      v.autopilot.cruise_speed = 0;
+      v.autopilot.car_mission = MISSION_NONE;
+    }
+  } else {
+    if world.player_vehicle >= +0 and vec3_len2d_local(world.player_vehicle_speed) < 0.05 {
+      v.time_blocked = (v.time_blocked + world.time_step_ms as N32) & 0xFFFF;
+    } else {
+      v.time_blocked = 0;
+    }
+    if world.player_vehicle < +0 or world.player_vehicle_upside_down
+      or (vec3_len2d_local(world.player_vehicle_speed) < 0.05
+        and (v.time_blocked as I32) > (TIME_COPS_WAIT_TO_EXIT_AFTER_STOPPING as I32)) {
+      if v.is_law_enforcer
+        and distance_to_target_sqr < DISTANCE_TO_SWITCH_FROM_STOP_TO_BLOCK * DISTANCE_TO_SWITCH_FROM_STOP_TO_BLOCK {
+        control_vehicle_tell_occupants_leave(&v, &rand);
+        v.autopilot.cruise_speed = 0;
+        v.autopilot.car_mission = MISSION_NONE;
+      }
+    }
+  }
+  let _ = ids;
+  (0.0, 0.0, 1.0, true)
+}
+
+/// CCarCtrl::SteerAICarBlockingPlayerForwardAndBack.
+pub fn car_ctrl_steer_ai_blocking_player_forward_and_back(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+) -> (F32, F32, F32, Bool) {
+  let mut_accel: F32 = 0.0;
+  let mut_brake: F32 = 0.0;
+  let mut_handbrake = false;
+  let player = vec3(
+    world.player_speed.x + 0.1 * world.player_entity_forward.x,
+    world.player_speed.y + 0.1 * world.player_entity_forward.y,
+    0.0,
+  );
+  let mut_right = vec2_norm_local(vec2(v.right.x, v.right.y));
+  let mut_forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let mut_dp = vec2_dot(vec2(player.x, player.y), mut_right);
+  if mut_dp == 0.0 { mut_dp = 0.01; }
+  let diff = vec3_sub(world.player_pos, v.pos);
+  let dp_diff_right = -vec2_dot(vec2(diff.x, diff.y), mut_right) / mut_dp;
+  if dp_diff_right < 0.0 {
+    return (0.0, 0.0, 0.0, false);
+  }
+  let dp_speed_forward = vec2_dot(vec2(v.move_speed.x, v.move_speed.y), mut_forward);
+  let dp_player_forward = vec2_dot(vec2(player.x, player.y), mut_forward);
+  let dp_diff_forward = vec2_dot(vec2(diff.x, diff.y), mut_forward);
+  let multiplier = dp_player_forward * dp_diff_right + dp_diff_forward
+    - dp_speed_forward * dp_diff_right;
+  if multiplier > 0.0 {
+    mut_accel = min_f32_local(1.0, 0.1 * multiplier);
+    mut_brake = 0.0;
+  } else {
+if dp_speed_forward > 0.0 {
+    mut_accel = 0.0;
+    mut_brake = min_f32_local(1.0, -0.1 * multiplier);
+    if mut_brake > 0.95 { mut_handbrake = true; }
+  } else {
+    mut_accel = max_f32_local(-1.0, 0.1 * multiplier);
+    mut_brake = 0.0;
+  }
+}
+  (0.0, mut_accel, mut_brake, mut_handbrake)
+}
+
+fn steer_boat_heading_for_target(
+  &v: &ControlVehicle, target_x: F32, target_y: F32,
+) -> (F32, F32, F32) {
+  let forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let angle_to_target = general_get_atan_of_xy(target_x - v.pos.x, target_y - v.pos.y);
+  let angle_forward = general_get_atan_of_xy(forward.x, forward.y);
+  let mut_steer = car_ctrl_limit_radian_angle(angle_to_target - angle_forward);
+  mut_steer = clamp_local(mut_steer, -DEFAULT_MAX_STEER_ANGLE, DEFAULT_MAX_STEER_ANGLE);
+  let speed_target = auto_pilot_get_cruise_speed(&v.autopilot);
+  let current_speed = vec3_length(v.move_speed) * GAME_SPEED_TO_CARAI_SPEED;
+  let speed_diff = speed_target - current_speed;
+  let mut_accel: F32 = 0.0;
+  if speed_diff <= 0.0 {
+    if speed_diff < -5.0 { mut_accel = -0.2; } else { mut_accel = -0.1; }
+    mut_steer = -mut_steer;
+  } else {
+if current_speed != 0.0 and speed_diff / current_speed > 0.25 {
+    mut_accel = 1.0;
+  } else {
+if current_speed != 0.0 {
+    mut_accel = 1.0 - (0.25 - speed_diff / current_speed) * 4.0;
+  } else {
+    mut_accel = 1.0;
+  }
+}
+}
+  (mut_steer, mut_accel, 0.0)
+}
+
+fn steer_boat_attacking_player(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &rand: &GeneralRand, &ids: &CarModelIds,
+) -> (F32, F32, F32, Bool) {
+  let d = vec3_sub(world.player_pos, v.pos);
+  let distance_to_player = vec3_length(d);
+  let mut_projection = distance_to_player / 20.0;
+  if mut_projection > 2.0 { mut_projection = 2.0; }
+  let forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let vec_to_projection = vec3_add(
+    world.player_pos,
+    vec3_scale(world.player_speed, mut_projection * GAME_SPEED_TO_CARAI_SPEED),
+  );
+  let angle_to_target = general_get_atan_of_xy(
+    vec_to_projection.x - v.pos.x, vec_to_projection.y - v.pos.y,
+  );
+  let angle_forward = general_get_atan_of_xy(forward.x, forward.y);
+  let mut_steer = car_ctrl_limit_radian_angle(angle_to_target - angle_forward);
+  let speed_target = auto_pilot_get_cruise_speed(&v.autopilot);
+  let current_speed = vec3_length(v.move_speed) * GAME_SPEED_TO_CARAI_SPEED;
+  let speed_diff = speed_target - current_speed;
+  let mut_accel: F32 = 0.0;
+  if speed_diff <= 0.0 {
+    if speed_diff < -5.0 { mut_accel = -0.2; } else { mut_accel = -0.1; }
+  } else {
+if current_speed != 0.0 and speed_diff / current_speed > 0.25 {
+    mut_accel = 1.0;
+  } else {
+if current_speed != 0.0 {
+    mut_accel = 1.0 - (0.25 - speed_diff / current_speed) * 4.0;
+  } else {
+    mut_accel = 1.0;
+  }
+}
+}
+  // Predator machine-gun fire is an audio/render hook; deferred.
+  let _ = (rand, ids, distance_to_player);
+  (mut_steer, mut_accel, 0.0, false)
+}
+
+/// CCarCtrl::SteerAIHeliTowardsTargetCoors.
+pub fn car_ctrl_steer_ai_heli_towards_target_coors(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+) {
+  if v.wheel_speed1 < 0.22 { v.wheel_speed1 += 0.001; }
+  if v.wheel_speed1 < 0.15 { return; }
+  let vec_to_target = vec2(
+    v.autopilot.destination_coors.x - v.pos.x,
+    v.autopilot.destination_coors.y - v.pos.y,
+  );
+  let distance_to_target = vec2_len_local(vec_to_target);
+  let mut_speed = auto_pilot_get_cruise_speed(&v.autopilot) * 0.01;
+  if distance_to_target <= 100.0 {
+    if distance_to_target > 75.0 { mut_speed *= 0.7; } else {
+if distance_to_target > 10.0 { mut_speed *= 0.4; } else { mut_speed *= 0.2; }
+}
+  }
+  let dir = vec2_norm_local(vec_to_target);
+  let advance = vec2(dir.x * mut_speed, dir.y * mut_speed);
+  let resistance = pow_local(0.997, world.time_step);
+  v.move_speed.x *= resistance;
+  v.move_speed.y *= resistance;
+  let mut_speed_dir = vec2(advance.x - v.move_speed.x, advance.y - v.move_speed.y);
+  let change_len = vec2_len_local(mut_speed_dir);
+  let mut_dir = vec2_norm_local(mut_speed_dir);
+  let mut_change_mult = 0.002 * world.time_step;
+  if distance_to_target < 5.0 { mut_change_mult /= 5.0; }
+  if change_len < mut_change_mult {
+    v.move_speed = vec3(advance.x, advance.y, v.move_speed.z);
+  } else {
+    v.move_speed = vec3_add(v.move_speed, vec3(
+      mut_dir.x * mut_change_mult, mut_dir.y * mut_change_mult, 0.0,
+    ));
+  }
+  v.pos.x += world.time_step * v.move_speed.x;
+  v.pos.y += world.time_step * v.move_speed.y;
+  let mut_z_target = v.autopilot.destination_coors.z;
+  if (world.time_ms & 0x800) != 0 { mut_z_target += 2.0; }
+  let z_speed_target = (mut_z_target - v.pos.z) * 0.01;
+  let z_speed_change_target = z_speed_target - v.move_speed.z;
+  let z_speed_change_max = 0.001 * world.time_step;
+  if !v.heli_destroyed {
+    if abs_f32(z_speed_change_target) < z_speed_change_max {
+      v.move_speed = vec3(v.move_speed.x, v.move_speed.y, z_speed_target);
+    } else {
+if z_speed_change_target < 0.0 {
+      v.move_speed.z -= z_speed_change_max;
+    } else {
+      v.move_speed.z += 1.5 * z_speed_change_max;
+    }
+}
+  }
+  v.pos.z += world.time_step * v.move_speed.z;
+  v.turn_speed.z *= pow_local(0.99, world.time_step);
+  let mut_z_turn_target: F32 = 0.0;
+  if distance_to_target < 8.0 and v.heli_orientation < 0.0 {
+    mut_z_turn_target = 0.0;
+  } else {
+    let dir_angle = general_get_atan_of_xy(dir.x, dir.y) + PI;
+    let mut_f = if v.heli_orientation >= 0.0 { v.heli_orientation } else { dir_angle };
+    mut_f -= v.orientation;
+    while mut_f < -PI { mut_f += TWO_PI; }
+    while mut_f > PI { mut_f -= TWO_PI; }
+    if abs_f32(mut_f) <= 0.4 { mut_z_turn_target = 0.0; } else {
+if mut_f < 0.0 { mut_z_turn_target = -0.03; } else { mut_z_turn_target = 0.03; }
+}
+  }
+  let z_turn_change_target = mut_z_turn_target - v.turn_speed.z;
+  let z_turn_limit = 0.0002 * world.time_step;
+  if abs_f32(z_turn_change_target) < z_turn_limit {
+    v.turn_speed.z = mut_z_turn_target;
+  } else {
+if z_turn_change_target < 0.0 {
+    v.turn_speed.z -= z_turn_limit;
+  } else {
+    v.turn_speed.z += z_turn_limit;
+  }
+}
+  v.orientation += v.turn_speed.z * world.time_step;
+  let mut_up: Vec3 = if v.heli_minimum_tilt {
+    vec3(0.5 * v.move_speed.x, 0.5 * v.move_speed.y, 1.0)
+  } else {
+    vec3(3.0 * v.move_speed.x, 3.0 * v.move_speed.y, 1.0)
+  };
+  mut_up = vec3_norm_local(mut_up);
+  let mut_forward = vec3(cos_f32(v.orientation), sin_f32(v.orientation), 0.0);
+  let mut_right = vec3_cross(mut_up, mut_forward);
+  mut_forward = vec3_cross(mut_up, mut_right);
+  v.right = mut_right;
+  v.forward = mut_forward;
+  v.up = mut_up;
+}
+
+/// CCarCtrl::SteerAIPlaneTowardsTargetCoors.
+pub fn car_ctrl_steer_ai_plane_towards_target_coors(
+  &v: &ControlVehicle, &world: &CarCtrlWorld,
+) {
+  let vec_to_target = vec2(
+    v.autopilot.destination_coors.x - v.pos.x,
+    v.autopilot.destination_coors.y - v.pos.y,
+  );
+  let dist = vec2_len_local(vec_to_target);
+  let mut_fwd_z = if dist > 0.0 {
+    (v.autopilot.destination_coors.z - v.pos.z) / dist
+  } else { 0.0 };
+  mut_fwd_z = clamp_local(mut_fwd_z, -0.3, 0.3);
+  let mut_angle = general_get_atan_of_xy(vec_to_target.x, vec_to_target.y);
+  while mut_angle > TWO_PI { mut_angle -= TWO_PI; }
+  let difference = car_ctrl_limit_radian_angle(mut_angle - v.orientation);
+  let mut_steer: F32 = if difference > 0.0 { 0.04 } else { -0.04 };
+  if abs_f32(difference) < 0.2 { mut_steer *= 5.0 * abs_f32(difference); }
+  v.plane_steer *= pow_local(0.96, world.time_step);
+  let steer_change = mut_steer - v.plane_steer;
+  let max_change = 0.003 * world.time_step;
+  if abs_f32(steer_change) < max_change { v.plane_steer = mut_steer; } else {
+if steer_change < 0.0 { v.plane_steer -= max_change; } else { v.plane_steer += max_change; }
+}
+  v.orientation += v.plane_steer * world.time_step;
+  let mut_up = vec3(0.0, 0.0, 1.0);
+  mut_up = vec3_norm_local(mut_up);
+  let mut_forward = vec3(cos_f32(v.orientation), sin_f32(v.orientation), mut_fwd_z);
+  mut_forward = vec3_norm_local(mut_forward);
+  let mut_right_raw = vec3_cross(mut_up, mut_forward);
+  let mut_right = vec3_norm_local(vec3(
+    mut_right_raw.x, mut_right_raw.y, mut_right_raw.z - 5.0 * v.plane_steer,
+  ));
+  let mut_up2 = vec3_norm_local(vec3_cross(mut_forward, mut_right));
+  let mut_right2 = vec3_cross(mut_forward, mut_up2);
+  v.right = mut_right2;
+  v.forward = mut_forward;
+  v.up = mut_up2;
+  let new_split = 1.0 - pow_local(0.95, world.time_step);
+  let old_split = 1.0 - new_split;
+  let target_speed = auto_pilot_get_cruise_speed(&v.autopilot) * 0.01;
+  v.move_speed = vec3_add(
+    vec3_scale(v.move_speed, old_split),
+    vec3_scale(vec3_scale(mut_forward, target_speed), new_split),
+  );
+  v.turn_speed = vec3(0.0, 0.0, 0.0);
+}
+
+fn steer_follow_path(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) -> (F32, F32, F32, Bool) {
+  let forward = vec2_norm_local(vec2(v.forward.x, v.forward.y));
+  let mut_cur = pf.car_path_links.get(v.autopilot.current_path_node_info).assume();
+  let mut_nxt = pf.car_path_links.get(v.autopilot.next_path_node_info).assume();
+  let mut_cur_fwd = vec2(
+    car_path_link_get_dir_x(&mut_cur) * (v.autopilot.current_direction as F32),
+    car_path_link_get_dir_y(&mut_cur) * (v.autopilot.current_direction as F32),
+  );
+  let mut_nxt_fx = car_path_link_get_dir_x(&mut_nxt) * (v.autopilot.next_direction as F32);
+  let mut_nxt_fy = car_path_link_get_dir_y(&mut_nxt) * (v.autopilot.next_direction as F32);
+  let mut_pos_cur = vec2(
+    car_path_link_get_x(&mut_cur) + (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.y,
+    car_path_link_get_y(&mut_cur) - (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.x,
+  );
+  let mut_pos_nxt = vec2(
+    car_path_link_get_x(&mut_nxt) + (((v.autopilot.next_lane as F32) + car_path_link_one_way_lane_offset(&mut_nxt)) * LANE_WIDTH) * mut_nxt_fy,
+    car_path_link_get_y(&mut_nxt) - (((v.autopilot.next_lane as F32) + car_path_link_one_way_lane_offset(&mut_nxt)) * LANE_WIDTH) * mut_nxt_fx,
+  );
+  let mut_dist_to_next = vec2(v.pos.x - mut_pos_cur.x, v.pos.y - mut_pos_cur.y);
+  let mut_scalar_dist = vec2_len_local(mut_dist_to_next);
+  let mut_between = vec2(mut_pos_nxt.x - mut_pos_cur.x, mut_pos_nxt.y - mut_pos_cur.y);
+  let mut_dp = vec2_dot(mut_between, mut_dist_to_next);
+  let between_len = vec2_len_local(mut_between);
+  let select_new = mut_scalar_dist < DISTANCE_TO_NEXT_NODE_TO_SELECT_NEW
+    or (mut_dp > 0.0 and mut_scalar_dist < DISTANCE_TO_FACING_NEXT_NODE_TO_SELECT_NEW)
+    or (between_len > 0.0 and mut_dp / (mut_scalar_dist * between_len) > 0.7)
+    or v.autopilot.next_path_node_info == v.autopilot.current_path_node_info;
+  if select_new {
+    if car_ctrl_pick_next_node_according_strategy(&v, &pf, &rand, &world) {
+      let mission = v.autopilot.car_mission;
+      if mission == MISSION_GOTOCOORDS {
+        v.autopilot.car_mission = MISSION_GOTOCOORDS_STRAIGHT;
+        return steer_heading_for_target(
+          &v, &world, &ids, -1,
+          v.autopilot.destination_coors.x, v.autopilot.destination_coors.y,
+        );
+      } else {
+if mission == MISSION_GOTOCOORDS_ACCURATE {
+        v.autopilot.car_mission = MISSION_GOTO_COORDS_STRAIGHT_ACCURATE;
+        return steer_heading_for_target(
+          &v, &world, &ids, -1,
+          v.autopilot.destination_coors.x, v.autopilot.destination_coors.y,
+        );
+      }
+}
+    }
+    mut_cur = pf.car_path_links.get(v.autopilot.current_path_node_info).assume();
+    let cur_lane_pos = vec2(
+      car_path_link_get_x(&mut_cur) + (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.y,
+      car_path_link_get_y(&mut_cur) - (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.x,
+    );
+    let d = vec2(cur_lane_pos.x - v.pos.x, cur_lane_pos.y - v.pos.y);
+    mut_scalar_dist = vec2_len_local(d);
+    mut_nxt = pf.car_path_links.get(v.autopilot.next_path_node_info).assume();
+    mut_cur_fwd = vec2(
+      car_path_link_get_dir_x(&mut_cur) * (v.autopilot.current_direction as F32),
+      car_path_link_get_dir_y(&mut_cur) * (v.autopilot.current_direction as F32),
+    );
+    mut_nxt_fx = car_path_link_get_dir_x(&mut_nxt) * (v.autopilot.next_direction as F32);
+    mut_nxt_fy = car_path_link_get_dir_y(&mut_nxt) * (v.autopilot.next_direction as F32);
+  }
+  mut_pos_cur.x = car_path_link_get_x(&mut_cur)
+    + (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.y;
+  mut_pos_cur.y = car_path_link_get_y(&mut_cur)
+    - (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.x;
+  let mut_projected = vec2(
+    mut_pos_cur.x - mut_cur_fwd.x * mut_scalar_dist * 0.4,
+    mut_pos_cur.y - mut_cur_fwd.y * mut_scalar_dist * 0.4,
+  );
+  if mut_scalar_dist > DISTANCE_TO_NEXT_NODE_TO_CONSIDER_SLOWING_DOWN {
+    mut_projected.x = mut_pos_cur.x;
+    mut_projected.y = mut_pos_cur.y;
+  }
+  let dist_to_proj = vec2(mut_projected.x - v.pos.x, mut_projected.y - v.pos.y);
+  let mut_angle_cur = general_get_atan_of_xy(dist_to_proj.x, dist_to_proj.y);
+  let angle_forward = general_get_atan_of_xy(forward.x, forward.y);
+  if v.autopilot.driving_style == DRIVINGSTYLE_AVOID_CARS and world.use_weaving {
+    mut_angle_cur = car_ctrl_find_angle_to_weave_through_traffic(
+      &v, &world, -1, mut_angle_cur, angle_forward, &ids,
+    );
+  }
+  let mut_steer = car_ctrl_limit_radian_angle(mut_angle_cur - angle_forward);
+  let max_angle = car_ctrl_find_max_steer_angle(&v, &ids);
+  mut_steer = cln(mut_steer, max_angle);
+  if vec3_length(v.move_speed) > MIN_SPEED_TO_START_LIMITING_STEER {
+    mut_steer = clamp_local(mut_steer, -MAX_ANGLE_TO_STEER_AT_HIGH_SPEED, MAX_ANGLE_TO_STEER_AT_HIGH_SPEED);
+  }
+  let current_forward_speed = vec3_dot(v.move_speed, v.forward) * GAME_SPEED_TO_CARAI_SPEED;
+  let mut_style_mult: F32 = 1.0;
+  if v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS
+    or v.autopilot.driving_style == DRIVINGSTYLE_SLOW_DOWN_FOR_CARS
+    or v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS_IGNORE_LIGHTS {
+    mut_style_mult = car_ctrl_find_maximum_speed_for_this_car_in_traffic(&v, &world);
+    let cruise = auto_pilot_get_cruise_speed(&v.autopilot);
+    if cruise != 0.0 { mut_style_mult /= cruise; }
+  }
+  if (v.autopilot.driving_style == DRIVINGSTYLE_STOP_FOR_CARS
+      or v.autopilot.driving_style == DRIVINGSTYLE_SLOW_DOWN_FOR_CARS)
+    and traffic_lights_should_car_stop_for_light(
+      &pf, &v.autopilot, v.pos, v.status,
+      world.time_ms, world.wind, world.green_lights_cheat, false,
+    ) {
+    v.autopilot.anti_reverse_timer = world.time_ms;
+    mut_style_mult = 0.0;
+  }
+  if traffic_lights_should_car_stop_for_bridge(&pf, &v.autopilot) {
+    v.autopilot.anti_reverse_timer = world.time_ms;
+    mut_style_mult = 0.0;
+  }
+  let mut_trajectory = vec2(
+    car_path_link_get_x(&mut_cur) + (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.y - v.pos.x,
+    car_path_link_get_y(&mut_cur) - (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur)) * LANE_WIDTH) * mut_cur_fwd.x - v.pos.y,
+  );
+  let speed_angle_mult = car_ctrl_find_speed_multiplier(
+    general_get_atan_of_xy(mut_trajectory.x, mut_trajectory.y) - angle_forward,
+    MIN_ANGLE_FOR_SPEED_LIMITING, MAX_ANGLE_FOR_SPEED_LIMITING,
+    MIN_LOWERING_SPEED_COEFFICIENT,
+  );
+  let tmp_wide = car_ctrl_find_speed_multiplier(
+    general_get_atan_of_xy(mut_cur_fwd.x, mut_cur_fwd.y)
+      - general_get_atan_of_xy(mut_nxt_fx, mut_nxt_fy),
+    MIN_ANGLE_FOR_SPEED_LIMITING_BETWEEN_NODES, MAX_ANGLE_FOR_SPEED_LIMITING,
+    MIN_LOWERING_SPEED_COEFFICIENT,
+  );
+  let mut_nodes_mult: F32 = 1.0;
+  if mut_scalar_dist <= DISTANCE_TO_NEXT_NODE_TO_CONSIDER_SLOWING_DOWN
+    and v.autopilot.cruise_speed >= 12 {
+    mut_nodes_mult = 1.0 - (1.0 - mut_scalar_dist
+      / DISTANCE_TO_NEXT_NODE_TO_CONSIDER_SLOWING_DOWN) * (1.0 - tmp_wide);
+  }
+  let speed_mult = min_f32_local(mut_style_mult, min_f32_local(speed_angle_mult, mut_nodes_mult));
+  let speed = (v.autopilot.cruise_speed as F32) * speed_mult;
+  let speed_diff = speed - current_forward_speed;
+  let mut_accel: F32 = 0.0;
+  let mut_brake: F32 = 0.0;
+  if speed < 0.05 and speed_diff < 0.03 {
+    mut_brake = 1.0; mut_accel = 0.0;
+  } else {
+if speed_diff <= 0.0 {
+    mut_brake = min_f32_local(0.5, -speed_diff * 0.05); mut_accel = 0.0;
+  } else {
+if current_forward_speed < 2.0 {
+    mut_brake = 0.0; mut_accel = min_f32_local(1.0, speed_diff * 0.25);
+  } else {
+    mut_brake = 0.0; mut_accel = min_f32_local(1.0, speed_diff * 0.125);
+  }
+}
+}
+  (mut_steer, mut_accel, mut_brake, false)
+}
+
+fn cln(x: F32, max_angle: F32) -> F32 {
+  clamp_local(x, -max_angle, max_angle)
+}
+
+// ---------------------------------------------------------------------------
+// PickNextNode* strategy helpers
+// ---------------------------------------------------------------------------
+
+/// CCarCtrl::PickNextNodeAccordingStrategy.
+pub fn car_ctrl_pick_next_node_according_strategy(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+  &world: &CarCtrlWorld,
+) -> Bool {
+  let next_route = v.autopilot.next_route_node;
+  if next_route >= +0 and (next_route as N32) < pf.path_nodes.len() {
+    let nn = pf.path_nodes.get(next_route as N32).assume();
+    v.autopilot.cruise_speed_multiplier_type = nn.speed_limit;
+  }
+  let mission = v.autopilot.car_mission;
+  if mission == MISSION_RAMPLAYER_FARAWAY or mission == MISSION_BLOCKPLAYER_FARAWAY {
+    car_ctrl_pick_next_node_to_chase_car(
+      &v, &pf, &rand, &world, world.player_pos.x, world.player_pos.y,
+      world.player_pos.z, world.player_vehicle,
+    );
+    return false;
+  }
+  if mission == MISSION_GOTOCOORDS or mission == MISSION_GOTOCOORDS_ACCURATE {
+    return car_ctrl_pick_next_node_to_follow_path(&v, &pf, &rand);
+  }
+  if mission == MISSION_RAMCAR_FARAWAY or mission == MISSION_BLOCKCAR_FARAWAY {
+    if v.autopilot.target_car >= +0 {
+      match car_ctrl_neighbor_lookup(&world, v.autopilot.target_car) {
+        Some(t) {
+          car_ctrl_pick_next_node_to_chase_car(
+            &v, &pf, &rand, &world, t.pos.x, t.pos.y, t.pos.z, t.handle,
+          );
+        }
+        None() {}
+      }
+    }
+    return false;
+  }
+  car_ctrl_pick_next_node_randomly(&v, &pf, &rand, world.time_ms);
+  if next_route >= +0 and (next_route as N32) < pf.path_nodes.len() {
+    let nn = pf.path_nodes.get(v.autopilot.next_route_node as N32).assume();
+    if nn.b_only_small_boats { /* tall mast check done by caller with ids */ }
+  }
+  false
+}
+
+/// CCarCtrl::PickNextNodeToChaseCar (FIX_PATHFIND_BUG z argument).
+pub fn car_ctrl_pick_next_node_to_chase_car(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+  &world: &CarCtrlWorld,
+  target_x: F32, target_y: F32, target_z: F32, _target_handle: I32,
+) {
+  set_rand_route_seed(&v, &rand);
+  let &ap = &v.autopilot;
+  let prev_node = ap.current_route_node;
+  let cur_node = ap.next_route_node;
+  let pcur = pf.path_nodes.get(cur_node as N32).assume();
+  let res = path_find_do_path_search(
+    &pf, PATH_CAR, path_node_get_position(&pcur), cur_node,
+    vec3(target_x, target_y, target_z), +2, 999999.9, -1,
+  );
+  let num_nodes = res.num_nodes;
+  let mut_new_next: I32 = cur_node;
+  let mut_next_link: I32 = +0;
+  let branch_else = num_nodes != +1 and num_nodes != +2
+    or (num_nodes >= +1 and res.nodes.get(0).assume() == cur_node);
+  if branch_else {
+    let second_is_cur = num_nodes != +2
+      or res.nodes.get(1).assume() == cur_node;
+    if second_is_cur {
+      let current_angle = general_get_atan_of_xy(
+        target_x - v.pos.x, target_y - v.pos.y,
+      );
+      mut_next_link = +0;
+      let mut_lowest: F32 = 10.0;
+      let num_links = pcur.num_links;
+      mut_new_next = +0;
+      let i: I32 = +0;
+      while i < (num_links as I32) {
+        let con_node = path_find_connected_node(&pf, i + pcur.first_link);
+        let skip = con_node == prev_node and i > +1;
+        if !skip {
+          let test = pf.path_nodes.get(con_node as N32).assume();
+          let mut_angle = general_get_atan_of_xy(
+            path_node_get_x(&test) - path_node_get_x(&pcur),
+            path_node_get_y(&test) - path_node_get_y(&pcur),
+          );
+          mut_angle = car_ctrl_limit_radian_angle(mut_angle - current_angle);
+          mut_angle = abs_f32(mut_angle);
+          if mut_angle < mut_lowest {
+            mut_lowest = mut_angle;
+            mut_new_next = con_node;
+            mut_next_link = i;
+          }
+        }
+        i += +1;
+      }
+    } else {
+      mut_next_link = +0;
+      mut_new_next = res.nodes.get(1).assume();
+      let mut_found = false;
+      let mut_l: I32 = +0;
+      while mut_l < (pcur.num_links as I32) and !mut_found {
+        let con = path_find_connected_node(&pf, mut_l + pcur.first_link);
+        if con == mut_new_next { mut_found = true; } else { mut_next_link = mut_l + +1; }
+        mut_l += +1;
+      }
+    }
+  } else {
+    mut_next_link = +0;
+    mut_new_next = res.nodes.get(0).assume();
+    let mut_found = false;
+    let mut_l: I32 = +0;
+    while mut_l < (pcur.num_links as I32) and !mut_found {
+      let con = path_find_connected_node(&pf, mut_l + pcur.first_link);
+      if con == mut_new_next { mut_found = true; } else { mut_next_link = mut_l + +1; }
+      mut_l += +1;
+    }
+  }
+  let pnext_path = pf.path_nodes.get(ap.next_route_node as N32).assume();
+  let _ = pnext_path;
+  if mut_next_link >= +12 { return; }
+  let pnext_link_idx = pf.car_path_connections
+    .get((mut_next_link + pcur.first_link) as N32).assume();
+  let pnext_link = pf.car_path_links.get(pnext_link_idx as N32).assume();
+  let pcur_link = pf.car_path_links.get(ap.next_path_node_info).assume();
+  ap.prev_route_node = ap.current_route_node;
+  ap.current_route_node = ap.next_route_node;
+  ap.next_route_node = mut_new_next;
+  ap.time_entered_curve =
+    (ap.time_entered_curve + (ap.time_to_spend_on_current_curve as N32)) & 0xFFFFFFFF;
+  ap.previous_path_node_info = ap.current_path_node_info;
+  ap.current_path_node_info = ap.next_path_node_info;
+  ap.previous_direction = ap.current_direction;
+  ap.current_direction = ap.next_direction;
+  ap.current_lane = ap.next_lane;
+  ap.next_path_node_info = pnext_link_idx as N32;
+  let mut_lanes_next: I32 = +0;
+  if cur_node >= ap.next_route_node {
+    ap.next_direction = +1;
+    mut_lanes_next = pnext_link.num_right_lanes;
+  } else {
+    ap.next_direction = -1;
+    mut_lanes_next = pnext_link.num_left_lanes;
+  }
+  let cur_fx = (ap.current_direction as F32) * car_path_link_get_dir_x(&pcur_link);
+  let cur_fy = (ap.current_direction as F32) * car_path_link_get_dir_y(&pcur_link);
+  let nxt_fx = (ap.next_direction as F32) * car_path_link_get_dir_x(&pnext_link);
+  let nxt_fy = (ap.next_direction as F32) * car_path_link_get_dir_y(&pnext_link);
+  if mut_lanes_next >= +0 {
+    let dist = vec3_sub(
+      path_node_get_position(&pf.path_nodes.get(ap.next_route_node as N32).assume()),
+      path_node_get_position(&pcur),
+    );
+    if vec3_length_sq_2d(dist) >= 7.0 * 7.0 {
+      let mission = ap.car_mission;
+      if (general_rand_get(&rand) & 0x600) == 0
+        and mission != MISSION_RAMPLAYER_FARAWAY
+        and mission != MISSION_BLOCKPLAYER_FARAWAY
+        and mission != MISSION_RAMCAR_FARAWAY
+        and mission != MISSION_BLOCKCAR_FARAWAY {
+        if general_rand_true_false(&rand) { ap.next_lane += +1; } else { ap.next_lane -= +1; }
+      }
+    }
+    let mx = mut_lanes_next - +1;
+    if ap.next_lane > mx { ap.next_lane = mx; }
+    if ap.next_lane < +0 { ap.next_lane = +0; }
+  } else {
+    ap.next_lane = ap.current_lane;
+  }
+  if ap.stay_in_fast_lane { ap.next_lane = +0; }
+  let pos_cur_x = car_path_link_get_x(&pcur_link)
+    + (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&pcur_link)) * LANE_WIDTH) * cur_fy;
+  let pos_cur_y = car_path_link_get_y(&pcur_link)
+    - (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&pcur_link)) * LANE_WIDTH) * cur_fx;
+  let pos_nxt_x = car_path_link_get_x(&pnext_link)
+    + (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fy;
+  let pos_nxt_y = car_path_link_get_y(&pnext_link)
+    - (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fx;
+  let scale = curves_calc_speed_scale_factor(
+    pos_cur_x, pos_cur_y, pos_nxt_x, pos_nxt_y,
+    cur_fx, cur_fy, nxt_fx, nxt_fy,
+  );
+  let mut_time = (scale * (1000.0 / ap.max_traffic_speed)) as I32;
+  if mut_time < +10 { mut_time = +10; }
+  ap.time_to_spend_on_current_curve = mut_time;
+  let _ = (prev_node, world);
+}
+
+/// CCarCtrl::PickNextNodeToFollowPath.  Returns true when no path remains
+/// (caller switches to straight-to-coords steering).
+pub fn car_ctrl_pick_next_node_to_follow_path(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand,
+) -> Bool {
+  set_rand_route_seed(&v, &rand);
+  let &ap = &v.autopilot;
+  let cur_node = ap.next_route_node;
+  let pcur = pf.path_nodes.get(cur_node as N32).assume();
+  if ap.path_find_nodes_count == 0 {
+    let res = path_find_do_path_search(
+      &pf, PATH_CAR, v.pos, cur_node, ap.destination_coors, +8, 999999.9, -1,
+    );
+    let n = res.num_nodes;
+    let copy_n: I32 = if n > +8 { +8 } else { n };
+    let i: I32 = +0;
+    while i < copy_n {
+      ap.path_find_nodes_info.at(i as N32).assume().* =
+        res.nodes.get(i as N32).assume();
+      i += +1;
+    }
+    ap.path_find_nodes_count = copy_n as N32;
+    if ap.path_find_nodes_count < 2 { return true; }
+    auto_pilot_remove_one_path_node(&ap);
+  }
+  let pcur_link = pf.car_path_links.get(ap.next_path_node_info).assume();
+  ap.prev_route_node = ap.current_route_node;
+  ap.current_route_node = ap.next_route_node;
+  ap.next_route_node = ap.path_find_nodes_info.get(0).assume();
+  auto_pilot_remove_one_path_node(&ap);
+  ap.time_entered_curve =
+    (ap.time_entered_curve + (ap.time_to_spend_on_current_curve as N32)) & 0xFFFFFFFF;
+  ap.previous_path_node_info = ap.current_path_node_info;
+  ap.current_path_node_info = ap.next_path_node_info;
+  ap.previous_direction = ap.current_direction;
+  ap.current_direction = ap.next_direction;
+  ap.current_lane = ap.next_lane;
+  let mut_next_link: I32 = +0;
+  let mut_found = false;
+  let mut_l: I32 = +0;
+  while mut_l < (pcur.num_links as I32) and !mut_found {
+    let con = path_find_connected_node(&pf, mut_l + pcur.first_link);
+    if con == ap.next_route_node { mut_found = true; } else { mut_next_link = mut_l + +1; }
+    mut_l += +1;
+  }
+  if mut_next_link >= +12 { return false; }
+  let nxt_link_idx = pf.car_path_connections
+    .get((mut_next_link + pcur.first_link) as N32).assume();
+  let pnext_link = pf.car_path_links.get(nxt_link_idx as N32).assume();
+  ap.next_path_node_info = nxt_link_idx as N32;
+  let mut_lanes_next: I32 = +0;
+  if cur_node >= ap.next_route_node {
+    ap.next_direction = +1;
+    mut_lanes_next = pnext_link.num_left_lanes;
+  } else {
+    ap.next_direction = -1;
+    mut_lanes_next = pnext_link.num_right_lanes;
+  }
+  let cur_fx = (ap.current_direction as F32) * car_path_link_get_dir_x(&pcur_link);
+  let cur_fy = (ap.current_direction as F32) * car_path_link_get_dir_y(&pcur_link);
+  let nxt_fx = (ap.next_direction as F32) * car_path_link_get_dir_x(&pnext_link);
+  let nxt_fy = (ap.next_direction as F32) * car_path_link_get_dir_y(&pnext_link);
+  if mut_lanes_next >= +0 {
+    let pnext_path = pf.path_nodes.get(ap.next_route_node as N32).assume();
+    let dist = vec3_sub(
+      path_node_get_position(&pnext_path), path_node_get_position(&pcur),
+    );
+    if vec3_length_sq_2d(dist) >= 7.0 * 7.0
+      and (general_rand_get(&rand) & 0x600) == 0 {
+      if general_rand_true_false(&rand) { ap.next_lane += +1; } else { ap.next_lane -= +1; }
+    }
+    let mx = mut_lanes_next - +1;
+    if ap.next_lane > mx { ap.next_lane = mx; }
+    if ap.next_lane < +0 { ap.next_lane = +0; }
+  } else {
+    ap.next_lane = ap.current_lane;
+  }
+  if ap.stay_in_fast_lane { ap.next_lane = +0; }
+  let pos_cur_x = car_path_link_get_x(&pcur_link)
+    + (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&pcur_link)) * LANE_WIDTH) * cur_fy;
+  let pos_cur_y = car_path_link_get_y(&pcur_link)
+    - (((ap.current_lane as F32) + car_path_link_one_way_lane_offset(&pcur_link)) * LANE_WIDTH) * cur_fx;
+  let pos_nxt_x = car_path_link_get_x(&pnext_link)
+    + (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fy;
+  let pos_nxt_y = car_path_link_get_y(&pnext_link)
+    - (((ap.next_lane as F32) + car_path_link_one_way_lane_offset(&pnext_link)) * LANE_WIDTH) * nxt_fx;
+  let scale = curves_calc_speed_scale_factor(
+    pos_cur_x, pos_cur_y, pos_nxt_x, pos_nxt_y,
+    cur_fx, cur_fy, nxt_fx, nxt_fy,
+  );
+  let mut_time = (scale * (1000.0 / ap.max_traffic_speed)) as I32;
+  if mut_time < +10 { mut_time = +10; }
+  ap.time_to_spend_on_current_curve = mut_time;
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Rails update / DragCarToPoint
+// ---------------------------------------------------------------------------
+
+fn get_random_offset_for_vehicle(&v: &ControlVehicle, b_next: Bool) -> Vec3 {
+  let info = if b_next {
+    v.autopilot.next_path_node_info
+  } else { v.autopilot.current_path_node_info };
+  let seed = ((info + v.random_seed) & 7) as I32;
+  let mut_seed = seed;
+  vec3(
+    ((mut_seed - +3) as F32) * 0.009,
+    (((mut_seed >> 3) - +3) as F32) * 0.009,
+    0.0,
+  )
+}
+
+/// CCarCtrl::DragCarToPoint core geometry.  Reference queries CWorld vertical
+/// lines / stored collision polys for actualAheadZ/actualBehindZ; those ground
+/// heights are explicit parameters in this port (collision world query can be
+/// added by callers).  `road_object_can_move_ahead/behind` invalidation is a
+/// vehicle collision poly hook deferred (state heights are still tracked).
+pub fn car_ctrl_drag_car_to_point(
+  &v: &ControlVehicle, point: Vec3, actual_ahead_z_in: F32, actual_behind_z_in: F32,
+) -> (F32, F32) {
+  let mut_ahead_z = actual_ahead_z_in;
+  let mut_behind_z = actual_behind_z_in;
+  v.map_object_height_ahead = mut_ahead_z;
+  v.map_object_height_behind = mut_behind_z;
+  let pos_behind = vec2(
+    v.pos.x - 3.0 * v.forward.x / 2.0,
+    v.pos.y - 3.0 * v.forward.y / 2.0,
+  );
+  let pos_target = vec2(point.x, point.y);
+  let direction = vec2(pos_behind.x - pos_target.x, pos_behind.y - pos_target.y);
+  let dir_len = vec2_len_local(direction);
+  let mid_pos = if dir_len > 0.0 {
+    vec2(pos_target.x + direction.x * 3.0 / dir_len,
+      pos_target.y + direction.y * 3.0 / dir_len)
+  } else { pos_target };
+  // actualAheadZ / actualBehindZ already supplied; update heights.
+  let angle_z = atan2_f32((mut_ahead_z - mut_behind_z) / 3.0, 1.0);
+  let cos_z = cos_f32(angle_z);
+  let sin_z = sin_f32(angle_z);
+  let right = vec3((pos_target.y - mid_pos.y) / 3.0,
+    -(pos_target.x - mid_pos.x) / 3.0, 0.0);
+  let forward = vec3(-cos_z * right.y, cos_z * right.x, sin_z);
+  let up = vec3_cross(right, forward);
+  v.right = right;
+  v.forward = forward;
+  v.up = up;
+  v.pos = vec3(
+    (mid_pos.x + pos_target.x) * 0.5,
+    (mid_pos.y + pos_target.y) * 0.5,
+    (mut_behind_z + mut_ahead_z) * 0.5,
+  );
+  (mut_ahead_z, mut_behind_z)
+}
+
+/// CCarCtrl::UpdateCarOnRails.
+pub fn car_ctrl_update_car_on_rails(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) {
+  if v.autopilot.temp_action == TEMPACT_WAIT {
+    v.move_speed = vec3(0.0, 0.0, 0.0);
+    auto_pilot_modify_speed(&v.autopilot, &pf, 0.0, world.time_ms);
+    if world.time_ms > v.autopilot.time_temp_action {
+      v.autopilot.temp_action = TEMPACT_NONE;
+      v.autopilot.anti_reverse_timer = world.time_ms;
+      v.autopilot.time_to_start_mission = world.time_ms;
+    }
+    return;
+  }
+  car_ctrl_slow_car_on_rails_down_for_traffic_and_lights(&v, &world, &pf);
+  let curve_end = v.autopilot.time_entered_curve
+    + (v.autopilot.time_to_spend_on_current_curve as N32);
+  if curve_end <= world.time_ms {
+    car_ctrl_pick_next_node_according_strategy(&v, &pf, &rand, &world);
+  }
+  if v.status == STATUS_PHYSICS { return; }
+  let cur_link = pf.car_path_links.get(v.autopilot.current_path_node_info).assume();
+  let nxt_link = pf.car_path_links.get(v.autopilot.next_path_node_info).assume();
+  let cur_fx = car_path_link_get_dir_x(&cur_link) * (v.autopilot.current_direction as F32);
+  let cur_fy = car_path_link_get_dir_y(&cur_link) * (v.autopilot.current_direction as F32);
+  let nxt_fx = car_path_link_get_dir_x(&nxt_link) * (v.autopilot.next_direction as F32);
+  let nxt_fy = car_path_link_get_dir_y(&nxt_link) * (v.autopilot.next_direction as F32);
+  let pos_cur = vec3(
+    car_path_link_get_x(&cur_link) + (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&cur_link)) * LANE_WIDTH) * cur_fy,
+    car_path_link_get_y(&cur_link) - (((v.autopilot.current_lane as F32) + car_path_link_one_way_lane_offset(&cur_link)) * LANE_WIDTH) * cur_fx,
+    0.0,
+  );
+  let pos_nxt = vec3(
+    car_path_link_get_x(&nxt_link) + (((v.autopilot.next_lane as F32) + car_path_link_one_way_lane_offset(&nxt_link)) * LANE_WIDTH) * nxt_fy,
+    car_path_link_get_y(&nxt_link) - (((v.autopilot.next_lane as F32) + car_path_link_one_way_lane_offset(&nxt_link)) * LANE_WIDTH) * nxt_fx,
+    0.0,
+  );
+  let mut_dir_cur = get_random_offset_for_vehicle(&v, false);
+  mut_dir_cur = vec3_add(mut_dir_cur, vec3(cur_fx, cur_fy, 0.0));
+  mut_dir_cur = vec3_norm_local(mut_dir_cur);
+  let mut_dir_nxt = get_random_offset_for_vehicle(&v, true);
+  mut_dir_nxt = vec3_add(mut_dir_nxt, vec3(nxt_fx, nxt_fy, 0.0));
+  mut_dir_nxt = vec3_norm_local(mut_dir_nxt);
+  let along = car_ctrl_get_position_along_current_curve(&v, world.time_ms);
+  let res = curves_calc_curve_point(
+    pos_cur, pos_nxt, mut_dir_cur, mut_dir_nxt, along,
+    v.autopilot.time_to_spend_on_current_curve,
+  );
+  let mut_pos = res.0;
+  let mut_dir = res.1;
+  mut_pos.z = 15.0;
+  let _ = car_ctrl_drag_car_to_point(
+    &v, mut_pos,
+    if v.map_object_height_ahead != 0.0 { v.map_object_height_ahead } else { 15.0 },
+    if v.map_object_height_behind != 0.0 { v.map_object_height_behind } else { 15.0 },
+  );
+  v.move_speed = vec3_scale(mut_dir, 1.0 / GAME_SPEED_TO_CARAI_SPEED);
+  let _ = ids;
+}
