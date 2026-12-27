@@ -1,0 +1,460 @@
+/// reVC `peds/PedIK.cpp` / `PedIK.h` port: limb IK orientation state,
+/// movement rate clamping (`MoveLimb`), look-at and gun-pointing torso/arm
+/// solving, extract yaw/pitch helpers and restore logic.
+///
+/// The animation/clump layer is not ported yet: instead of writing RtQuat
+/// values into `m_pFrames[]->hanimFrame->q`, the solver computes and stores
+/// the exact `LimbOrientation` values and returns whether the pose converged;
+/// callers/animation integration apply the resulting rotations.  Bone basis
+/// inputs (at/right/up vectors) are explicit parameters rather than global
+/// CPed frame pointers, so this module has no dependency on `ped.vi`.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #revc::math::{
+  Vec3, vec3, vec3_dot, atan2_f32, sin_f32, cos_f32, PI, HALF_PI, TWO_PI,
+};
+
+pub fn deg_to_rad(d: F32) -> F32 { d * (PI / 180.0) }
+pub fn rad_to_deg(r: F32) -> F32 { r * (180.0 / PI) }
+
+// CPedIK flags.
+pub const GUN_POINTED_SUCCESSFULLY: N32 = 1;
+pub const LOOKAROUND_HEAD_ONLY: N32 = 2;
+pub const AIMS_WITH_ARM: N32 = 4;
+
+// LimbMoveStatus.
+pub const ANGLES_SET_TO_MAX: N32 = 0;
+pub const ONE_ANGLE_COULDNT_BE_SET_EXACTLY: N32 = 1;
+pub const ANGLES_SET_EXACTLY: N32 = 2;
+
+pub struct* LimbOrientation(pub {
+  yaw: F32,
+  pitch: F32,
+});
+
+pub struct* LimbMovementInfo(pub {
+  max_yaw: F32,
+  min_yaw: F32,
+  yaw_d: F32,
+  max_pitch: F32,
+  min_pitch: F32,
+  pitch_d: F32,
+});
+
+pub fn limb_orientation_new() -> LimbOrientation {
+  LimbOrientation({ yaw: 0.0, pitch: 0.0 })
+}
+
+/// CPedIK static LimbMovementInfo tables (PedIK.cpp).
+pub fn ped_ik_torso_info() -> LimbMovementInfo {
+  LimbMovementInfo({
+    max_yaw: deg_to_rad(50.0), min_yaw: deg_to_rad(-50.0), yaw_d: deg_to_rad(8.0),
+    max_pitch: deg_to_rad(45.0), min_pitch: deg_to_rad(-45.0), pitch_d: deg_to_rad(5.0),
+  })
+}
+pub fn ped_ik_head_info() -> LimbMovementInfo {
+  LimbMovementInfo({
+    max_yaw: deg_to_rad(90.0), min_yaw: deg_to_rad(-90.0), yaw_d: deg_to_rad(15.0),
+    max_pitch: deg_to_rad(45.0), min_pitch: deg_to_rad(-45.0), pitch_d: deg_to_rad(8.0),
+  })
+}
+pub fn ped_ik_head_restore_info() -> LimbMovementInfo {
+  LimbMovementInfo({
+    max_yaw: deg_to_rad(90.0), min_yaw: deg_to_rad(-90.0), yaw_d: deg_to_rad(10.0),
+    max_pitch: deg_to_rad(45.0), min_pitch: deg_to_rad(-45.0), pitch_d: deg_to_rad(5.0),
+  })
+}
+pub fn ped_ik_upper_arm_info() -> LimbMovementInfo {
+  LimbMovementInfo({
+    max_yaw: deg_to_rad(5.0), min_yaw: deg_to_rad(-120.0), yaw_d: deg_to_rad(20.0),
+    max_pitch: deg_to_rad(70.0), min_pitch: deg_to_rad(-70.0), pitch_d: deg_to_rad(20.0),
+  })
+}
+pub fn ped_ik_lower_arm_info() -> LimbMovementInfo {
+  LimbMovementInfo({
+    max_yaw: deg_to_rad(60.0), min_yaw: 0.0, yaw_d: deg_to_rad(15.0),
+    max_pitch: deg_to_rad(90.0), min_pitch: deg_to_rad(-90.0), pitch_d: deg_to_rad(10.0),
+  })
+}
+
+pub struct* PedIK(pub {
+  head_orient: LimbOrientation,
+  torso_orient: LimbOrientation,
+  upper_arm_orient: LimbOrientation,
+  lower_arm_orient: LimbOrientation,
+  flags: N32,
+  // AnimBlendFrameData::IGNORE_ROTATION on PED_HEAD (was out-of-band bitmap).
+  head_ignore_rotation: Bool,
+});
+
+/// CPedIK::CPedIK: all limb orientations zero, flags 0.
+pub fn ped_ik_new() -> PedIK {
+  PedIK({
+    head_orient: limb_orientation_new(),
+    torso_orient: limb_orientation_new(),
+    upper_arm_orient: limb_orientation_new(),
+    lower_arm_orient: limb_orientation_new(),
+    flags: 0,
+    head_ignore_rotation: false,
+  })
+}
+
+fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+pub fn ped_ik_limit_radian_angle(angle: F32) -> F32 {
+  let result = clamp_f32(angle, -25.0, 25.0);
+  let r = result;
+  let guard = 0;
+  while r >= PI and guard < 1000 {
+    r = r - TWO_PI;
+    guard += 1;
+  }
+  while r < -PI and guard < 1000 {
+    r = r + TWO_PI;
+    guard += 1;
+  }
+  r
+}
+
+fn acos_f32(x: F32) -> F32 {
+  let c = clamp_f32(x, -1.0, 1.0);
+  let s = (1.0 - c * c).sqrt();
+  if s <= 0.0000001 {
+    if c >= 0.0 { 0.0 } else { PI }
+  } else {
+    atan2_f32(s, c)
+  }
+}
+
+/// CGeneral::GetRadianAngleBetweenPoints: angle such that (x2,y2) faces
+/// (x1,y1) with forward after rotation.
+pub fn ped_ik_radian_angle_between_points(x1: F32, y1: F32, x2: F32, y2: F32) -> F32 {
+  let x = x2 - x1;
+  let mut_y = y2 - y1;
+  if mut_y == 0.0 { mut_y = 0.0001; }
+  if x > 0.0 {
+    if mut_y > 0.0 { PI - atan2_f32(x / mut_y, 1.0) }
+    else { 0.0 - atan2_f32(x / mut_y, 1.0) }
+  } else {
+    if mut_y > 0.0 { 0.0 - (PI + atan2_f32(x / mut_y, 1.0)) }
+    else { 0.0 - atan2_f32(x / mut_y, 1.0) }
+  }
+}
+
+/// CPedIK::MoveLimb.  `limb` is updated in place; returns LimbMoveStatus.
+pub fn ped_ik_move_limb(
+  &limb: &LimbOrientation,
+  target_yaw: F32,
+  target_pitch: F32,
+  &move_info: &LimbMovementInfo,
+) -> N32 {
+  let mut_result: N32 = ONE_ANGLE_COULDNT_BE_SET_EXACTLY;
+
+  // yaw
+  if abs_f32(limb.yaw - target_yaw) < move_info.yaw_d {
+    limb.yaw = target_yaw;
+    mut_result = ANGLES_SET_EXACTLY;
+  } else {
+    if limb.yaw > target_yaw {
+      limb.yaw = limb.yaw - move_info.yaw_d;
+    } else { if limb.yaw < target_yaw {
+      limb.yaw = limb.yaw + move_info.yaw_d;
+    }}
+  }
+  if limb.yaw > move_info.max_yaw or limb.yaw < move_info.min_yaw {
+    limb.yaw = clamp_f32(limb.yaw, move_info.min_yaw, move_info.max_yaw);
+    mut_result = ANGLES_SET_TO_MAX;
+  }
+
+  // pitch
+  if abs_f32(limb.pitch - target_pitch) < move_info.pitch_d {
+    limb.pitch = target_pitch;
+  } else {
+    if limb.pitch > target_pitch {
+      limb.pitch = limb.pitch - move_info.pitch_d;
+    } else { if limb.pitch < target_pitch {
+      limb.pitch = limb.pitch + move_info.pitch_d;
+    }}
+    mut_result = ONE_ANGLE_COULDNT_BE_SET_EXACTLY;
+  }
+  if limb.pitch > move_info.max_pitch or limb.pitch < move_info.min_pitch {
+    limb.pitch = clamp_f32(limb.pitch, move_info.min_pitch, move_info.max_pitch);
+    mut_result = ANGLES_SET_TO_MAX;
+  }
+  mut_result
+}
+
+/// RotateTorso quaternion write hook: in the reference this sets
+/// bDontAcceptIKLookAts on the ped.  Kept as an explicit flag update on IK.
+pub fn ped_ik_rotate_torso(&ik: &PedIK, _change_roll: Bool) {
+  ik.flags = ik.flags | 0; // orientation already stored in torso_orient
+  // Caller records bDontAcceptIKLookAts = true in animation application.
+}
+
+/// CPedIK::RestoreGunPosn.
+pub fn ped_ik_restore_gun_posn(&ik: &PedIK) -> Bool {
+  let info = ped_ik_torso_info();
+  let status = ped_ik_move_limb(&ik.torso_orient, 0.0, 0.0, &info);
+  status == ANGLES_SET_EXACTLY
+}
+
+/// CPedIK::LookInDirection.  `neck_at`/`neck_up` are the neck component
+/// matrix's at/up axes in world space.  Returns true if converged.
+pub fn ped_ik_look_in_direction(
+  &ik: &PedIK,
+  target_yaw: F32,
+  target_pitch: F32,
+  neck_at: Vec3,
+  neck_up: Vec3,
+  rotation_cur: F32,
+) -> Bool {
+  let mut_success = true;
+  if !ik.head_ignore_rotation {
+    ik.head_ignore_rotation = true;
+    ik.head_orient.yaw = atan2_f32(0.0 - neck_at.y, 0.0 - neck_at.x);
+    ik.head_orient.yaw = ik.head_orient.yaw - rotation_cur;
+    ik.head_orient.yaw = ped_ik_limit_radian_angle(ik.head_orient.yaw);
+    let up_raw = clamp_f32(neck_up.z, -1.0, 1.0);
+    let neg_up = 0.0 - up_raw;
+    let denom = (1.0 - neg_up * neg_up).sqrt();
+    let mut_pitch = if denom > 0.000001 { atan2_f32(neg_up, denom) } else { 0.0 };
+    ik.head_orient.pitch = mut_pitch;
+  }
+
+  let yaw = ped_ik_limit_radian_angle(atan2_f32(0.0 - neck_at.y, 0.0 - neck_at.x));
+  let up_raw = clamp_f32(neck_up.z, -1.0, 1.0);
+  let neg_up = 0.0 - up_raw;
+  let denom = (1.0 - neg_up * neg_up).sqrt();
+  let pitch = if denom > 0.000001 { atan2_f32(neg_up, denom) } else { 0.0 };
+  let head_yaw = ped_ik_limit_radian_angle(target_yaw - (yaw + ik.torso_orient.yaw));
+  let abs_head_yaw = abs_f32(head_yaw);
+  let min_half = if abs_head_yaw < HALF_PI { abs_head_yaw } else { HALF_PI };
+  let head_pitch = ped_ik_limit_radian_angle(target_pitch - pitch) * cos_f32(min_half);
+
+  let head_info = ped_ik_head_info();
+  let head_status = ped_ik_move_limb(&ik.head_orient, head_yaw, head_pitch, &head_info);
+  if head_status == ANGLES_SET_TO_MAX { mut_success = false; }
+
+  if head_status != ANGLES_SET_EXACTLY and (ik.flags & LOOKAROUND_HEAD_ONLY) == 0 {
+    let torso_info = ped_ik_torso_info();
+    let torso_target = ped_ik_limit_radian_angle(target_yaw - rotation_cur);
+    if ped_ik_move_limb(&ik.torso_orient, torso_target, target_pitch, &torso_info) != ANGLES_SET_TO_MAX {
+      mut_success = true;
+    }
+  }
+  mut_success
+}
+
+/// CPedIK::LookAtPosition.  Component position of PED_MID is supplied by the
+/// animation/skeleton integration (`mid_pos`); ped position is `ped_pos`.
+pub fn ped_ik_look_at_position(
+  &ik: &PedIK,
+  pos: Vec3,
+  ped_pos: Vec3,
+  mid_pos: Vec3,
+  neck_at: Vec3,
+  neck_up: Vec3,
+  rotation_cur: F32,
+) -> Bool {
+  let yaw_to_face = ped_ik_radian_angle_between_points(pos.x, pos.y, mid_pos.x, mid_pos.y);
+  let dx = ped_pos.x - pos.x;
+  let dy = ped_pos.y - pos.y;
+  let dist2d = (dx * dx + dy * dy).sqrt();
+  let pitch_to_face = ped_ik_radian_angle_between_points(pos.z, dist2d, mid_pos.z, 0.0);
+  ped_ik_look_in_direction(&ik, yaw_to_face, pitch_to_face, neck_at, neck_up, rotation_cur)
+}
+
+/// CPedIK::PointGunInDirectionUsingArm.  `clavicle_right`/`clavicle_up` are
+/// the right clavicle component matrix axes.
+pub fn ped_ik_point_gun_direction_using_arm(
+  &ik: &PedIK,
+  target_yaw: F32,
+  target_pitch: F32,
+  clavicle_right: Vec3,
+  clavicle_up: Vec3,
+  rotation_cur: F32,
+) -> Bool {
+  let mut_result = false;
+  let mut_ua_roll: F32 = 45.0;
+  let mut_hand_roll: F32 = 30.0;
+
+  let yaw = ped_ik_limit_radian_angle(atan2_f32(clavicle_right.y, clavicle_right.x) - rotation_cur);
+  let up_clamped = clamp_f32(clavicle_up.z, -1.0, 1.0);
+  let denom = (1.0 - up_clamped * up_clamped).sqrt();
+  let pitch = if denom > 0.000001 { atan2_f32(clavicle_up.z, denom) } else { 0.0 };
+
+  let ua_yaw = ped_ik_limit_radian_angle(target_yaw - yaw - deg_to_rad(15.0));
+  let ua_pitch = ped_ik_limit_radian_angle(target_pitch - pitch + deg_to_rad(10.0));
+  let upper_info = ped_ik_upper_arm_info();
+  let ua_status = ped_ik_move_limb(&ik.upper_arm_orient, ua_yaw, ua_pitch, &upper_info);
+  if ua_status == ANGLES_SET_EXACTLY {
+    ik.flags = ik.flags | GUN_POINTED_SUCCESSFULLY;
+    mut_result = true;
+  }
+
+  let lower_info = ped_ik_lower_arm_info();
+  if ua_status == ANGLES_SET_TO_MAX {
+    let mut_la_yaw = ua_yaw - ik.upper_arm_orient.yaw;
+    let mut_la_status: N32 = ONE_ANGLE_COULDNT_BE_SET_EXACTLY;
+    if mut_la_yaw > 0.0 {
+      let roll_reduce = mut_la_yaw / deg_to_rad(30.0);
+      let min_rr = if roll_reduce < 1.0 { roll_reduce } else { 1.0 };
+      mut_ua_roll = mut_ua_roll * (1.0 - min_rr);
+      mut_hand_roll = mut_hand_roll * (1.0 - min_rr);
+      mut_la_yaw = mut_la_yaw * 1.9;
+      mut_la_status = ped_ik_move_limb(&ik.lower_arm_orient, mut_la_yaw, 0.0, &lower_info);
+      let ua_pitch_amount = 1.0 - (ik.lower_arm_orient.yaw + ik.upper_arm_orient.yaw) * 0.34;
+      let f1 = upper_info.max_pitch * (if ua_pitch_amount > 0.0 { ua_pitch_amount } else { 0.0 });
+      let f2 = 0.2 * ik.lower_arm_orient.yaw + ik.upper_arm_orient.pitch;
+      ik.upper_arm_orient.pitch = if f1 < f2 { f1 } else { f2 };
+    } else {
+      mut_la_status = ped_ik_move_limb(&ik.lower_arm_orient, mut_la_yaw, 0.0, &lower_info);
+    }
+    if mut_la_status == ANGLES_SET_EXACTLY {
+      ik.flags = ik.flags | GUN_POINTED_SUCCESSFULLY;
+      mut_result = true;
+    }
+  }
+  let _ = mut_ua_roll;
+  let _ = mut_hand_roll;
+  mut_result
+}
+
+/// CPedIK::PointGunInDirection.  `spine_at` is the spine bone matrix at axis.
+pub fn ped_ik_point_gun_in_direction(
+  &ik: &PedIK,
+  target_yaw_in: F32,
+  target_pitch_in: F32,
+  forward_heading: F32,
+  clavicle_right: Vec3,
+  clavicle_up: Vec3,
+  spine_at: Vec3,
+  rotation_cur: F32,
+) -> Bool {
+  let mut_result = true;
+  let mut_arm_pointed_to_gun = false;
+  let base_yaw = ped_ik_limit_radian_angle(target_yaw_in - forward_heading);
+  let mut_target_yaw = base_yaw;
+  let mut_target_pitch = target_pitch_in;
+  ik.flags = (ik.flags & (0xFFFFFFFF - GUN_POINTED_SUCCESSFULLY)) | LOOKAROUND_HEAD_ONLY;
+  if (ik.flags & AIMS_WITH_ARM) != 0 {
+    mut_arm_pointed_to_gun = ped_ik_point_gun_direction_using_arm(
+      &ik, mut_target_yaw, mut_target_pitch, clavicle_right, clavicle_up, rotation_cur,
+    );
+    mut_target_yaw = ped_ik_limit_radian_angle(
+      mut_target_yaw - (ik.upper_arm_orient.yaw + ik.lower_arm_orient.yaw),
+    );
+  }
+  if mut_arm_pointed_to_gun {
+    if (ik.flags & AIMS_WITH_ARM) != 0 and ik.torso_orient.yaw * ik.upper_arm_orient.yaw < 0.0 {
+      let info = ped_ik_torso_info();
+      let _ = ped_ik_move_limb(&ik.torso_orient, 0.0, ik.torso_orient.pitch, &info);
+    }
+  } else {
+    if (ik.flags & AIMS_WITH_ARM) != 0 {
+      if mut_target_pitch > 0.0 {
+        let t = mut_target_pitch - abs_f32(mut_target_yaw);
+        mut_target_pitch = if t > 0.0 { t } else { 0.0 };
+      } else {
+        let t = mut_target_pitch + abs_f32(mut_target_yaw);
+        mut_target_pitch = if t < 0.0 { t } else { 0.0 };
+      }
+    }
+    let torso_info = ped_ik_torso_info();
+    let status = ped_ik_move_limb(&ik.torso_orient, mut_target_yaw, mut_target_pitch, &torso_info);
+    if status == ANGLES_SET_TO_MAX {
+      mut_result = false;
+    } else { if status == ANGLES_SET_EXACTLY {
+      ik.flags = ik.flags | GUN_POINTED_SUCCESSFULLY;
+    }}
+  }
+  // FIX_BUGS: axis angle computed from spine bone at.
+  let axisangle = 0.0 - ped_ik_limit_radian_angle(
+    atan2_f32(0.0 - spine_at.y, 0.0 - spine_at.x) - rotation_cur,
+  );
+  let _ = sin_f32(axisangle);
+  let _ = cos_f32(axisangle);
+  // Quaternion torso concatenation performed by animation integration.
+  mut_result
+}
+
+/// CPedIK::PointGunAtPosition.  Arm z is supplied explicitly (component
+/// position of PED_UPPERARMR from the skeleton integration).  Shotguns use
+/// ped position z instead of arm z as in reference.
+pub fn ped_ik_point_gun_at_position(
+  &ik: &PedIK,
+  weapon_type: N32,
+  target: Vec3,
+  ped_pos: Vec3,
+  arm_z: F32,
+  forward_heading: F32,
+  clavicle_right: Vec3,
+  clavicle_up: Vec3,
+  spine_at: Vec3,
+  rotation_cur: F32,
+) -> Bool {
+  let start_z = if weapon_type == 20 or weapon_type == 21 { ped_pos.z } else { arm_z };
+  // WEAPONTYPE_SPAS12_SHOTGUN(20) / STUBBY_SHOTGUN(21): GetPosition() z.
+  let yaw = ped_ik_radian_angle_between_points(target.x, target.y, ped_pos.x, ped_pos.y);
+  let dx = ped_pos.x - target.x;
+  let dy = ped_pos.y - target.y;
+  let dist2d = (dx * dx + dy * dy).sqrt();
+  let pitch = ped_ik_radian_angle_between_points(target.z, dist2d, start_z, 0.0);
+  ped_ik_point_gun_in_direction(
+    &ik, yaw, pitch, forward_heading, clavicle_right, clavicle_up, spine_at, rotation_cur,
+  )
+}
+
+/// CPedIK::RestoreLookAt.
+pub fn ped_ik_restore_look_at(&ik: &PedIK) -> Bool {
+  let mut_result = false;
+  if ik.head_ignore_rotation {
+    ik.head_ignore_rotation = false;
+  } else {
+    let restore_info = ped_ik_head_restore_info();
+    if ped_ik_move_limb(&ik.head_orient, 0.0, 0.0, &restore_info) == ANGLES_SET_EXACTLY {
+      mut_result = true;
+    }
+  }
+  if (ik.flags & LOOKAROUND_HEAD_ONLY) == 0 {
+    let torso_info = ped_ik_torso_info();
+    let _ = ped_ik_move_limb(&ik.torso_orient, 0.0, 0.0, &torso_info);
+  }
+  mut_result
+}
+
+/// CPedIK::ExtractYawAndPitchWorld.
+pub fn ped_ik_extract_yaw_pitch_world(right: Vec3, up: Vec3) -> (F32, F32) {
+  let f = clamp_f32(up.y, -1.0, 1.0);
+  let mut_yaw = acos_f32(f);
+  if up.x > 0.0 { mut_yaw = 0.0 - mut_yaw; }
+  let f2 = clamp_f32(right.z, -1.0, 1.0);
+  let mut_pitch = acos_f32(f2);
+  if up.z > 0.0 { mut_pitch = 0.0 - mut_pitch; }
+  (mut_yaw, mut_pitch)
+}
+
+/// CPedIK::ExtractYawAndPitchLocal (mat->at, mat->right, mat->up).
+pub fn ped_ik_extract_yaw_pitch_local(at: Vec3, right: Vec3, up: Vec3) -> (F32, F32) {
+  let f = clamp_f32(at.z, -1.0, 1.0);
+  let mut_yaw = acos_f32(f);
+  if at.y > 0.0 { mut_yaw = 0.0 - mut_yaw; }
+  let f2 = clamp_f32(right.x, -1.0, 1.0);
+  let mut_pitch = acos_f32(f2);
+  if up.x > 0.0 { mut_pitch = 0.0 - mut_pitch; }
+  (mut_yaw, mut_pitch)
+}
+
+/// CPedIK::GetComponentPosition hook: caller supplies component matrix pos.
+pub fn ped_ik_component_position(pos: Vec3) -> Vec3 { pos }
+
+pub fn ped_ik_set_flag(&ik: &PedIK, flag: N32, on: Bool) {
+  if on { ik.flags = ik.flags | flag; }
+  else { ik.flags = ik.flags & (0xFFFFFFFF - flag); }
+}
+pub fn ped_ik_get_flag(&ik: &PedIK, flag: N32) -> Bool {
+  (ik.flags & flag) != 0
+}

@@ -1,0 +1,1196 @@
+/// reVC `peds/Population.cpp` / `Population.h` port: population counters/caps,
+/// `PEDGRP.DAT` parser, civilian occupation selection (rain/sunbather rules,
+/// couples), gang/cop occupation selection, `AddPed`/`AddPedInCar` constructors,
+/// spawn-decision selection, model predicate tables (male/female/sunbather/
+/// solicit/stripper), creation distance multiplier and spawn placement math.
+///
+/// Global `CPopulation::ms_*` state becomes an owned `Population` record;
+/// CGeneral random becomes explicit `PedRng`; `CPedModelInfo` metadata is
+/// supplied by an owned `PedModelMetaDB`; world/path/camera/streaming queries
+/// that remain deferred are explicit `PopulationSpawnDecision` outputs and
+/// documented hooks (path coordinate generation, obstacle clearance, ground
+/// Z, ped/vehicle pools).
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_f32, parse_i32};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_2d,
+  sin_f32, cos_f32, TWO_PI, PI,
+};
+use #revc::peds::ped::{
+  Ped, PedRng, ped_new, ped_rng_next, ped_rng_range_i32, ped_rng_range_f32,
+  ped_pos, ped_set_pos, ped_set_orientation, ped_set_die, ped_set_ped_state,
+  ped_set_dead, ped_give_weapon, ped_give_delayed_weapon,
+  ped_set_current_weapon_type, ped_set_current_weapon_slot,
+  ped_clear_weapons, ped_set_look_flag_direction,
+  ped_set_wander_path, ped_set_idle, ped_set_look_flag_entity,
+  PED_DEAD, PED_NONE, PED_WANDER_PATH, PEDMOVE_STILL,
+  OBJECTIVE_NONE, OBJECTIVE_ENTER_CAR_AS_DRIVER, OBJECTIVE_FOLLOW_CHAR_IN_FORMATION,
+  RANDOM_CHAR, MISSION_CHAR, UNK_CHAR,
+  WEAPONTYPE_UNARMED, WEAPONTYPE_COLT45, WEAPONTYPE_NIGHTSTICK,
+  WEAPONTYPE_GOLFCLUB, WEAPONTYPE_TEC9,
+  ped_limit_radian_angle, ped_node_heading_from_vector,
+};
+use #revc::peds::ped_type::{
+  PedTypeTable,
+  PEDTYPE_PLAYER1, PEDTYPE_PLAYER2, PEDTYPE_PLAYER3, PEDTYPE_PLAYER4,
+  PEDTYPE_CIVMALE, PEDTYPE_CIVFEMALE, PEDTYPE_COP, PEDTYPE_GANG1,
+  PEDTYPE_GANG2, PEDTYPE_GANG3, PEDTYPE_GANG4, PEDTYPE_GANG5,
+  PEDTYPE_GANG6, PEDTYPE_GANG7, PEDTYPE_GANG8, PEDTYPE_GANG9,
+  PEDTYPE_EMERGENCY, PEDTYPE_FIREMAN, PEDTYPE_CRIMINAL,
+  PEDTYPE_UNUSED1, PEDTYPE_PROSTITUTE, PEDTYPE_SPECIAL, PEDTYPE_UNUSED2,
+};
+use #revc::peds::ped_ai::{
+  ped_set_objective_entity, ped_set_objective_timer,
+};
+use #revc::peds::gangs::{
+  GangDB, gang_get_info, gang_get_vehicle_model, gang_choose_ped_model,
+  GANG_SECURITY, NUM_GANGS,
+};
+use #revc::peds::cop_ped::{
+  CopPed, COP_STREET, COP_FBI, COP_SWAT, COP_ARMY, COP_MIAMIVICE,
+  cop_ped_new,
+};
+use #revc::peds::civilian_ped::{
+  CivilianPed, civilian_ped_new, civilian_is_attracted_to,
+};
+use #revc::peds::emergency_ped::{
+  EmergencyPed, emergency_ped_new,
+};
+use #revc::weapons::weapon_info::{
+  WeaponDB, weapon_db_info, WEAPONSLOT_MELEE,
+};
+use #revc::modelinfo::model_info::{
+  ModelInfoStore, model_info_find_by_name,
+};
+use #revc::math::Mat4;
+
+pub const NUMPEDGROUPS: N32 = 67;
+pub const NUMMODELSPERPEDGROUP: N32 = 16;
+pub const DEFAULT_MAX_NUMBER_OF_PEDS: I32 = +25;
+pub const DEFAULT_MAX_NUMBER_OF_PEDS_INTERIOR: I32 = +40;
+pub const MIN_CREATION_DIST: F32 = 40.0;
+pub const CREATION_RANGE: F32 = 10.0;
+pub const OFFSCREEN_CREATION_MULT: F32 = 0.5;
+pub const PED_REMOVE_DIST: F32 = 51.0;
+pub const PED_REMOVE_DIST_SPECIAL: F32 = 66.0;
+
+// ModelIndices.h ped/vehicle constants used by CPopulation.
+pub const MI_PLAYER: I32 = +0;
+pub const MI_COP: I32 = +1;
+pub const MI_SWAT: I32 = +2;
+pub const MI_FBI: I32 = +3;
+pub const MI_ARMY: I32 = +4;
+pub const MI_MEDIC: I32 = +5;
+pub const MI_FIREMAN: I32 = +6;
+pub const MI_MALE01: I32 = +7;
+pub const MI_HFYST: I32 = +9;
+pub const MI_HFOST: I32 = +10;
+pub const MI_HMYST: I32 = +11;
+pub const MI_HMOST: I32 = +12;
+pub const MI_HFYRI: I32 = +13;
+pub const MI_HFORI: I32 = +14;
+pub const MI_HMYRI: I32 = +15;
+pub const MI_HMORI: I32 = +16;
+pub const MI_HFYBE: I32 = +17;
+pub const MI_HFOBE: I32 = +18;
+pub const MI_HMYBE: I32 = +19;
+pub const MI_HMOBE: I32 = +20;
+pub const MI_HFYBU: I32 = +21;
+pub const MI_HFYMD: I32 = +22;
+pub const MI_HFYCG: I32 = +23;
+pub const MI_HFYPR: I32 = +24;
+pub const MI_HFOTR: I32 = +25;
+pub const MI_HMOTR: I32 = +26;
+pub const MI_HMYAP: I32 = +27;
+pub const MI_HMOCA: I32 = +28;
+pub const MI_TAXI_D: I32 = +28;
+pub const MI_BMODK: I32 = +29;
+pub const MI_BMYKR: I32 = +30;
+pub const MI_BFYST: I32 = +31;
+pub const MI_BFOST: I32 = +32;
+pub const MI_BMYST: I32 = +33;
+pub const MI_BMOST: I32 = +34;
+pub const MI_BFYRI: I32 = +35;
+pub const MI_BFORI: I32 = +36;
+pub const MI_BMYRI: I32 = +37;
+pub const MI_BFYBE: I32 = +38;
+pub const MI_BMYBE: I32 = +39;
+pub const MI_BFOBE: I32 = +40;
+pub const MI_BMOBE: I32 = +41;
+pub const MI_BMYBU: I32 = +42;
+pub const MI_BFYPR: I32 = +43;
+pub const MI_BFOTR: I32 = +44;
+pub const MI_BMOTR: I32 = +45;
+pub const MI_BMYPI: I32 = +46;
+pub const MI_BMYBB: I32 = +47;
+pub const MI_WMYCR: I32 = +48;
+pub const MI_WFYST: I32 = +49;
+pub const MI_WFOST: I32 = +50;
+pub const MI_WMYST: I32 = +51;
+pub const MI_WMOST: I32 = +52;
+pub const MI_WFYRI: I32 = +53;
+pub const MI_WFORI: I32 = +54;
+pub const MI_WMYRI: I32 = +55;
+pub const MI_WMORI: I32 = +56;
+pub const MI_WFYBE: I32 = +57;
+pub const MI_WMYBE: I32 = +58;
+pub const MI_WFOBE: I32 = +59;
+pub const MI_WMOBE: I32 = +60;
+pub const MI_WMYCW: I32 = +61;
+pub const MI_WMYGO: I32 = +62;
+pub const MI_WFOGO: I32 = +63;
+pub const MI_WMOGO: I32 = +64;
+pub const MI_WFYLG: I32 = +65;
+pub const MI_WMYLG: I32 = +66;
+pub const MI_WFYBU: I32 = +67;
+pub const MI_WMYBU: I32 = +68;
+pub const MI_WMOBU: I32 = +69;
+pub const MI_WFYPR: I32 = +70;
+pub const MI_WFOTR: I32 = +71;
+pub const MI_WMOTR: I32 = +72;
+pub const MI_WMYPI: I32 = +73;
+pub const MI_WMOCA: I32 = +74;
+pub const MI_WFYJG: I32 = +75;
+pub const MI_WMYJG: I32 = +76;
+pub const MI_WFYSK: I32 = +77;
+pub const MI_WMYSK: I32 = +78;
+pub const MI_WFYSH: I32 = +79;
+pub const MI_WFOSH: I32 = +80;
+pub const MI_JFOTO: I32 = +81;
+pub const MI_JMOTO: I32 = +82;
+pub const MI_CHEETAH: I32 = +145;
+pub const MI_LANDSTAL: I32 = +130;
+pub const MI_LAST_VEHICLE: I32 = +236;
+pub const MI_FIRETRUCK: I32 = +137;
+pub const MI_AMBULAN: I32 = +146;
+pub const MI_TAXI: I32 = +150;
+pub const MI_POLICE: I32 = +156;
+pub const MI_ENFORCER: I32 = +157;
+pub const MI_PREDATOR: I32 = +160;
+pub const MI_RHINO: I32 = +162;
+pub const MI_BARRACKS: I32 = +163;
+pub const MI_FBIRANCH: I32 = +220;
+pub const MI_VICECHEE: I32 = +236;
+pub const MI_CUBAN: I32 = +164;
+pub const MI_VOODOO: I32 = +142;
+pub const MI_GANGBUR: I32 = +179;
+pub const MI_ANGEL: I32 = +166;
+pub const MI_CADDY: I32 = +187;
+pub const MI_TAXI_L: I32 = +150;
+pub const MI_AMBULANCE_L: I32 = +146;
+
+pub const PEDSTAT_SKATER: N32 = 37;
+
+// ---------------------------------------------------------------------------
+// PedModelMeta (CPedModelInfo subset needed by population)
+// ---------------------------------------------------------------------------
+
+pub struct* PedModelMeta(pub {
+  valid: Bool,
+  model_id: I32,
+  ped_type: N32,
+  ped_stat_type: N32,
+  anim_group: N32,
+  cars_can_drive: N32,
+  has_rw_object: Bool,
+});
+
+pub struct* PedModelMetaDB(pub { entries: Array[PedModelMeta] });
+
+fn ped_model_meta_default() -> PedModelMeta {
+  PedModelMeta({
+    valid: false, model_id: -1, ped_type: PEDTYPE_CIVMALE,
+    ped_stat_type: 11, // PEDSTAT_STREET_GUY
+    anim_group: 0, cars_can_drive: 0xFFFFFFFF, has_rw_object: true,
+  })
+}
+
+pub fn ped_model_meta_db_new() -> PedModelMetaDB {
+  PedModelMetaDB({ entries: Array::new(300, ped_model_meta_default()) })
+}
+
+pub fn ped_model_meta_set(
+  &db: &PedModelMetaDB,
+  model_id: I32,
+  ped_type: N32,
+  ped_stat_type: N32,
+  anim_group: N32,
+  cars_can_drive: N32,
+  has_rw_object: Bool,
+) {
+  if model_id >= +0 and (model_id as N32) < db.entries.len() {
+    let &m = db.entries.at(model_id as N32).assume();
+    m.valid = true;
+    m.model_id = model_id;
+    m.ped_type = ped_type;
+    m.ped_stat_type = ped_stat_type;
+    m.anim_group = anim_group;
+    m.cars_can_drive = cars_can_drive;
+    m.has_rw_object = has_rw_object;
+    db.entries.at(model_id as N32).assume().* = m;
+  }
+}
+
+pub fn ped_model_meta_get(&db: &PedModelMetaDB, model_id: I32) -> PedModelMeta {
+  if model_id >= +0 and (model_id as N32) < db.entries.len() {
+    db.entries.get(model_id as N32).assume()
+  } else {
+    ped_model_meta_default()
+  }
+}
+
+pub fn ped_model_meta_ped_type(&db: &PedModelMetaDB, model_id: I32) -> N32 {
+  ped_model_meta_get(&db, model_id).ped_type
+}
+pub fn ped_model_meta_has_rw(&db: &PedModelMetaDB, model_id: I32) -> Bool {
+  let m = ped_model_meta_get(&db, model_id);
+  if m.valid { m.has_rw_object } else { true }
+}
+pub fn ped_model_meta_anim_group(&db: &PedModelMetaDB, model_id: I32) -> N32 {
+  ped_model_meta_get(&db, model_id).anim_group
+}
+pub fn ped_model_meta_stat(&db: &PedModelMetaDB, model_id: I32) -> N32 {
+  ped_model_meta_get(&db, model_id).ped_stat_type
+}
+pub fn ped_model_meta_cars_can_drive(&db: &PedModelMetaDB, model_id: I32) -> N32 {
+  ped_model_meta_get(&db, model_id).cars_can_drive
+}
+
+// ---------------------------------------------------------------------------
+// Population state + PEDGRP parsing
+// ---------------------------------------------------------------------------
+
+pub struct* PedGroup(pub { models: Array[I32] });
+
+fn ped_group_default() -> PedGroup {
+  PedGroup({ models: Array::new(NUMMODELSPERPEDGROUP, -1) })
+}
+
+pub struct* Population(pub {
+  ped_groups: Array[PedGroup],
+  give_peds_weapons: Bool,
+  all_random_peds_this_type: I32,
+  ped_density_multiplier: F32,
+  total_mission_peds: N32,
+  max_number_of_peds_in_use: I32,
+  max_number_of_peds_in_use_interior: I32,
+  num_civ_male: N32,
+  num_civ_female: N32,
+  num_cop: N32,
+  zone_change_has_happened: Bool,
+  num_emergency: N32,
+  countdown_to_peds_at_start: I32,
+  num_gang1: N32,
+  num_gang2: N32,
+  total_peds: N32,
+  num_gang3: N32,
+  total_gang_peds: N32,
+  num_gang4: N32,
+  total_civ_peds: N32,
+  num_gang5: N32,
+  num_dummy: N32,
+  num_gang6: N32,
+  num_gang9: N32,
+  num_gang7: N32,
+  num_gang8: N32,
+  total_car_passenger_peds: N32,
+  num_miami_vice_cops: N32,
+  last_selected_civilian_index: N32,
+});
+
+pub fn population_new() -> Population {
+  let groups: Array[PedGroup] = Array::new(NUMPEDGROUPS, ped_group_default());
+  Population({
+    ped_groups: groups,
+    give_peds_weapons: false,
+    all_random_peds_this_type: -1,
+    ped_density_multiplier: 1.0,
+    total_mission_peds: 0,
+    max_number_of_peds_in_use: DEFAULT_MAX_NUMBER_OF_PEDS,
+    max_number_of_peds_in_use_interior: DEFAULT_MAX_NUMBER_OF_PEDS_INTERIOR,
+    num_civ_male: 0, num_civ_female: 0, num_cop: 0,
+    zone_change_has_happened: false,
+    num_emergency: 0,
+    countdown_to_peds_at_start: +2,
+    num_gang1: 0, num_gang2: 0, total_peds: 0, num_gang3: 0,
+    total_gang_peds: 0, num_gang4: 0, total_civ_peds: 0, num_gang5: 0,
+    num_dummy: 0, num_gang6: 0, num_gang9: 0, num_gang7: 0, num_gang8: 0,
+    total_car_passenger_peds: 0, num_miami_vice_cops: 0,
+    last_selected_civilian_index: 0,
+  })
+}
+
+/// CPopulation::Initialise counter reset.
+pub fn population_initialise(&pop: &Population) {
+  pop.num_civ_male = 0;
+  pop.num_civ_female = 0;
+  pop.num_cop = 0;
+  pop.num_emergency = 0;
+  pop.num_gang1 = 0;
+  pop.num_gang2 = 0;
+  pop.num_gang3 = 0;
+  pop.num_gang4 = 0;
+  pop.num_gang5 = 0;
+  pop.num_gang6 = 0;
+  pop.num_gang7 = 0;
+  pop.num_gang8 = 0;
+  pop.num_gang9 = 0;
+  pop.num_dummy = 0;
+  pop.total_car_passenger_peds = 0;
+  pop.total_civ_peds = 0;
+  pop.total_gang_peds = 0;
+  pop.total_peds = 0;
+  pop.total_mission_peds = 0;
+  pop.countdown_to_peds_at_start = +2;
+  pop.zone_change_has_happened = false;
+  pop.all_random_peds_this_type = -1;
+  pop.ped_density_multiplier = 1.0;
+  pop.last_selected_civilian_index = 0;
+  pop.max_number_of_peds_in_use = DEFAULT_MAX_NUMBER_OF_PEDS;
+  pop.max_number_of_peds_in_use_interior = DEFAULT_MAX_NUMBER_OF_PEDS_INTERIOR;
+}
+
+fn tokenize_pedgrp_line(line: String) -> Array[String] {
+  let out: Array[String] = Array::empty;
+  let cur: List[Char] = [];
+  let done = false;
+  let prev_slash = false;
+  for c in line {
+    if done { } else {
+      let v = c as N32;
+      if prev_slash and v == 47 {
+        // "//" comment: stop line
+        done = true;
+      } else {
+        if v == 44 or v == 9 or v == 32 {
+          if cur.len() > 0 {
+            out.push_back(cur as String);
+            cur = [];
+          }
+        } else {
+          if v == 47 {
+            prev_slash = true;
+          } else {
+            prev_slash = false;
+            cur.push_back(c);
+          }
+        }
+      }
+    }
+  }
+  if !done and cur.len() > 0 {
+    out.push_back(cur as String);
+  }
+  out
+}
+
+/// CPopulation::LoadPedGroups parsing `PEDGRP.DAT` with model-name lookup
+/// through `ModelInfoStore` (unresolved names become -1); lines with 16
+/// tokens advance to the next group.
+pub fn population_load_ped_groups(
+  &pop: &Population,
+  &buf: &Buffer,
+  len: N32,
+  &store: &ModelInfoStore,
+) {
+  let lines = buffer_lines(&buf, len);
+  let mut_group: N32 = 0;
+  let i = 0;
+  while i < lines.len() and mut_group < NUMMODELSPERPEDGROUP * NUMPEDGROUPS {
+    let line = lines.get(i).assume();
+    i += 1;
+    let trimmed = line.trim();
+    if trimmed.len() == 0 or trimmed.starts_with(&"#") { continue; }
+    let tokens = tokenize_pedgrp_line(line);
+    if tokens.len() == 0 { continue; }
+    let group_idx = mut_group / NUMMODELSPERPEDGROUP;
+    let start_idx = mut_group % NUMMODELSPERPEDGROUP;
+    let k = 0;
+    while k < tokens.len() and k < NUMMODELSPERPEDGROUP {
+      let name = tokens.get(k).assume();
+      let model = model_info_find_by_name(&store, name);
+      if group_idx < pop.ped_groups.len() {
+        let &g = pop.ped_groups.at(group_idx).assume();
+        g.models.at(k).assume().* = model;
+      }
+      k += 1;
+    }
+    if tokens.len() == NUMMODELSPERPEDGROUP {
+      mut_group += NUMMODELSPERPEDGROUP;
+    }
+  }
+}
+
+pub fn population_ped_group_model(&pop: &Population, group: N32, idx: N32) -> I32 {
+  if group < pop.ped_groups.len() {
+    let g = pop.ped_groups.get(group).assume();
+    if idx < g.models.len() { return g.models.get(idx).assume(); }
+  }
+  -1
+}
+
+// ---------------------------------------------------------------------------
+// Ped model classification predicates (Population.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn population_is_male(model: I32) -> Bool {
+  model == MI_HMYST or model == MI_HMOST or model == MI_HMYRI or model == MI_HMORI
+    or model == MI_HMYBE or model == MI_HMOBE or model == MI_HMOTR
+    or model == MI_HMYAP or model == MI_HMOCA or model == MI_BMODK
+    or model == MI_BMYKR or model == MI_BMYST or model == MI_BMOST
+    or model == MI_BMYRI or model == MI_BMYBE or model == MI_BMOBE
+    or model == MI_BMYBU or model == MI_BMOTR or model == MI_BMYPI
+    or model == MI_BMYBB or model == MI_WMYCR or model == MI_WMYST
+    or model == MI_WMOST or model == MI_WMYRI or model == MI_WMORI
+    or model == MI_WMYBE or model == MI_WMOBE or model == MI_WMYCW
+    or model == MI_WMYGO or model == MI_WMOGO or model == MI_WMYLG
+    or model == MI_WMYBU or model == MI_WMOBU or model == MI_WMOTR
+    or model == MI_WMYPI or model == MI_WMOCA or model == MI_WMYJG
+    or model == MI_WMYSK
+}
+pub fn population_is_female(model: I32) -> Bool {
+  model == MI_HFYST or model == MI_HFOST or model == MI_HFYRI or model == MI_HFORI
+    or model == MI_HFYBE or model == MI_HFOBE or model == MI_HFYBU
+    or model == MI_HFYMD or model == MI_HFYCG or model == MI_HFYPR
+    or model == MI_HFOTR or model == MI_BFYST or model == MI_BFOST
+    or model == MI_BFYRI or model == MI_BFORI or model == MI_BFYBE
+    or model == MI_BFOBE or model == MI_BFYPR or model == MI_BFOTR
+    or model == MI_WFYST or model == MI_WFOST or model == MI_WFYRI
+    or model == MI_WFORI or model == MI_WFYBE or model == MI_WFOBE
+    or model == MI_WFOGO or model == MI_WFYLG or model == MI_WFYBU
+    or model == MI_WFYPR or model == MI_WFOTR or model == MI_WFYJG
+    or model == MI_WFYSK or model == MI_WFYSH or model == MI_WFOSH
+    or model == MI_JFOTO
+}
+pub fn population_is_sunbather(model: I32) -> Bool {
+  model == MI_HFYBE or model == MI_HFOBE or model == MI_HMYBE or model == MI_HMOBE
+    or model == MI_BFYBE or model == MI_BMYBE or model == MI_BFOBE
+    or model == MI_BMOBE or model == MI_WFYBE or model == MI_WMYBE
+    or model == MI_WFOBE or model == MI_WMOBE
+}
+pub fn population_can_jeer_at_stripper(model: I32) -> Bool {
+  model == MI_WMOBE or model == MI_WMYBE or model == MI_WMOST or model == MI_BMYBB
+}
+pub fn population_can_solicit_player_in_car(model: I32) -> Bool {
+  model == MI_HFYPR or model == MI_BFYPR or model == MI_WFYPR
+}
+pub fn population_can_solicit_player_on_foot(model: I32) -> Bool {
+  model == MI_HFYMD or model == MI_HFYCG or model == MI_BFOTR
+    or model == MI_BMOTR or model == MI_WFOTR or model == MI_WMOTR
+}
+pub fn population_is_security_guard(ped_type: N32) -> Bool {
+  ped_type == PEDTYPE_GANG5
+}
+
+// ---------------------------------------------------------------------------
+// Counters / caps / occupations
+// ---------------------------------------------------------------------------
+
+/// CPopulation::UpdatePedCount(ePedType, bool decrease).
+pub fn population_update_ped_count(&pop: &Population, ped_type: N32, decrease: Bool) {
+  if ped_type == PEDTYPE_PLAYER1 or ped_type == 1 or ped_type == 2
+    or ped_type == 3 or ped_type == PEDTYPE_UNUSED1 or ped_type == PEDTYPE_SPECIAL {
+    return;
+  }
+  if ped_type == PEDTYPE_CIVMALE or ped_type == PEDTYPE_CRIMINAL {
+    if decrease { if pop.num_civ_male > 0 { pop.num_civ_male -= 1; } }
+    else { pop.num_civ_male += 1; }
+  } else { if ped_type == PEDTYPE_CIVFEMALE or ped_type == PEDTYPE_PROSTITUTE {
+    if decrease { if pop.num_civ_female > 0 { pop.num_civ_female -= 1; } }
+    else { pop.num_civ_female += 1; }
+  } else { if ped_type == PEDTYPE_COP {
+    if decrease { if pop.num_cop > 0 { pop.num_cop -= 1; } } else { pop.num_cop += 1; }
+  } else { if ped_type == PEDTYPE_GANG1 {
+    if decrease { if pop.num_gang1 > 0 { pop.num_gang1 -= 1; } } else { pop.num_gang1 += 1; }
+  } else { if ped_type == PEDTYPE_GANG2 {
+    if decrease { if pop.num_gang2 > 0 { pop.num_gang2 -= 1; } } else { pop.num_gang2 += 1; }
+  } else { if ped_type == PEDTYPE_GANG3 {
+    if decrease { if pop.num_gang3 > 0 { pop.num_gang3 -= 1; } } else { pop.num_gang3 += 1; }
+  } else { if ped_type == PEDTYPE_GANG4 {
+    if decrease { if pop.num_gang4 > 0 { pop.num_gang4 -= 1; } } else { pop.num_gang4 += 1; }
+  } else { if ped_type == PEDTYPE_GANG5 {
+    if decrease { if pop.num_gang5 > 0 { pop.num_gang5 -= 1; } } else { pop.num_gang5 += 1; }
+  } else { if ped_type == PEDTYPE_GANG6 {
+    if decrease { if pop.num_gang6 > 0 { pop.num_gang6 -= 1; } } else { pop.num_gang6 += 1; }
+  } else { if ped_type == PEDTYPE_GANG7 {
+    if decrease { if pop.num_gang7 > 0 { pop.num_gang7 -= 1; } } else { pop.num_gang7 += 1; }
+  } else { if ped_type == PEDTYPE_GANG8 {
+    if decrease { if pop.num_gang8 > 0 { pop.num_gang8 -= 1; } } else { pop.num_gang8 += 1; }
+  } else { if ped_type == PEDTYPE_GANG9 {
+    if decrease { if pop.num_gang9 > 0 { pop.num_gang9 -= 1; } } else { pop.num_gang9 += 1; }
+  } else { if ped_type == PEDTYPE_EMERGENCY or ped_type == PEDTYPE_FIREMAN {
+    if decrease { if pop.num_emergency > 0 { pop.num_emergency -= 1; } }
+    else { pop.num_emergency += 1; }
+  } else { if ped_type == PEDTYPE_UNUSED2 {
+    if decrease { if pop.num_dummy > 0 { pop.num_dummy -= 1; } } else { pop.num_dummy += 1; }
+  }}}}}}}}}}}}}}
+}
+
+pub fn population_update_totals(&pop: &Population) {
+  pop.total_civ_peds = pop.num_civ_female + pop.num_civ_male;
+  pop.total_gang_peds = pop.num_gang9 + pop.num_gang8 + pop.num_gang7
+    + pop.num_gang6 + pop.num_gang5 + pop.num_gang4 + pop.num_gang3
+    + pop.num_gang2 + pop.num_gang1;
+  pop.total_peds = pop.num_dummy + pop.num_emergency + pop.num_cop
+    + pop.total_gang_peds + pop.num_civ_female + pop.num_civ_male;
+  pop.total_peds = pop.total_peds - pop.total_car_passenger_peds;
+}
+
+/// CPopulation::PedCreationDistMultiplier.
+pub fn population_ped_creation_dist_multiplier(has_player_vehicle: Bool, veh_speed_2d: F32) -> F32 {
+  if !has_player_vehicle { return 1.0; }
+  let v = veh_speed_2d - 0.1 + 1.0;
+  if v < 1.0 { 1.0 } else { if v > 1.5 { 1.5 } else { v } }
+}
+
+/// CPopulation::ChooseCivilianOccupation.
+pub fn population_choose_civilian_occupation(
+  &pop: &Population,
+  group: N32,
+  rain: F32,
+  &rng: &PedRng,
+) -> I32 {
+  let mut_last: I32 = -1;
+  if rain > 0.1 {
+    let i = 0;
+    let mut_found = false;
+    while i < 8 and !mut_found {
+      pop.last_selected_civilian_index = ped_rng_range_i32(&rng, +0, NUMMODELSPERPEDGROUP as I32) as N32;
+      let sel_idx = pop.last_selected_civilian_index;
+      mut_last = population_ped_group_model(&pop, group, sel_idx);
+      if !population_is_sunbather(mut_last) { mut_found = true; }
+      i += 1;
+    }
+  } else {
+    pop.last_selected_civilian_index = ped_rng_range_i32(&rng, +0, NUMMODELSPERPEDGROUP as I32) as N32;
+    let sel_idx2 = pop.last_selected_civilian_index;
+    mut_last = population_ped_group_model(&pop, group, sel_idx2);
+  }
+  mut_last
+}
+
+/// CPopulation::ChooseNextCivilianOccupation.
+pub fn population_choose_next_civilian_occupation(
+  &pop: &Population,
+  group: N32,
+  rain: F32,
+  &rng: &PedRng,
+) -> I32 {
+  let mut_last: I32 = -1;
+  if rain > 0.1 {
+    let i = 0;
+    let mut_found = false;
+    while i < NUMMODELSPERPEDGROUP and !mut_found {
+      pop.last_selected_civilian_index += 1;
+      if pop.last_selected_civilian_index >= NUMMODELSPERPEDGROUP {
+        pop.last_selected_civilian_index = 0;
+      }
+      let sel_idx = pop.last_selected_civilian_index;
+      mut_last = population_ped_group_model(&pop, group, sel_idx);
+      if !population_is_sunbather(mut_last) { mut_found = true; }
+      i += 1;
+    }
+  } else {
+    pop.last_selected_civilian_index += 1;
+    if pop.last_selected_civilian_index >= NUMMODELSPERPEDGROUP {
+      pop.last_selected_civilian_index = 0;
+    }
+    let sel_idx4 = pop.last_selected_civilian_index;
+    mut_last = population_ped_group_model(&pop, group, sel_idx4);
+  }
+  mut_last
+}
+
+/// CPopulation::ChoosePolicePedOccupation.
+pub fn population_choose_police_ped_occupation(&rng: &PedRng) -> N32 {
+  let _ = ped_rng_next(&rng);
+  COP_STREET
+}
+
+/// CPopulation::ChooseGangOccupation.
+pub fn population_choose_gang_occupation(
+  gang_id: I32,
+  &gangs: &GangDB,
+  &rng: &PedRng,
+) -> I32 {
+  gang_choose_ped_model(&gangs, gang_id, &rng)
+}
+
+/// CPopulation::ComputeRandomisedGangSize: GetRandomNumberInRange(3,6) -> 3..5.
+pub fn population_compute_randomised_gang_size(&rng: &PedRng) -> I32 {
+  ped_rng_range_i32(&rng, +3, +6)
+}
+
+/// CPopulation::ChooseCivilianCoupleOccupations.  Uses `PedModelMetaDB`
+/// (pedType/animGroup/pedStatType) in place of CPedModelInfo globals.
+pub fn population_choose_civilian_couple_occupations(
+  &pop: &Population,
+  group: N32,
+  &meta: &PedModelMetaDB,
+  &rng: &PedRng,
+) -> (I32, I32) {
+  let mut_man: I32 = -1;
+  let mut_woman: I32 = -1;
+  let i = 0;
+  let mut_done = false;
+  while i < 8 and !mut_done {
+    if mut_man > +0 { mut_done = true; } else {
+      let idx = ped_rng_range_i32(&rng, +0, NUMMODELSPERPEDGROUP as I32) as N32;
+      let model = population_ped_group_model(&pop, group, idx);
+      if mut_man < +0 and population_is_male(model)
+        and ped_model_meta_get(&meta, model).ped_type == PEDTYPE_CIVMALE {
+        mut_man = model;
+      }
+    }
+    i += 1;
+  }
+  if mut_man >= +0 {
+    let mut_model: I32 = -1;
+    let j = 0;
+    while j < NUMMODELSPERPEDGROUP {
+      mut_model = population_ped_group_model(&pop, group, j);
+      if population_is_female(mut_model) {
+        let wmeta = ped_model_meta_get(&meta, mut_model);
+        if wmeta.valid and wmeta.ped_type == PEDTYPE_CIVFEMALE {
+          let mmeta = ped_model_meta_get(&meta, mut_man);
+          if mmeta.valid {
+            if mmeta.anim_group == wmeta.anim_group {
+              let both_skater = mmeta.ped_stat_type == PEDSTAT_SKATER
+                and wmeta.ped_stat_type == PEDSTAT_SKATER;
+              let neither = mmeta.ped_stat_type != PEDSTAT_SKATER
+                and wmeta.ped_stat_type != PEDSTAT_SKATER;
+              if both_skater or neither { break; }
+            }
+          }
+        }
+      }
+      j += 1;
+    }
+    mut_woman = mut_model;
+  }
+  (mut_man, mut_woman)
+}
+
+// ---------------------------------------------------------------------------
+// Spawn decision (AddToPopulation selection)
+// ---------------------------------------------------------------------------
+
+pub struct* PopulationZoneInfo(pub {
+  ped_density: F32,
+  car_density: F32,
+  cop_ped_threshold: N32,
+  gang_ped_threshold: Array[N32],
+  ped_group: N32,
+});
+
+pub fn population_zone_info_empty() -> PopulationZoneInfo {
+  PopulationZoneInfo({
+    ped_density: 0.0, car_density: 0.0, cop_ped_threshold: 0,
+    gang_ped_threshold: Array::new(NUM_GANGS, 0), ped_group: 0,
+  })
+}
+
+pub struct* PopulationPlayerCtx(pub {
+  has_player_vehicle: Bool,
+  player_in_vehicle: Bool,
+  player_vehicle_is_taxi: Bool,
+  road_density: F32,
+  traffic_multiplier: F32,
+  wanted_level: N32,
+  max_cops: N32,
+  num_law_enforcer_cars: I32,
+  num_random_cars: I32,
+  num_firetrucks_on_duty: I32,
+  num_ambulances_on_duty: I32,
+  num_parked_cars: I32,
+  num_mission_cars: I32,
+  max_number_of_cars_in_use: I32,
+  max_law_enforcer_vehicles: I32,
+  car_density_multiplier: F32,
+});
+
+pub fn population_player_ctx_empty() -> PopulationPlayerCtx {
+  PopulationPlayerCtx({
+    has_player_vehicle: false, player_in_vehicle: false,
+    player_vehicle_is_taxi: false, road_density: 1.0,
+    traffic_multiplier: 1.0, wanted_level: 0, max_cops: 0,
+    num_law_enforcer_cars: +0, num_random_cars: +0,
+    num_firetrucks_on_duty: +0, num_ambulances_on_duty: +0,
+    num_parked_cars: +0, num_mission_cars: +0, max_number_of_cars_in_use: +0,
+    max_law_enforcer_vehicles: +0, car_density_multiplier: 1.0,
+  })
+}
+
+pub struct* PopulationWorldCtx(pub {
+  interior: Bool,
+  area_mall: Bool,
+  rain: F32,
+  frenzy_on_going: Bool,
+  player_on_mission: Bool,
+  ped_number_multiplier: F32,
+  camera_visible: Bool,
+});
+
+pub struct* PopulationSpawnDecision(pub {
+  has_spawn: Bool,
+  kind: N32,            // 0 none, 1 single/couple, 2 gang group, 3 couple, 4 mall group
+  ped_type: N32,
+  model: I32,
+  ped_amount: I32,
+  is_couple: Bool,
+  man_model: I32,
+  woman_model: I32,
+  is_security_guard: Bool,
+  force_adding_cop: Bool,
+  add_cop: Bool,
+  path_min_dist: F32,
+  path_max_dist: F32,
+  ped_creation_dist_multiplier: F32,
+});
+
+pub fn population_spawn_decision_none() -> PopulationSpawnDecision {
+  PopulationSpawnDecision({
+    has_spawn: false, kind: 0, ped_type: PEDTYPE_CIVMALE, model: -1,
+    ped_amount: +0, is_couple: false, man_model: -1, woman_model: -1,
+    is_security_guard: false, force_adding_cop: false, add_cop: false,
+    path_min_dist: 0.0, path_max_dist: 0.0, ped_creation_dist_multiplier: 1.0,
+  })
+}
+
+/// CPopulation::AddToPopulation selection up to path coordinate generation.
+/// Exact thresholds/caps/densities/gang/couple/cop selection are ported; the
+/// path-finder spawn coords query and spawning are the caller's next step.
+pub fn population_add_to_population_decision(
+  &pop: &Population,
+  &zone: &PopulationZoneInfo,
+  &player: &PopulationPlayerCtx,
+  &world: &PopulationWorldCtx,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &rng: &PedRng,
+) -> PopulationSpawnDecision {
+  let d = population_spawn_decision_none();
+  let mut_min_dist = MIN_CREATION_DIST;
+  let mut_max_dist = MIN_CREATION_DIST + CREATION_RANGE;
+  let mut_add_cop = false;
+  let mut_force_adding_cop = false;
+  let pcdm = population_ped_creation_dist_multiplier(player.has_player_vehicle, 0.0);
+  if player.wanted_level > 2 {
+    if !world.interior and (ped_rng_next(&rng) % 32) == 0 and player.has_player_vehicle {
+      mut_force_adding_cop = true;
+    }
+    let max_cops = if world.interior {
+      (player.max_cops as F32 * 1.6) as N32
+    } else { player.max_cops };
+    let car_count = player.num_firetrucks_on_duty + player.num_ambulances_on_duty
+      + player.num_parked_cars + player.num_mission_cars
+      + player.num_law_enforcer_cars + player.num_random_cars;
+    let condition = !player.player_in_vehicle
+      and (player.num_law_enforcer_cars >= player.max_law_enforcer_vehicles
+        or player.num_random_cars as F32 >= player.traffic_multiplier * player.car_density_multiplier
+        or car_count >= player.max_number_of_cars_in_use)
+      or mut_force_adding_cop;
+    if (pop.num_cop < max_cops or mut_force_adding_cop) and condition {
+      mut_add_cop = true;
+      mut_min_dist = pcdm * MIN_CREATION_DIST;
+      mut_max_dist = pcdm * (MIN_CREATION_DIST + CREATION_RANGE);
+    }
+  }
+  let mut_mission_and_weather_mult = 0.0 - 0.8 * world.rain.sqrt() + 1.0;
+  if world.player_on_mission and player.has_player_vehicle and player.player_vehicle_is_taxi {
+    mut_mission_and_weather_mult = 1.0;
+  }
+  if world.frenzy_on_going { mut_mission_and_weather_mult = 1.0; }
+  let selected_max_peds = if world.interior {
+    pop.max_number_of_peds_in_use_interior
+  } else { pop.max_number_of_peds_in_use };
+  let mut_max_possible = (zone.ped_density + zone.car_density) * player.road_density
+    * pop.ped_density_multiplier
+    * (if world.frenzy_on_going { 1.0 } else { world.ped_number_multiplier })
+    * mut_mission_and_weather_mult;
+  if mut_max_possible > selected_max_peds as F32 { mut_max_possible = selected_max_peds as F32; }
+  if !((pop.total_peds as F32) < mut_max_possible or mut_add_cop) {
+    return d;
+  }
+  let decision_threshold = ped_rng_range_i32(&rng, +0, +1000);
+  let mut_ped_type: N32 = PEDTYPE_CIVMALE;
+  let mut_model: I32 = -1;
+  let mut_security = false;
+  let mut_is_couple = false;
+  let mut_man: I32 = -1;
+  let mut_woman: I32 = -1;
+  if decision_threshold < (zone.cop_ped_threshold as I32) or mut_add_cop {
+    mut_ped_type = PEDTYPE_COP;
+    mut_model = population_choose_police_ped_occupation(&rng) as I32;
+  } else {
+    let mut_gang_idx: I32 = +0;
+    while mut_gang_idx < (NUM_GANGS as I32) {
+      if decision_threshold < zone.gang_ped_threshold.get(mut_gang_idx as N32).assume() as I32 {
+        break;
+      }
+      mut_gang_idx += +1;
+    }
+    if mut_gang_idx == (NUM_GANGS as I32) {
+      if ped_rng_range_f32(&rng, 0.0, 1.0) <= 0.95 {
+        mut_model = population_choose_civilian_occupation(&pop, zone.ped_group, world.rain, &rng);
+        if mut_model < +0 { return d; }
+        mut_ped_type = ped_model_meta_ped_type(&meta, mut_model);
+      } else {
+        let couple = population_choose_civilian_couple_occupations(
+          &pop, zone.ped_group, &meta, &rng,
+        );
+        mut_man = couple.0;
+        mut_woman = couple.1;
+        if mut_man < +0 or mut_woman < +0 { return d; }
+        mut_is_couple = true;
+        mut_ped_type = ped_model_meta_ped_type(&meta, mut_woman);
+      }
+    } else {
+      mut_ped_type = PEDTYPE_GANG1 + (mut_gang_idx as N32);
+      if population_is_security_guard(mut_ped_type) {
+        mut_security = true;
+        mut_model = population_choose_gang_occupation(mut_gang_idx, &gangs, &rng);
+        if mut_model < +0 { return d; }
+        mut_ped_type = ped_model_meta_ped_type(&meta, mut_model);
+      }
+    }
+  }
+  if !mut_add_cop and pop.all_random_peds_this_type > (PEDTYPE_PLAYER1 as I32) {
+    mut_ped_type = pop.all_random_peds_this_type as N32;
+  }
+  let mut_ped_amount: I32 = +1;
+  let is_gang = mut_ped_type >= PEDTYPE_GANG1 and mut_ped_type <= PEDTYPE_GANG9
+    and !mut_security;
+  if is_gang {
+    mut_min_dist += 30.0;
+    mut_max_dist += 30.0;
+    mut_ped_amount = population_compute_randomised_gang_size(&rng);
+  }
+  d.has_spawn = true;
+  d.ped_type = mut_ped_type;
+  d.model = mut_model;
+  d.ped_amount = mut_ped_amount;
+  d.is_couple = mut_is_couple;
+  d.man_model = mut_man;
+  d.woman_model = mut_woman;
+  d.is_security_guard = mut_security;
+  d.force_adding_cop = mut_force_adding_cop;
+  d.add_cop = mut_add_cop;
+  d.path_min_dist = mut_min_dist;
+  d.path_max_dist = mut_max_dist;
+  d.ped_creation_dist_multiplier = pcdm;
+  d.kind = if mut_is_couple { 3 }
+    else { if is_gang { 2 }
+    else { if world.area_mall and (mut_ped_type == PEDTYPE_CIVMALE
+      or mut_ped_type == PEDTYPE_CIVFEMALE or mut_ped_type == PEDTYPE_CRIMINAL) { 4 }
+    else { 1 }}};
+  d
+}
+
+// ---------------------------------------------------------------------------
+// AddPed / AddPedInCar
+// ---------------------------------------------------------------------------
+
+/// CPopulation::AddPed.  Constructs the matching ped variant (civilian/cop/
+/// gang/emergency/criminal/prostitute) with weapons/delayed weapon rules and
+/// returns it; World::Add is the caller's integration step.
+pub fn population_add_ped(
+  &pop: &Population,
+  ped_type: N32,
+  mi_or_cop_type: N32,
+  coors: Vec3,
+  modifier: I32,
+  seed: N32,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &db: &WeaponDB,
+  &is_car_or_bike: &Array[Bool],
+  &rng: &PedRng,
+) -> Option[Ped] {
+  if ped_type == PEDTYPE_CIVMALE or ped_type == PEDTYPE_CIVFEMALE {
+    let c = civilian_ped_new(
+      ped_type, mi_or_cop_type, seed, &types, &is_car_or_bike, &rng,
+    );
+    if pop.give_peds_weapons {
+      let r = ped_rng_next(&rng) & 3;
+      let mut_weapon = WEAPONTYPE_UNARMED;
+      if r == 0 { mut_weapon = WEAPONTYPE_COLT45; }
+      else { if r == 1 { mut_weapon = WEAPONTYPE_NIGHTSTICK; }
+      else { if r == 2 { mut_weapon = WEAPONTYPE_GOLFCLUB; }
+      else { if r == 3 { mut_weapon = WEAPONTYPE_TEC9; }}}}
+      if mut_weapon != WEAPONTYPE_UNARMED {
+        ped_give_delayed_weapon(&c.ped, mut_weapon, 25001);
+        let info = weapon_db_info(&db, mut_weapon);
+        c.ped.pg2.weapons.current_slot = info.weapon_slot;
+      }
+    }
+    return Some(c.ped);
+  } else { if ped_type == PEDTYPE_COP {
+    let c = cop_ped_new(mi_or_cop_type, modifier, seed, &types, &db);
+    return Some(c.ped);
+  } else { if ped_type >= PEDTYPE_GANG1 and ped_type <= PEDTYPE_GANG9 {
+    let c = civilian_ped_new(
+      ped_type, mi_or_cop_type, seed, &types, &is_car_or_bike, &rng,
+    );
+    let r = ped_rng_range_i32(&rng, +0, +100);
+    let gang_idx = (ped_type - PEDTYPE_GANG1) as I32;
+    let mut_weapon = if r >= +50 {
+      gang_get_info(&gangs, gang_idx).weapon2
+    } else {
+      gang_get_info(&gangs, gang_idx).weapon1
+    };
+    if mut_weapon != WEAPONTYPE_UNARMED {
+      ped_give_delayed_weapon(&c.ped, mut_weapon, 25001);
+      let info = weapon_db_info(&db, mut_weapon);
+      c.ped.pg2.weapons.current_slot = info.weapon_slot;
+    }
+    return Some(c.ped);
+  } else { if ped_type == PEDTYPE_EMERGENCY or ped_type == PEDTYPE_FIREMAN {
+    let e = emergency_ped_new(ped_type, seed, &types);
+    return Some(e.ped);
+  } else { if ped_type == PEDTYPE_CRIMINAL or ped_type == PEDTYPE_PROSTITUTE {
+    let c = civilian_ped_new(
+      ped_type, mi_or_cop_type, seed, &types, &is_car_or_bike, &rng,
+    );
+    return Some(c.ped);
+  }}}}}
+  None()
+}
+
+pub struct* PopulationPedResult(pub {
+  found: Bool,
+  ped: Ped,
+  miami_vice_index: I32,
+  model: I32,
+  ped_type: N32,
+});
+
+/// CPopulation::AddPedInCar.  Selects occupation/model from vehicle model,
+/// gang vehicle mapping, taxi/law-enforcement special cases and civilian
+/// `carsCanDrive` loop; returns the constructed ped plus Miami Vice index.
+pub fn population_add_ped_in_car(
+  &pop: &Population,
+  car_model: I32,
+  is_driver: Bool,
+  is_law_enforcer_vehicle: Bool,
+  is_taxi: Bool,
+  vehicle_class: N32,
+  seat_restricts_model: Bool,
+  zone_group: N32,
+  rain: F32,
+  miami_vice_cycle: I32,
+  seed: N32,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &db: &WeaponDB,
+  &is_car_or_bike: &Array[Bool],
+  &rng: &PedRng,
+) -> PopulationPedResult {
+  let mut_preferred: I32 = MI_MALE01;
+  let mut_ped_type: N32 = PEDTYPE_CIVMALE;
+  let mut_miami_index: I32 = +0;
+  let mut_im_sure_loaded = true;
+  if car_model == MI_FIRETRUCK {
+    mut_preferred = +0;
+    mut_ped_type = PEDTYPE_FIREMAN;
+  } else { if car_model == MI_AMBULAN {
+    mut_preferred = +0;
+    mut_ped_type = PEDTYPE_EMERGENCY;
+  } else { if car_model == MI_POLICE or car_model == MI_PREDATOR {
+    mut_preferred = COP_STREET as I32;
+    mut_ped_type = PEDTYPE_COP;
+  } else { if car_model == MI_ENFORCER {
+    mut_preferred = COP_SWAT as I32;
+    mut_ped_type = PEDTYPE_COP;
+  } else { if car_model == MI_RHINO or car_model == MI_BARRACKS {
+    mut_preferred = COP_ARMY as I32;
+    mut_ped_type = PEDTYPE_COP;
+  } else { if car_model == MI_FBIRANCH {
+    mut_preferred = COP_FBI as I32;
+    mut_ped_type = PEDTYPE_COP;
+  } else {
+    let mut_handled = false;
+    if is_taxi and is_driver {
+      mut_ped_type = PEDTYPE_CIVMALE;
+      mut_preferred = MI_TAXI_D;
+      mut_handled = true;
+    } else { if car_model == MI_VICECHEE and is_law_enforcer_vehicle {
+      mut_preferred = COP_MIAMIVICE as I32;
+      mut_ped_type = PEDTYPE_COP;
+      let vc = miami_vice_cycle;
+      mut_miami_index = if is_driver { +2 * vc } else { +2 * vc + +1 };
+      mut_handled = true;
+    }}
+    if !mut_handled {
+      let mut_gang_of_ped: I32 = +0;
+      mut_im_sure_loaded = false;
+      while mut_gang_of_ped < (NUM_GANGS as I32)
+        and gang_get_vehicle_model(&gangs, mut_gang_of_ped) != car_model {
+        mut_gang_of_ped += +1;
+      }
+      if mut_gang_of_ped < (NUM_GANGS as I32) {
+        mut_ped_type = PEDTYPE_GANG1 + (mut_gang_of_ped as N32);
+        mut_preferred = population_choose_gang_occupation(
+          mut_gang_of_ped, &gangs, &rng,
+        );
+      } else {
+        mut_preferred = population_choose_civilian_occupation(
+          &pop, zone_group, rain, &rng,
+        );
+        let mut_i: I32 = +15;
+        while mut_i >= +0 {
+          let has_rw = ped_model_meta_has_rw(&meta, mut_preferred);
+          let can_drive = if seat_restricts_model { false }
+            else {
+              let cars = ped_model_meta_cars_can_drive(&meta, mut_preferred);
+              (cars & ((1 as N32) << vehicle_class)) != 0
+            };
+          if has_rw and can_drive { break; }
+          mut_preferred = population_choose_next_civilian_occupation(
+            &pop, zone_group, rain, &rng,
+          );
+          mut_i -= +1;
+        }
+        if mut_i == -1 { mut_preferred = MI_MALE01; }
+        mut_ped_type = ped_model_meta_ped_type(&meta, mut_preferred);
+      }
+    }
+  }}}}}}
+  if !mut_im_sure_loaded and !ped_model_meta_has_rw(&meta, mut_preferred) {
+    mut_preferred = MI_MALE01;
+    mut_ped_type = ped_model_meta_ped_type(&meta, mut_preferred);
+  }
+  let mut_result = PopulationPedResult({
+    found: false, ped: ped_new(PEDTYPE_CIVMALE, seed, &types),
+    miami_vice_index: mut_miami_index, model: mut_preferred, ped_type: mut_ped_type,
+  });
+  match population_add_ped(
+    &pop, mut_ped_type, mut_preferred as N32, vec3(0.0, 0.0, 0.0), mut_miami_index,
+    seed, &types, &gangs, &db, &is_car_or_bike, &rng,
+  ) {
+    Some(p) {
+      p.physical.entity.uses_collision = false;
+      if p.pg2.weapons.weapon_type != WEAPONTYPE_UNARMED {
+        p.weapon_model = -1;
+        p.pg2.wep_model_id = -1;
+      }
+      mut_result.found = true;
+      mut_result.ped = p;
+    }
+    None() { }
+  }
+  mut_result
+}
+
+/// CPopulation::AddDeadPedInFrontOfCar.  Explicit checks replace camera,
+  /// ground, world-clearance and collision-model queries; returns constructed
+/// dead ped when all checks pass.
+pub fn population_add_dead_ped_in_front_of_car(
+  &pop: &Population,
+  pos: Vec3,
+  camera_visible: Bool,
+  player_pos: Vec3,
+  ped_creation_mult: F32,
+  ground_found: Bool,
+  ground_z: F32,
+  model_present: Bool,
+  position_clear: Bool,
+  collision_overlap: Bool,
+  seed: N32,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &db: &WeaponDB,
+  &is_car_or_bike: &Array[Bool],
+  &rng: &PedRng,
+) -> Option[Ped] {
+  if camera_visible and MIN_CREATION_DIST * ped_creation_mult
+    > vec3_length_2d(vec3_sub(pos, player_pos)) {
+    return None();
+  }
+  if !ground_found { return None(); }
+  let mut_z = ground_z + 1.0;
+  if mut_z < pos.z { mut_z = pos.z; }
+  if !model_present { return None(); }
+  let ped_pos_use = vec3(pos.x, pos.y, mut_z);
+  let ped_opt = population_add_ped(
+    &pop, PEDTYPE_CIVMALE, MI_MALE01 as N32, ped_pos_use, +0, seed,
+    &types, &gangs, &db, &is_car_or_bike, &rng,
+  );
+  match ped_opt {
+    Some(p) {
+      let _ = ped_set_die(&p, 0xFFFFFFFF, 4.0, 0.0, 0);
+      p.ped_money = 0;
+      p.pg0.dead_ped_in_front_of_car = true;
+      if !position_clear or collision_overlap {
+        return None();
+      }
+      Some(p)
+    }
+    None() { None() }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Placement math (world-validation integration deferred)
+// ---------------------------------------------------------------------------
+
+/// CPopulation::PlaceGangMembersInCircle circle-sector math and random
+/// offset positions (before ground/obstacle/LOS checks).
+pub fn population_gang_circle_positions(
+  ped_amount: I32,
+  coors: Vec3,
+  &rng: &PedRng,
+) -> Array[Vec3] {
+  let out: Array[Vec3] = Array::empty;
+  if ped_amount < +2 { return out; }
+  let circle_sector = TWO_PI / (ped_amount as F32);
+  let denom = 1.0 - cos_f32(circle_sector);
+  let mut_circle_r = if denom > 0.0 { (0.5 / denom).sqrt() } else { 0.0 };
+  let i: I32 = +0;
+  while i < ped_amount {
+    let angle_mult = (i as F32) + ped_rng_range_f32(&rng, -0.2, 0.2);
+    let random_r = mut_circle_r
+      + ped_rng_range_f32(&rng, -0.2, 0.2) * mut_circle_r;
+    let x_off = random_r * cos_f32(angle_mult * circle_sector);
+    let y_off = random_r * sin_f32(angle_mult * circle_sector);
+    out.push_back(vec3(coors.x + x_off, coors.y + y_off, coors.z));
+    i += +1;
+  }
+  out
+}
+
+/// CPopulation::PlaceGangMembers formation offsets (1..ped_amount around
+/// leader): reference starts leader at coors and members offset by random
+/// 0.75*i.. etc.  Returns member offsets (excluding leader index 0).
+pub fn population_gang_formation_offsets(ped_amount: I32, &rng: &PedRng) -> Array[Vec3] {
+  let out: Array[Vec3] = Array::empty;
+  let i: I32 = +1;
+  while i < ped_amount {
+    let offset_min = (i as F32) * 0.75;
+    let offset_max = (((i as F32) + 1.0)) * 0.75 - offset_min;
+    let mut_x = ped_rng_range_f32(&rng, offset_min, offset_min + offset_max);
+    let mut_y = ped_rng_range_f32(&rng, offset_min, offset_min + offset_max);
+    if (ped_rng_next(&rng) & 1) != 0 { mut_x = 0.0 - mut_x; }
+    if (ped_rng_next(&rng) & 1) != 0 { mut_y = 0.0 - mut_y; }
+    out.push_back(vec3(mut_x, mut_y, 0.0));
+    i += +1;
+  }
+  out
+}
+
+/// CPopulation::PlaceGangMembers random formation-vs-circle choice threshold.
+pub fn population_choose_gang_formation_kind(&rng: &PedRng) -> N32 {
+  if ped_rng_range_f32(&rng, 0.0, 1.0) < 0.333 { 1 } else { 2 }
+}
+
+pub fn population_set_countdown(&pop: &Population, v: I32) { pop.countdown_to_peds_at_start = v; }
+pub fn population_decrement_countdown(&pop: &Population) -> I32 {
+  if pop.countdown_to_peds_at_start != +0 {
+    pop.countdown_to_peds_at_start -= +1;
+  }
+  pop.countdown_to_peds_at_start
+}
