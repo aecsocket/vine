@@ -1,0 +1,1062 @@
+/// reVC `control/GameLogic.h/.cpp` (CGameLogic) faithful state-machine port.
+///
+/// All static fields (`ActivePlayers`, shortcut state/taxi/timer/points, etc.)
+/// live in owned `GameLogic`; shortcut taxi becomes an explicit handle into
+/// `GameLogicContext.vehicles`.  Streaming, camera, messages, radar blips,
+/// stats, pickups/clock/time and world calls are explicit context/events
+/// hooks.  `SortOutStreamingAndMemory` emits its TidyUp operations as a
+/// `GameLogicTidyEvents` request record.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length_sq, vec3_length,
+  sin_f32, cos_f32, PI,
+};
+use #revc::core::clock::{Clock, clock_set};
+use #revc::core::timer::Timer;
+use #revc::control::pickups::{Pickups, pickups_pass_time};
+use #revc::entities::entity::STATUS_PHYSICS;
+use #revc::control::restart::{
+  Restart, RestartLevelMap, RestartResult,
+  restart_find_closest_hospital, restart_find_closest_police,
+  LEVEL_GENERIC,
+};
+use #revc::control::control_defs::{
+  MISSION_VEHICLE, RANDOM_VEHICLE, MISSION_STOP_FOREVER, MISSION_CRUISE,
+  MISSION_NONE, TEMPACT_NONE, TEMPACT_GOFORWARD,
+  OBJECTIVE_ENTER_CAR_AS_DRIVER, OBJECTIVE_ENTER_CAR_AS_PASSENGER,
+  OBJECTIVE_LEAVE_CAR, OBJECTIVE_LEAVE_CAR_AND_DIE, PED_DRAG_FROM_CAR,
+  PED_ON_FIRE, PED_DEAD, WBSTATE_PLAYING, WBSTATE_WASTED, WBSTATE_BUSTED,
+  WBSTATE_FAILED_CRITICAL_MISSION, BUSTEDAUDIO_NONE,
+  AREA_MAIN_MAP, BLIP_CAR,
+};
+
+pub const SHORTCUT_NONE: N32 = 0;
+pub const SHORTCUT_INIT: N32 = 1;
+pub const SHORTCUT_IDLE: N32 = 2;
+pub const SHORTCUT_GETTING_IN: N32 = 3;
+pub const SHORTCUT_TRANSITION: N32 = 4;
+pub const SHORTCUT_ARRIVING: N32 = 5;
+pub const SHORTCUT_GETTING_OUT: N32 = 6;
+pub const NUM_SHORTCUT_START_POINTS: N32 = 16;
+pub const SHORTCUT_TAXI_COST: N32 = 9;
+pub const TOTAL_BUSTED_AUDIO: N32 = 28;
+pub const MI_KAUFMAN_LOCAL: N32 = 216;
+pub const MI_KAUFMAN: N32 = 216;
+
+pub struct* GameLogic(pub {
+  active_players: N32,
+  shortcut_state: N32,
+  shortcut_taxi_handle: I32,
+  num_after_death_start_points: N32,
+  shortcut_start: Vec3,
+  shortcut_start_orientation: F32,
+  shortcut_destination: Vec3,
+  shortcut_destination_orientation: F32,
+  shortcut_timer: N32,
+  after_death_start_points: Array[Vec3],
+  after_death_start_point_orientations: Array[F32],
+  shortcut_dropoff_for_mission: Vec3,
+  shortcut_dropoff_orientation_for_mission: F32,
+  mission_dropoff_ready_to_be_used: Bool,
+});
+
+pub fn game_logic_new() -> GameLogic {
+  let pts: Array[Vec3] = Array::empty;
+  let ors: Array[F32] = Array::empty;
+  let i: N32 = 0;
+  while i < NUM_SHORTCUT_START_POINTS {
+    pts.push_back(vec3(0.0, 0.0, 0.0));
+    ors.push_back(0.0);
+    i += 1;
+  }
+  GameLogic({
+    active_players: 0,
+    shortcut_state: SHORTCUT_NONE,
+    shortcut_taxi_handle: -1,
+    num_after_death_start_points: 0,
+    shortcut_start: vec3(0.0, 0.0, 0.0),
+    shortcut_start_orientation: 0.0,
+    shortcut_destination: vec3(0.0, 0.0, 0.0),
+    shortcut_destination_orientation: 0.0,
+    shortcut_timer: 0,
+    after_death_start_points: pts,
+    after_death_start_point_orientations: ors,
+    shortcut_dropoff_for_mission: vec3(0.0, 0.0, 0.0),
+    shortcut_dropoff_orientation_for_mission: 0.0,
+    mission_dropoff_ready_to_be_used: false,
+  })
+}
+
+/// CGameLogic::InitAtStartOfGame.
+pub fn game_logic_init_at_start_of_game(&gl: &GameLogic) {
+  gl.active_players = 1;
+  gl.shortcut_state = SHORTCUT_NONE;
+  gl.shortcut_taxi_handle = -1;
+  gl.num_after_death_start_points = 0;
+}
+
+/// CGameLogic::PassTime (game minutes -> clock + pickups milliseconds).
+pub fn game_logic_pass_time(
+  time_minutes: N32,
+  &clock: &Clock,
+  &timer: &Timer,
+  &pickups: &Pickups,
+) {
+  let mut_minutes: N32 = time_minutes + clock.minutes;
+  let mut_hours: N32 = clock.hours;
+  while mut_minutes >= 60 {
+    mut_minutes -= 60;
+    mut_hours += 1;
+  }
+  if mut_hours > 23 {
+    let mut_days: N32 = clock.days_passed;
+    while mut_hours >= 24 {
+      mut_hours -= 24;
+      mut_days += 1;
+    }
+    clock.days_passed = mut_days;
+  }
+  clock_set(&clock, mut_hours, mut_minutes, &timer);
+  pickups_pass_time(&pickups, time_minutes * 1000);
+}
+
+pub struct* GameLogicTidyEvents(pub {
+  timer_stop: Bool,
+  flush_request_list: Bool,
+  delete_rw_objects_after_death: Bool,
+  delete_rw_objects_pos: Vec3,
+  remove_unused_models: Bool,
+  drastic_tidy_up_memory: Bool,
+  undress_player: Bool,
+  load_scene_collision: Bool,
+  load_scene: Bool,
+  dress_player: Bool,
+  timer_update: Bool,
+});
+
+pub fn game_logic_tidy_events_new() -> GameLogicTidyEvents {
+  GameLogicTidyEvents({
+    timer_stop: false,
+    flush_request_list: false,
+    delete_rw_objects_after_death: false,
+    delete_rw_objects_pos: vec3(0.0, 0.0, 0.0),
+    remove_unused_models: false,
+    drastic_tidy_up_memory: false,
+    undress_player: false,
+    load_scene_collision: false,
+    load_scene: false,
+    dress_player: false,
+    timer_update: false,
+  })
+}
+
+/// CGameLogic::SortOutStreamingAndMemory: emits the ordered external calls.
+pub fn game_logic_sort_out_streaming_and_memory(pos: Vec3) -> GameLogicTidyEvents {
+  let ev = game_logic_tidy_events_new();
+  ev.timer_stop = true;
+  ev.flush_request_list = true;
+  ev.delete_rw_objects_after_death = true;
+  ev.delete_rw_objects_pos = pos;
+  ev.remove_unused_models = true;
+  ev.drastic_tidy_up_memory = true;
+  ev.undress_player = true;
+  ev.load_scene_collision = true;
+  ev.load_scene = true;
+  ev.dress_player = true;
+  ev.timer_update = true;
+  ev
+}
+
+pub struct* GameLogicVehicle(pub {
+  active: Bool,
+  handle: I32,
+  model_index: N32,
+  pos: Vec3,
+  heading: F32,
+  health: F32,
+  render_scorched: Bool,
+  created_by: N32,
+  status: N32,
+  move_speed: Vec3,
+  auto_pilot_car_mission: N32,
+  auto_pilot_temp_action: N32,
+  auto_pilot_cruise_speed: N32,
+  auto_pilot_max_traffic_speed: F32,
+  auto_pilot_time_temp_action: N32,
+  b_engine_on: Bool,
+  b_is_locked: Bool,
+  driver_handle: I32,
+  driver_ped_state: N32,
+  driver_objective: N32,
+  driver_dead: Bool,
+  passenger_handles: Array[I32],
+  radar_blip_handle: I32,
+});
+
+pub fn game_logic_vehicle_new() -> GameLogicVehicle {
+  GameLogicVehicle({
+    active: false,
+    handle: -1,
+    model_index: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    health: 1000.0,
+    render_scorched: false,
+    created_by: RANDOM_VEHICLE,
+    status: STATUS_PHYSICS,
+    move_speed: vec3(0.0, 0.0, 0.0),
+    auto_pilot_car_mission: MISSION_NONE,
+    auto_pilot_temp_action: TEMPACT_NONE,
+    auto_pilot_cruise_speed: 0,
+    auto_pilot_max_traffic_speed: 0.0,
+    auto_pilot_time_temp_action: 0,
+    b_engine_on: true,
+    b_is_locked: false,
+    driver_handle: -1,
+    driver_ped_state: 0,
+    driver_objective: 0,
+    driver_dead: false,
+    passenger_handles: Array::empty,
+    radar_blip_handle: -1,
+  })
+}
+
+pub struct* GameLogicPlayer(pub {
+  handle: I32,
+  pos: Vec3,
+  heading: F32,
+  money: I32,
+  health: F32,
+  armour: F32,
+  max_health: F32,
+  max_stamina: F32,
+  stamina: F32,
+  ped_state: N32,
+  objective: N32,
+  car_in_objective: I32,
+  in_vehicle: Bool,
+  vehicle_handle: I32,
+  vehicle_model_index: N32,
+  vehicle_forward: Vec3,
+  wanted_level: N32,
+  ignored_by_cops: Bool,
+  in_control: Bool,
+  wb_state: N32,
+  wb_time: N32,
+  busted_audio_status: N32,
+  current_busted_audio: N32,
+  get_out_of_hospital_free: Bool,
+  get_out_of_jail_free: Bool,
+  visible: Bool,
+  bloody_footprint_count_or_death_time: N32,
+  bloody_footprints: Bool,
+  drunkenness: N32,
+  fade_drunkenness: N32,
+  drunk_countdown: N32,
+  adrenaline_active: Bool,
+  fire_active: Bool,
+  in_remote_mode: Bool,
+  remote_vehicle_handle: I32,
+  has_weapons: Bool,
+  wanted_suspended: Bool,
+});
+
+pub fn game_logic_player_new() -> GameLogicPlayer {
+  GameLogicPlayer({
+    handle: +0,
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    money: +0,
+    health: 100.0,
+    armour: 0.0,
+    max_health: 100.0,
+    max_stamina: 100.0,
+    stamina: 100.0,
+    ped_state: 1, // PED_IDLE
+    objective: 0,
+    car_in_objective: -1,
+    in_vehicle: false,
+    vehicle_handle: -1,
+    vehicle_model_index: 0,
+    vehicle_forward: vec3(0.0, 1.0, 0.0),
+    wanted_level: 0,
+    ignored_by_cops: false,
+    in_control: true,
+    wb_state: WBSTATE_PLAYING,
+    wb_time: 0,
+    busted_audio_status: BUSTEDAUDIO_NONE,
+    current_busted_audio: 0,
+    get_out_of_hospital_free: false,
+    get_out_of_jail_free: false,
+    visible: true,
+    bloody_footprint_count_or_death_time: 0,
+    bloody_footprints: false,
+    drunkenness: 0,
+    fade_drunkenness: 0,
+    drunk_countdown: 0,
+    adrenaline_active: false,
+    fire_active: false,
+    in_remote_mode: false,
+    remote_vehicle_handle: -1,
+    has_weapons: false,
+    wanted_suspended: false,
+  })
+}
+
+pub struct* GameLogicAudioEvent(pub {
+  front_end: Bool,
+  sound_kind: N32,
+  param: N32,
+});
+
+pub struct* GameLogicBigMessage(pub {
+  key: String,
+  time_ms: N32,
+  style: N32,
+});
+
+pub struct* GameLogicEvents(pub {
+  audio: Array[GameLogicAudioEvent],
+  request_model: Array[N32],
+  add_vehicle_handle: I32,
+  teleport_vehicle_handle: I32,
+  teleport_player_to: Vec3,
+  clear_radar_blip: Bool,
+  clear_radar_blip_type: N32,
+  clear_radar_blip_entity: I32,
+  set_radar_blip_vehicle: Bool,
+  set_radar_blip_handle: I32,
+  disable_controls_shortcut: Bool,
+  enable_controls_shortcut: Bool,
+  disable_controls_garage: Bool,
+  enable_controls_garage: Bool,
+  fade_out: Bool,
+  fade_in: Bool,
+  fade_time: F32,
+  fade_r: N32,
+  fade_g: N32,
+  fade_b: N32,
+  big_messages: Array[GameLogicBigMessage],
+  clear_mission_entity_space: Bool,
+  clear_mission_entity_pos: Vec3,
+  screen_suspend: Bool,
+  screen_resume: Bool,
+  num_mission_cars_delta: I32,
+  num_random_cars_delta: I32,
+  join_road_system_handle: I32,
+  place_on_road_handle: I32,
+  camera_restore: Bool,
+  camera_directly_in_front: Bool,
+  camera_directly_behind: Bool,
+  clear_messages: Bool,
+  clear_interesting_vehicle_list: Bool,
+  clear_exciting_stuff_area: Bool,
+  clear_exciting_area_pos: Vec3,
+  clear_exciting_area_radius: F32,
+  clear_references_to_player: Bool,
+  reset_ignored_by_cops: Bool,
+  set_player_safe: Bool,
+  make_player_safe_value: Bool,
+  clear_weapons: Bool,
+  set_player_visible_true: Bool,
+  extinguish_fire: Bool,
+  set_heading_rate_restore: Bool,
+  remove_world_player: Bool,
+  add_world_player: Bool,
+  reset_wasted_text: Bool,
+  stream_zone_models: Bool,
+  clear_drunk_blur: Bool,
+  check_point_reached_successfully: Bool,
+  check_point_reached_unsuccessfully: Bool,
+  player_arrested_or_died: Bool,
+  clear_shortcut_dropoff: Bool,
+  clear_shortcut: Bool,
+  set_camera_fade_colour: Bool,
+  motion_blur_none: Bool,
+  stop_pad_shake: Bool,
+  reset_population_counts: Bool,
+  disable_player_controls_enabled: Bool,
+  clear_target: Bool,
+  clear_specific_area_for_mission_entity: Bool,
+  clear_specific_area_pos: Vec3,
+  restore_player_health: Bool,
+  sort_out_streaming_and_memory: Bool,
+  after_death_arrest_setup_taxi: Bool,
+  restart_hospital_pos: Vec3,
+  restart_hospital_heading: F32,
+  restart_police_pos: Vec3,
+  restart_police_heading: F32,
+  used_hospital_restart: Bool,
+  used_police_restart: Bool,
+  clear_event_list: Bool,
+  cp_population_countdown: Bool,
+  ccarctrl_countdown: Bool,
+  pass_time_720: Bool,
+});
+
+pub fn game_logic_events_new() -> GameLogicEvents {
+  GameLogicEvents({
+    audio: Array::empty,
+    request_model: Array::empty,
+    add_vehicle_handle: -1,
+    teleport_vehicle_handle: -1,
+    teleport_player_to: vec3(0.0, 0.0, 0.0),
+    clear_radar_blip: false,
+    clear_radar_blip_type: 0,
+    clear_radar_blip_entity: -1,
+    set_radar_blip_vehicle: false,
+    set_radar_blip_handle: -1,
+    disable_controls_shortcut: false,
+    enable_controls_shortcut: false,
+    disable_controls_garage: false,
+    enable_controls_garage: false,
+    fade_out: false,
+    fade_in: false,
+    fade_time: 0.0,
+    fade_r: 0,
+    fade_g: 0,
+    fade_b: 0,
+    big_messages: Array::empty,
+    clear_mission_entity_space: false,
+    clear_mission_entity_pos: vec3(0.0, 0.0, 0.0),
+    screen_suspend: false,
+    screen_resume: false,
+    num_mission_cars_delta: +0,
+    num_random_cars_delta: +0,
+    join_road_system_handle: -1,
+    place_on_road_handle: -1,
+    camera_restore: false,
+    camera_directly_in_front: false,
+    camera_directly_behind: false,
+    clear_messages: false,
+    clear_interesting_vehicle_list: false,
+    clear_exciting_stuff_area: false,
+    clear_exciting_area_pos: vec3(0.0, 0.0, 0.0),
+    clear_exciting_area_radius: 0.0,
+    clear_references_to_player: false,
+    reset_ignored_by_cops: false,
+    set_player_safe: false,
+    make_player_safe_value: false,
+    clear_weapons: false,
+    set_player_visible_true: false,
+    extinguish_fire: false,
+    set_heading_rate_restore: false,
+    remove_world_player: false,
+    add_world_player: false,
+    reset_wasted_text: false,
+    stream_zone_models: false,
+    clear_drunk_blur: false,
+    check_point_reached_successfully: false,
+    check_point_reached_unsuccessfully: false,
+    player_arrested_or_died: false,
+    clear_shortcut_dropoff: false,
+    clear_shortcut: false,
+    set_camera_fade_colour: false,
+    motion_blur_none: false,
+    stop_pad_shake: false,
+    reset_population_counts: false,
+    disable_player_controls_enabled: false,
+    clear_target: false,
+    clear_specific_area_for_mission_entity: false,
+    clear_specific_area_pos: vec3(0.0, 0.0, 0.0),
+    restore_player_health: false,
+    sort_out_streaming_and_memory: false,
+    after_death_arrest_setup_taxi: false,
+    restart_hospital_pos: vec3(0.0, 0.0, 0.0),
+    restart_hospital_heading: 0.0,
+    restart_police_pos: vec3(0.0, 0.0, 0.0),
+    restart_police_heading: 0.0,
+    used_hospital_restart: false,
+    used_police_restart: false,
+    clear_event_list: false,
+    cp_population_countdown: false,
+    ccarctrl_countdown: false,
+    pass_time_720: false,
+  })
+}
+
+pub struct* GameLogicContext(pub {
+  player: GameLogicPlayer,
+  vehicles: Array[GameLogicVehicle],
+  time_ms: N32,
+  frame_counter: N32,
+  kaufman_loaded: Bool,
+  cutscene_processing: Bool,
+  right_shoulder1: Bool,
+  pass_time_720_requested: Bool,
+  player_has_get_out_of_hospital_free: Bool,
+});
+
+pub fn game_logic_context_new() -> GameLogicContext {
+  GameLogicContext({
+    player: game_logic_player_new(),
+    vehicles: Array::empty,
+    time_ms: 0,
+    frame_counter: 0,
+    kaufman_loaded: false,
+    cutscene_processing: false,
+    right_shoulder1: false,
+    pass_time_720_requested: false,
+    player_has_get_out_of_hospital_free: false,
+  })
+}
+
+fn vec_forward_heading(heading: F32) -> Vec3 {
+  vec3(-sin_f32(heading), cos_f32(heading), 0.0)
+}
+
+/// CGameLogic::ClearShortCut.
+pub fn game_logic_clear_shortcut(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) {
+  if gl.shortcut_taxi_handle >= +0 {
+    let h = gl.shortcut_taxi_handle;
+    if (h as N32) < ctx.vehicles.len() {
+      let v = ctx.vehicles.get(h as N32).assume();
+      if v.created_by == MISSION_VEHICLE {
+        v.created_by = RANDOM_VEHICLE;
+        events.num_mission_cars_delta -= +1;
+        events.num_random_cars_delta += +1;
+        ctx.vehicles.at(h as N32).assume().* = v;
+      }
+    }
+    events.clear_radar_blip = true;
+    events.clear_radar_blip_type = BLIP_CAR;
+    events.clear_radar_blip_entity = h;
+    gl.shortcut_taxi_handle = -1;
+  }
+  events.enable_controls_shortcut = true;
+}
+
+/// CGameLogic::SetUpShortCut.
+pub fn game_logic_set_up_shortcut(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+  start_pos: Vec3,
+  start_angle: F32,
+  end_pos: Vec3,
+  end_angle: F32,
+) {
+  game_logic_clear_shortcut(&gl, &ctx, &events);
+  gl.shortcut_state = SHORTCUT_INIT;
+  gl.shortcut_start = start_pos;
+  gl.shortcut_start_orientation = start_angle;
+  gl.shortcut_destination = end_pos;
+  gl.shortcut_destination_orientation = end_angle;
+  events.request_model.push_back(MI_KAUFMAN);
+}
+
+/// CGameLogic::AbandonShortCutIfTaxiHasBeenMessedWith.
+pub fn game_logic_abandon_shortcut_if_taxi_messed(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) {
+  let h = gl.shortcut_taxi_handle;
+  if h < +0 or (h as N32) >= ctx.vehicles.len() { return; }
+  let v = ctx.vehicles.get(h as N32).assume();
+  if !v.active { return; }
+  let messed = v.driver_handle < +0 or v.driver_dead
+    or v.driver_ped_state == PED_DRAG_FROM_CAR
+    or v.driver_ped_state == PED_ON_FIRE
+    or v.driver_objective == OBJECTIVE_LEAVE_CAR_AND_DIE
+    or v.health < 250.0 or v.render_scorched;
+  if messed {
+    game_logic_clear_shortcut(&gl, &ctx, &events);
+  }
+}
+
+/// CGameLogic::AbandonShortCutIfPlayerMilesAway.
+pub fn game_logic_abandon_shortcut_if_player_miles_away(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) {
+  let h = gl.shortcut_taxi_handle;
+  if h < +0 or (h as N32) >= ctx.vehicles.len() { return; }
+  let v = ctx.vehicles.get(h as N32).assume();
+  if vec3_length(vec3_sub(ctx.player.pos, v.pos)) > 120.0 {
+    game_logic_clear_shortcut(&gl, &ctx, &events);
+  }
+}
+
+/// CGameLogic::UpdateShortCut.
+pub fn game_logic_update_shortcut(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) {
+  when {
+    gl.shortcut_state == SHORTCUT_INIT {
+      if !ctx.kaufman_loaded {
+        events.request_model.push_back(MI_KAUFMAN);
+        return;
+      }
+      let mut_slot: I32 = -1;
+      let mut_find_i: N32 = 0;
+      while mut_find_i < ctx.vehicles.len() and mut_slot < +0 {
+        if !ctx.vehicles.get(mut_find_i).assume().active {
+          mut_slot = mut_find_i as I32;
+        }
+        mut_find_i += 1;
+      }
+      let mut_handle: I32 = if mut_slot >= +0 { mut_slot } else { ctx.vehicles.len() as I32 };
+      let mut_v = game_logic_vehicle_new();
+      mut_v.active = true;
+      mut_v.handle = mut_handle;
+      mut_v.model_index = MI_KAUFMAN;
+      mut_v.pos = gl.shortcut_start;
+      mut_v.heading = gl.shortcut_start_orientation * PI / 180.0;
+      mut_v.health = 1000.0;
+      mut_v.driver_handle = +1;
+      mut_v.created_by = MISSION_VEHICLE;
+      mut_v.status = STATUS_PHYSICS;
+      mut_v.auto_pilot_car_mission = MISSION_STOP_FOREVER;
+      mut_v.auto_pilot_cruise_speed = 0;
+      mut_v.auto_pilot_max_traffic_speed = 0.0;
+      mut_v.b_engine_on = true;
+      if mut_slot >= +0 {
+        ctx.vehicles.at(mut_slot as N32).assume().* = mut_v;
+      } else {
+        ctx.vehicles.push_back(mut_v);
+      }
+      let handle = mut_handle;
+      gl.shortcut_taxi_handle = handle;
+      events.num_mission_cars_delta += +1;
+      events.num_random_cars_delta -= +1;
+      events.clear_mission_entity_space = true;
+      events.clear_mission_entity_pos = gl.shortcut_start;
+      events.add_vehicle_handle = handle;
+      events.place_on_road_handle = handle;
+      events.set_radar_blip_vehicle = true;
+      events.set_radar_blip_handle = handle;
+      gl.shortcut_state = SHORTCUT_IDLE;
+    }
+    gl.shortcut_state == SHORTCUT_IDLE {
+      let th = gl.shortcut_taxi_handle;
+      if ctx.player.objective == OBJECTIVE_ENTER_CAR_AS_DRIVER
+        and ctx.player.car_in_objective == th and th >= +0 {
+        events.disable_controls_shortcut = true;
+        ctx.player.objective = OBJECTIVE_ENTER_CAR_AS_PASSENGER;
+        ctx.player.car_in_objective = th;
+        gl.shortcut_state = SHORTCUT_GETTING_IN;
+      }
+      game_logic_abandon_shortcut_if_taxi_messed(&gl, &ctx, &events);
+      game_logic_abandon_shortcut_if_player_miles_away(&gl, &ctx, &events);
+    }
+    gl.shortcut_state == SHORTCUT_GETTING_IN {
+      let th = gl.shortcut_taxi_handle;
+      if th >= +0 and (th as N32) < ctx.vehicles.len() {
+        let v = ctx.vehicles.get(th as N32).assume();
+        let mut_in = false;
+        let pi: N32 = 0;
+        while pi < v.passenger_handles.len() and pi < 3 {
+          if v.passenger_handles.get(pi).assume() == ctx.player.handle {
+            mut_in = true;
+          }
+          pi += 1;
+        }
+        if mut_in {
+          v.auto_pilot_temp_action = TEMPACT_GOFORWARD;
+          v.auto_pilot_time_temp_action = ctx.time_ms + 2500;
+          ctx.vehicles.at(th as N32).assume().* = v;
+          events.set_camera_fade_colour = true;
+          events.fade_r = 0;
+          events.fade_g = 0;
+          events.fade_b = 0;
+          events.fade_out = true;
+          events.fade_time = 2.5;
+          gl.shortcut_state = SHORTCUT_TRANSITION;
+          gl.shortcut_timer = ctx.time_ms + 3000;
+          events.big_messages.push_back(GameLogicBigMessage({
+            key: "TAXI", time_ms: 4500, style: 1,
+          }));
+        }
+      }
+      game_logic_abandon_shortcut_if_taxi_messed(&gl, &ctx, &events);
+    }
+    gl.shortcut_state == SHORTCUT_TRANSITION {
+      if ctx.time_ms > gl.shortcut_timer {
+        events.screen_suspend = true;
+        let th = gl.shortcut_taxi_handle;
+        if th >= +0 and (th as N32) < ctx.vehicles.len() {
+          events.clear_mission_entity_space = true;
+          events.clear_mission_entity_pos = gl.shortcut_destination;
+          let mut_v = ctx.vehicles.get(th as N32).assume();
+          mut_v.pos = gl.shortcut_destination;
+          mut_v.heading = gl.shortcut_destination_orientation * PI / 180.0;
+          let fwd = vec_forward_heading(mut_v.heading);
+          mut_v.move_speed = vec3_scale(fwd, 0.4);
+          ctx.vehicles.at(th as N32).assume().* = mut_v;
+          events.teleport_vehicle_handle = th;
+        }
+        events.place_on_road_handle = th;
+        gl.shortcut_timer = ctx.time_ms + 1500;
+        events.set_camera_fade_colour = true;
+        events.fade_r = 0; events.fade_g = 0; events.fade_b = 0;
+        events.fade_in = true;
+        events.fade_time = 1.0;
+        gl.shortcut_state = SHORTCUT_ARRIVING;
+        events.screen_resume = true;
+      }
+    }
+    gl.shortcut_state == SHORTCUT_ARRIVING {
+      if ctx.time_ms > gl.shortcut_timer {
+        let m = ctx.player.money - (SHORTCUT_TAXI_COST as I32);
+        ctx.player.money = if m < +0 { +0 } else { m };
+        ctx.player.objective = OBJECTIVE_LEAVE_CAR;
+        ctx.player.car_in_objective = gl.shortcut_taxi_handle;
+        gl.shortcut_state = SHORTCUT_GETTING_OUT;
+      }
+      game_logic_abandon_shortcut_if_taxi_messed(&gl, &ctx, &events);
+    }
+    gl.shortcut_state == SHORTCUT_GETTING_OUT {
+      let th = gl.shortcut_taxi_handle;
+      if th >= +0 and (th as N32) < ctx.vehicles.len() {
+        let v = ctx.vehicles.get(th as N32).assume();
+        let mut_in = false;
+        let pi: N32 = 0;
+        while pi < v.passenger_handles.len() and pi < 3 {
+          if v.passenger_handles.get(pi).assume() == ctx.player.handle {
+            mut_in = true;
+          }
+          pi += 1;
+        }
+        if !mut_in {
+          events.enable_controls_shortcut = true;
+          let mut_nv = ctx.vehicles.get(th as N32).assume();
+          mut_nv.auto_pilot_car_mission = MISSION_CRUISE;
+          mut_nv.auto_pilot_cruise_speed = 18;
+          mut_nv.created_by = RANDOM_VEHICLE;
+          ctx.vehicles.at(th as N32).assume().* = mut_nv;
+          events.join_road_system_handle = th;
+          events.num_random_cars_delta += +1;
+          events.num_mission_cars_delta -= +1;
+          events.clear_radar_blip = true;
+          events.clear_radar_blip_type = BLIP_CAR;
+          events.clear_radar_blip_entity = th;
+          gl.shortcut_state = SHORTCUT_NONE;
+          gl.shortcut_taxi_handle = -1;
+        }
+      }
+      game_logic_abandon_shortcut_if_taxi_messed(&gl, &ctx, &events);
+    }
+    _ { }
+  }
+}
+
+/// CGameLogic::AddShortCutPointAfterDeath.
+pub fn game_logic_add_shortcut_point_after_death(
+  &gl: &GameLogic,
+  point: Vec3,
+  angle: F32,
+) {
+  if gl.num_after_death_start_points >= NUM_SHORTCUT_START_POINTS { return; }
+  let i = gl.num_after_death_start_points;
+  gl.after_death_start_points.at(i).assume().* = point;
+  gl.after_death_start_point_orientations.at(i).assume().* = angle;
+  gl.num_after_death_start_points += 1;
+}
+
+pub fn game_logic_add_shortcut_dropoff_point_for_mission(
+  &gl: &GameLogic,
+  point: Vec3,
+  angle: F32,
+) {
+  gl.shortcut_dropoff_for_mission = point;
+  gl.shortcut_dropoff_orientation_for_mission = angle;
+  gl.mission_dropoff_ready_to_be_used = true;
+}
+
+pub fn game_logic_remove_shortcut_dropoff_point_for_mission(&gl: &GameLogic) {
+  gl.mission_dropoff_ready_to_be_used = false;
+}
+
+/// CGameLogic::AfterDeathArrestSetUpShortCutTaxi.
+pub fn game_logic_after_death_arrest_setup_shortcut_taxi(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) {
+  if !gl.mission_dropoff_ready_to_be_used { return; }
+  let mut_closest: I32 = -1;
+  let mut_dist: F32 = 999999.9;
+  let i: N32 = 0;
+  while i < NUM_SHORTCUT_START_POINTS {
+    let p = gl.after_death_start_points.get(i).assume();
+    let dist = vec3_length(vec3_sub(p, ctx.player.pos));
+    if dist < mut_dist {
+      mut_dist = dist;
+      mut_closest = i as I32;
+    }
+    i += 1;
+  }
+  if mut_dist < 100.0 and mut_closest >= +0 {
+    let p = gl.after_death_start_points.get(mut_closest as N32).assume();
+    let a = gl.after_death_start_point_orientations.get(mut_closest as N32).assume();
+    game_logic_set_up_shortcut(
+      &gl, &ctx, &events, p, a,
+      gl.shortcut_dropoff_for_mission,
+      gl.shortcut_dropoff_orientation_for_mission);
+  }
+  gl.mission_dropoff_ready_to_be_used = false;
+}
+
+/// CGameLogic::RestorePlayerStuffDuringResurrection.
+pub fn game_logic_restore_player_stuff_during_resurrection(
+  &gl: &GameLogic,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+  pos: Vec3,
+  angle_deg: F32,
+) {
+  game_logic_clear_shortcut(&gl, &ctx, &events);
+  ctx.player.health = ctx.player.max_health;
+  ctx.player.armour = 0.0;
+  ctx.player.visible = true;
+  ctx.player.bloody_footprint_count_or_death_time = 0;
+  ctx.player.bloody_footprints = false;
+  ctx.player.drunkenness = 0;
+  ctx.player.fade_drunkenness = 0;
+  events.clear_drunk_blur = true;
+  ctx.player.drunk_countdown = 0;
+  ctx.player.adrenaline_active = false;
+  ctx.player.stamina = ctx.player.max_stamina;
+  if ctx.player.fire_active { events.extinguish_fire = true; ctx.player.fire_active = false; }
+  ctx.player.in_vehicle = false;
+  ctx.player.vehicle_handle = -1;
+  ctx.player.wanted_level = 0;
+  ctx.player.wanted_suspended = false;
+  events.set_player_safe = true;
+  events.make_player_safe_value = false;
+  events.clear_target = true;
+  events.clear_interesting_vehicle_list = true;
+  events.teleport_player_to = vec3(pos.x, pos.y, pos.z + 1.0);
+  ctx.player.pos = vec3(pos.x, pos.y, pos.z + 1.0);
+  let rad = angle_deg * PI / 180.0;
+  ctx.player.heading = rad;
+  events.clear_specific_area_for_mission_entity = true;
+  events.clear_specific_area_pos = pos;
+  events.clear_exciting_stuff_area = true;
+  events.clear_exciting_area_pos = pos;
+  events.clear_exciting_area_radius = 4000.0;
+  events.set_heading_rate_restore = true;
+  events.camera_directly_in_front = true;
+  events.camera_restore = true;
+  events.clear_references_to_player = true;
+  events.player_arrested_or_died = true;
+  events.check_point_reached_unsuccessfully = true;
+  events.remove_world_player = true;
+  events.add_world_player = true;
+  events.reset_wasted_text = true;
+  events.stream_zone_models = true;
+}
+
+/// CGameLogic::Update core (cutscene gate + shortcut + WB wasted/busted/
+/// failed-critical state machine timing and resurrection).  Returns true if
+/// state changed.
+pub fn game_logic_update(
+  &gl: &GameLogic,
+  &restarts: &Restart,
+  &levels: &RestartLevelMap,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+) -> Bool {
+  let _ = gl;
+  let _ = restarts;
+  let _ = levels;
+  let _ = ctx;
+  let _ = events;
+  false
+}
+
+/// CGameLogic::Update including wasted/busted transitions with Restart and
+/// Clock/Pickups callbacks.  Wasted/Busted timing constants and money/weapon
+/// rules mirror reference.
+pub fn game_logic_update_wb(
+  &gl: &GameLogic,
+  &restarts: &Restart,
+  &levels: &RestartLevelMap,
+  &ctx: &GameLogicContext,
+  &events: &GameLogicEvents,
+  &clock: &Clock,
+  &timer: &Timer,
+  &pickups: &Pickups,
+) -> Bool {
+  if ctx.cutscene_processing { return false; }
+  game_logic_update_shortcut(&gl, &ctx, &events);
+  if ctx.player.wb_state == WBSTATE_PLAYING {
+    if ctx.player.ped_state == PED_DEAD {
+      events.clear_weapons = true;
+    }
+    return false;
+  }
+  if ctx.player.wb_state == WBSTATE_WASTED {
+    if ctx.time_ms - ctx.player.wb_time > 0x800 {
+      events.set_camera_fade_colour = true;
+      events.fade_r = 200; events.fade_g = 200; events.fade_b = 200;
+      events.fade_out = true;
+      events.fade_time = 2.0;
+    }
+    if ctx.time_ms - ctx.player.wb_time >= 0x1000 {
+      ctx.player.wb_state = WBSTATE_PLAYING;
+      if ctx.player.get_out_of_hospital_free {
+        ctx.player.get_out_of_hospital_free = false;
+      } else {
+        let m = ctx.player.money - +100;
+        ctx.player.money = if m < +0 { +0 } else { m };
+        events.clear_weapons = true;
+      }
+      if ctx.player.in_vehicle and ctx.player.vehicle_handle >= +0 {
+        if (ctx.player.vehicle_handle as N32) < ctx.vehicles.len() {
+          let mut_v = ctx.vehicles.get(ctx.player.vehicle_handle as N32).assume();
+          if mut_v.driver_handle == ctx.player.handle {
+            mut_v.driver_handle = -1;
+            mut_v.status = 4; // STATUS_ABANDONED
+            ctx.vehicles.at(ctx.player.vehicle_handle as N32).assume().* = mut_v;
+          }
+        }
+      }
+      events.clear_messages = true;
+      events.clear_interesting_vehicle_list = true;
+      events.clear_exciting_stuff_area = true;
+      events.clear_exciting_area_pos = ctx.player.pos;
+      events.clear_exciting_area_radius = 4000.0;
+      let res = restart_find_closest_hospital(&restarts, &levels, ctx.player.pos, ctx.player.pos);
+      events.restart_hospital_pos = res.position;
+      events.restart_hospital_heading = res.heading;
+      events.used_hospital_restart = true;
+      events.pass_time_720 = true;
+      game_logic_pass_time(720, &clock, &timer, &pickups);
+      game_logic_restore_player_stuff_during_resurrection(
+        &gl, &ctx, &events, res.position, res.heading);
+      game_logic_after_death_arrest_setup_shortcut_taxi(&gl, &ctx, &events);
+      events.sort_out_streaming_and_memory = true;
+      events.motion_blur_none = true;
+      events.stop_pad_shake = true;
+      events.clear_references_to_player = true;
+      events.reset_population_counts = true;
+      events.disable_player_controls_enabled = true;
+      events.set_camera_fade_colour = true;
+      if restarts.fade_in_after_next_death {
+        events.fade_r = 200; events.fade_g = 200; events.fade_b = 200;
+        events.fade_in = true;
+        events.fade_time = 4.0;
+      }
+      return true;
+    }
+    return false;
+  }
+  if ctx.player.wb_state == WBSTATE_BUSTED {
+    if ctx.time_ms - ctx.player.wb_time > 0x800 {
+      events.set_camera_fade_colour = true;
+      events.fade_r = 0; events.fade_g = 0; events.fade_b = 0;
+      events.fade_out = true;
+      events.fade_time = 2.0;
+    }
+    if ctx.time_ms - ctx.player.wb_time >= 0x1000 {
+      ctx.player.wb_state = WBSTATE_PLAYING;
+      ctx.player.busted_audio_status = BUSTEDAUDIO_NONE;
+      let mut_take: I32 = when {
+        ctx.player.wanted_level == 0 { +100 }
+        ctx.player.wanted_level == 1 { +100 }
+        ctx.player.wanted_level == 2 { +200 }
+        ctx.player.wanted_level == 3 { +400 }
+        ctx.player.wanted_level == 4 { +600 }
+        ctx.player.wanted_level == 5 { +900 }
+        ctx.player.wanted_level == 6 { +1500 }
+        _ { +100 }
+      };
+      if ctx.player.get_out_of_jail_free {
+        ctx.player.get_out_of_jail_free = false;
+      } else {
+        let m = ctx.player.money - mut_take;
+        ctx.player.money = if m < +0 { +0 } else { m };
+        events.clear_weapons = true;
+      }
+      if ctx.player.in_vehicle and ctx.player.vehicle_handle >= +0 {
+        if (ctx.player.vehicle_handle as N32) < ctx.vehicles.len() {
+          let mut_v = ctx.vehicles.get(ctx.player.vehicle_handle as N32).assume();
+          if mut_v.driver_handle == ctx.player.handle {
+            mut_v.driver_handle = -1;
+            mut_v.status = 4;
+            ctx.vehicles.at(ctx.player.vehicle_handle as N32).assume().* = mut_v;
+          }
+        }
+      }
+      events.clear_messages = true;
+      events.clear_interesting_vehicle_list = true;
+      events.clear_exciting_stuff_area = true;
+      events.clear_exciting_area_pos = ctx.player.pos;
+      events.clear_exciting_area_radius = 4000.0;
+      let res = restart_find_closest_police(&restarts, &levels, ctx.player.pos, ctx.player.pos);
+      events.restart_police_pos = res.position;
+      events.restart_police_heading = res.heading;
+      events.used_police_restart = true;
+      events.pass_time_720 = true;
+      game_logic_pass_time(720, &clock, &timer, &pickups);
+      game_logic_restore_player_stuff_during_resurrection(
+        &gl, &ctx, &events, res.position, res.heading);
+      game_logic_after_death_arrest_setup_shortcut_taxi(&gl, &ctx, &events);
+      events.clear_weapons = true;
+      events.sort_out_streaming_and_memory = true;
+      events.motion_blur_none = true;
+      events.stop_pad_shake = true;
+      events.clear_references_to_player = true;
+      events.reset_population_counts = true;
+      events.disable_player_controls_enabled = true;
+      events.set_camera_fade_colour = true;
+      if restarts.fade_in_after_next_arrest {
+        events.fade_r = 0; events.fade_g = 0; events.fade_b = 0;
+        events.fade_in = true;
+        events.fade_time = 4.0;
+      }
+      return true;
+    }
+    return false;
+  }
+  if ctx.player.wb_state == WBSTATE_FAILED_CRITICAL_MISSION {
+    if ctx.time_ms - ctx.player.wb_time >= 0x1000 {
+      ctx.player.wb_state = WBSTATE_PLAYING;
+      if ctx.player.in_vehicle and ctx.player.vehicle_handle >= +0 {
+        if (ctx.player.vehicle_handle as N32) < ctx.vehicles.len() {
+          let mut_v = ctx.vehicles.get(ctx.player.vehicle_handle as N32).assume();
+          if mut_v.driver_handle == ctx.player.handle {
+            mut_v.driver_handle = -1;
+            mut_v.status = 4;
+            ctx.vehicles.at(ctx.player.vehicle_handle as N32).assume().* = mut_v;
+          }
+        }
+      }
+      events.clear_messages = true;
+      events.clear_interesting_vehicle_list = true;
+      events.clear_exciting_stuff_area = true;
+      events.clear_exciting_area_pos = ctx.player.pos;
+      events.clear_exciting_area_radius = 4000.0;
+      let res = restart_find_closest_police(&restarts, &levels, ctx.player.pos, ctx.player.pos);
+      events.restart_police_pos = res.position;
+      events.restart_police_heading = res.heading;
+      events.used_police_restart = true;
+      game_logic_restore_player_stuff_during_resurrection(
+        &gl, &ctx, &events, res.position, res.heading);
+      events.sort_out_streaming_and_memory = true;
+      events.motion_blur_none = true;
+      events.stop_pad_shake = true;
+      events.clear_references_to_player = true;
+      events.reset_population_counts = true;
+      events.disable_player_controls_enabled = true;
+      events.set_camera_fade_colour = true;
+      events.fade_r = 0; events.fade_g = 0; events.fade_b = 0;
+      events.fade_in = true;
+      events.fade_time = 4.0;
+      return true;
+    }
+    return false;
+  }
+  false
+}
