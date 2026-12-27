@@ -103,6 +103,21 @@ player=(485.0,-115.0,9.52950859) heading=0.0 car=(485.0,-110.0,9.52950859)
 vis=83 status=0`, `play_end ticks=1 frames=1 ... key_dropped=0
 mouse_dropped=0`, `ALL_REVC_PLAY ok=true`.
 
+### Audit fix wave (post-port parity corrections)
+
+A static parity audit (`slop/REVC_PARITY_AUDIT.md`) identified 29 confirmed
+mismatches (4 Critical, 13 High, 8 Medium, 4 Low). All seven fix workstreams
+and the HUD/radar asset-wiring follow-up were merged into `exp/revc-parity`
+@ `54597f98`; finding-by-finding disposition, branch/commit map, intentional
+golden-hash update and remaining documented subset caveats are in
+`slop/REVC_PARITY_AUDIT_RESOLUTION.md`. Key results: script arity/IP/label and
+semantic handlers fixed; HUD/radar made authentic with real radar tiles and
+weapon icons wired into play/freeroam; vehicle CarGen/Floater/Automobile/
+CarCtrl driver-pool fixes; garage audio, projectile seek, water splash, ped
+threat/wander/IK, wanted cop reset, camera input/mode processors, frontend
+radio hitboxes, MBlur masks; tests rewritten against reference-derived
+expectations. Unit suites on merged tip all pass.
+
 ## 1. Scope and outcome of this first pass (historical)
 
 > The following §1–§10 describe the initial structural pass and its
