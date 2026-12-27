@@ -202,3 +202,16 @@ Build:
   `gameplay.golden_hash obs=249653925 exp=249653925` unchanged. Rendered
   freeroam frames remain nonblank/distinct (non-background pixels changed as
   expected from the ported camera/animation runtime).
+
+
+## Post-merge fix: player vehicle STATUS handoff
+
+After merging the H-10 Automobile control/status fix, `automobile_process_control`
+correctly gates player inputs on `STATUS_PLAYER`/`STATUS_PLAYER_REMOTE`. The
+runtime enter/exit paths still only called the legacy `vehicle_enter`/`exit`
+helpers (which toggle `occupied` and leave `STATUS_SIMPLE`), so the player car
+would not accept inputs while occupied. Fixed `play.vi`/`freeroam.vi` to set
+`STATUS_PLAYER` after entry and `STATUS_ABANDONED` after exit (matching
+`Ped.cpp` vehicle enter/exit reference behavior), and updated
+`tests_runtime_integration.vi` to construct a `STATUS_PLAYER` test car.
+Verified `ALL_REVC_RUNTIME_INTEGRATION ok=true`.
