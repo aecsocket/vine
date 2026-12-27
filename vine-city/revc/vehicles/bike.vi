@@ -1,0 +1,1111 @@
+/// reVC `vehicles/Bike.h` / `Bike.cpp` port.
+///
+/// CBike composes the shared `Vehicle` record plus the exact bike fields,
+/// constructor defaults, suspension-line geometry, ProcessControlInputs,
+/// two-wheel suspension/traction/lean physics, ProcessBikeWheel integration,
+/// buoyancy hooks, BlowUpCar/BurstTyre/CalculateLeanMatrix and wheel/door
+/// helpers.  Audio/render/particle/animation hooks (skidmarks, rider
+/// knock-off, bike anim blend) are explicit deferred outputs/flags.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
+  vec3_length, vec3_length_sq, vec3_normalize, mat4_from_pos_rot_z,
+  mat4_transform_vector, mat4_multiply3x3, sin_f32, cos_f32, tan_f32,
+  atan2_f32, asin_f32, PI, HALF_PI,
+};
+use #revc::core::pad::{
+  Pad, pad_get_accelerate, pad_get_brake, pad_get_hand_brake,
+  pad_get_steering_left_right, pad_get_steering_up_down,
+  pad_get_car_gun_up_down, pad_get_exit_vehicle, pad_get_horn,
+  pad_get_weapon_just_down, pad_are_player_controls_disabled,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_ground_z, collision_world_line,
+  ColPoint, col_point_new, col_point_copy,
+};
+use #revc::core::surface_table::{
+  SURFACE_DEFAULT, SURFACE_RUBBER, ADHESIVE_SAND, surface_get_adhesion_group,
+};
+use #revc::vehicles::handling_mgr::{
+  HandlingData, BikeHandlingData, GRAVITY, DEG_TO_RAD,
+  HANDLING_REARWHEEL_1ST, HANDLING_HANDBRAKE_TYRE, HANDLING_GOOD_INSAND,
+};
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_new_full, VEHICLE_TYPE_BIKE, RANDOM_VEHICLE,
+  DOOR_BONNET, DOOR_BOOT, DOOR_FRONT_LEFT, DOOR_FRONT_RIGHT,
+  DOOR_REAR_LEFT, DOOR_REAR_RIGHT,
+  CAR_PIECE_WHEEL_LF, CAR_PIECE_WHEEL_LR, CAR_PIECE_WHEEL_RF,
+  CAR_PIECE_WHEEL_RR, CAR_PIECE_BONNET, CAR_PIECE_BOOT,
+  CAR_DOOR_LF, CAR_DOOR_RF, CAR_DOOR_LR, CAR_DOOR_RR,
+  WHEEL_STATE_NORMAL, WHEEL_STATE_SPINNING, WHEEL_STATE_SKIDDING,
+  WHEEL_STATE_FIXED, WHEEL_STATUS_OK, WHEEL_STATUS_BURST,
+  WHEEL_STATUS_MISSING, BIKE_WHEELSPEC_0, BIKE_WHEELSPEC_1,
+  BIKE_WHEELSPEC_2, BIKE_WHEELSPEC_3,
+  CARBOMB_NONE, vehicle_apply_move_force, vehicle_apply_turn_force,
+  vehicle_apply_gravity, vehicle_apply_air_resistance,
+  vehicle_process_bike_wheel, vehicle_process_wheel_rotation,
+  vehicle_blow_up_base, vehicle_process_delayed_explosion,
+  vehicle_inflict_damage, VehicleDamageContext, VehicleDamageResult,
+  vehicle_is_upside_down, vehicle_find_tyre_nearest_point,
+  VehiclePedInfo, vehicle_can_be_deleted,
+  get_car_door_flag, get_enter_car_door_flag,
+};
+use #revc::vehicles::damage_manager::{
+  DamageManager, damage_manager_new, DOOR_STATUS_OK, DOOR_STATUS_SWINGING,
+  PANEL_STATUS_OK, ENGINE_STATUS_ON_FIRE, WHEEL_STATUS_OK as DM_WHEEL_OK,
+  WHEEL_STATUS_BURST as DM_WHEEL_BURST,
+};
+use #revc::vehicles::door::{
+  Door, door_new, door_init, door_open, door_is_fully_open, door_is_closed,
+  door_get_angle_open_ratio, door_ret_angle_when_closed, DOORST_SWINGING,
+};
+use #revc::vehicles::floater::{
+  WaterSurface, Buoyancy, buoyancy_new, buoyancy_process,
+};
+use #revc::vehicles::transmission::transmission_calculate_drive_acceleration;
+use #revc::entities::entity::{
+  STATUS_PLAYER, STATUS_PLAYER_PLAYBACKFROMBUFFER, STATUS_SIMPLE,
+  STATUS_PHYSICS, STATUS_ABANDONED, STATUS_WRECKED, STATUS_PLAYER_DISABLED,
+  STATUS_PLAYER_REMOTE,
+};
+
+// eBikeNodes
+pub const BIKE_NODE_NONE: N32 = 0;
+pub const BIKE_CHASSIS: N32 = 1;
+pub const BIKE_FORKS_FRONT: N32 = 2;
+pub const BIKE_FORKS_REAR: N32 = 3;
+pub const BIKE_WHEEL_FRONT: N32 = 4;
+pub const BIKE_WHEEL_REAR: N32 = 5;
+pub const BIKE_MUDGUARD: N32 = 6;
+pub const BIKE_HANDLEBARS: N32 = 7;
+pub const BIKE_NUM_NODES: N32 = 8;
+
+pub const BIKEWHEEL_FRONT: N32 = 0;
+pub const BIKEWHEEL_REAR: N32 = 1;
+pub const BIKESUSP_F1: N32 = 0;
+pub const BIKESUSP_F2: N32 = 1;
+pub const BIKESUSP_R1: N32 = 2;
+pub const BIKESUSP_R2: N32 = 3;
+
+pub const BIKE_MODEL_ANGEL: N32 = 166;
+pub const BIKE_MODEL_FREEWAY: N32 = 193;
+pub const BIKE_MODEL_PIZZABOY: N32 = 178;
+pub const BIKE_MODEL_FAGGIO: N32 = 192;
+pub const BIKE_MODEL_PCJ600: N32 = 191;
+pub const BIKE_MODEL_SANCHEZ: N32 = 198;
+
+pub const BIKE_FAKESUSPENSION: F32 = 99999.992;
+
+// AssocGroupId placeholders (animation manager deferred).
+pub const ASSOCGRP_BIKE_HARLEY: N32 = 1;
+pub const ASSOCGRP_BIKE_VESPA: N32 = 2;
+pub const ASSOCGRP_BIKE_STANDARD: N32 = 3;
+pub const ASSOCGRP_BIKE_DIRT: N32 = 4;
+
+pub struct* Bike(pub {
+  vehicle: Vehicle,
+  bike_handling: BikeHandlingData,
+  bike_nodes: Array[I32],
+  bike_anim_type: N32,
+  lean_matrix: Mat4,
+  lean_matrix_clean: Bool,
+  avg_surface_normal: Vec3,
+  avg_surface_right: Vec3,
+  wheel_status: Array[N32],
+  wheel_col_points: Array[ColPoint],
+  suspension_spring_ratio: Array[F32],
+  suspension_spring_ratio_prev: Array[F32],
+  wheel_timer: Array[F32],
+  bike_unused1: F32,
+  wheel_skidmark_type: Array[N32],
+  wheel_skidmark_bloody: Array[Bool],
+  wheel_skidmark_unk: Array[Bool],
+  wheel_rotation: Array[F32],
+  wheel_speed: Array[F32],
+  wheel_position: Array[F32],
+  wheel_base_position: Array[F32],
+  suspension_spring_length: Array[F32],
+  suspension_line_length: Array[F32],
+  height_above_road: F32,
+  traction: F32,
+  rear_fork_length: F32,
+  front_fork_y: F32,
+  front_fork_z: F32,
+  front_fork_slope: F32,
+  wheel_angle: F32,
+  lean_lr_angle: F32,
+  lean_lr_angle2: F32,
+  lean_input: F32,
+  ped_lean_amount_lr: F32,
+  ped_lean_amount_ud: F32,
+  bike_unused2: N32,
+  flags_unused: Array[N32],
+  bike_flag01: Bool,
+  bike_flag02: Bool,
+  water_tight: Bool,
+  is_being_picked_up: Bool,
+  is_standing: Bool,
+  extra_speed: Bool,
+  is_on_fire: Bool,
+  wheelie_cam: Bool,
+  doing_burnout: I32,
+  tire_temperature: F32,
+  brake_destabilization: F32,
+  velocity_change_for_audio: F32,
+  fire_blow_up_timer: F32,
+  ground_physical: Array[I32],
+  ground_offset: Array[Vec3],
+  set_on_fire_entity: I32,
+  wheels_on_ground: N32,
+  drive_wheels_on_ground: N32,
+  drive_wheels_on_ground_prev: N32,
+  gas_pedal_audio: F32,
+  wheel_state: Array[N32],
+  // Geometry / deterministic helpers replacing CVehicleModelInfo queries.
+  wheel_scale: F32,
+  front_wheel_center: Vec3,
+  rear_wheel_center: Vec3,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+  spawned_components: Array[N32],
+  rng_state: N32,
+});
+
+fn bike_abs(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn bike_clamp(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+fn bike_pow(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+fn bike_tan(a: F32) -> F32 {
+  let c = cos_f32(a);
+  if c > 0.0001 or c < -0.0001 { sin_f32(a) / c } else { 0.0 }
+}
+fn bike_rng_next(state: N32) -> (N32, N32) {
+  let next = state * 1103515245 + 12345;
+  (next, (next >> 16) & 0x7FFF)
+}
+
+fn bike_anim_type_for_model(model_id: N32) -> N32 {
+  if model_id == BIKE_MODEL_ANGEL or model_id == BIKE_MODEL_FREEWAY {
+    ASSOCGRP_BIKE_HARLEY
+  } else {
+    if model_id == BIKE_MODEL_PIZZABOY or model_id == BIKE_MODEL_FAGGIO {
+      ASSOCGRP_BIKE_VESPA
+    } else {
+      if model_id == BIKE_MODEL_PCJ600 { ASSOCGRP_BIKE_STANDARD }
+      else { ASSOCGRP_BIKE_DIRT }
+    }
+  }
+}
+
+/// CBike::CBike using derived bike geometry from handling dimensions.
+pub fn bike_new(
+  &h: &HandlingData, &bh: &BikeHandlingData, model_id: N32,
+  pos: Vec3, heading: F32, created_by: N32,
+) -> Bike {
+  let wheel_scale = bike_clamp(h.dimension.z * 0.45, 0.2, 0.75);
+  let axle = if h.dimension.y > 0.2 { h.dimension.y * 0.32 } else { 0.7 };
+  bike_new_geometry(
+    &h, &bh, model_id, pos, heading, created_by, wheel_scale,
+    vec3(0.0, axle, 0.0), vec3(0.0, -axle, 0.0),
+    vec3(-h.dimension.x * 0.5, -h.dimension.y * 0.5, -h.dimension.z * 0.5),
+    vec3(h.dimension.x * 0.5, h.dimension.y * 0.5, h.dimension.z * 0.5),
+    25.0, 0,
+  )
+}
+
+pub fn bike_new_geometry(
+  &h: &HandlingData, &bh: &BikeHandlingData, model_id: N32,
+  pos: Vec3, heading: F32, created_by: N32, wheel_scale: F32,
+  front_wheel_center: Vec3, rear_wheel_center: Vec3,
+  bbox_min: Vec3, bbox_max: Vec3,
+  bike_steer_angle_deg: F32, seed: N32,
+) -> Bike {
+  let v = vehicle_new_full(
+    h.identifier as I32, model_id, pos, heading, created_by, VEHICLE_TYPE_BIKE,
+  );
+  v.mass = h.mass;
+  v.turn_mass = h.turn_mass;
+  v.centre_of_mass = vec3(h.centre_of_mass.x, h.centre_of_mass.y, 0.1);
+  v.air_resistance = if h.mass > 0.0 { h.dimension.x * h.dimension.z / h.mass } else { 0.0 };
+  v.elasticity = 0.05;
+  v.buoyancy = h.buoyancy;
+  v.status = STATUS_SIMPLE;
+  v.uses_collision = true;
+  v.vehicle_created_by = created_by;
+  v.is_van = false;
+  v.is_bus = false;
+  v.is_big = false;
+  v.low_vehicle = false;
+
+  let nodes: Array[I32] = Array::new(BIKE_NUM_NODES, -1);
+  let colpts: Array[ColPoint] = Array::empty;
+  let ci = 0;
+  while ci < 4 {
+    colpts.push_back(col_point_new());
+    ci += 1;
+  }
+  let ratios: Array[F32] = Array::new(4, 1.0);
+  let ratios_prev: Array[F32] = Array::new(4, 1.0);
+  let timers: Array[F32] = Array::new(4, 0.0);
+  let spring_len: Array[F32] = Array::new(4, 0.0);
+  let line_len: Array[F32] = Array::new(4, 0.0);
+  let wheel_status: Array[N32] = Array::new(2, WHEEL_STATUS_OK);
+  let skid_types: Array[N32] = Array::new(2, 0);
+  let skid_bloody: Array[Bool] = Array::new(2, false);
+  let skid_unk: Array[Bool] = Array::new(2, false);
+  let wheel_rot: Array[F32] = Array::new(2, 0.0);
+  let wheel_spd: Array[F32] = Array::new(2, 0.0);
+  let wheel_pos: Array[F32] = Array::new(2, 0.0);
+  let wheel_base: Array[F32] = Array::new(2, 0.0);
+  let wheel_state: Array[N32] = Array::new(2, WHEEL_STATE_NORMAL);
+  let ground_phys: Array[I32] = Array::new(4, -1);
+  let ground_off: Array[Vec3] = Array::empty;
+  let gi = 0;
+  while gi < 4 {
+    ground_off.push_back(vec3(0.0, 0.0, 0.0));
+    gi += 1;
+  }
+  let unused_flags: Array[N32] = Array::new(3, 0);
+  let lean_mat = mat4_from_pos_rot_z(pos, heading);
+
+  let b = Bike({
+    vehicle: v,
+    bike_handling: bh,
+    bike_nodes: nodes,
+    bike_anim_type: bike_anim_type_for_model(model_id),
+    lean_matrix: lean_mat,
+    lean_matrix_clean: false,
+    avg_surface_normal: vec3(0.0, 0.0, 1.0),
+    avg_surface_right: vec3(1.0, 0.0, 0.0),
+    wheel_status,
+    wheel_col_points: colpts,
+    suspension_spring_ratio: ratios,
+    suspension_spring_ratio_prev: ratios_prev,
+    wheel_timer: timers,
+    bike_unused1: 20.0,
+    wheel_skidmark_type: skid_types,
+    wheel_skidmark_bloody: skid_bloody,
+    wheel_skidmark_unk: skid_unk,
+    wheel_rotation: wheel_rot,
+    wheel_speed: wheel_spd,
+    wheel_position: wheel_pos,
+    wheel_base_position: wheel_base,
+    suspension_spring_length: spring_len,
+    suspension_line_length: line_len,
+    height_above_road: 0.0,
+    traction: 1.0,
+    rear_fork_length: 0.0,
+    front_fork_y: 0.0,
+    front_fork_z: 0.0,
+    front_fork_slope: bike_tan(bike_steer_angle_deg * DEG_TO_RAD),
+    wheel_angle: 0.0,
+    lean_lr_angle: 0.0,
+    lean_lr_angle2: 0.0,
+    lean_input: 0.0,
+    ped_lean_amount_lr: 0.0,
+    ped_lean_amount_ud: 0.0,
+    bike_unused2: 0,
+    flags_unused: unused_flags,
+    bike_flag01: false,
+    bike_flag02: false,
+    water_tight: false,
+    is_being_picked_up: false,
+    is_standing: false,
+    extra_speed: false,
+    is_on_fire: false,
+    wheelie_cam: false,
+    doing_burnout: +0,
+    tire_temperature: 1.0,
+    brake_destabilization: 0.0,
+    velocity_change_for_audio: 0.0,
+    fire_blow_up_timer: 0.0,
+    ground_physical: ground_phys,
+    ground_offset: ground_off,
+    set_on_fire_entity: -1,
+    wheels_on_ground: 0,
+    drive_wheels_on_ground: 0,
+    drive_wheels_on_ground_prev: 0,
+    gas_pedal_audio: 0.0,
+    wheel_state,
+    wheel_scale,
+    front_wheel_center,
+    rear_wheel_center,
+    bbox_min,
+    bbox_max,
+    spawned_components: Array::empty,
+    rng_state: seed,
+  });
+  bike_setup_suspension_lines(&b, &h);
+  b
+}
+
+pub fn bike_set_model_nodes(&b: &Bike, &nodes: &Array[I32]) {
+  let i: N32 = 0;
+  while i < BIKE_NUM_NODES {
+    if i < nodes.len() { b.bike_nodes.at(i).assume().* = nodes.get(i).assume(); }
+    else { b.bike_nodes.at(i).assume().* = -1; }
+    i += 1;
+  }
+}
+
+/// CBike::SetupSuspensionLines (formula-exact; frame-derived positions are
+/// supplied through explicit front/rear wheel centers and fork positions).
+pub fn bike_setup_suspension_lines(&b: &Bike, &h: &HandlingData) {
+  let i: N32 = 0;
+  while i < 4 {
+    let base = if i < 2 { b.front_wheel_center } else { b.rear_wheel_center };
+    let susp_offset = if i == 0 or i == 2 { 0.25 * b.wheel_scale } else { -0.25 * b.wheel_scale };
+    if i == 0 { b.wheel_base_position.at(0).assume().* = base.z; }
+    if i == 2 {
+      b.wheel_base_position.at(1).assume().* = base.z;
+      let dz = base.z - b.front_wheel_center.z;
+      let dy = base.y - b.front_wheel_center.y;
+      let ln = (dy * dy + dz * dz).sqrt();
+      b.rear_fork_length = if ln > 0.00001 { ln } else { 0.5 };
+    }
+    let posn = vec3(base.x, base.y + susp_offset, base.z);
+    let p0 = vec3(posn.x, posn.y, posn.z + h.suspension_upper_limit);
+    let p1 = vec3(
+      p0.x, p0.y,
+      p0.z + (h.suspension_lower_limit - h.suspension_upper_limit) - b.wheel_scale * 0.5,
+    );
+    b.suspension_spring_length.at(i).assume().* = h.suspension_upper_limit - h.suspension_lower_limit;
+    b.suspension_line_length.at(i).assume().* = p0.z - p1.z;
+    i += 1;
+  }
+  b.front_fork_y = b.front_wheel_center.y;
+  b.front_fork_z = b.front_wheel_center.z;
+  let p0_0 = b.wheel_base_position.get(0).assume() + h.suspension_upper_limit;
+  let spring0 = b.suspension_spring_length.get(0).assume();
+  let force = h.suspension_force_level;
+  let rest_scale = if force > 0.0001 { 1.0 - 1.0 / (4.0 * force) } else { 1.0 };
+  b.height_above_road = spring0 * rest_scale - p0_0 + b.wheel_scale * 0.5;
+  let k: N32 = 0;
+  while k < 2 {
+    b.wheel_position.at(k).assume().* = b.wheel_scale * 0.5 - b.height_above_road;
+    k += 1;
+  }
+  let p1_0 = p0_0 + (h.suspension_lower_limit - h.suspension_upper_limit) - b.wheel_scale * 0.5;
+  if b.bbox_min.z > p1_0 { b.bbox_min.z = p1_0; }
+}
+
+/// CBike::ProcessControlInputs.
+pub fn bike_process_control_inputs(
+  &b: &Bike, &h: &HandlingData, &pad: &Pad, time_step: F32,
+) {
+  let speed = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+  if pad_get_exit_vehicle(&pad) { b.vehicle.handbrake_on = true; }
+  else { b.vehicle.handbrake_on = pad_get_hand_brake(&pad) != +0; }
+
+  let steer_lr = 0.0 - ((pad_get_steering_left_right(&pad) as F32) / 128.0);
+  b.vehicle.steer_input_extra = b.vehicle.steer_input_extra + (steer_lr - b.vehicle.steer_input_extra) * (0.2 * time_step);
+  b.vehicle.steering = bike_clamp(b.vehicle.steer_input_extra, -1.0, 1.0);
+  b.vehicle.steer_input_extra = b.vehicle.steering;
+
+  let updown = 0.0 - ((pad_get_steering_up_down(&pad) as F32) / 128.0)
+    + ((pad_get_car_gun_up_down(&pad) as F32) / 128.0);
+  b.lean_input = b.lean_input + (updown - b.lean_input) * (0.2 * time_step);
+  b.lean_input = bike_clamp(b.lean_input, -1.0, 1.0);
+
+  let mut_acc = ((pad_get_accelerate(&pad) - pad_get_brake(&pad)) as F32) / 255.0;
+  if (b.vehicle.model_id as I32) == -2 and mut_acc < 0.0 { mut_acc = mut_acc * 0.3; }
+  if bike_abs(speed) < 0.01 {
+    if pad_get_accelerate(&pad) > +150 and pad_get_brake(&pad) > +150 {
+      b.vehicle.gas_pedal = (pad_get_accelerate(&pad) as F32) / 255.0;
+      b.vehicle.brake_pedal = (pad_get_brake(&pad) as F32) / 255.0;
+      b.doing_burnout = +1;
+    } else {
+      b.vehicle.gas_pedal = mut_acc;
+      b.vehicle.brake_pedal = 0.0;
+    }
+  } else {
+    if speed * mut_acc < 0.0 {
+      b.vehicle.gas_pedal = 0.0;
+      b.vehicle.brake_pedal = bike_abs(mut_acc);
+    } else {
+      b.vehicle.gas_pedal = mut_acc;
+      b.vehicle.brake_pedal = 0.0;
+    }
+  }
+  let sq = b.vehicle.steering * b.vehicle.steering;
+  let signed_sq = if b.vehicle.steering < 0.0 { 0.0 - sq } else { sq };
+  b.vehicle.steer_angle = (h.steering_lock * DEG_TO_RAD) * signed_sq;
+}
+
+// Compatibility field via extension impossible; store comedy through vehicle
+// fields (b.vehicle.comedy_controls/b.vehicle.comedy_control_state) instead.
+
+/// CBike::ProcessBuoyancy (explicit WaterSurface/bbox).
+pub fn bike_process_buoyancy(
+  &b: &Bike, &water: &WaterSurface, &db: &CollisionDB, &w: &CollisionWorld,
+  time_step: F32,
+) -> Bool {
+  let buoy = buoyancy_new();
+  let (applied, point, impulse) = buoyancy_process(
+    &buoy, &water, b.bbox_min, b.bbox_max, b.vehicle.pos, b.vehicle.matrix, b.vehicle.model_id as I32,
+    false, b.vehicle.buoyancy, time_step,
+  );
+  if applied {
+    b.vehicle.touching_water = true;
+    vehicle_apply_move_force(&b.vehicle, impulse);
+    vehicle_apply_turn_force(&b.vehicle, impulse, point);
+    let ratio = if b.vehicle.mass > 0.0 { impulse.z / (GRAVITY * b.vehicle.mass * time_step) } else { 0.0 };
+    let water_res = bike_pow(1.0 - 0.05 * ratio, time_step);
+    b.vehicle.velocity = vec3_scale(b.vehicle.velocity, water_res);
+    b.vehicle.angular_velocity = vec3_scale(b.vehicle.angular_velocity, water_res);
+    let mut_ratio = ratio;
+    if mut_ratio > 0.8 or (mut_ratio > 0.4 and (b.suspension_spring_ratio.get(0).assume() == 1.0
+      or b.suspension_spring_ratio.get(1).assume() == 1.0
+      or b.suspension_spring_ratio.get(2).assume() == 1.0
+      or b.suspension_spring_ratio.get(3).assume() == 1.0)) {
+      b.vehicle.is_in_water = true;
+      b.vehicle.is_drowning = true;
+      if b.vehicle.velocity.z < -0.1 { b.vehicle.velocity.z = -0.1; }
+    } else {
+      b.vehicle.is_in_water = false;
+      b.vehicle.is_drowning = false;
+    }
+  } else {
+    b.vehicle.is_in_water = false;
+    b.vehicle.is_drowning = false;
+    b.vehicle.touching_water = false;
+  }
+  let _ = db; let _ = w;
+  b.vehicle.touching_water
+}
+
+/// CBike::CalculateLeanMatrix.
+pub fn bike_calculate_lean_matrix(&b: &Bike) {
+  if b.lean_matrix_clean { return; }
+  let angle = b.lean_lr_angle;
+  let lean = Mat4({
+    right: vec3(1.0, 0.0, 0.0),
+    forward: vec3(0.0, cos_f32(angle), sin_f32(angle)),
+    up: vec3(0.0, -sin_f32(angle), cos_f32(angle)),
+    pos: vec3(0.0, 0.0, 0.0),
+  });
+  // mat.SetRotateX(-0.05*Abs(lean)) then RotateY(lean), then vehicle matrix * mat
+  let base = b.vehicle.matrix;
+  let rx = -0.05 * bike_abs(angle);
+  let m = Mat4({
+    right: vec3(base.right.x * 1.0, base.right.y * 1.0, base.right.z * 1.0),
+    forward: vec3(
+      base.forward.x * cos_f32(rx) - base.forward.y * 0.0,
+      base.forward.y * cos_f32(rx) - base.forward.z * sin_f32(rx),
+      base.forward.z * cos_f32(rx) + base.forward.y * sin_f32(rx),
+    ),
+    up: vec3(
+      base.up.x,
+      base.up.y * cos_f32(rx) - base.up.z * sin_f32(rx),
+      base.up.z * cos_f32(rx) + base.up.y * sin_f32(rx),
+    ),
+    pos: base.pos,
+  });
+  let _ = lean;
+  // RotateY(lean_lr_angle): right/forward/up around local y.
+  let c = cos_f32(angle);
+  let s = sin_f32(angle);
+  let r2 = Vec3({
+    x: m.right.x * c - m.up.x * s,
+    y: m.right.y * c - m.up.y * s,
+    z: m.right.z * c - m.up.z * s,
+  });
+  let u2 = Vec3({
+    x: m.right.x * s + m.up.x * c,
+    y: m.right.y * s + m.up.y * c,
+    z: m.right.z * s + m.up.z * c,
+  });
+  m.right = r2;
+  m.up = u2;
+  // place wheel back on ground
+  let lift = (1.0 - cos_f32(angle)) * b.bbox_min.z;
+  m.pos = vec3_add(m.pos, vec3_scale(base.up, lift));
+  b.lean_matrix = m;
+  b.lean_matrix_clean = true;
+}
+
+fn bike_contact_sample(
+  &b: &Bike, &h: &HandlingData, &db: &CollisionDB, &w: &CollisionWorld,
+  wheel_center: Vec3, line_len: F32,
+) -> (Bool, F32, Vec3, Vec3) {
+  let m = b.vehicle.matrix;
+  let center = vec3_add(b.vehicle.pos, mat4_transform_vector(&m, wheel_center));
+  let p0 = vec3_add(
+    center, vec3_scale(m.up, h.suspension_upper_limit),
+  );
+  let from_z = p0.z + 0.75;
+  let max_drop = line_len + 2.0;
+  let found = false;
+  let gz: F32 = 0.0;
+  match collision_world_ground_z(&db, &w, center.x, center.y, from_z, max_drop) {
+    Some(g) { found = true; gz = g; }
+    None() { }
+  }
+  if !found {
+    return (false, 1.0, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0));
+  }
+  let upz = if m.up.z > 0.2 { m.up.z } else { 0.2 };
+  let dist = (p0.z - gz) / upz;
+  let raw = dist / (if line_len > 0.05 { line_len } else { 0.05 });
+  let ratio = bike_clamp(raw, 0.0, 1.0);
+  let contact = raw < 1.0;
+  let point = vec3(center.x, center.y, gz);
+  (contact, ratio, point, vec3(0.0, 0.0, 1.0))
+}
+
+fn bike_spring_damp_impulse(
+  &b: &Bike, &h: &HandlingData, contact: Bool, ratio: F32, point: Vec3,
+  normal: Vec3, time_step: F32, front: Bool,
+) -> (Vec3, Vec3) {
+  let lin = vec3(0.0, 0.0, 0.0);
+  let ang = vec3(0.0, 0.0, 0.0);
+  if contact and ratio < 0.99999 {
+    let bias = if front { h.suspension_bias } else { 1.0 - h.suspension_bias };
+    let comp = 1.0 - ratio;
+    let spring_const = if h.suspension_force_level > 0.01 { h.suspension_force_level } else { 1.0 };
+    let imp_mag = GRAVITY * h.mass * time_step * spring_const * comp * bias * 2.0;
+    let imp = vec3_scale(normal, imp_mag);
+    lin = imp;
+    ang = bike_torque(&b.vehicle, &h, imp, point);
+    // damping from contact speed
+    let rel = vec3_sub(point, b.vehicle.pos);
+    let cs = vec3_add(b.vehicle.velocity, vec3_cross(b.vehicle.angular_velocity, rel));
+    let vn = vec3_dot(cs, normal);
+    let damp = -h.suspension_damping_level * vn * h.mass * time_step * 0.53 * 2.0;
+    let mut_d = damp;
+    let point_len_sq = vec3_length_sq(rel);
+    let tm = if h.turn_mass > 0.0001 { h.turn_mass } else { 0.0001 };
+    let m = if h.mass > 0.0001 { h.mass } else { 0.0001 };
+    if bike_abs(vn) > 0.000001 {
+      let aa = tm / ((point_len_sq + 1.0) * 2.0 * m);
+      let a = if aa > 1.0 { 1.0 } else { aa };
+      let b2 = bike_abs(mut_d / (vn * m));
+      if a < b2 and b2 > 0.0 { mut_d = mut_d * a / b2; }
+    }
+    let dimp = vec3_scale(normal, mut_d);
+    lin = vec3_add(lin, dimp);
+    ang = vec3_add(ang, bike_torque(&b.vehicle, &h, dimp, point));
+  }
+  (lin, ang)
+}
+
+fn bike_torque(&veh: &Vehicle, &h: &HandlingData, impulse: Vec3, point: Vec3) -> Vec3 {
+  let rel = vec3_sub(point, veh.pos);
+  let com_off = mat4_transform_vector(&veh.matrix, h.centre_of_mass);
+  let r = vec3_sub(rel, com_off);
+  vec3_cross(r, impulse)
+}
+
+/// CBike::ProcessControl subset: inputs, lean forces, gravity/air resistance,
+/// two-wheel suspension/traction, movement and collision, wheel state/rotation,
+/// fire/blow-up.  Returns updated wheel contact count via `b.wheels_on_ground`.
+pub fn bike_process_control(
+  &b: &Bike, &h: &HandlingData, &pad: &Pad,
+  &db: &CollisionDB, &w: &CollisionWorld, time_step: F32,
+) {
+  b.doing_burnout = +0;
+  b.extra_speed = false;
+  b.vehicle.resting_on_physical = false;
+  b.lean_matrix_clean = false;
+
+  if b.vehicle.status == STATUS_PLAYER {
+    b.is_being_picked_up = false;
+    bike_process_control_inputs(&b, &h, &pad, time_step);
+    if b.lean_input < 0.0 {
+      b.vehicle.centre_of_mass.y = h.centre_of_mass.y + b.bike_handling.lean_bak_com * b.lean_input;
+      let mut_com = b.vehicle.centre_of_mass;
+      mut_com.y = 0.0 - mut_com.y;
+      let com = mat4_multiply3x3(&b.vehicle.matrix, mut_com);
+      if (b.vehicle.brake_pedal == 0.0 and !b.vehicle.handbrake_on) or b.wheels_on_ground == 0 {
+        let force = b.lean_input * b.vehicle.turn_mass * b.bike_handling.lean_back_force
+          * bike_min(vec3_length(b.vehicle.velocity), 0.1);
+        let f2 = force * (0.5 * b.vehicle.gas_pedal + 0.5);
+        vehicle_apply_turn_force(
+          &b.vehicle, vec3_scale(b.vehicle.matrix.up, 0.0 - f2 * time_step),
+          vec3_add(com, b.vehicle.matrix.forward),
+        );
+      }
+    } else {
+      b.vehicle.centre_of_mass.y = h.centre_of_mass.y + b.bike_handling.lean_fwd_com * b.lean_input;
+      let mut_com = b.vehicle.centre_of_mass;
+      mut_com.y = 0.0 - mut_com.y;
+      let com = mat4_multiply3x3(&b.vehicle.matrix, mut_com);
+      if b.vehicle.brake_pedal < 0.0 or b.wheels_on_ground == 0 {
+        let force = b.lean_input * b.vehicle.turn_mass * b.bike_handling.lean_fwd_force
+          * bike_min(vec3_length(b.vehicle.velocity), 0.1);
+        vehicle_apply_turn_force(
+          &b.vehicle, vec3_scale(b.vehicle.matrix.up, 0.0 - force * time_step),
+          vec3_add(com, b.vehicle.matrix.forward),
+        );
+      }
+    }
+    if pad_get_weapon_just_down(&pad) { /* ActivateBomb hook deferred */ }
+  } else {
+    if b.vehicle.status == STATUS_SIMPLE {
+      // Simple AI path control is external (CCarAI deferred).
+    } else {
+      if b.vehicle.status == STATUS_ABANDONED {
+        b.vehicle.brake_pedal = 0.0;
+        if vec3_length_sq(b.vehicle.velocity) < 0.1 * 0.1 or b.is_standing { b.vehicle.handbrake_on = true; }
+        else { b.vehicle.handbrake_on = false; }
+        b.vehicle.gas_pedal = 0.0;
+      } else {
+        if b.vehicle.status == STATUS_WRECKED {
+          b.vehicle.brake_pedal = 0.05;
+          b.vehicle.handbrake_on = true;
+          b.vehicle.steer_angle = 0.0;
+          b.vehicle.gas_pedal = 0.0;
+        } else {
+          if b.vehicle.status == STATUS_PLAYER_DISABLED {
+            if vec3_length_sq(b.vehicle.velocity) < 0.1 * 0.1 { b.vehicle.brake_pedal = 1.0; b.vehicle.handbrake_on = true; }
+            else { b.vehicle.brake_pedal = 0.0; b.vehicle.handbrake_on = false; }
+            b.vehicle.steer_angle = 0.0;
+            b.vehicle.gas_pedal = 0.0;
+          }
+        }
+      }
+    }
+  }
+
+  // Rider balance / standing lean damping (reference local-turn-speed).
+  if b.is_standing {
+    if bike_abs(b.vehicle.matrix.right.z) > 0.35 or bike_abs(b.vehicle.matrix.forward.z) > 0.5 {
+      b.is_standing = false;
+    }
+  }
+  let balanced = b.vehicle.status == STATUS_PLAYER or b.vehicle.status == STATUS_PLAYER_PLAYBACKFROMBUFFER
+    or b.is_standing or b.is_being_picked_up;
+  if balanced {
+    let mut_daxis_x = 1.0;
+    let res = vec3(0.9995, 0.9, 0.95);
+    let local_turn = Vec3({
+      x: b.vehicle.matrix.right.x * b.vehicle.angular_velocity.x + b.vehicle.matrix.right.y * b.vehicle.angular_velocity.y + b.vehicle.matrix.right.z * b.vehicle.angular_velocity.z,
+      y: b.vehicle.matrix.forward.x * b.vehicle.angular_velocity.x + b.vehicle.matrix.forward.y * b.vehicle.angular_velocity.y + b.vehicle.matrix.forward.z * b.vehicle.angular_velocity.z,
+      z: b.vehicle.matrix.up.x * b.vehicle.angular_velocity.x + b.vehicle.matrix.up.y * b.vehicle.angular_velocity.y + b.vehicle.matrix.up.z * b.vehicle.angular_velocity.z,
+    });
+    if b.vehicle.status == STATUS_PLAYER {
+      if b.wheel_timer.get(BIKESUSP_F1).assume() == 0.0 and b.wheel_timer.get(BIKESUSP_F2).assume() == 0.0 {
+        mut_daxis_x = 100.0;
+      }
+    }
+    let rx = bike_pow(res.x / (mut_daxis_x * local_turn.x * local_turn.x + 1.0), time_step);
+    let ry = bike_pow(res.y / (1000.0 * local_turn.y * local_turn.y + 1.0), time_step);
+    let turn_x = local_turn.x * (rx - 1.0);
+    let turn_y = local_turn.y * (ry - 1.0);
+    let t1 = vec3_scale(b.vehicle.matrix.up, 0.0 - turn_y * b.vehicle.turn_mass);
+    let com = mat4_multiply3x3(&b.vehicle.matrix, b.vehicle.centre_of_mass);
+    vehicle_apply_turn_force(
+      &b.vehicle, t1, vec3_add(b.vehicle.matrix.right, com),
+    );
+    let t2 = vec3_scale(b.vehicle.matrix.up, turn_x * b.vehicle.turn_mass);
+    vehicle_apply_turn_force(
+      &b.vehicle, t2, vec3_add(b.vehicle.matrix.forward, com),
+    );
+  } else {
+    b.vehicle.centre_of_mass = h.centre_of_mass;
+    b.vehicle.centre_of_mass.z = b.bike_handling.no_player_com_z;
+  }
+
+  // Gravity / air resistance.
+  vehicle_apply_gravity(&b.vehicle, time_step);
+  vehicle_apply_air_resistance(&b.vehicle, time_step);
+
+  // Ground contact for front/rear suspension lines.
+  let line_len_front = b.suspension_line_length.get(0).assume();
+  let line_len_front2 = b.suspension_line_length.get(1).assume();
+  let line_len_rear = b.suspension_line_length.get(2).assume();
+  let line_len_rear2 = b.suspension_line_length.get(3).assume();
+  let (f_contact, f_ratio, f_point, f_normal) = bike_contact_sample(
+    &b, &h, &db, &w, b.front_wheel_center, if line_len_front > 0.01 { line_len_front } else { line_len_front2 },
+  );
+  let (r_contact, r_ratio, r_point, r_normal) = bike_contact_sample(
+    &b, &h, &db, &w, b.rear_wheel_center, if line_len_rear > 0.01 { line_len_rear } else { line_len_rear2 },
+  );
+  let normal = if f_contact and r_contact { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 0.0, 1.0) };
+  let _ = f_normal; let _ = r_normal;
+  b.avg_surface_normal = normal;
+  let mut_contacts: N32 = 0;
+  if f_contact { mut_contacts += 1; }
+  if r_contact { mut_contacts += 1; }
+  b.wheels_on_ground = mut_contacts;
+  b.vehicle.wheel_contact_count = mut_contacts;
+  b.vehicle.on_ground = mut_contacts > 0;
+
+  // Springs + dampers for front (two lines share front contact) and rear.
+  let (fl1, fa1) = bike_spring_damp_impulse(&b, &h, f_contact, f_ratio, f_point, normal, time_step, true);
+  let (fl2, fa2) = bike_spring_damp_impulse(&b, &h, r_contact, r_ratio, r_point, normal, time_step, false);
+  let spring_lin = vec3_add(fl1, fl2);
+  let spring_ang = vec3_add(fa1, fa2);
+  if h.mass > 0.0 { b.vehicle.velocity = vec3_add(b.vehicle.velocity, vec3_scale(spring_lin, 1.0 / h.mass)); }
+  if h.turn_mass > 0.0001 {
+    b.vehicle.angular_velocity = vec3_add(b.vehicle.angular_velocity, vec3_scale(spring_ang, 1.0 / h.turn_mass));
+  }
+
+  b.wheel_timer.at(BIKESUSP_F1).assume().* = if f_contact { 4.0 } else {
+    let t = b.wheel_timer.get(BIKESUSP_F1).assume() - time_step; if t < 0.0 { 0.0 } else { t }
+  };
+  b.wheel_timer.at(BIKESUSP_F2).assume().* = b.wheel_timer.get(BIKESUSP_F1).assume();
+  b.wheel_timer.at(BIKESUSP_R1).assume().* = if r_contact { 4.0 } else {
+    let t = b.wheel_timer.get(BIKESUSP_R1).assume() - time_step; if t < 0.0 { 0.0 } else { t }
+  };
+  b.wheel_timer.at(BIKESUSP_R2).assume().* = b.wheel_timer.get(BIKESUSP_R1).assume();
+  b.suspension_spring_ratio.at(BIKESUSP_F1).assume().* = if f_contact { f_ratio } else { 1.0 };
+  b.suspension_spring_ratio.at(BIKESUSP_F2).assume().* = if f_contact { f_ratio } else { 1.0 };
+  b.suspension_spring_ratio.at(BIKESUSP_R1).assume().* = if r_contact { r_ratio } else { 1.0 };
+  b.suspension_spring_ratio.at(BIKESUSP_R2).assume().* = if r_contact { r_ratio } else { 1.0 };
+
+  // Transmission + ProcessBikeWheel.
+  let fwd_speed = vec3_dot(b.vehicle.velocity, b.vehicle.matrix.forward);
+  let (drive_accel, new_gear) = transmission_calculate_drive_acceleration(
+    &h.transmission, b.vehicle.gas_pedal, b.vehicle.gear, time_step, fwd_speed, false,
+  );
+  b.vehicle.gear = new_gear;
+  if mut_contacts > 0 {
+    let drive_type = h.transmission.n_drive_type;
+    let has_front = drive_type == 70 or drive_type == 52;
+    let has_rear = drive_type == 82 or drive_type == 52;
+    let brake_base = b.vehicle.brake_pedal * h.brake_deceleration * time_step;
+    let brake_front = brake_base * (2.0 * h.brake_bias);
+    let mut_brake_rear = brake_base * (2.0 - h.brake_bias);
+    if b.vehicle.handbrake_on { mut_brake_rear = 20000.0 * time_step; }
+    let traction = 0.004 * h.traction_multiplier / 4.0;
+    let adhesion = surface_adhesion_limit(0) * traction;
+    let sf = vec3_sub(b.vehicle.matrix.forward, vec3_scale(normal, vec3_dot(b.vehicle.matrix.forward, normal)));
+    let wf = if vec3_length(sf) > 0.0001 { vec3_normalize(sf) } else { b.vehicle.matrix.forward };
+    let wr_raw = vec3_cross(wf, normal);
+    let wr = if vec3_length(wr_raw) > 0.0001 { vec3_normalize(wr_raw) } else { b.vehicle.matrix.right };
+    let cs_steer = cos_f32(b.vehicle.steer_angle);
+    let sn_steer = sin_f32(b.vehicle.steer_angle);
+    let wf_front = vec3_sub(vec3_scale(wf, cs_steer), vec3_scale(wr, sn_steer));
+    let wr_front = vec3_add(vec3_scale(wf, sn_steer), vec3_scale(wr, cs_steer));
+    let mut_skid_f = false;
+    let mut_skid_r = false;
+    if f_contact {
+      let rel = vec3_sub(f_point, b.vehicle.pos);
+      let cs = vec3_add(b.vehicle.velocity, vec3_cross(b.vehicle.angular_velocity, rel));
+      let thrust = if has_front { drive_accel } else { 0.0 };
+      let status = if b.wheel_status.get(0).assume() == WHEEL_STATUS_BURST { WHEEL_STATUS_BURST } else { WHEEL_STATUS_OK };
+      let new_state = vehicle_process_bike_wheel(
+        &b.vehicle, &h, wf_front, wr_front, cs, f_point, mut_contacts,
+        thrust, brake_front, adhesion,
+        if status == WHEEL_STATUS_BURST { 0.5 } else { 1.0 },
+        0, b.wheel_state.get(0).assume(), BIKE_WHEELSPEC_0, status, time_step,
+      );
+      mut_skid_f = new_state == WHEEL_STATE_SKIDDING or new_state == WHEEL_STATE_SPINNING;
+      b.wheel_state.at(0).assume().* = new_state;
+    }
+    if r_contact {
+      let rel = vec3_sub(r_point, b.vehicle.pos);
+      let cs = vec3_add(b.vehicle.velocity, vec3_cross(b.vehicle.angular_velocity, rel));
+      let thrust = if has_rear { drive_accel } else { 0.0 };
+      let status = if b.wheel_status.get(1).assume() == WHEEL_STATUS_BURST { WHEEL_STATUS_BURST } else { WHEEL_STATUS_OK };
+      let new_state = vehicle_process_bike_wheel(
+        &b.vehicle, &h, wf, wr, cs, r_point, mut_contacts,
+        thrust, mut_brake_rear, adhesion,
+        if status == WHEEL_STATUS_BURST { 0.5 } else { 1.0 },
+        1, b.wheel_state.get(1).assume(), BIKE_WHEELSPEC_0, status, time_step,
+      );
+      mut_skid_r = new_state == WHEEL_STATE_SKIDDING or new_state == WHEEL_STATE_SPINNING;
+      b.wheel_state.at(1).assume().* = new_state;
+    }
+    b.wheel_skidmark_bloody.at(0).assume().* = mut_skid_f;
+    b.wheel_skidmark_bloody.at(1).assume().* = mut_skid_r;
+  }
+
+  // Wheel rotation / speed update.
+  let radius = bike_clamp(b.wheel_scale * 0.5, 0.15, 0.75);
+  if f_contact {
+    let st = b.wheel_state.get(0).assume();
+    b.wheel_rotation.at(0).assume().* = b.wheel_rotation.get(0).assume() +
+      vehicle_process_wheel_rotation(st, b.vehicle.matrix.forward, b.vehicle.velocity, radius, time_step);
+    b.wheel_speed.at(0).assume().* = fwd_speed / radius;
+  } else {
+    b.wheel_rotation.at(0).assume().* = b.wheel_rotation.get(0).assume() +
+      b.wheel_speed.get(0).assume();
+    b.wheel_speed.at(0).assume().* = b.wheel_speed.get(0).assume() * 0.95;
+  }
+  if r_contact {
+    let st = b.wheel_state.get(1).assume();
+    b.wheel_rotation.at(1).assume().* = b.wheel_rotation.get(1).assume() +
+      vehicle_process_wheel_rotation(st, b.vehicle.matrix.forward, b.vehicle.velocity, radius, time_step);
+    b.wheel_speed.at(1).assume().* = fwd_speed / radius;
+  } else {
+    if b.vehicle.handbrake_on { b.wheel_speed.at(1).assume().* = 0.0; }
+    b.wheel_rotation.at(1).assume().* = b.wheel_rotation.get(1).assume() +
+      b.wheel_speed.get(1).assume();
+  }
+
+  // Integrate movement with a simple swept wall check.
+  let old_pos = b.vehicle.pos;
+  let disp = vec3_scale(b.vehicle.velocity, time_step);
+  let target = vec3_add(old_pos, disp);
+  // Swept front/rear centerline probes against collision_world_line.
+  let hit_n = vec3(0.0, 0.0, 1.0);
+  let hit = false;
+  let hf = collision_world_line(
+    &db, &w,
+    vec3_add(old_pos, mat4_transform_vector(&b.vehicle.matrix, b.front_wheel_center)),
+    vec3_add(target, mat4_transform_vector(&b.vehicle.matrix, b.front_wheel_center)),
+  );
+  let hr = collision_world_line(
+    &db, &w,
+    vec3_add(old_pos, mat4_transform_vector(&b.vehicle.matrix, b.rear_wheel_center)),
+    vec3_add(target, mat4_transform_vector(&b.vehicle.matrix, b.rear_wheel_center)),
+  );
+  let mut_final_pos = target;
+  if hf.hit or hr.hit {
+    let mut_best_d = 1000000.0;
+    if hf.hit { mut_best_d = hf.distance; hit_n = hf.normal; hit = true; }
+    if hr.hit and hr.distance < mut_best_d { mut_best_d = hr.distance; hit_n = hr.normal; hit = true; }
+    let seg_len = vec3_length(disp);
+    if seg_len > 0.000001 {
+      let tip = bike_clamp(mut_best_d / seg_len, 0.0, 1.0);
+      mut_final_pos = vec3_add(old_pos, vec3_scale(disp, tip));
+    }
+    let mut_vn = vec3_dot(b.vehicle.velocity, hit_n);
+    if mut_vn > 0.0 { hit_n = vec3_scale(hit_n, -1.0); mut_vn = -mut_vn; }
+    if mut_vn < 0.0 {
+      b.vehicle.velocity = vec3_sub(b.vehicle.velocity, vec3_scale(hit_n, mut_vn * 1.05));
+      let dmg = (-mut_vn) * h.collision_damage_multiplier * 100.0;
+      if dmg > 0.03 {
+        b.vehicle.health = b.vehicle.health - dmg;
+        if b.vehicle.health < 0.0 { b.vehicle.health = 0.0; }
+      }
+    }
+    if hit { mut_final_pos = vec3_add(mut_final_pos, vec3_scale(hit_n, 0.002)); }
+  }
+  b.vehicle.pos = mut_final_pos;
+  b.vehicle.matrix = Mat4({
+    right: b.vehicle.matrix.right, forward: b.vehicle.matrix.forward, up: b.vehicle.matrix.up, pos: mut_final_pos,
+  });
+  // Hard wheel-radius ground clamp (prevents body sinking through floor).
+  match collision_world_ground_z(&db, &w, b.vehicle.pos.x, b.vehicle.pos.y, b.vehicle.pos.z + 1000.0, 2000.0) {
+    Some(gz) {
+      let min_z = gz + b.wheel_scale * 0.5;
+      if b.vehicle.pos.z < min_z {
+        b.vehicle.pos.z = min_z;
+        if b.vehicle.velocity.z < 0.0 { b.vehicle.velocity.z = 0.0; }
+        let mm = b.vehicle.matrix;
+        b.vehicle.matrix = Mat4({ right: mm.right, forward: mm.forward, up: mm.up, pos: b.vehicle.pos });
+      }
+    }
+    None() { }
+  }
+  // Rotate matrix around angular velocity (vehicle_apply_turn_speed equivalent).
+  let turnvec = vec3_scale(b.vehicle.angular_velocity, time_step);
+  let right_raw = vec3_add(b.vehicle.matrix.right, vec3_cross(turnvec, b.vehicle.matrix.right));
+  let fwd_raw = vec3_add(b.vehicle.matrix.forward, vec3_cross(turnvec, b.vehicle.matrix.forward));
+  let up_raw = vec3_add(b.vehicle.matrix.up, vec3_cross(turnvec, b.vehicle.matrix.up));
+  let f = vec3_normalize(fwd_raw);
+  let r_cross = vec3_cross(f, up_raw);
+  let r = if vec3_length(r_cross) > 0.000001 { vec3_normalize(r_cross) } else { vec3_normalize(right_raw) };
+  let u = vec3_cross(r, f);
+  b.vehicle.matrix = Mat4({ right: r, forward: f, up: u, pos: mut_final_pos });
+  b.vehicle.heading = atan2_f32(-f.x, f.y);
+  b.vehicle.speed = vec3_dot(b.vehicle.velocity, f);
+
+  // Fire / delayed explosion / health burn.
+  if b.vehicle.health < 250.0 and b.vehicle.status != STATUS_WRECKED {
+    if !b.is_on_fire {
+      b.is_on_fire = true;
+      b.fire_blow_up_timer = 0.0;
+      b.set_on_fire_entity = b.vehicle.damage_entity;
+    }
+    b.fire_blow_up_timer = b.fire_blow_up_timer + time_step * 20.0;
+    if b.fire_blow_up_timer > 5000.0 {
+      let _ = bike_blow_up_car(&b, b.set_on_fire_entity);
+    }
+  } else {
+    b.fire_blow_up_timer = 0.0;
+  }
+  let _ = vehicle_process_delayed_explosion(&b.vehicle, time_step);
+  let _ = hit;
+  b.vehicle.vehicle_col_processed = false;
+  b.vehicle.audio_changing_gear = false;
+  let _ = pad_get_horn(&pad);
+}
+
+fn bike_min(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+
+/// CBike::VehicleDamage.
+pub fn bike_vehicle_damage(
+  &b: &Bike, &h: &HandlingData, is_player_vehicle: Bool,
+  progress_100: Bool, random_100: N32,
+) -> Bool {
+  if !b.vehicle.can_be_damaged { return false; }
+  let impulse = b.vehicle.damage_impulse;
+  let mut_col_speed = 800.0 * impulse / (if h.mass > 0.0 { h.mass } else { 1.0 });
+  if b.vehicle.status == STATUS_PLAYER { mut_col_speed = mut_col_speed * 0.65; }
+  else { if b.vehicle.created_by == 2 { mut_col_speed = mut_col_speed * 0.4; } }
+  if progress_100 and b.vehicle.status == STATUS_PLAYER { mut_col_speed = mut_col_speed * 0.5; }
+  let _ = is_player_vehicle;
+  if b.is_standing and impulse > 20.0 { b.is_standing = false; }
+  if impulse > 25.0 and b.vehicle.status != STATUS_WRECKED {
+    let mut_damage = (impulse - 25.0) * h.collision_damage_multiplier;
+    if mut_damage > 0.0 {
+      let old_health = b.vehicle.health;
+      if is_player_vehicle {
+        if b.vehicle.take_less_damage { b.vehicle.health = b.vehicle.health - mut_damage / 6.0; }
+        else { b.vehicle.health = b.vehicle.health - mut_damage / 2.0; }
+      } else {
+        if b.vehicle.take_less_damage { b.vehicle.health = b.vehicle.health - mut_damage / 12.0; }
+        else { b.vehicle.health = b.vehicle.health - mut_damage / 4.0; }
+      }
+      if b.vehicle.health <= 0.0 and old_health > 0.0 { b.vehicle.health = 1.0; }
+    }
+  }
+  if b.vehicle.health < 250.0 {
+    if !b.is_on_fire {
+      b.is_on_fire = true;
+      b.fire_blow_up_timer = 0.0;
+      b.set_on_fire_entity = b.vehicle.damage_entity;
+    }
+  }
+  let _ = random_100;
+  true
+}
+
+/// CBike::BlowUpCar subset (explosion/audio/object hooks deferred).
+pub fn bike_blow_up_car(&b: &Bike, culprit: I32) -> Bool {
+  if !vehicle_blow_up_base(&b.vehicle, culprit) { return false; }
+  if b.vehicle.damage_entity >= +0 { }
+  b.spawned_components.push_back(56); // generic component/damage hook
+  true
+}
+
+/// CBike::BurstTyre.
+pub fn bike_burst_tyre(&b: &Bike, wheel_piece: N32, apply_forces: Bool) {
+  if b.vehicle.tyres_dont_burst { return; }
+  let mut_wheel = wheel_piece;
+  if wheel_piece == CAR_PIECE_WHEEL_LF { mut_wheel = BIKEWHEEL_FRONT; }
+  else { if wheel_piece == CAR_PIECE_WHEEL_LR { mut_wheel = BIKEWHEEL_REAR; } }
+  if b.wheel_status.get(mut_wheel).assume() == WHEEL_STATUS_OK {
+    b.wheel_status.at(mut_wheel).assume().* = WHEEL_STATUS_BURST;
+    if b.vehicle.status == STATUS_SIMPLE { b.vehicle.status = STATUS_PHYSICS; }
+    if apply_forces {
+      let (nr, r1) = bike_rng_next(b.rng_state);
+      b.rng_state = nr;
+      let r = -0.03 + 0.06 * ((r1 as F32) / 32767.0);
+      vehicle_apply_move_force(
+        &b.vehicle, vec3_scale(b.vehicle.matrix.right, b.vehicle.mass * r),
+      );
+      let (nr2, r2) = bike_rng_next(b.rng_state);
+      b.rng_state = nr2;
+      let r2f = -0.03 + 0.06 * ((r2 as F32) / 32767.0);
+      vehicle_apply_turn_force(
+        &b.vehicle, vec3_scale(b.vehicle.matrix.right, b.vehicle.turn_mass * r2f), b.vehicle.matrix.forward,
+      );
+    }
+  }
+}
+
+pub fn bike_reset_suspension(&b: &Bike) {
+  let i = 0;
+  while i < 4 {
+    b.suspension_spring_ratio.at(i).assume().* = 1.0;
+    b.wheel_timer.at(i).assume().* = 0.0;
+    i += 1;
+  }
+  let j = 0;
+  while j < 2 {
+    b.wheel_rotation.at(j).assume().* = 0.0;
+    b.wheel_state.at(j).assume().* = WHEEL_STATE_NORMAL;
+    j += 1;
+  }
+}
+
+pub fn bike_fix(&b: &Bike) {
+  b.vehicle.is_damaged = false;
+  b.is_on_fire = false;
+  b.wheel_status.at(0).assume().* = WHEEL_STATUS_OK;
+  b.wheel_status.at(1).assume().* = WHEEL_STATUS_OK;
+}
+
+pub fn bike_get_height_above_road(&b: &Bike) -> F32 { b.height_above_road }
+
+/// CBike::RemoveRefsToVehicle.
+pub fn bike_remove_refs_to_vehicle(&b: &Bike, ent: I32) {
+  let i = 0;
+  while i < 4 {
+    if b.ground_physical.get(i).assume() == ent {
+      b.ground_physical.at(i).assume().* = -1;
+    }
+    i += 1;
+  }
+}
+
+/// Bike door helpers (Bike.h inline made-up functions).
+pub fn bike_get_bike_door_flag(carnode: N32) -> I32 {
+  if carnode == CAR_DOOR_RR or carnode == CAR_DOOR_LR {
+    (4 | 2) as I32
+  } else {
+    if carnode == CAR_DOOR_RF or carnode == CAR_DOOR_LF { (4 | 1) as I32 }
+    else { +0 }
+  }
+}
+pub fn bike_get_bike_door_flag_incl_jump_front(carnode: N32) -> I32 {
+  if carnode == CAR_DOOR_RR or carnode == CAR_DOOR_LR { (4 | 2) as I32 }
+  else {
+    if carnode == CAR_DOOR_RF or carnode == CAR_DOOR_LF or carnode == 19 { (4 | 1) as I32 }
+    else { +0 }
+  }
+}
+
+/// CBike::IsRoomForPedToLeaveCar simplified world test using collision line
+/// and sphere; explicit seat/door local offsets replace CPed/model lookup.
+pub fn bike_is_room_for_ped_to_leave_car(
+  &b: &Bike, &db: &CollisionDB, &w: &CollisionWorld,
+  component: N32, seat_local: Vec3, door_local: Vec3, door_offset: Vec3,
+) -> Bool {
+  let m = b.vehicle.matrix;
+  let mut_seat = seat_local;
+  if component == CAR_DOOR_LF or component == CAR_DOOR_LR { mut_seat.x = 0.0 - mut_seat.x; }
+  let seat_pos = mat4_transform_point_local(&m, mut_seat);
+  let mut_door = door_local;
+  if component == CAR_DOOR_RF or component == CAR_DOOR_RR { mut_door.x = 0.0 - mut_door.x; }
+  let mut_door_pos = mat4_transform_point_local(&m, vec3_add(mut_door, door_offset));
+  if m.up.z < 0.0 {
+    mut_seat.z += 0.5;
+    mut_door_pos.z += 0.5;
+  }
+  let dist = vec3_sub(mut_door_pos, mut_seat);
+  let len = vec3_length(dist);
+  if len < 0.0001 { return false; }
+  let ped_pos = vec3_add(mut_seat, vec3_scale(dist, (len + 0.6) / len));
+  let los = collision_world_line(&db, &w, mut_seat, ped_pos);
+  if los.hit { return false; }
+  let sph_hit = collision_world_sphere_local(&db, &w, mut_door_pos, 0.6);
+  if sph_hit { return false; }
+  let down = collision_world_ground_z(&db, &w, mut_door_pos.x, mut_door_pos.y, mut_door_pos.z + 1000.0, 2000.0);
+  match down {
+    Some(z) {
+      if z > mut_door_pos.z and z < mut_door_pos.z + 0.6 { return false; }
+    }
+    None() { return false; }
+  }
+  true
+}
+
+fn mat4_transform_point_local(&m: &Mat4, p: Vec3) -> Vec3 {
+  vec3(
+    m.right.x * p.x + m.forward.x * p.y + m.up.x * p.z + m.pos.x,
+    m.right.y * p.x + m.forward.y * p.y + m.up.y * p.z + m.pos.y,
+    m.right.z * p.x + m.forward.z * p.y + m.up.z * p.z + m.pos.z,
+  )
+}
+fn collision_world_sphere_local(&db: &CollisionDB, &w: &CollisionWorld, p: Vec3, r: F32) -> Bool {
+  let hit = #revc::collision::collision_world_sphere(&db, &w, p, r, 1.8);
+  hit.hit
+}
+
+// Local surface adhesion used by bike wheel traction (matches automobile's
+// table for SURFACE_DEFAULT/road; kept private to avoid import cycles).
+fn surface_adhesion_limit(surface: N32) -> F32 {
+  let _ = surface;
+  4.5
+}

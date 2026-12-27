@@ -1,0 +1,902 @@
+/// reVC `vehicles/Cranes.h` / `Cranes.cpp` port.
+///
+/// CCrane/CCranes globals become an explicit owned `CraneSystem` plus explicit
+/// crane entity/vehicle tables and hook state.  Update state machine,
+/// target/hook/rotation interpolation, pickup-type filters, military crane
+/// collection bits, target/carry queries and activation distance selection are
+/// ported faithfully.  Sector list iteration is replaced by scanning an
+/// explicit vehicle table with a caller-provided scan-code array (same
+/// scan-code skip semantics).  Object/CWorld/Audio/Replay hooks are deferred
+/// (exploding/deleted vehicles remain in the caller's table with flags).
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #revc::math::{
+  Vec2, Vec3, Mat4, vec2, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot,
+  vec3_cross, vec3_length, vec3_length_2d, vec3_normalize, mat4_from_pos_rot_z,
+  sin_f32, cos_f32, atan2_f32, abs_f32, PI, TWO_PI, HALF_PI,
+};
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_set_position, vehicle_get_forward, vehicle_get_right,
+  vehicle_get_up, vehicle_apply_turn_force,
+};
+use #revc::entities::entity::{
+  STATUS_WRECKED, STATUS_ABANDONED, STATUS_PLAYER,
+};
+
+// Constants from Cranes.cpp
+pub const MAX_DISTANCE_TO_FIND_CRANE: F32 = 10.0;
+pub const CRANE_UPDATE_RADIUS: F32 = 300.0;
+pub const CRANE_MOVEMENT_PROCESSING_RADIUS: F32 = 150.0;
+pub const CRUSHER_Z: F32 = -0.951;
+pub const MILITARY_Z: F32 = 10.7862;
+pub const DISTANCE_FROM_PLAYER_TO_REMOVE_VEHICLE: F32 = 5.0;
+pub const DISTANCE_FROM_HOOK_TO_VEHICLE_TO_COLLECT: F32 = 0.5;
+pub const CAR_REWARD_MILITARY_CRANE: I32 = +1500;
+pub const CAR_MOVING_SPEED_THRESHOLD: F32 = 0.01;
+pub const CRANE_SLOWDOWN_MULTIPLIER: F32 = 0.3;
+pub const OSCILLATION_SPEED: F32 = 0.002;
+pub const CAR_ROTATION_SPEED: F32 = 0.0035;
+pub const CRANE_MOVEMENT_SPEED: F32 = 0.001;
+pub const HOOK_ANGLE_MOVEMENT_SPEED: F32 = 0.004;
+pub const HOOK_OFFSET_MOVEMENT_SPEED: F32 = 0.1;
+pub const HOOK_HEIGHT_MOVEMENT_SPEED: F32 = 0.06;
+pub const MAX_DISTANCE: F32 = 99999.9;
+pub const MIN_VALID_POSITION: F32 = -10000.0;
+pub const DEFAULT_OFFSET: F32 = 20.0;
+pub const NUM_CRANES: N32 = 5;
+
+// Crane model ids (docks.ide / ModelIndices.h model-id mapping).
+pub const MODELID_CRANE_1: N32 = 674;
+pub const MODELID_CRANE_2: N32 = 681;
+pub const MODELID_CRANE_3: N32 = 682;
+pub const MODELID_CRANE_4: N32 = 683;
+pub const MODELID_CRANE_5: N32 = 668;
+pub const MODELID_CRANE_6: N32 = 842;
+
+// Vehicle model ids used by DoesCranePickUpThisCarType.
+pub const CRANE_MI_FIRETRUCK: N32 = 137;
+pub const CRANE_MI_TRASH: N32 = 138;
+pub const CRANE_MI_COACH: N32 = 167;
+pub const CRANE_MI_SECURICA: N32 = 158;
+pub const CRANE_MI_BUS: N32 = 161;
+pub const CRANE_MI_DODO: N32 = 0xFFFFFFFE;
+pub const CRANE_MI_RHINO: N32 = 162;
+pub const CRANE_MI_AMBULAN: N32 = 146;
+pub const CRANE_MI_ENFORCER: N32 = 157;
+pub const CRANE_MI_FBIRANCH: N32 = 220;
+pub const CRANE_MI_BARRACKS: N32 = 163;
+pub const CRANE_MI_POLICE: N32 = 156;
+
+pub const CRANE_STATE_IDLE: N32 = 0;
+pub const CRANE_STATE_GOING_TOWARDS_TARGET: N32 = 1;
+pub const CRANE_STATE_LIFTING_TARGET: N32 = 2;
+pub const CRANE_STATE_GOING_TOWARDS_TARGET_ONLY_HEIGHT: N32 = 3;
+pub const CRANE_STATE_ROTATING_TARGET: N32 = 4;
+pub const CRANE_STATE_DROPPING_TARGET: N32 = 5;
+
+pub const CRANE_STATUS_NONE: N32 = 0;
+pub const CRANE_STATUS_ACTIVATED: N32 = 1;
+pub const CRANE_STATUS_DEACTIVATED: N32 = 2;
+
+/// CBuilding handle table entry for crane entities.
+pub struct* CraneEntity(pub {
+  pos: Vec3,
+  model_index: N32,
+  random_seed: N32,
+  matrix: Mat4,
+});
+
+pub fn crane_entity_new(pos: Vec3, model_index: N32, random_seed: N32) -> CraneEntity {
+  CraneEntity({
+    pos, model_index, random_seed,
+    matrix: mat4_from_pos_rot_z(pos, 0.0),
+  })
+}
+
+pub struct* Crane(pub {
+  // m_pCraneEntity replaced by index into CraneSystem.entities (-1 nil).
+  crane_entity: I32,
+  // m_pHook replaced by explicit hook state/handle.
+  hook_present: Bool,
+  hook_pos: Vec3,
+  hook_matrix: Mat4,
+  hook_init_pos: Vec3,
+  pickup_x1: F32,
+  pickup_x2: F32,
+  pickup_y1: F32,
+  pickup_y2: F32,
+  dropoff_target: Vec3,
+  dropoff_heading: F32,
+  pickup_angle: F32,
+  dropoff_angle: F32,
+  pickup_distance: F32,
+  dropoff_distance: F32,
+  pickup_height: F32,
+  dropoff_height: F32,
+  hook_angle: F32,
+  hook_offset: F32,
+  hook_height: F32,
+  hook_cur_pos: Vec3,
+  hook_velocity: Vec2,
+  vehicle_picked_up: I32, // vehicle index (-1 nil)
+  time_for_next_check: N32,
+  crane_status: N32,
+  crane_state: N32,
+  vehicles_collected: N32,
+  is_crusher: Bool,
+  is_military_crane: Bool,
+  was_military_crane: Bool,
+  is_top: Bool,
+  // Deferred hooks/events
+  event_messages: Array[N32],
+});
+
+pub fn crane_new() -> Crane {
+  Crane({
+    crane_entity: -1,
+    hook_present: false,
+    hook_pos: vec3(0.0, 0.0, 0.0),
+    hook_matrix: mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0),
+    hook_init_pos: vec3(0.0, 0.0, 0.0),
+    pickup_x1: 0.0, pickup_x2: 0.0, pickup_y1: 0.0, pickup_y2: 0.0,
+    dropoff_target: vec3(0.0, 0.0, 0.0),
+    dropoff_heading: 0.0,
+    pickup_angle: 0.0, dropoff_angle: 0.0,
+    pickup_distance: 0.0, dropoff_distance: 0.0,
+    pickup_height: 0.0, dropoff_height: 0.0,
+    hook_angle: 0.0, hook_offset: 0.0, hook_height: 0.0,
+    hook_cur_pos: vec3(0.0, 0.0, 0.0),
+    hook_velocity: vec2(0.0, 0.0),
+    vehicle_picked_up: -1,
+    time_for_next_check: 0,
+    crane_status: CRANE_STATUS_NONE,
+    crane_state: CRANE_STATE_IDLE,
+    vehicles_collected: 0,
+    is_crusher: false,
+    is_military_crane: false,
+    was_military_crane: false,
+    is_top: false,
+    event_messages: Array::empty,
+  })
+}
+
+/// CCrane::Init (memset(this, 0, sizeof(*this))).
+pub fn crane_init(&c: &Crane) {
+  c.crane_entity = -1;
+  c.hook_present = false;
+  c.hook_pos = vec3(0.0, 0.0, 0.0);
+  c.hook_matrix = mat4_from_pos_rot_z(vec3(0.0, 0.0, 0.0), 0.0);
+  c.hook_init_pos = vec3(0.0, 0.0, 0.0);
+  c.pickup_x1 = 0.0; c.pickup_x2 = 0.0; c.pickup_y1 = 0.0; c.pickup_y2 = 0.0;
+  c.dropoff_target = vec3(0.0, 0.0, 0.0);
+  c.dropoff_heading = 0.0;
+  c.pickup_angle = 0.0; c.dropoff_angle = 0.0;
+  c.pickup_distance = 0.0; c.dropoff_distance = 0.0;
+  c.pickup_height = 0.0; c.dropoff_height = 0.0;
+  c.hook_angle = 0.0; c.hook_offset = 0.0; c.hook_height = 0.0;
+  c.hook_cur_pos = vec3(0.0, 0.0, 0.0);
+  c.hook_velocity = vec2(0.0, 0.0);
+  c.vehicle_picked_up = -1;
+  c.time_for_next_check = 0;
+  c.crane_status = CRANE_STATUS_NONE;
+  c.crane_state = CRANE_STATE_IDLE;
+  c.vehicles_collected = 0;
+  c.is_crusher = false;
+  c.is_military_crane = false;
+  c.was_military_crane = false;
+  c.is_top = false;
+}
+
+pub struct* CraneSystem(pub {
+  cranes: Array[Crane],
+  entities: Array[CraneEntity],
+  num_cranes: N32,
+  cars_collected_military_crane: N32,
+  timer_for_cam_interpolation: N32,
+  scan_code: N32,
+});
+
+pub fn crane_system_new() -> CraneSystem {
+  CraneSystem({
+    cranes: Array::empty,
+    entities: Array::empty,
+    num_cranes: 0,
+    cars_collected_military_crane: 0,
+    timer_for_cam_interpolation: 0,
+    scan_code: 0,
+  })
+}
+
+/// Explicit world/camera/player state for Update.
+pub struct* CraneContext(pub {
+  camera_game_pos: Vec3,
+  player_pos: Vec3,
+  player_is_entering_target: Bool,
+  player_enter_target_vehicle: I32,
+  play_back: Bool,
+  now_ms: N32,
+  time_step: F32,
+});
+
+pub fn crane_context_new() -> CraneContext {
+  CraneContext({
+    camera_game_pos: vec3(0.0, 0.0, 0.0),
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_is_entering_target: false,
+    player_enter_target_vehicle: -1,
+    play_back: false,
+    now_ms: 0,
+    time_step: 1.0,
+  })
+}
+
+/// CCranes::InitCranes over explicit entity list (models 674/681/682/683/668/842).
+pub fn cranes_init_from_entities(&sys: &CraneSystem, &entities: &Array[CraneEntity]) {
+  sys.cars_collected_military_crane = 0;
+  sys.num_cranes = 0;
+  sys.cranes = Array::empty;
+  sys.entities = Array::empty;
+  let i: N32 = 0;
+  while i < entities.len() {
+    let e = entities.get(i).assume();
+    sys.entities.push_back(e);
+    if e.model_index == MODELID_CRANE_1 or e.model_index == MODELID_CRANE_2
+      or e.model_index == MODELID_CRANE_3 or e.model_index == MODELID_CRANE_4
+      or e.model_index == MODELID_CRANE_5 or e.model_index == MODELID_CRANE_6 {
+      cranes_add_this_one(&sys, sys.entities.len() - 1);
+    }
+    i += 1;
+  }
+}
+
+pub fn cranes_add_this_one(&sys: &CraneSystem, entity_index: N32) {
+  if sys.num_cranes >= NUM_CRANES { return; }
+  let e = sys.entities.get(entity_index).assume();
+  let crane = crane_new();
+  crane.crane_entity = entity_index as I32;
+  crane.crane_status = CRANE_STATUS_NONE;
+  crane.hook_angle = sys.num_cranes as F32;
+  while crane.hook_angle > TWO_PI { crane.hook_angle = crane.hook_angle - TWO_PI; }
+  crane.hook_offset = DEFAULT_OFFSET;
+  crane.hook_height = DEFAULT_OFFSET;
+  crane.time_for_next_check = 0;
+  crane.crane_state = CRANE_STATE_IDLE;
+  crane.was_military_crane = false;
+  crane.is_top = e.model_index != MODELID_CRANE_1;
+  crane.vehicle_picked_up = -1;
+  if sys.cranes.len() <= sys.num_cranes { sys.cranes.push_back(crane); }
+  else { sys.cranes.at(sys.num_cranes).assume().* = crane; }
+  sys.num_cranes = sys.num_cranes + 1;
+  // Reference resets the building matrix orientation.
+  let ent = sys.entities.get(entity_index).assume();
+  ent.matrix = Mat4({
+    right: vec3(1.0, 0.0, 0.0), forward: vec3(0.0, 1.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0), pos: ent.pos,
+  });
+  sys.entities.at(entity_index).assume().* = ent;
+}
+
+fn crane_pos_of(&sys: &CraneSystem, &crane: &Crane) -> Vec3 {
+  if crane.crane_entity >= +0 and (crane.crane_entity as N32) < sys.entities.len() {
+    sys.entities.get(crane.crane_entity as N32).assume().pos
+  } else { vec3(0.0, 0.0, 0.0) }
+}
+
+/// CCrane::FindParametersForTarget.
+pub fn crane_find_parameters_for_target(
+  &c: &Crane, &sys: &CraneSystem, x: F32, y: F32, z: F32,
+) -> (F32, F32, F32) {
+  let pos = crane_pos_of(&sys, &c);
+  let dx = x - pos.x;
+  let dy = y - pos.y;
+  let angle = atan2_f32(dy, dx); // CGeneral::GetATanOfXY(x,y)
+  let dist = (dx * dx + dy * dy).sqrt();
+  (angle, dist, z)
+}
+
+/// CCrane::CalcHookCoordinates.
+pub fn crane_calc_hook_coordinates(&c: &Crane, &sys: &CraneSystem) -> Vec3 {
+  let pos = crane_pos_of(&sys, &c);
+  vec3(
+    cos_f32(c.hook_angle) * c.hook_offset + pos.x,
+    sin_f32(c.hook_angle) * c.hook_offset + pos.y,
+    c.hook_height,
+  )
+}
+
+/// CCranes::ActivateCrane. `ground_z` substitutes world ground query.
+pub fn cranes_activate_crane(
+  &sys: &CraneSystem,
+  inf_x: F32, sup_x: F32, inf_y: F32, sup_y: F32,
+  dropoff_x: F32, dropoff_y: F32, dropoff_z: F32, heading: F32,
+  is_crusher: Bool, is_military: Bool, pos_x: F32, pos_y: F32,
+  ground_z: F32,
+) {
+  let mut_min_dist = MAX_DISTANCE;
+  let mut_x = pos_x;
+  let mut_y = pos_y;
+  if mut_x <= MIN_VALID_POSITION or mut_y <= MIN_VALID_POSITION {
+    mut_x = dropoff_x;
+    mut_y = dropoff_y;
+  }
+  let mut_index: N32 = 0;
+  let ci: N32 = 0;
+  while ci < sys.num_cranes {
+    let cr = sys.cranes.get(ci).assume();
+    let cpos = crane_pos_of(&sys, &cr);
+    let dx = mut_x - cpos.x;
+    let dy = mut_y - cpos.y;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < mut_min_dist and dist < MAX_DISTANCE_TO_FIND_CRANE {
+      mut_min_dist = dist;
+      mut_index = ci;
+    }
+    ci += 1;
+  }
+  if mut_min_dist == MAX_DISTANCE { return; }
+  let cr = sys.cranes.get(mut_index).assume();
+  cr.pickup_x1 = inf_x;
+  cr.pickup_x2 = sup_x;
+  cr.pickup_y1 = inf_y;
+  cr.pickup_y2 = sup_y;
+  cr.dropoff_target = vec3(dropoff_x, dropoff_y, dropoff_z);
+  cr.crane_status = CRANE_STATUS_ACTIVATED;
+  cr.vehicle_picked_up = -1;
+  cr.vehicles_collected = 0;
+  cr.dropoff_heading = heading;
+  cr.is_crusher = is_crusher;
+  cr.is_military_crane = is_military;
+  let mut_military = true;
+  if !is_military and !cr.was_military_crane { mut_military = false; }
+  cr.was_military_crane = mut_military;
+  cr.time_for_next_check = 0;
+  cr.crane_state = CRANE_STATE_IDLE;
+  let mz = if is_crusher { CRUSHER_Z }
+    else { if is_military { MILITARY_Z } else { ground_z } };
+  let p = crane_find_parameters_for_target(
+    &cr, &sys, (inf_x + sup_x) / 2.0, (inf_y + sup_y) / 2.0, mz,
+  );
+  cr.pickup_angle = p.0;
+  cr.pickup_distance = p.1;
+  cr.pickup_height = p.2;
+  let d = crane_find_parameters_for_target(&cr, &sys, dropoff_x, dropoff_y, dropoff_z);
+  cr.dropoff_angle = d.0;
+  cr.dropoff_distance = d.1;
+  cr.dropoff_height = d.2;
+  sys.cranes.at(mut_index).assume().* = cr;
+}
+
+pub fn cranes_deactivate_crane(&sys: &CraneSystem, x: F32, y: F32) {
+  let mut_min_dist = MAX_DISTANCE;
+  let mut_index: N32 = 0;
+  let ci: N32 = 0;
+  while ci < sys.num_cranes {
+    let cr = sys.cranes.get(ci).assume();
+    let cpos = crane_pos_of(&sys, &cr);
+    let dist = ((x - cpos.x) * (x - cpos.x) + (y - cpos.y) * (y - cpos.y)).sqrt();
+    if dist < mut_min_dist and dist < MAX_DISTANCE_TO_FIND_CRANE {
+      mut_min_dist = dist;
+      mut_index = ci;
+    }
+    ci += 1;
+  }
+  if mut_min_dist == MAX_DISTANCE { return; }
+  let &cr = sys.cranes.at(mut_index).assume();
+  cr.crane_status = CRANE_STATUS_DEACTIVATED;
+  cr.crane_state = CRANE_STATE_IDLE;
+  sys.cranes.at(mut_index).assume().* = cr;
+}
+
+/// CCranes::IsThisCarPickedUp (returns whether crane at X,Y carries vehicle).
+pub fn cranes_is_this_car_picked_up(
+  &sys: &CraneSystem, x: F32, y: F32, vehicle_index: I32,
+) -> Bool {
+  let i: N32 = 0;
+  while i < sys.num_cranes {
+    let cr = sys.cranes.get(i).assume();
+    let cpos = crane_pos_of(&sys, &cr);
+    let dist = ((x - cpos.x) * (x - cpos.x) + (y - cpos.y) * (y - cpos.y)).sqrt();
+    if dist < MAX_DISTANCE_TO_FIND_CRANE and cr.vehicle_picked_up == vehicle_index {
+      if cr.crane_state == CRANE_STATE_LIFTING_TARGET
+        or cr.crane_state == CRANE_STATE_ROTATING_TARGET {
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CCrane::GetHeightToPickup / Dropoff / PickupHeight / DropoffHeight.
+pub fn crane_get_height_to_pickup(&c: &Crane) -> F32 {
+  4.0 + c.pickup_height + (if c.is_crusher { 4.5 } else { 0.0 })
+}
+pub fn crane_get_height_to_dropoff(&c: &Crane) -> F32 {
+  if c.is_crusher { 2.0 + c.dropoff_height + 3.0 } else { 2.0 + c.dropoff_height }
+}
+pub fn crane_get_height_to_pickup_height(&c: &Crane) -> F32 {
+  c.pickup_height + (if c.is_crusher { 7.0 } else { 4.0 })
+}
+pub fn crane_get_height_to_dropoff_height(&c: &Crane) -> F32 {
+  c.dropoff_height + (if c.is_crusher { 7.0 } else { 2.0 })
+}
+
+/// CCrane::GoTowardsTarget.
+pub fn crane_go_towards_target(
+  &c: &Crane, angle_to_target: F32, distance_to_target: F32,
+  target_height: F32, speed_multiplier: F32, time_step: F32,
+) -> Bool {
+  let mut_angle_delta = angle_to_target - c.hook_angle;
+  while mut_angle_delta > PI { mut_angle_delta = mut_angle_delta - TWO_PI; }
+  while mut_angle_delta < -PI { mut_angle_delta = mut_angle_delta + TWO_PI; }
+  let angle_change = speed_multiplier * time_step * HOOK_ANGLE_MOVEMENT_SPEED;
+  let mut_ang_done = false;
+  if abs_f32(mut_angle_delta) < angle_change {
+    c.hook_angle = angle_to_target;
+    mut_ang_done = true;
+  } else {
+    if mut_angle_delta < 0.0 {
+      c.hook_angle = c.hook_angle - angle_change;
+      if c.hook_angle < 0.0 { c.hook_angle = c.hook_angle + TWO_PI; }
+    } else {
+      c.hook_angle = c.hook_angle + angle_change;
+      if c.hook_angle > TWO_PI { c.hook_angle = c.hook_angle - TWO_PI; }
+    }
+  }
+  let offset_delta = distance_to_target - c.hook_offset;
+  let offset_change = speed_multiplier * time_step * HOOK_OFFSET_MOVEMENT_SPEED;
+  let mut_off_done = false;
+  if abs_f32(offset_delta) < offset_change {
+    c.hook_offset = distance_to_target;
+    mut_off_done = true;
+  } else {
+    if offset_delta < 0.0 { c.hook_offset = c.hook_offset - offset_change; }
+    else { c.hook_offset = c.hook_offset + offset_change; }
+  }
+  let height_delta = target_height - c.hook_height;
+  let height_change = speed_multiplier * time_step * HOOK_HEIGHT_MOVEMENT_SPEED;
+  let mut_h_done = false;
+  if abs_f32(height_delta) < height_change {
+    c.hook_height = target_height;
+    mut_h_done = true;
+  } else {
+    if height_delta < 0.0 { c.hook_height = c.hook_height - height_change; }
+    else { c.hook_height = c.hook_height + height_change; }
+  }
+  mut_ang_done and mut_off_done and mut_h_done
+}
+
+/// CCrane::GoTowardsHeightTarget.
+pub fn crane_go_towards_height_target(
+  &c: &Crane, target_height: F32, speed_multiplier: F32, time_step: F32,
+) -> Bool {
+  let height_delta = target_height - c.hook_height;
+  let height_change = speed_multiplier * time_step * HOOK_HEIGHT_MOVEMENT_SPEED;
+  if abs_f32(height_delta) < height_change {
+    c.hook_height = target_height;
+    true
+  } else {
+    if height_delta < 0.0 { c.hook_height = c.hook_height - height_change; }
+    else { c.hook_height = c.hook_height + height_change; }
+    false
+  }
+}
+
+fn crane_rotate_vehicle_z(&v: &Vehicle, angle: F32) {
+  let m = v.matrix;
+  let c = cos_f32(angle);
+  let s = sin_f32(angle);
+  let nr = vec3(m.right.x * c - m.right.y * s, m.right.x * s + m.right.y * c, m.right.z);
+  let nf = vec3(m.forward.x * c - m.forward.y * s, m.forward.x * s + m.forward.y * c, m.forward.z);
+  let nu = vec3(m.up.x * c - m.up.y * s, m.up.x * s + m.up.y * c, m.up.z);
+  v.matrix = Mat4({ right: nr, forward: nf, up: nu, pos: m.pos });
+  v.heading = v.heading + angle;
+}
+
+/// CCrane::RotateCarriedCarProperly.
+pub fn crane_rotate_carried_car_properly(
+  &c: &Crane, &vehicles: &Array[Vehicle], time_step: F32,
+) -> Bool {
+  if c.dropoff_heading <= 0.0 { return true; }
+  if c.vehicle_picked_up < +0 or (c.vehicle_picked_up as N32) >= vehicles.len() {
+    return true;
+  }
+  let vidx = c.vehicle_picked_up as N32;
+  let &v = vehicles.at(vidx).assume();
+  let fwd = v.matrix.forward;
+  let mut_delta = c.dropoff_heading - atan2_f32(fwd.y, fwd.x);
+  while mut_delta < -HALF_PI { mut_delta = mut_delta + PI; }
+  while mut_delta > HALF_PI { mut_delta = mut_delta - PI; }
+  let delta_this = CAR_ROTATION_SPEED * time_step;
+  if abs_f32(mut_delta) <= delta_this { return true; }
+  let rot = if mut_delta < 0.0 { 0.0 - delta_this } else { delta_this };
+  crane_rotate_vehicle_z(&v, rot);
+  vehicles.at(vidx).assume().* = v;
+  false
+}
+
+/// CCrane::DoesCranePickUpThisCarType.
+pub fn crane_does_pick_up_car_type(&c: &Crane, mi: N32) -> Bool {
+  if c.is_crusher {
+    return mi != CRANE_MI_FIRETRUCK and mi != CRANE_MI_TRASH
+      and mi != CRANE_MI_COACH and mi != CRANE_MI_SECURICA
+      and mi != CRANE_MI_BUS and mi != CRANE_MI_DODO and mi != CRANE_MI_RHINO;
+  }
+  if c.is_military_crane {
+    return mi == CRANE_MI_FIRETRUCK or mi == CRANE_MI_AMBULAN
+      or mi == CRANE_MI_ENFORCER or mi == CRANE_MI_FBIRANCH
+      or mi == CRANE_MI_RHINO or mi == CRANE_MI_BARRACKS
+      or mi == CRANE_MI_POLICE;
+  }
+  true
+}
+
+pub fn cranes_does_military_crane_have_this_one(&sys: &CraneSystem, mi: N32) -> Bool {
+  if mi == CRANE_MI_FIRETRUCK { return (sys.cars_collected_military_crane & 1) != 0; }
+  if mi == CRANE_MI_AMBULAN { return (sys.cars_collected_military_crane & 2) != 0; }
+  if mi == CRANE_MI_ENFORCER { return (sys.cars_collected_military_crane & 4) != 0; }
+  if mi == CRANE_MI_FBIRANCH { return (sys.cars_collected_military_crane & 8) != 0; }
+  if mi == CRANE_MI_RHINO { return (sys.cars_collected_military_crane & 0x10) != 0; }
+  if mi == CRANE_MI_BARRACKS { return (sys.cars_collected_military_crane & 0x20) != 0; }
+  if mi == CRANE_MI_POLICE { return (sys.cars_collected_military_crane & 0x40) != 0; }
+  false
+}
+
+pub fn cranes_register_car_for_military(&sys: &CraneSystem, mi: N32) {
+  let mut_bits = sys.cars_collected_military_crane;
+  if mi == CRANE_MI_FIRETRUCK { mut_bits = mut_bits | 1; }
+  else { if mi == CRANE_MI_AMBULAN { mut_bits = mut_bits | 2; }
+  else { if mi == CRANE_MI_ENFORCER { mut_bits = mut_bits | 4; }
+  else { if mi == CRANE_MI_FBIRANCH { mut_bits = mut_bits | 8; }
+  else { if mi == CRANE_MI_RHINO { mut_bits = mut_bits | 0x10; }
+  else { if mi == CRANE_MI_BARRACKS { mut_bits = mut_bits | 0x20; }
+  else { if mi == CRANE_MI_POLICE { mut_bits = mut_bits | 0x40; } } } } } } }
+  sys.cars_collected_military_crane = mut_bits;
+}
+
+pub fn cranes_have_all_cars_been_collected(&sys: &CraneSystem) -> Bool {
+  (sys.cars_collected_military_crane & 0x7F) == 0x7F
+}
+
+pub fn cranes_is_car_being_carried(&sys: &CraneSystem, vehicle_index: I32) -> Bool {
+  let i: N32 = 0;
+  while i < sys.num_cranes {
+    let cr = sys.cranes.get(i).assume();
+    if vehicle_index == cr.vehicle_picked_up {
+      if cr.crane_state == CRANE_STATE_GOING_TOWARDS_TARGET_ONLY_HEIGHT
+        or cr.crane_state == CRANE_STATE_LIFTING_TARGET
+        or cr.crane_state == CRANE_STATE_ROTATING_TARGET {
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+pub fn cranes_is_car_being_targetted(&sys: &CraneSystem, vehicle_index: I32) -> Bool {
+  let i: N32 = 0;
+  while i < sys.num_cranes {
+    if sys.cranes.get(i).assume().vehicle_picked_up == vehicle_index { return true; }
+    i += 1;
+  }
+  false
+}
+
+/// CCrane::FindCarInSectorList replacement: scan explicit vehicle table.
+pub fn crane_find_car_in_vehicles(
+  &c: &Crane, &sys: &CraneSystem, &vehicles: &Array[Vehicle],
+  &scan_codes: &Array[N32], current_scan_code: N32,
+  &vehicle_max_zs: &Array[F32],
+) {
+  let _ = vehicle_max_zs;
+  let i: N32 = 0;
+  while i < vehicles.len() {
+    if i < scan_codes.len() and scan_codes.get(i).assume() == current_scan_code {
+      i += 1;
+      continue;
+    }
+    if i < scan_codes.len() { scan_codes.at(i).assume().* = current_scan_code; }
+    let &v = vehicles.at(i).assume();
+    if v.pos.x < c.pickup_x1 or v.pos.x > c.pickup_x2
+      or v.pos.y < c.pickup_y1 or v.pos.y > c.pickup_y2 {
+      i += 1;
+      continue;
+    }
+    if v.driver >= +0 { i += 1; continue; }
+    let spd = v.velocity;
+    if abs_f32(spd.x) >= CAR_MOVING_SPEED_THRESHOLD
+      or abs_f32(spd.y) >= CAR_MOVING_SPEED_THRESHOLD
+      or abs_f32(spd.z) >= CAR_MOVING_SPEED_THRESHOLD {
+      i += 1; continue;
+    }
+    if !vehicle_is_car_for_crane(&v) or v.status == STATUS_WRECKED or v.health < 250.0 {
+      i += 1; continue;
+    }
+    let is_mil_crane = c.is_military_crane;
+    let pick_type = crane_does_pick_up_car_type(&c, v.model_id);
+    let mil_already = cranes_does_military_crane_have_this_one(&sys, v.model_id);
+    if !pick_type or (is_mil_crane and mil_already) {
+      if !v.crane_message_done {
+        let &mv = vehicles.at(i).assume();
+        mv.crane_message_done = true;
+        vehicles.at(i).assume().* = mv;
+        if !is_mil_crane { c.event_messages.push_back(1); }
+        else { if pick_type { c.event_messages.push_back(2); }
+        else { c.event_messages.push_back(3); } }
+      }
+    } else {
+      c.vehicle_picked_up = i as I32;
+      c.crane_state = CRANE_STATE_GOING_TOWARDS_TARGET;
+      break;
+    }
+    i += 1;
+  }
+}
+
+fn vehicle_is_car_for_crane(&v: &Vehicle) -> Bool {
+  v.veh_type == 0 // VEHICLE_TYPE_CAR
+}
+
+/// CCrane::Update: complete state machine + hook smoothing + entity rotation.
+/// `vehicle_max_zs` supplies each vehicle's local bbox max.z (0.7 default).
+pub fn crane_update(
+  &c: &Crane, &sys: &CraneSystem, &vehicles: &Array[Vehicle],
+  &scan_codes: &Array[N32], &vehicle_max_zs: &Array[F32],
+  &ctx: &CraneContext,
+) {
+  if ctx.play_back { return; }
+  let cpos = crane_pos_of(&sys, &c);
+  let active = (c.crane_status == CRANE_STATUS_ACTIVATED or c.crane_status == CRANE_STATUS_DEACTIVATED)
+    and abs_f32(ctx.camera_game_pos.x - cpos.x) < CRANE_MOVEMENT_PROCESSING_RADIUS
+    and abs_f32(ctx.camera_game_pos.y - cpos.y) < CRANE_MOVEMENT_PROCESSING_RADIUS;
+  if active or c.crane_state != CRANE_STATE_IDLE {
+    if c.crane_state == CRANE_STATE_IDLE {
+      let pa = c.pickup_angle;
+      let pd = c.pickup_distance;
+      let ph = crane_get_height_to_pickup(&c);
+      let next_check = c.time_for_next_check;
+      if crane_go_towards_target(
+        &c, pa, pd, ph, 1.0, ctx.time_step,
+      ) and ctx.now_ms > next_check {
+        let cur_scan = sys.scan_code + 1;
+        crane_find_car_in_vehicles(
+          &c, &sys, &vehicles, &scan_codes, cur_scan, &vehicle_max_zs,
+        );
+      }
+    } else {
+      if c.crane_state == CRANE_STATE_GOING_TOWARDS_TARGET {
+        if c.vehicle_picked_up >= +0 and (c.vehicle_picked_up as N32) < vehicles.len() {
+          let vidx = c.vehicle_picked_up as N32;
+          let &tv = vehicles.at(vidx).assume();
+          let too_fast = abs_f32(tv.velocity.x) > CAR_MOVING_SPEED_THRESHOLD
+            or abs_f32(tv.velocity.y) > CAR_MOVING_SPEED_THRESHOLD
+            or abs_f32(tv.velocity.z) > CAR_MOVING_SPEED_THRESHOLD;
+          let player_targeting = ctx.player_is_entering_target
+            and ctx.player_enter_target_vehicle == c.vehicle_picked_up;
+          if tv.pos.x < c.pickup_x1 or tv.pos.x > c.pickup_x2
+            or tv.pos.y < c.pickup_y1 or tv.pos.y > c.pickup_y2
+            or tv.driver >= +0 or too_fast or player_targeting {
+            c.vehicle_picked_up = -1;
+            c.crane_state = CRANE_STATE_IDLE;
+          } else {
+            let max_z = if vidx < vehicle_max_zs.len() { vehicle_max_zs.get(vidx).assume() } else { 0.7 };
+            let p = crane_find_parameters_for_target(
+              &c, &sys, tv.pos.x, tv.pos.y, tv.pos.z + max_z,
+            );
+            if crane_go_towards_target(&c, p.0, p.1, p.2, 1.0, ctx.time_step) {
+              let hookpos = crane_calc_hook_coordinates(&c, &sys);
+              let dx = tv.pos.x - hookpos.x;
+              let dy = tv.pos.y - hookpos.y;
+              let mut_dz = tv.pos.z - hookpos.z;
+              mut_dz = mut_dz + max_z;
+              if dx * dx + dy * dy + mut_dz * mut_dz < DISTANCE_FROM_HOOK_TO_VEHICLE_TO_COLLECT * DISTANCE_FROM_HOOK_TO_VEHICLE_TO_COLLECT {
+                c.crane_state = CRANE_STATE_GOING_TOWARDS_TARGET_ONLY_HEIGHT;
+                c.hook_velocity = vec2(c.hook_velocity.x * 0.4, c.hook_velocity.y * 0.4);
+                let &mv = vehicles.at(vidx).assume();
+                mv.lights_on = false;
+                mv.uses_collision = false;
+                if c.is_crusher { mv.collision_proof = true; }
+                vehicles.at(vidx).assume().* = mv;
+              }
+            }
+          }
+        } else {
+          c.crane_state = CRANE_STATE_IDLE;
+        }
+      } else {
+        if c.crane_state == CRANE_STATE_LIFTING_TARGET {
+          let _ = crane_rotate_carried_car_properly(&c, &vehicles, ctx.time_step);
+          let da = c.dropoff_angle;
+          let dd = c.dropoff_distance;
+          let dh = crane_get_height_to_dropoff(&c);
+          if crane_go_towards_target(
+            &c, da, dd, dh, CRANE_SLOWDOWN_MULTIPLIER, ctx.time_step,
+          ) { c.crane_state = CRANE_STATE_ROTATING_TARGET; }
+          if c.vehicle_picked_up < +0
+            or (c.vehicle_picked_up as N32) < vehicles.len()
+              and vehicles.get(c.vehicle_picked_up as N32).assume().driver >= +0 {
+            c.vehicle_picked_up = -1;
+            c.crane_state = CRANE_STATE_IDLE;
+          }
+        } else {
+          if c.crane_state == CRANE_STATE_GOING_TOWARDS_TARGET_ONLY_HEIGHT {
+            let _ = crane_rotate_carried_car_properly(&c, &vehicles, ctx.time_step);
+            let pkh = crane_get_height_to_pickup_height(&c);
+            if crane_go_towards_height_target(
+              &c, pkh, CRANE_SLOWDOWN_MULTIPLIER, ctx.time_step,
+            ) { c.crane_state = CRANE_STATE_LIFTING_TARGET; }
+            if c.vehicle_picked_up < +0
+              or (c.vehicle_picked_up as N32) < vehicles.len()
+                and vehicles.get(c.vehicle_picked_up as N32).assume().driver >= +0 {
+              c.vehicle_picked_up = -1;
+              c.crane_state = CRANE_STATE_IDLE;
+            }
+          } else {
+            if c.crane_state == CRANE_STATE_ROTATING_TARGET {
+              let rot_done = crane_rotate_carried_car_properly(&c, &vehicles, ctx.time_step);
+              let da2 = c.dropoff_angle;
+              let dd2 = c.dropoff_distance;
+              let dh2 = c.dropoff_height;
+              let mov_done = crane_go_towards_target(
+                &c, da2, dd2, dh2, 0.3, ctx.time_step,
+              );
+              if mov_done and rot_done {
+                let mut_dist = 0.0;
+                if c.vehicle_picked_up >= +0 and (c.vehicle_picked_up as N32) < vehicles.len() {
+                  let tvpos = vehicles.get(c.vehicle_picked_up as N32).assume().pos;
+                  let dx = ctx.player_pos.x - tvpos.x;
+                  let dy = ctx.player_pos.y - tvpos.y;
+                  mut_dist = (dx * dx + dy * dy).sqrt();
+                }
+                if mut_dist > DISTANCE_FROM_PLAYER_TO_REMOVE_VEHICLE or !c.was_military_crane {
+                  c.crane_state = CRANE_STATE_DROPPING_TARGET;
+                  if c.vehicle_picked_up >= +0 and (c.vehicle_picked_up as N32) < vehicles.len() {
+                    let vidx = c.vehicle_picked_up as N32;
+                    let &mv = vehicles.at(vidx).assume();
+                    mv.uses_collision = true;
+                    mv.is_static = false;
+                    vehicles.at(vidx).assume().* = mv;
+                    c.vehicles_collected = c.vehicles_collected + 1;
+                    if c.is_military_crane {
+                      cranes_register_car_for_military(&sys, mv.model_id);
+                      if !cranes_have_all_cars_been_collected(&sys) {
+                        // reward/message event (money applied by caller)
+                        c.event_messages.push_back(4); // GA_10
+                      }
+                    }
+                  }
+                  c.vehicle_picked_up = -1;
+                }
+              }
+            } else {
+              if c.crane_state == CRANE_STATE_DROPPING_TARGET {
+                let da3 = c.dropoff_angle;
+                let dd3 = c.dropoff_distance;
+                let dh3 = crane_get_height_to_dropoff_height(&c);
+                if crane_go_towards_target(
+                  &c, da3, dd3, dh3, CRANE_SLOWDOWN_MULTIPLIER, ctx.time_step,
+                ) {
+                  c.crane_state = CRANE_STATE_IDLE;
+                  c.time_for_next_check = ctx.now_ms + 10000;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Hook smoothing.
+    let vec_hook = crane_calc_hook_coordinates(&c, &sys);
+    let dx = vec_hook.x - c.hook_cur_pos.x;
+    let dy = vec_hook.y - c.hook_cur_pos.y;
+    c.hook_velocity = vec2(
+      c.hook_velocity.x + dx * ctx.time_step * CRANE_MOVEMENT_SPEED,
+      c.hook_velocity.y + dy * ctx.time_step * CRANE_MOVEMENT_SPEED,
+    );
+    let damp = pow_local(0.98, ctx.time_step);
+    c.hook_velocity = vec2(c.hook_velocity.x * damp, c.hook_velocity.y * damp);
+    c.hook_cur_pos.x = c.hook_cur_pos.x + c.hook_velocity.x * ctx.time_step;
+    c.hook_cur_pos.y = c.hook_cur_pos.y + c.hook_velocity.y * ctx.time_step;
+    c.hook_cur_pos.z = vec_hook.z;
+    if c.crane_state == CRANE_STATE_LIFTING_TARGET
+      or c.crane_state == CRANE_STATE_GOING_TOWARDS_TARGET_ONLY_HEIGHT
+      or c.crane_state == CRANE_STATE_ROTATING_TARGET {
+      if c.vehicle_picked_up >= +0 and (c.vehicle_picked_up as N32) < vehicles.len() {
+        let vidx = c.vehicle_picked_up as N32;
+        let &tv = vehicles.at(vidx).assume();
+        let max_z = if vidx < vehicle_max_zs.len() { vehicle_max_zs.get(vidx).assume() } else { 0.7 };
+        let new_pos = vec3(c.hook_cur_pos.x, c.hook_cur_pos.y, c.hook_cur_pos.z - max_z);
+        tv.pos = new_pos;
+        tv.velocity = vec3(0.0, 0.0, 0.0);
+        let up_raw = vec3(vec_hook.x - c.hook_cur_pos.x, vec_hook.y - c.hook_cur_pos.y, 20.0);
+        let up = vec3_normalize(up_raw);
+        let right = vec3_cross(tv.matrix.forward, up);
+        let fwd = vec3_cross(up, right);
+        tv.matrix = Mat4({ right, forward: fwd, up, pos: new_pos });
+        tv.heading = atan2_f32(0.0 - fwd.x, fwd.y);
+        vehicles.at(vidx).assume().* = tv;
+      }
+    }
+  } else {
+    // Idle oscillation.
+    let cseed = if c.crane_entity >= +0 and (c.crane_entity as N32) < sys.entities.len() {
+      sys.entities.get(c.crane_entity as N32).assume().random_seed
+    } else { 0 };
+    let rnd = (cseed + (ctx.now_ms >> 11)) & 0xF;
+    if rnd < 4 {
+      c.hook_angle = c.hook_angle - OSCILLATION_SPEED * ctx.time_step;
+      if c.hook_angle < 0.0 { c.hook_angle = c.hook_angle + TWO_PI; }
+    } else {
+      if rnd > 5 and rnd < 12 {
+        c.hook_angle = c.hook_angle + OSCILLATION_SPEED * ctx.time_step;
+        if c.hook_angle > TWO_PI { c.hook_angle = c.hook_angle - TWO_PI; }
+      }
+    }
+    c.hook_cur_pos = crane_calc_hook_coordinates(&c, &sys);
+    c.hook_velocity = vec2(0.0, 0.0);
+  }
+
+  // Rotate crane entity from hook angle.
+  let fcos = cos_f32(c.hook_angle);
+  let fsin = sin_f32(c.hook_angle);
+  if c.crane_entity >= +0 and (c.crane_entity as N32) < sys.entities.len() {
+    let eidx = c.crane_entity as N32;
+    let &ent = sys.entities.at(eidx).assume();
+    let m = ent.matrix;
+    ent.matrix = Mat4({
+      right: vec3(fcos, fsin, m.right.z),
+      forward: vec3(0.0 - fsin, fcos, m.forward.z),
+      up: m.up,
+      pos: ent.pos,
+    });
+    sys.entities.at(eidx).assume().* = ent;
+  }
+  // SetHookMatrix.
+  if c.hook_present {
+    c.hook_pos = c.hook_cur_pos;
+    c.hook_matrix = mat4_from_pos_rot_z(c.hook_cur_pos, 0.0 - HALF_PI);
+  }
+}
+
+fn pow_local(base: F32, exp: F32) -> F32 {
+  if base <= 0.0 { 0.0 } else { (exp * base.ln()).exp() }
+}
+
+/// CCranes::UpdateCranes (camera radius filter; preserves reference Y bug).
+pub fn cranes_update(
+  &sys: &CraneSystem, &vehicles: &Array[Vehicle],
+  &scan_codes: &Array[N32], &vehicle_max_zs: &Array[F32], &ctx: &CraneContext,
+) {
+  let i: N32 = 0;
+  while i < sys.num_cranes {
+    let cr = sys.cranes.get(i).assume();
+    let cpos = crane_pos_of(&sys, &cr);
+    let mut_should = cr.is_top or cr.is_crusher;
+    if !mut_should {
+      let cam = ctx.camera_game_pos;
+      // Reference condition (note second Y comparison typo preserved):
+      mut_should = (cam.x + CRANE_UPDATE_RADIUS > cpos.x)
+        and (cam.x - CRANE_UPDATE_RADIUS < cpos.x)
+        and (cam.y + CRANE_UPDATE_RADIUS > cpos.y)
+        and (cam.y + CRANE_UPDATE_RADIUS < cpos.y);
+    }
+    if mut_should {
+      let &mut_crane = sys.cranes.at(i).assume();
+      crane_update(
+        &mut_crane, &sys, &vehicles, &scan_codes, &vehicle_max_zs, &ctx,
+      );
+      sys.cranes.at(i).assume().* = mut_crane;
+    }
+    i += 1;
+  }
+}
+
+/// CCranes::IsThisCarBeingCarriedByAnyCrane/Targetted wrappers.
+pub fn cranes_is_car_being_carried_by_any(&sys: &CraneSystem, vehicle_index: I32) -> Bool {
+  cranes_is_car_being_carried(&sys, vehicle_index)
+}
+pub fn cranes_is_car_being_targetted_by_any(&sys: &CraneSystem, vehicle_index: I32) -> Bool {
+  cranes_is_car_being_targetted(&sys, vehicle_index)
+}

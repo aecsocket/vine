@@ -1,0 +1,722 @@
+/// reVC `vehicles/Train.h` / `Train.cpp` port.
+///
+/// CTrain composes `Vehicle` + the exact train fields and two CTrainDoor
+/// slides. All Train.cpp file-scope globals (track nodes, interpolation line
+/// tables, station distances, engine positions/speeds, announcement flags)
+/// become an explicit owned `TrainSystem`. `ReadAndInterpretTrackFile`,
+/// `UpdateTrains` timing, `ProcessControl` track interpolation/matrix/status/
+/// door state machine, `OpenTrainDoor`, `AddPassenger`, wagon creation and
+/// `TrainHitStuff` are ported. Audio/streaming/RW-node/render hooks deferred.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_i32, parse_f32};
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_length,
+  vec3_length_2d, vec3_normalize, mat4_from_pos_rot_z, abs_f32,
+};
+use #revc::core::pad::Pad;
+use #revc::vehicles::handling_mgr::HandlingData;
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_new_full, VEHICLE_TYPE_TRAIN, PERMANENT_VEHICLE,
+};
+use #revc::vehicles::door::{
+  TrainDoor, train_door_new, train_door_init, train_door_open,
+  train_door_is_closed, train_door_is_fully_open,
+  train_door_ret_translation_when_closed, DOORST_OPEN,
+};
+use #revc::entities::entity::{
+  STATUS_TRAIN_MOVING, STATUS_TRAIN_NOT_MOVING, STATUS_ABANDONED,
+};
+
+pub const TRACK_ELTRAIN: N32 = 0;
+pub const TRACK_SUBWAY: N32 = 1;
+
+pub const TRAIN_DOOR_CLOSED: N32 = 0;
+pub const TRAIN_DOOR_OPENING: N32 = 1;
+pub const TRAIN_DOOR_OPEN: N32 = 2;
+pub const TRAIN_DOOR_CLOSING: N32 = 3;
+
+pub const TRAIN_DOOR_LHS: N32 = 1;
+pub const TRAIN_DOOR_RHS: N32 = 2;
+pub const NUM_TRAIN_NODES: N32 = 2;
+
+pub const TRAIN_NUM_EL_WAGONS: N32 = 5;
+pub const TRAIN_NUM_SUBWAY_WAGONS: N32 = 8;
+
+pub struct* TrainNode(pub {
+  p: Vec3,
+  t: F32,
+});
+
+pub fn train_node_new() -> TrainNode {
+  TrainNode({ p: vec3(0.0, 0.0, 0.0), t: 0.0 })
+}
+
+pub struct* TrainInterpolationLine(pub {
+  line_type: N32,
+  time: F32,
+  position: F32,
+  speed: F32,
+  acceleration: F32,
+});
+
+pub fn train_interp_new() -> TrainInterpolationLine {
+  TrainInterpolationLine({
+    line_type: 0, time: 0.0, position: 0.0, speed: 0.0, acceleration: 0.0,
+  })
+}
+
+pub struct* Train(pub {
+  vehicle: Vehicle,
+  wagon_position: F32,
+  wagon_id: I32,
+  is_far_away: I32,
+  cur_track_node: I32,
+  wagon_group: I32,
+  speed: F32,
+  process_door: Bool,
+  train_stopping: Bool,
+  is_first_wagon: Bool,
+  is_last_wagon: Bool,
+  track_id: N32,
+  door_timer: N32,
+  door_state: N32,
+  doors: Array[TrainDoor],
+  train_nodes: Array[I32],
+  // Deferred hooks/events.
+  audio_events: Array[N32],
+  hit_entities: Array[I32],
+});
+
+/// Replaces Train.cpp static track/line/engine tables.
+pub struct* TrainSystem(pub {
+  track_nodes: Array[TrainNode],
+  num_track_nodes: N32,
+  station_dist: Array[F32],
+  total_length: F32,
+  total_duration: F32,
+  line_bits: Array[TrainInterpolationLine],
+  engine_position: Array[F32],
+  engine_speed: Array[F32],
+  track_nodes_s: Array[TrainNode],
+  num_track_nodes_s: N32,
+  station_dist_s: Array[F32],
+  total_length_s: F32,
+  total_duration_s: F32,
+  line_bits_s: Array[TrainInterpolationLine],
+  engine_position_s: Array[F32],
+  engine_speed_s: Array[F32],
+  station_coors: Array[Vec3],
+  station_coors_s: Array[Vec3],
+  arrival_announced: Array[Bool],
+  initialized: Bool,
+});
+
+pub fn train_system_new() -> TrainSystem {
+  let lines: Array[TrainInterpolationLine] = Array::empty;
+  let i = 0;
+  while i < 17 { lines.push_back(train_interp_new()); i += 1; }
+  let lines_s: Array[TrainInterpolationLine] = Array::empty;
+  i = 0;
+  while i < 18 { lines_s.push_back(train_interp_new()); i += 1; }
+  let sdist: Array[F32] = Array::empty;
+  sdist.push_back(873.0);
+  sdist.push_back(1522.0);
+  sdist.push_back(2481.0);
+  let sdist_s: Array[F32] = Array::empty;
+  sdist_s.push_back(55.0);
+  sdist_s.push_back(1388.0);
+  sdist_s.push_back(2337.0);
+  sdist_s.push_back(3989.0);
+  TrainSystem({
+    track_nodes: Array::empty,
+    num_track_nodes: 0,
+    station_dist: sdist,
+    total_length: 0.0,
+    total_duration: 0.0,
+    line_bits: lines,
+    engine_position: Array::new(2, 0.0),
+    engine_speed: Array::new(2, 0.0),
+    track_nodes_s: Array::empty,
+    num_track_nodes_s: 0,
+    station_dist_s: sdist_s,
+    total_length_s: 0.0,
+    total_duration_s: 0.0,
+    line_bits_s: lines_s,
+    engine_position_s: Array::new(4, 0.0),
+    engine_speed_s: Array::new(4, 0.0),
+    station_coors: Array::new(3, vec3(0.0, 0.0, 0.0)),
+    station_coors_s: Array::new(4, vec3(0.0, 0.0, 0.0)),
+    arrival_announced: Array::new(3, false),
+    initialized: false,
+  })
+}
+
+/// CTrain::CTrain.
+pub fn train_new(
+  &h: &HandlingData, model_id: N32, pos: Vec3, heading: F32,
+  created_by: N32, now_ms: N32,
+) -> Train {
+  let v = vehicle_new_full(
+    h.identifier as I32, model_id, pos, heading, created_by, VEHICLE_TYPE_TRAIN,
+  );
+  v.mass = 100000000.0;
+  v.turn_mass = 100000000.0;
+  v.air_resistance = 0.9994;
+  v.elasticity = 0.05;
+  v.is_bus = false;
+  v.num_max_passengers = 5;
+  v.uses_collision = true;
+  v.status = STATUS_TRAIN_MOVING;
+  v.vehicle_created_by = created_by;
+  let doors: Array[TrainDoor] = Array::empty;
+  let d0 = train_door_new();
+  train_door_init(&d0, 0.8, 0.0, +1, +0);
+  let d1 = train_door_new();
+  train_door_init(&d1, -0.8, 0.0, +0, +0);
+  doors.push_back(d0);
+  doors.push_back(d1);
+  let nodes: Array[I32] = Array::new(NUM_TRAIN_NODES, -1);
+  Train({
+    vehicle: v,
+    wagon_position: 0.0,
+    wagon_id: +0,
+    is_far_away: +1,
+    cur_track_node: +0,
+    wagon_group: +0,
+    speed: 0.0,
+    process_door: true,
+    train_stopping: false,
+    is_first_wagon: false,
+    is_last_wagon: false,
+    track_id: TRACK_ELTRAIN,
+    door_timer: now_ms,
+    door_state: TRAIN_DOOR_CLOSED,
+    doors,
+    train_nodes: nodes,
+    audio_events: Array::empty,
+    hit_entities: Array::empty,
+  })
+}
+
+pub fn train_set_model_nodes(&t: &Train, &nodes: &Array[I32]) {
+  let i: N32 = 0;
+  while i < NUM_TRAIN_NODES {
+    if i < nodes.len() { t.train_nodes.at(i).assume().* = nodes.get(i).assume(); }
+    else { t.train_nodes.at(i).assume().* = -1; }
+    i += 1;
+  }
+}
+
+/// CTrain::ReadAndInterpretTrackFile over decoded text buffer.
+/// Returns `(nodes, interpLines, totalLength, totalDuration)`.
+pub fn train_read_track_file(
+  &buf: &Buffer, len: N32, num_stations: N32, &station_dists: &Array[F32],
+  right_rail: Bool,
+) -> (Array[TrainNode], Array[TrainInterpolationLine], F32, F32) {
+  let lines = buffer_lines(&buf, len);
+  let nodes: Array[TrainNode] = Array::empty;
+  let interp: Array[TrainInterpolationLine] = Array::empty;
+  let mut_length: F32 = 0.0;
+  if lines.len() == 0 { return (nodes, interp, 0.0, 0.0); }
+  let f0 = fields_of_line(lines.get(0).assume().trim());
+  let count = if f0.len() > 0 { parse_i32(f0.get(0).assume(), +0) } else { +0 };
+  if count <= +0 { return (nodes, interp, 0.0, 0.0); }
+  let n = count as N32;
+  let mut_li = 1;
+  let mut_taken: N32 = 0;
+  while mut_taken < n and mut_li < lines.len() {
+    let f = fields_of_line(lines.get(mut_li).assume().trim());
+    if f.len() >= 3 {
+      nodes.push_back(TrainNode({
+        p: vec3(
+          parse_f32(f.get(0).assume(), 0.0),
+          parse_f32(f.get(1).assume(), 0.0),
+          parse_f32(f.get(2).assume(), 0.0),
+        ),
+        t: 0.0,
+      }));
+      mut_taken += 1;
+    }
+    mut_li += 1;
+  }
+  let real_n = nodes.len();
+  if real_n == 0 { return (nodes, interp, 0.0, 0.0); }
+
+  // Coordinates are one rail; shift to track center.
+  let mut_to_center: F32 = if right_rail { 0.9 } else { -0.9 };
+  let i: N32 = 0;
+  while i < real_n {
+    let next_i = if i == real_n - 1 { 0 } else { i + 1 };
+    let p_cur = nodes.get(i).assume().p;
+    let p_next = nodes.get(next_i).assume().p;
+    let mut_fwd = vec3_sub(p_next, p_cur);
+    if i == real_n - 1 {
+      // reference last node: next is nodes[0] in shift loop and nodes[0]-nodes[i]
+      mut_fwd = vec3_sub(nodes.get(0).assume().p, p_cur);
+    }
+    let mut_right = vec3_cross(mut_fwd, vec3(0.0, 0.0, 1.0));
+    let rl = vec3_length(mut_right);
+    if rl > 0.000001 {
+      mut_right = vec3_scale(mut_right, 1.0 / rl);
+      let np = vec3_sub(p_cur, vec3_scale(mut_right, mut_to_center));
+      let node = nodes.get(i).assume();
+      nodes.at(i).assume().* = TrainNode({ p: np, t: node.t });
+    }
+    i += 1;
+  }
+  // Calculate segment lengths and cumulative t.
+  let mut_t: F32 = 0.0;
+  i = 0;
+  while i < real_n {
+    let a = nodes.get(i).assume();
+    let b = nodes.get((i + 1) % real_n).assume();
+    let d = vec3_sub(b.p, a.p);
+    nodes.at(i).assume().* = TrainNode({ p: a.p, t: mut_t });
+    mut_t = mut_t + vec3_length_2d(d);
+    i += 1;
+  }
+  let total_length = mut_t;
+
+  // Animation keyframes for stations.
+  let mut_pos: F32 = 0.0;
+  let mut_time: F32 = 0.0;
+  let si: N32 = 0;
+  while si < num_stations {
+    let sdist = if si < station_dists.len() { station_dists.get(si).assume() } else { 0.0 };
+    interp.push_back(TrainInterpolationLine({
+      line_type: 1, time: mut_time, position: mut_pos, speed: 15.0, acceleration: 0.0,
+    }));
+    let dist = (sdist - 40.0) - mut_pos;
+    mut_time = mut_time + dist / 15.0;
+    mut_pos = mut_pos + dist;
+    interp.push_back(TrainInterpolationLine({
+      line_type: 2, time: mut_time, position: mut_pos, speed: 15.0,
+      acceleration: -45.0 / 32.0,
+    }));
+    mut_time = mut_time + 80.0 / 15.0;
+    mut_pos = mut_pos + 40.0;
+    interp.push_back(TrainInterpolationLine({
+      line_type: 0, time: mut_time, position: mut_pos, speed: 0.0, acceleration: 0.0,
+    }));
+    mut_time = mut_time + 25.0;
+    interp.push_back(TrainInterpolationLine({
+      line_type: 2, time: mut_time, position: mut_pos, speed: 0.0,
+      acceleration: 45.0 / 32.0,
+    }));
+    mut_time = mut_time + 80.0 / 15.0;
+    mut_pos = mut_pos + 40.0;
+    si += 1;
+  }
+  interp.push_back(TrainInterpolationLine({
+    line_type: 1, time: mut_time, position: mut_pos, speed: 15.0, acceleration: 0.0,
+  }));
+  let total_duration = mut_time + (total_length - mut_pos) / 15.0;
+  (nodes, interp, total_length, total_duration)
+}
+
+/// CTrain::InitTrains track loading (buffer inputs replace file IO).
+pub fn train_system_init_tracks(
+  &sys: &TrainSystem,
+  &track_buf: &Buffer, len1: N32,
+  &track_s_buf: &Buffer, len2: N32,
+) {
+  if sys.num_track_nodes == 0 {
+    let (nodes, interp, total, duration) = train_read_track_file(
+      &track_buf, len1, 3, &sys.station_dist, false,
+    );
+    sys.track_nodes = nodes;
+    sys.num_track_nodes = nodes.len();
+    sys.total_length = total;
+    sys.total_duration = duration;
+    let i = 0;
+    while i < 17 {
+      if i < interp.len() { sys.line_bits.at(i as N32).assume().* = interp.get(i as N32).assume(); }
+      i += 1;
+    }
+  }
+  if sys.num_track_nodes_s == 0 {
+    let (nodes_s, interp_s, total_s, duration_s) = train_read_track_file(
+      &track_s_buf, len2, 4, &sys.station_dist_s, true,
+    );
+    sys.track_nodes_s = nodes_s;
+    sys.num_track_nodes_s = nodes_s.len();
+    sys.total_length_s = total_s;
+    sys.total_duration_s = duration_s;
+    let i = 0;
+    while i < 18 {
+      if i < interp_s.len() { sys.line_bits_s.at(i as N32).assume().* = interp_s.get(i as N32).assume(); }
+      i += 1;
+    }
+  }
+  // Station coordinates (used only by announcements in reference).
+  let i = 0;
+  while i < 3 {
+    let dist = sys.station_dist.get(i).assume();
+    let mut_j = 0;
+    let n = sys.track_nodes.len();
+    while mut_j < n and sys.track_nodes.get(mut_j).assume().t < dist { mut_j += 1; }
+    if n > 0 {
+      let idx = if mut_j < n { mut_j } else { n - 1 };
+      sys.station_coors.at(i).assume().* = sys.track_nodes.get(idx).assume().p;
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < 4 {
+    let dist = sys.station_dist_s.get(i).assume();
+    let mut_j = 0;
+    let n = sys.track_nodes_s.len();
+    while mut_j < n and sys.track_nodes_s.get(mut_j).assume().t < dist { mut_j += 1; }
+    if n > 0 {
+      let idx = if mut_j < n { mut_j } else { n - 1 };
+      sys.station_coors_s.at(i).assume().* = sys.track_nodes_s.get(idx).assume().p;
+    }
+    i += 1;
+  }
+  sys.initialized = true;
+}
+
+/// CTrain::UpdateTrains timing/position interpolation and announcements.
+/// Returns number of new station announcement events.
+pub fn train_system_update(
+  &sys: &TrainSystem, now_ms: N32,
+  camera_in_el_zone: Bool,
+) -> (N32, N32) {
+  let mut_announcements: N32 = 0;
+  if camera_in_el_zone {
+    let time0 = now_ms;
+    let i: N32 = 0;
+    while i < 2 {
+      let t = sys.total_duration * (((time0 + (131072 / 2) * i) & 0x1FFFF) as F32) / 131072.0;
+      let mut_j: N32 = 0;
+      while mut_j < 16 and t > sys.line_bits.get(mut_j + 1).assume().time {
+        mut_j += 1;
+      }
+      let line = sys.line_bits.get(mut_j).assume();
+      let delta_t = t - line.time;
+      if line.line_type == 0 {
+        sys.engine_position.at(i).assume().* = line.position;
+        sys.engine_speed.at(i).assume().* = 0.0;
+      } else {
+        if line.line_type == 1 {
+          sys.engine_position.at(i).assume().* = line.position + line.speed * delta_t;
+          sys.engine_speed.at(i).assume().* =
+            (sys.total_duration * 1000.0 / 131072.0) * line.speed;
+        } else {
+          sys.engine_position.at(i).assume().* =
+            line.position + (line.speed + line.acceleration * delta_t) * delta_t;
+          sys.engine_speed.at(i).assume().* =
+            (sys.total_duration * 1000.0 / 131072.0) * line.speed
+              + 2.0 * line.acceleration * delta_t;
+        }
+      }
+      i += 1;
+    }
+    // ProcessTrainAnnouncements.
+    let mut_ai: N32 = 0;
+    while mut_ai < 3 {
+      let mut_j = 0;
+      while mut_j < 2 {
+        let pos = sys.engine_position.get(mut_j).assume();
+        if !sys.arrival_announced.get(mut_ai).assume() {
+          let mut_pre = sys.station_dist.get(mut_ai).assume() - 100.0;
+          if mut_pre < 0.0 { mut_pre = mut_pre + sys.total_length; }
+          if pos > mut_pre and pos < sys.station_dist.get(mut_ai).assume() {
+            sys.arrival_announced.at(mut_ai).assume().* = true;
+            mut_announcements += 1;
+            break;
+          }
+        } else {
+          let mut_post = sys.station_dist.get(mut_ai).assume() + 10.0;
+          if mut_post > sys.total_length { mut_post = mut_post - sys.total_length; }
+          if pos > sys.station_dist.get(mut_ai).assume() and pos < mut_post {
+            sys.arrival_announced.at(mut_ai).assume().* = false;
+            mut_announcements += 1;
+            break;
+          }
+        }
+        mut_j += 1;
+      }
+      mut_ai += 1;
+    }
+  }
+  // Subway always updates.
+  let time0 = now_ms;
+  let i: N32 = 0;
+  while i < 4 {
+    let t = sys.total_duration_s * (((time0 + (262144 / 4) * i) & 0x3FFFF) as F32) / 262144.0;
+    let mut_j: N32 = 0;
+    while mut_j < 17 and t > sys.line_bits_s.get(mut_j + 1).assume().time {
+      mut_j += 1;
+    }
+    let line = sys.line_bits_s.get(mut_j).assume();
+    let delta_t = t - line.time;
+    let speed_total = sys.total_duration; // reference uses total_duration here
+    if line.line_type == 0 {
+      sys.engine_position_s.at(i).assume().* = line.position;
+      sys.engine_speed_s.at(i).assume().* = 0.0;
+    } else {
+      if line.line_type == 1 {
+        sys.engine_position_s.at(i).assume().* = line.position + line.speed * delta_t;
+        sys.engine_speed_s.at(i).assume().* =
+          (speed_total * 1000.0 / 262144.0) * line.speed;
+      } else {
+        sys.engine_position_s.at(i).assume().* =
+          line.position + (line.speed + line.acceleration * delta_t) * delta_t;
+        sys.engine_speed_s.at(i).assume().* =
+          (speed_total * 1000.0 / 262144.0) * line.speed
+            + 2.0 * line.acceleration * delta_t;
+      }
+    }
+    i += 1;
+  }
+  (mut_announcements, mut_announcements)
+}
+
+/// CTrain::OpenTrainDoor: slide both doors and return their ratios.
+pub fn train_open_door(&t: &Train, ratio: F32) {
+  let d0 = t.doors.get(0).assume();
+  train_door_open(&d0, ratio);
+  t.doors.at(0).assume().* = d0;
+  let d1 = t.doors.get(1).assume();
+  train_door_open(&d1, ratio);
+  t.doors.at(1).assume().* = d1;
+}
+
+/// CTrain::ProcessControl.
+pub fn train_process_control(
+  &t: &Train, &sys: &TrainSystem, &pad: &Pad, camera_pos: Vec3,
+  now_ms: N32, frame_counter: N32, time_step: F32,
+) {
+  let _ = pad;
+  let _ = time_step;
+  if t.is_far_away != +0 and ((frame_counter + (t.wagon_id as N32)) & 0xF) != 0 {
+    return;
+  }
+  let use_subway = t.track_id == TRACK_SUBWAY;
+  let num_nodes = if use_subway { sys.num_track_nodes_s } else { sys.num_track_nodes };
+  if num_nodes == 0 { return; }
+  let total_length = if use_subway { sys.total_length_s } else { sys.total_length };
+  let nodes = if use_subway { sys.track_nodes_s } else { sys.track_nodes };
+  let group = if t.wagon_group >= +0 and (t.wagon_group as N32) < 4 { t.wagon_group as N32 } else { 0 };
+  let engine_pos = if use_subway { sys.engine_position_s.get(group).assume() }
+    else { sys.engine_position.get(group).assume() };
+  let engine_speed = if use_subway { sys.engine_speed_s.get(group).assume() }
+    else { sys.engine_speed.get(group).assume() };
+
+  let mut_track_rear = engine_pos - t.wagon_position;
+  if mut_track_rear < 0.0 { mut_track_rear = mut_track_rear + total_length; }
+  let seg_rear = train_find_segment(
+    &nodes, num_nodes, total_length, t.cur_track_node, mut_track_rear,
+  );
+  let pos_rear = seg_rear.0;
+  let cur_rear = seg_rear.1;
+  let mut_track_front = mut_track_rear + 20.0;
+  if mut_track_front > total_length { mut_track_front = mut_track_front - total_length; }
+  let seg_front = train_find_segment(
+    &nodes, num_nodes, total_length, t.cur_track_node, mut_track_front,
+  );
+  let pos_front = seg_front.0;
+  t.cur_track_node = cur_rear;
+
+  let mut_center = vec3_scale(vec3_add(pos_rear, pos_front), 0.5);
+  let mut_fwd = vec3_normalize(vec3_sub(pos_front, pos_rear));
+  let mut_right = vec3_cross(mut_fwd, vec3(0.0, 0.0, 1.0));
+  if vec3_length(mut_right) > 0.000001 { mut_right = vec3_normalize(mut_right); }
+  let mut_up = vec3_cross(mut_right, mut_fwd);
+  t.vehicle.matrix = Mat4({ right: mut_right, forward: mut_fwd, up: mut_up, pos: mut_center });
+  t.vehicle.pos = mut_center;
+  t.vehicle.heading = #revc::math::atan2_f32(0.0 - mut_fwd.x, mut_fwd.y);
+  let speed = engine_speed / 60.0;
+  t.vehicle.velocity = vec3_scale(mut_fwd, speed);
+  t.vehicle.speed = speed;
+  t.vehicle.angular_velocity = vec3(0.0, 0.0, 0.0);
+
+  if engine_speed > 0.001 {
+    t.vehicle.status = STATUS_TRAIN_MOVING;
+    t.train_stopping = false;
+    t.process_door = true;
+  } else {
+    t.vehicle.status = STATUS_TRAIN_NOT_MOVING;
+    t.train_stopping = true;
+  }
+  let far_d = vec3_length_2d(vec3_sub(pos_front, camera_pos));
+  t.is_far_away = if far_d < 250.0 { +0 } else { +1 };
+
+  if t.process_door {
+    if t.door_state == TRAIN_DOOR_CLOSED {
+      if t.train_stopping {
+        t.door_timer = now_ms + 1000;
+        t.door_state = TRAIN_DOOR_OPENING;
+        t.audio_events.push_back(100); // SOUND_TRAIN_DOOR_CLOSE hook
+      }
+    } else {
+      if t.door_state == TRAIN_DOOR_OPENING {
+        if now_ms < t.door_timer {
+          train_open_door(&t, 1.0 - ((t.door_timer - now_ms) as F32) / 1000.0);
+        } else {
+          train_open_door(&t, 1.0);
+          t.door_state = TRAIN_DOOR_OPEN;
+        }
+      } else {
+        if t.door_state == TRAIN_DOOR_OPEN {
+          if !t.train_stopping {
+            t.door_timer = now_ms + 1000;
+            t.door_state = TRAIN_DOOR_CLOSING;
+            t.audio_events.push_back(101); // SOUND_TRAIN_DOOR_OPEN hook
+          }
+        } else {
+          if t.door_state == TRAIN_DOOR_CLOSING {
+            if now_ms < t.door_timer {
+              train_open_door(&t, ((t.door_timer - now_ms) as F32) / 1000.0);
+            } else {
+              train_open_door(&t, 0.0);
+              t.door_state = TRAIN_DOOR_CLOSED;
+              t.process_door = false;
+            }
+          }
+        }
+      }
+    }
+  }
+  // Hit stuff scanning is exposed as train_hit_entity; reset collision flags.
+  t.vehicle.is_stuck = false;
+  t.vehicle.was_postponed = false;
+}
+
+
+
+/// Track segment sampling: returns (position at track position, current node).
+fn train_find_segment(
+  &nodes: &Array[TrainNode], num_nodes: N32, total_length: F32,
+  cur_node_in: I32, track_position: F32,
+) -> (Vec3, I32) {
+  let mut_cur = cur_node_in;
+  if mut_cur < +0 or (mut_cur as N32) >= num_nodes { mut_cur = +0; }
+  let mut_next = mut_cur + +1;
+  let mut_pos1 = nodes.get(mut_cur as N32).assume().t;
+  let mut_pos2 = if (mut_next as N32) < num_nodes {
+    nodes.get(mut_next as N32).assume().t
+  } else {
+    mut_next = +0;
+    total_length
+  };
+  let guard = 0;
+  while (track_position < mut_pos1 or track_position > mut_pos2) and guard < 10000 {
+    mut_cur = ((mut_cur + +1) % (num_nodes as I32));
+    mut_next = mut_cur + +1;
+    mut_pos1 = nodes.get(mut_cur as N32).assume().t;
+    if (mut_next as N32) < num_nodes {
+      mut_pos2 = nodes.get(mut_next as N32).assume().t;
+    } else {
+      mut_next = +0;
+      mut_pos2 = total_length;
+    }
+  }
+  let mut_dist = nodes.get(mut_next as N32).assume().t - nodes.get(mut_cur as N32).assume().t;
+  if mut_dist < 0.0 { mut_dist = mut_dist + total_length; }
+  let f = if mut_dist != 0.0 {
+    (track_position - nodes.get(mut_cur as N32).assume().t) / mut_dist
+  } else { 0.0 };
+  let a = nodes.get(mut_cur as N32).assume().p;
+  let b = nodes.get(mut_next as N32).assume().p;
+  let p = vec3_add(vec3_scale(a, 1.0 - f), vec3_scale(b, f));
+  (p, mut_cur)
+}
+
+/// CTrain::AddPassenger: seats at m_vehDoor index if train entry slot and
+/// free, otherwise first free passenger slot (0..5).
+pub fn train_add_passenger(&t: &Train, ped_handle: I32, veh_door: I32) -> Bool {
+  if (veh_door == +0 or veh_door == +1 or veh_door == +2)
+    and t.vehicle.passengers.get(veh_door as N32).assume() < +0 {
+    t.vehicle.passengers.at(veh_door as N32).assume().* = ped_handle;
+    t.vehicle.num_passengers = t.vehicle.num_passengers + 1;
+    return true;
+  }
+  let i: N32 = 0;
+  while i < 6 {
+    if t.vehicle.passengers.get(i).assume() < +0 {
+      t.vehicle.passengers.at(i).assume().* = ped_handle;
+      t.vehicle.num_passengers = t.vehicle.num_passengers + 1;
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CTrain::TrainHitStuff: mark candidates within |z diff| < 1.5 (caller supplies
+/// entity indices/positions); returns number of newly hit entities.
+pub fn train_train_hit_stuff(
+  &t: &Train, &candidate_handles: &Array[I32], &candidate_positions: &Array[Vec3],
+  &candidate_hit_flags: &Array[Bool],
+) -> N32 {
+  let mut_hits: N32 = 0;
+  let i: N32 = 0;
+  while i < candidate_handles.len() and i < candidate_positions.len() {
+    let cpos = candidate_positions.get(i).assume();
+    if abs_f32(t.vehicle.pos.z - cpos.z) < 1.5 {
+      candidate_hit_flags.at(i).assume().* = true;
+      t.hit_entities.push_back(candidate_handles.get(i).assume());
+      mut_hits += 1;
+    }
+    i += 1;
+  }
+  mut_hits
+}
+
+pub struct* TrainWagonDesc(pub {
+  wagon_position: F32,
+  first_wagon: Bool,
+  last_wagon: Bool,
+  wagon_group: I32,
+  wagon_id: I32,
+  track_id: N32,
+});
+
+/// CTrain::InitTrains wagon table: 5 El-Train + 8 Subway wagons.
+pub fn train_wagon_descs() -> Array[TrainWagonDesc] {
+  let a: Array[TrainWagonDesc] = Array::empty;
+  a.push_back(TrainWagonDesc({ wagon_position: 0.0, first_wagon: true, last_wagon: false, wagon_group: +0, wagon_id: +0, track_id: TRACK_ELTRAIN }));
+  a.push_back(TrainWagonDesc({ wagon_position: 20.0, first_wagon: false, last_wagon: false, wagon_group: +0, wagon_id: +1, track_id: TRACK_ELTRAIN }));
+  a.push_back(TrainWagonDesc({ wagon_position: 40.0, first_wagon: false, last_wagon: true, wagon_group: +0, wagon_id: +2, track_id: TRACK_ELTRAIN }));
+  a.push_back(TrainWagonDesc({ wagon_position: 0.0, first_wagon: true, last_wagon: false, wagon_group: +1, wagon_id: +3, track_id: TRACK_ELTRAIN }));
+  a.push_back(TrainWagonDesc({ wagon_position: 20.0, first_wagon: false, last_wagon: true, wagon_group: +1, wagon_id: +4, track_id: TRACK_ELTRAIN }));
+  // Subway: groups 0..3 with two wagons each.
+  let i: N32 = 0;
+  while i < 4 {
+    a.push_back(TrainWagonDesc({ wagon_position: 0.0, first_wagon: true, last_wagon: false, wagon_group: i as I32, wagon_id: (5 + i * 2) as I32, track_id: TRACK_SUBWAY }));
+    a.push_back(TrainWagonDesc({ wagon_position: 20.0, first_wagon: false, last_wagon: true, wagon_group: i as I32, wagon_id: (6 + i * 2) as I32, track_id: TRACK_SUBWAY }));
+    i += 1;
+  }
+  a
+}
+
+/// CTrain::InitTrains creates wagons with model MI_TRAIN (-1 stored as model id
+/// 0xFFFFFFFF; caller may use explicit model id).
+pub fn train_create_initial_wagons(
+  &h: &HandlingData, model_id: N32, now_ms: N32,
+) -> Array[Train] {
+  let descs = train_wagon_descs();
+  let out: Array[Train] = Array::empty;
+  let i: N32 = 0;
+  while i < descs.len() {
+    let d = descs.get(i).assume();
+    let tr = train_new(&h, model_id, vec3(0.0, 0.0, 0.0), 0.0, PERMANENT_VEHICLE, now_ms);
+    tr.vehicle.status = STATUS_ABANDONED;
+    tr.vehicle.is_locked = true;
+    tr.wagon_position = d.wagon_position;
+    tr.is_first_wagon = d.first_wagon;
+    tr.is_last_wagon = d.last_wagon;
+    tr.wagon_group = d.wagon_group;
+    tr.wagon_id = d.wagon_id;
+    tr.cur_track_node = +0;
+    tr.track_id = d.track_id;
+    out.push_back(tr);
+    i += 1;
+  }
+  out
+}
