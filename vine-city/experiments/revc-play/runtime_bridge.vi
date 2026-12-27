@@ -48,8 +48,28 @@ use #revc::peds::ped::{
   PED_ACTION_FALL, PED_ACTION_RELOAD,
   PEDMOVE_STILL, PEDMOVE_WALK, PEDMOVE_JOG, PEDMOVE_RUN, PEDMOVE_SPRINT,
 };
+use #revc::core::timer::{
+  Timer, timer_get_frame_counter, timer_get_time_ms, timer_get_time_step_ms,
+};
 use #revc::peds::player_ped::PlayerPed;
-use #revc::weapons::weapon_info::WEAPONTYPE_UNARMED;
+use #revc::weapons::weapon_info::{
+  WeaponDB, weapon_db_find, weapon_db_info, WEAPONTYPE_UNARMED,
+  WEAPONTYPE_COLT45, WEAPONTYPE_PYTHON, WEAPONTYPE_SHOTGUN,
+  WEAPONTYPE_SPAS12_SHOTGUN, WEAPONTYPE_STUBBY_SHOTGUN, WEAPONTYPE_TEC9,
+  WEAPONTYPE_UZI, WEAPONTYPE_SILENCED_INGRAM, WEAPONTYPE_MP5, WEAPONTYPE_M4,
+  WEAPONTYPE_RUGER, WEAPONTYPE_SNIPERRIFLE, WEAPONTYPE_LASERSCOPE,
+  WEAPONTYPE_ROCKETLAUNCHER, WEAPONTYPE_FLAMETHROWER, WEAPONTYPE_M60,
+  WEAPONTYPE_MINIGUN, WEAPONTYPE_DETONATOR, WEAPONTYPE_HELICANNON,
+  WEAPONTYPE_CAMERA,
+};
+use #revc::renderer::hud::{
+  HudAssets, HudExtraState, HudAimState, hud_extra_default, hud_aim_default,
+  hud_assets_set_weapon_icon,
+};
+use #revc::renderer::radar::{
+  RadarState, RadarTiles, radar_state_new, radar_range_for_speed,
+  RADAR_MIN_RANGE,
+};
 use #revc::animation::animation_id::{
   ANIM_STD_WALK, ANIM_STD_RUN, ANIM_STD_RUNFAST, ANIM_STD_IDLE,
   ANIM_STD_JUMP_LAUNCH, ANIM_STD_FALL, ANIM_STD_DUCK_LOW, ANIM_STD_PUNCH,
@@ -69,6 +89,8 @@ use #revc::animation::anim_blend_association::{
 use #revc::animation::rp_anim_blend::rp_anim_blend_clump_update_animations;
 use #librw::scene;
 use #librw::render;
+use #librw::gta::ide::{IdeDB, ide_find_by_id};
+use #librw::gta::img::{ByteSource, ImgIndex, img_extract_named};
 use #librw::animation::anim::{
   Animation, AnimKeyFrame, animation_create, uv6_zero, INTERP_HANIM,
 };
@@ -612,4 +634,205 @@ pub fn player_camera_render(
     render::V3::new(up.x, up.y, up.z),
     focal, 0.5, 1000.0, width, height,
   )
+}
+
+// ---------------------------------------------------------------------------
+// Authentic HUD/radar runtime wiring (C-3/C-4)
+// ---------------------------------------------------------------------------
+//
+// Owns the persistent `CHud`-equivalent state (`HudExtraState` flash/fade
+// timers, `HudAimState` camera-mode snapshot, `RadarState` origin/range/
+// heading and the decoded 64 `RadarTiles`) shared across frames by
+// `play.vi` / `freeroam.vi`.  The library draw path remains
+// `revc::renderer::hud::hud_draw_ex`; no HUD/radar logic is duplicated here.
+
+pub struct* HudRuntime(pub {
+  extra: HudExtraState,
+  aim: HudAimState,
+  radar: RadarState,
+  tiles: RadarTiles,
+  tiles_loaded: N32,
+  weapon_icons_loaded: N32,
+  has_colt45_icon: Bool,
+  frames: N32,
+  last_radar_range: F32,
+  has_prev_energy: Bool,
+  prev_health: F32,
+  prev_armor: F32,
+});
+
+pub fn hud_runtime_new(tiles: RadarTiles, tiles_loaded: N32) -> HudRuntime {
+  HudRuntime({
+    extra: hud_extra_default(),
+    aim: hud_aim_default(),
+    radar: radar_state_new(),
+    tiles,
+    tiles_loaded,
+    weapon_icons_loaded: 0,
+    has_colt45_icon: false,
+    frames: 0,
+    last_radar_range: RADAR_MIN_RANGE,
+    has_prev_energy: false,
+    prev_health: 0.0,
+    prev_armor: 0.0,
+  })
+}
+
+/// Extract/decode one weapon model TXD from the archive using the reference
+/// `CWeaponInfo::m_nModelId` -> `CModelInfo` model-name/TXD-slot lookup and
+/// install its named texture as the HUD icon for `weapon_type`.  The source
+/// TGX/TXD buffer is freed after decode; the immutable decoded `Blob` lives in
+/// the `HudAssets` per-weapon icon table.
+pub fn hud_runtime_load_weapon_icon[S; ByteSource[S]](
+  &rt: &HudRuntime,
+  &assets: &HudAssets,
+  &src: &S,
+  &index: &ImgIndex,
+  &weapons: &WeaponDB,
+  &ides: &IdeDB,
+  weapon_type: N32,
+) -> Bool {
+  let wi = match weapon_db_find(&weapons, weapon_type) {
+    Some(w) { w }
+    None() { return false; }
+  };
+  if wi.model_id <= +0 { return false; }
+  let model = match ide_find_by_id(&ides, wi.model_id as N32) {
+    Some(m) { m }
+    None() { return false; }
+  };
+  if model.txd_lower.len() == 0 or model.txd_lower == "null" { return false; }
+  let txd_file = model.txd_lower ++ ".txd";
+  let (entry, td) = match img_extract_named(&src, &index, txd_file) {
+    Ok(v) { v }
+    Err(_) { return false; }
+  };
+  let wanted: Array[String] = Array::empty;
+  wanted.push_back(model.name);
+  let ts = scene::load_txd_textures_selected(
+    &td, entry.size_bytes, "weapon_icon.txd", &wanted,
+  );
+  td.free().or_use(());
+  if ts.textures.len() == 0 { return false; }
+  let tex = ts.textures.get(0).assume();
+  hud_assets_set_weapon_icon(&assets, weapon_type, tex);
+  rt.weapon_icons_loaded += 1;
+  if weapon_type == WEAPONTYPE_COLT45 { rt.has_colt45_icon = true; }
+  true
+}
+
+/// Load the standard Vice City firearm/camera HUD icons (weapon.dat model
+/// IDs resolved through default.ide).  Melee weapons are omitted from the
+/// eager preload (they are not equippable in the current runtime subset);
+/// unarmed draws the real `fist` sprite in `HudAssets`.
+pub fn hud_runtime_load_weapon_icons[S; ByteSource[S]](
+  &rt: &HudRuntime,
+  &assets: &HudAssets,
+  &src: &S,
+  &index: &ImgIndex,
+  &weapons: &WeaponDB,
+  &ides: &IdeDB,
+) -> N32 {
+  let types: Array[N32] = Array::empty;
+  types.push_back(WEAPONTYPE_COLT45);
+  types.push_back(WEAPONTYPE_PYTHON);
+  types.push_back(WEAPONTYPE_SHOTGUN);
+  types.push_back(WEAPONTYPE_SPAS12_SHOTGUN);
+  types.push_back(WEAPONTYPE_STUBBY_SHOTGUN);
+  types.push_back(WEAPONTYPE_TEC9);
+  types.push_back(WEAPONTYPE_UZI);
+  types.push_back(WEAPONTYPE_SILENCED_INGRAM);
+  types.push_back(WEAPONTYPE_MP5);
+  types.push_back(WEAPONTYPE_M4);
+  types.push_back(WEAPONTYPE_RUGER);
+  types.push_back(WEAPONTYPE_SNIPERRIFLE);
+  types.push_back(WEAPONTYPE_LASERSCOPE);
+  types.push_back(WEAPONTYPE_ROCKETLAUNCHER);
+  types.push_back(WEAPONTYPE_FLAMETHROWER);
+  types.push_back(WEAPONTYPE_M60);
+  types.push_back(WEAPONTYPE_MINIGUN);
+  types.push_back(WEAPONTYPE_DETONATOR);
+  types.push_back(WEAPONTYPE_HELICANNON);
+  types.push_back(WEAPONTYPE_CAMERA);
+  let loaded = 0;
+  let i = 0;
+  while i < types.len() {
+    let wt = types.get(i).assume();
+    if hud_runtime_load_weapon_icon(
+      &rt, &assets, &src, &index, &weapons, &ides, wt,
+    ) {
+      loaded += 1;
+    }
+    i += 1;
+  }
+  loaded
+}
+
+/// Synchronise the persistent HUD state with the current CTimer frame, player
+/// weapon/health/armour, active ported camera rig and radar origin/speed.
+/// Health/armour loss timestamps are recorded only on actual decreases (same
+/// event points as reVC `CPed::InflictDamage`); no script flashes are invented
+/// (`item_to_flash` stays whatever the script/gameplay layer set, default
+/// `ITEM_NONE`).  Radar blips are intentionally empty: the reference creates
+/// no player/vehicle radar trace, only script/mission/pursuit traces, none of
+/// which exist in this runtime subset yet.
+pub fn hud_runtime_update(
+  &rt: &HudRuntime,
+  &pl: &PlayerPed,
+  &cam: &PlayerCameraRuntime,
+  &timer: &Timer,
+  &weapons: &WeaponDB,
+  has_vehicle: Bool,
+  origin_x: F32,
+  origin_y: F32,
+  vehicle_speed: F32,
+  player_heading: F32,
+) {
+  let time_ms = timer_get_time_ms(&timer);
+  rt.extra.frame_counter = timer_get_frame_counter(&timer);
+  rt.extra.time_ms = time_ms;
+  rt.extra.time_step_ms = timer_get_time_step_ms(&timer);
+  rt.extra.show_hud_pref = true;
+  rt.extra.hide_radar = false;
+  rt.extra.radar_mode = 0;
+  rt.extra.frenzy = false;
+  let wi = weapon_db_info(&weapons, pl.weapon.weapon_type);
+  rt.extra.ammo_amount = wi.ammo as I32;
+  rt.extra.weapon_slot = wi.weapon_slot as I32;
+  if !rt.has_prev_energy {
+    rt.has_prev_energy = true;
+    rt.prev_health = pl.health;
+    rt.prev_armor = pl.armor;
+  } else {
+    if pl.health < rt.prev_health {
+      rt.extra.time_last_health_loss = time_ms;
+    }
+    if pl.armor < rt.prev_armor {
+      rt.extra.time_last_armour_loss = time_ms;
+    }
+    rt.prev_health = pl.health;
+    rt.prev_armor = pl.armor;
+  }
+  let track = player_camera_track_mode(&cam);
+  let cam_heading = player_camera_view_heading(&cam);
+  rt.aim.camera_mode = track;
+  rt.aim.using_third_person_mouse_cam = cam.use_mouse and track == MODE_FOLLOWPED;
+  rt.aim.look_behind = false;
+  rt.aim.player_in_garage = false;
+  rt.aim.player_present = true;
+  rt.aim.entering_car = false;
+  rt.aim.laser_dot_active = false;
+  rt.radar.origin_x = origin_x;
+  rt.radar.origin_y = origin_y;
+  rt.radar.range = radar_range_for_speed(has_vehicle, vehicle_speed);
+  rt.radar.heading = cam_heading;
+  rt.radar.player_heading = player_heading;
+  rt.radar.camera_forward_heading = cam_heading;
+  rt.radar.topdown = false;
+  rt.radar.show_map = true;
+  rt.radar.show_centre = true;
+  rt.radar.show_north = true;
+  rt.radar.show_blips = true;
+  rt.last_radar_range = rt.radar.range;
+  rt.frames += 1;
 }
