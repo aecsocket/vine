@@ -111,6 +111,12 @@ events into those rings. `freeroam.vi` was deterministic/scripted only.
     `Loading city, assets and first frame...`).
   - `vine-city/experiments/revc-play/run_play.py` exposes both and passes them
     through; windowed mode gets the loading screen by default.
+- **Update (`exp/revc-loading-progress`)**: the loading screen now shows real
+  startup progress (weighted phases/counts, determinate bar, e.g.
+  `CITY FILES 18/71 LOADED - 53 LEFT  12%`) driven by `play.vi` reports through
+  `hivm:loading:progress` / `#hivm::loading` (`report` / ordered
+  `report_after`); the indeterminate bar is retained only as fallback when no
+  progress report arrives. See `slop/REVC_LOADING_PROGRESS.md`.
 - Scope/isolation: only host windowed mode uses it (`--headless` returns before
   the window path). `--screenshot` still only writes real worker `Present`
   frames; loading frames are not counted as presents and never written as
@@ -342,6 +348,7 @@ Environment: host Linux, 32 CPUs, `target/release/hivm` built with
 ## Cross-links
 
 - `slop/REVC_RENDER_BACKEND.md` — swappable command stream + native backend
+- `slop/REVC_LOADING_PROGRESS.md` — determinate startup progress phases/weights
 - `slop/REVC_FREEROAM*.md` — free-roam world/player/camera/HUD/streaming
 - Host input code: `hivm/src/input.rs`, `caps.rs`,
   `display.rs`, `main.rs`; play experiment `vine-city/experiments/revc-play/`.
