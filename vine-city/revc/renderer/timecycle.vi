@@ -1,0 +1,504 @@
+/// reVC `renderer/Timecycle.cpp` / `Timecycle.h` port.
+///
+/// Owns the complete 24h x 7-weather timecyc.dat tables and the current
+/// bilinear-interpolated values.  Global static state becomes an explicit
+/// `Timecycle` value; clock/weather/timer inputs are passed to
+/// `timecycle_update` (no globals/IO).  `timecyc.dat` is parsed from a
+/// caller-owned text Buffer.  The sun-direction vector ring and per-hour
+/// shadow vectors match reVC's `m_CurrentStoredValue` 16-slot ring.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_f32};
+use #revc::math::{
+  Vec3, vec3, vec3_normalize, sin_f32, cos_f32, TWO_PI,
+};
+use #revc::renderer::shadows::shadows_calc_ped_shadow_values;
+
+pub const NUM_HOURS: N32 = 24;
+pub const NUM_WEATHERS: N32 = 7;
+pub const WEATHER_EXTRACOLOURS: N32 = 6;
+pub const TIMECYCLE_ROWS: N32 = NUM_HOURS * NUM_WEATHERS;
+pub const TIMECYCLE_FIELDS: N32 = 52;
+pub const TIMECYCLE_SUN_SLOTS: N32 = 16;
+
+pub struct* Timecycle(pub {
+  // Raw parsed tables indexed [hour * NUM_WEATHERS + weather].
+  amb_r: Array[N32], amb_g: Array[N32], amb_b: Array[N32],
+  amb_r_obj: Array[N32], amb_g_obj: Array[N32], amb_b_obj: Array[N32],
+  amb_r_bl: Array[N32], amb_g_bl: Array[N32], amb_b_bl: Array[N32],
+  amb_r_obj_bl: Array[N32], amb_g_obj_bl: Array[N32], amb_b_obj_bl: Array[N32],
+  directional_r: Array[N32], directional_g: Array[N32], directional_b: Array[N32],
+  sky_top_r: Array[N32], sky_top_g: Array[N32], sky_top_b: Array[N32],
+  sky_bottom_r: Array[N32], sky_bottom_g: Array[N32], sky_bottom_b: Array[N32],
+  sun_core_r: Array[N32], sun_core_g: Array[N32], sun_core_b: Array[N32],
+  sun_corona_r: Array[N32], sun_corona_g: Array[N32], sun_corona_b: Array[N32],
+  sun_size: Array[N32], sprite_size: Array[N32], sprite_brightness: Array[N32],
+  shadow_strength: Array[N32], light_shadow_strength: Array[N32],
+  pole_shadow_strength: Array[N32],
+  fog_start: Array[N32], far_clip: Array[N32],
+  lights_on_ground_brightness: Array[N32],
+  low_clouds_r: Array[N32], low_clouds_g: Array[N32], low_clouds_b: Array[N32],
+  fluffy_top_r: Array[N32], fluffy_top_g: Array[N32], fluffy_top_b: Array[N32],
+  fluffy_bottom_r: Array[N32], fluffy_bottom_g: Array[N32], fluffy_bottom_b: Array[N32],
+  blur_r: Array[N32], blur_g: Array[N32], blur_b: Array[N32],
+  water_r: Array[N32], water_g: Array[N32], water_b: Array[N32], water_a: Array[N32],
+
+  rows_loaded: N32,
+  interp_c0: F32, interp_c1: F32, interp_c2: F32, interp_c3: F32,
+
+  // Current interpolated values (m_fCurrent*/m_nCurrent*).
+  current_ambient_r: F32, current_ambient_g: F32, current_ambient_b: F32,
+  current_ambient_r_obj: F32, current_ambient_g_obj: F32, current_ambient_b_obj: F32,
+  current_ambient_r_bl: F32, current_ambient_g_bl: F32, current_ambient_b_bl: F32,
+  current_ambient_r_obj_bl: F32, current_ambient_g_obj_bl: F32, current_ambient_b_obj_bl: F32,
+  current_directional_r: F32, current_directional_g: F32, current_directional_b: F32,
+  current_sky_top_r: N32, current_sky_top_g: N32, current_sky_top_b: N32,
+  current_sky_bottom_r: N32, current_sky_bottom_g: N32, current_sky_bottom_b: N32,
+  current_sun_core_r: N32, current_sun_core_g: N32, current_sun_core_b: N32,
+  current_sun_corona_r: N32, current_sun_corona_g: N32, current_sun_corona_b: N32,
+  current_sun_size: F32, current_sprite_size: F32, current_sprite_brightness: F32,
+  current_shadow_strength: N32, current_light_shadow_strength: N32,
+  current_pole_shadow_strength: N32,
+  current_fog_start: F32, current_far_clip: F32,
+  current_lights_on_ground_brightness: F32,
+  current_low_clouds_r: N32, current_low_clouds_g: N32, current_low_clouds_b: N32,
+  current_fluffy_top_r: N32, current_fluffy_top_g: N32, current_fluffy_top_b: N32,
+  current_fluffy_bottom_r: N32, current_fluffy_bottom_g: N32, current_fluffy_bottom_b: N32,
+  current_blur_r: F32, current_blur_g: F32, current_blur_b: F32,
+  current_water_r: F32, current_water_g: F32, current_water_b: F32, current_water_a: F32,
+  current_fog_colour_r: N32, current_fog_colour_g: N32, current_fog_colour_b: N32,
+
+  fog_reduction: I32,
+  extra_colour_on: Bool,
+  extra_colour: I32,
+  extra_colour_inter: F32,
+  current_stored_value: N32,
+  vector_to_sun: Array[Vec3],
+  shadow_front_x: Array[F32],
+  shadow_front_y: Array[F32],
+  shadow_side_x: Array[F32],
+  shadow_side_y: Array[F32],
+  shadow_displacement_x: Array[F32],
+  shadow_displacement_y: Array[F32],
+});
+
+fn zero_table() -> Array[N32] {
+  Array::new(TIMECYCLE_ROWS, 0)
+}
+
+fn zero_f32_slots() -> Array[F32] {
+  Array::new(TIMECYCLE_SUN_SLOTS, 0.0)
+}
+
+fn zero_vec_slots() -> Array[Vec3] {
+  Array::new(TIMECYCLE_SUN_SLOTS, vec3(0.0, 0.0, 0.0))
+}
+
+/// Zero-initialized CTimeCycle static tables (before Initialise).
+pub fn timecycle_new() -> Timecycle {
+  Timecycle({
+    amb_r: zero_table(), amb_g: zero_table(), amb_b: zero_table(),
+    amb_r_obj: zero_table(), amb_g_obj: zero_table(), amb_b_obj: zero_table(),
+    amb_r_bl: zero_table(), amb_g_bl: zero_table(), amb_b_bl: zero_table(),
+    amb_r_obj_bl: zero_table(), amb_g_obj_bl: zero_table(), amb_b_obj_bl: zero_table(),
+    directional_r: zero_table(), directional_g: zero_table(), directional_b: zero_table(),
+    sky_top_r: zero_table(), sky_top_g: zero_table(), sky_top_b: zero_table(),
+    sky_bottom_r: zero_table(), sky_bottom_g: zero_table(), sky_bottom_b: zero_table(),
+    sun_core_r: zero_table(), sun_core_g: zero_table(), sun_core_b: zero_table(),
+    sun_corona_r: zero_table(), sun_corona_g: zero_table(), sun_corona_b: zero_table(),
+    sun_size: zero_table(), sprite_size: zero_table(), sprite_brightness: zero_table(),
+    shadow_strength: zero_table(), light_shadow_strength: zero_table(),
+    pole_shadow_strength: zero_table(),
+    fog_start: zero_table(), far_clip: zero_table(),
+    lights_on_ground_brightness: zero_table(),
+    low_clouds_r: zero_table(), low_clouds_g: zero_table(), low_clouds_b: zero_table(),
+    fluffy_top_r: zero_table(), fluffy_top_g: zero_table(), fluffy_top_b: zero_table(),
+    fluffy_bottom_r: zero_table(), fluffy_bottom_g: zero_table(), fluffy_bottom_b: zero_table(),
+    blur_r: zero_table(), blur_g: zero_table(), blur_b: zero_table(),
+    water_r: zero_table(), water_g: zero_table(), water_b: zero_table(), water_a: zero_table(),
+    rows_loaded: 0,
+    interp_c0: 0.0, interp_c1: 0.0, interp_c2: 0.0, interp_c3: 0.0,
+    current_ambient_r: 0.0, current_ambient_g: 0.0, current_ambient_b: 0.0,
+    current_ambient_r_obj: 0.0, current_ambient_g_obj: 0.0, current_ambient_b_obj: 0.0,
+    current_ambient_r_bl: 0.0, current_ambient_g_bl: 0.0, current_ambient_b_bl: 0.0,
+    current_ambient_r_obj_bl: 0.0, current_ambient_g_obj_bl: 0.0, current_ambient_b_obj_bl: 0.0,
+    current_directional_r: 0.0, current_directional_g: 0.0, current_directional_b: 0.0,
+    current_sky_top_r: 0, current_sky_top_g: 0, current_sky_top_b: 0,
+    current_sky_bottom_r: 0, current_sky_bottom_g: 0, current_sky_bottom_b: 0,
+    current_sun_core_r: 0, current_sun_core_g: 0, current_sun_core_b: 0,
+    current_sun_corona_r: 0, current_sun_corona_g: 0, current_sun_corona_b: 0,
+    current_sun_size: 0.0, current_sprite_size: 0.0, current_sprite_brightness: 0.0,
+    current_shadow_strength: 0, current_light_shadow_strength: 0,
+    current_pole_shadow_strength: 0,
+    current_fog_start: 0.0, current_far_clip: 0.0,
+    current_lights_on_ground_brightness: 0.0,
+    current_low_clouds_r: 0, current_low_clouds_g: 0, current_low_clouds_b: 0,
+    current_fluffy_top_r: 0, current_fluffy_top_g: 0, current_fluffy_top_b: 0,
+    current_fluffy_bottom_r: 0, current_fluffy_bottom_g: 0, current_fluffy_bottom_b: 0,
+    current_blur_r: 0.0, current_blur_g: 0.0, current_blur_b: 0.0,
+    current_water_r: 0.0, current_water_g: 0.0, current_water_b: 0.0, current_water_a: 0.0,
+    current_fog_colour_r: 0, current_fog_colour_g: 0, current_fog_colour_b: 0,
+    fog_reduction: +0,
+    extra_colour_on: false,
+    extra_colour: +0,
+    extra_colour_inter: 0.0,
+    current_stored_value: 0,
+    vector_to_sun: zero_vec_slots(),
+    shadow_front_x: zero_f32_slots(),
+    shadow_front_y: zero_f32_slots(),
+    shadow_side_x: zero_f32_slots(),
+    shadow_side_y: zero_f32_slots(),
+    shadow_displacement_x: zero_f32_slots(),
+    shadow_displacement_y: zero_f32_slots(),
+  })
+}
+
+fn tfield(&f: &Array[String], i: N32) -> F32 {
+  if i >= f.len() { 0.0 } else { parse_f32(f.get(i).assume(), 0.0) }
+}
+
+fn tset(&a: &Array[N32], idx: N32, v: F32) {
+  a.at(idx).assume().* = v as N32;
+}
+
+fn tset_i(&a: &Array[N32], idx: N32, v: I32) {
+  a.at(idx).assume().* = v as N32;
+}
+
+/// CTimeCycle::Initialise: parse 7 weather blocks x 24 hour rows (52 fields
+/// each) from a timecyc.dat text Buffer.  Returns number of rows parsed (168
+/// for the retail file).  Leading `//` comment/blank lines are skipped; the
+/// weather loop is outermost and hour innermost, matching reVC.
+pub fn timecycle_initialise(&tc: &Timecycle, &buf: &Buffer, len: N32) -> N32 {
+  let lines = buffer_lines(&buf, len);
+  let row = 0;
+  let li = 0;
+  let done = false;
+  while li < lines.len() and !done and row < TIMECYCLE_ROWS {
+    let raw = lines.get(li).assume();
+    li += 1;
+    let trimmed = raw.trim();
+    let skip = trimmed.len() == 0 or trimmed.starts_with(&"/")
+      or trimmed.starts_with(&"#") or trimmed.starts_with(&";");
+    if !skip {
+      let f = fields_of_line(trimmed);
+      if f.len() >= TIMECYCLE_FIELDS {
+        tset(&tc.amb_r, row, tfield(&f, 0));
+        tset(&tc.amb_g, row, tfield(&f, 1));
+        tset(&tc.amb_b, row, tfield(&f, 2));
+        tset(&tc.amb_r_obj, row, tfield(&f, 3));
+        tset(&tc.amb_g_obj, row, tfield(&f, 4));
+        tset(&tc.amb_b_obj, row, tfield(&f, 5));
+        tset(&tc.amb_r_bl, row, tfield(&f, 6));
+        tset(&tc.amb_g_bl, row, tfield(&f, 7));
+        tset(&tc.amb_b_bl, row, tfield(&f, 8));
+        tset(&tc.amb_r_obj_bl, row, tfield(&f, 9));
+        tset(&tc.amb_g_obj_bl, row, tfield(&f, 10));
+        tset(&tc.amb_b_obj_bl, row, tfield(&f, 11));
+        tset(&tc.directional_r, row, tfield(&f, 12));
+        tset(&tc.directional_g, row, tfield(&f, 13));
+        tset(&tc.directional_b, row, tfield(&f, 14));
+        tset(&tc.sky_top_r, row, tfield(&f, 15));
+        tset(&tc.sky_top_g, row, tfield(&f, 16));
+        tset(&tc.sky_top_b, row, tfield(&f, 17));
+        tset(&tc.sky_bottom_r, row, tfield(&f, 18));
+        tset(&tc.sky_bottom_g, row, tfield(&f, 19));
+        tset(&tc.sky_bottom_b, row, tfield(&f, 20));
+        tset(&tc.sun_core_r, row, tfield(&f, 21));
+        tset(&tc.sun_core_g, row, tfield(&f, 22));
+        tset(&tc.sun_core_b, row, tfield(&f, 23));
+        tset(&tc.sun_corona_r, row, tfield(&f, 24));
+        tset(&tc.sun_corona_g, row, tfield(&f, 25));
+        tset(&tc.sun_corona_b, row, tfield(&f, 26));
+        // int8 storage in reVC truncates (sunSz*10, sprSz*10, sprBght*10).
+        tset(&tc.sun_size, row, tfield(&f, 27) * 10.0);
+        tset(&tc.sprite_size, row, tfield(&f, 28) * 10.0);
+        tset(&tc.sprite_brightness, row, tfield(&f, 29) * 10.0);
+        tset(&tc.shadow_strength, row, tfield(&f, 30));
+        tset(&tc.light_shadow_strength, row, tfield(&f, 31));
+        tset(&tc.pole_shadow_strength, row, tfield(&f, 32));
+        // int16 storage.
+        tset(&tc.far_clip, row, tfield(&f, 33));
+        tset(&tc.fog_start, row, tfield(&f, 34));
+        tset(&tc.lights_on_ground_brightness, row, tfield(&f, 35) * 10.0);
+        tset(&tc.low_clouds_r, row, tfield(&f, 36));
+        tset(&tc.low_clouds_g, row, tfield(&f, 37));
+        tset(&tc.low_clouds_b, row, tfield(&f, 38));
+        tset(&tc.fluffy_top_r, row, tfield(&f, 39));
+        tset(&tc.fluffy_top_g, row, tfield(&f, 40));
+        tset(&tc.fluffy_top_b, row, tfield(&f, 41));
+        tset(&tc.fluffy_bottom_r, row, tfield(&f, 42));
+        tset(&tc.fluffy_bottom_g, row, tfield(&f, 43));
+        tset(&tc.fluffy_bottom_b, row, tfield(&f, 44));
+        tset(&tc.blur_r, row, tfield(&f, 45));
+        tset(&tc.blur_g, row, tfield(&f, 46));
+        tset(&tc.blur_b, row, tfield(&f, 47));
+        tset(&tc.water_r, row, tfield(&f, 48));
+        tset(&tc.water_g, row, tfield(&f, 49));
+        tset(&tc.water_b, row, tfield(&f, 50));
+        tset(&tc.water_a, row, tfield(&f, 51));
+        row += 1;
+      }
+    }
+  }
+  tc.rows_loaded = row;
+  tc.fog_reduction = +0;
+  row
+}
+
+/// CTimeCycle::Interpolate for a flat [hour][weather] table with the current
+/// bilinear coefficients and old/new weather types.
+fn tc_interp_f(&tc: &Timecycle, &a: &Array[N32], h1: N32, h2: N32, w1: N32, w2: N32) -> F32 {
+  let a1 = a.get(h1 * NUM_WEATHERS + w1).assume() as F32;
+  let b1 = a.get(h2 * NUM_WEATHERS + w1).assume() as F32;
+  let a2 = a.get(h1 * NUM_WEATHERS + w2).assume() as F32;
+  let b2 = a.get(h2 * NUM_WEATHERS + w2).assume() as F32;
+  a1 * tc.interp_c0 + b1 * tc.interp_c1 + a2 * tc.interp_c2 + b2 * tc.interp_c3
+}
+
+/// CTimeCycle::StartExtraColour.
+pub fn timecycle_start_extra_colour(&tc: &Timecycle, c: I32, fade: Bool) {
+  tc.extra_colour_on = true;
+  tc.extra_colour = c;
+  tc.extra_colour_inter = if fade { 0.0 } else { 1.0 };
+}
+
+/// CTimeCycle::StopExtraColour.
+pub fn timecycle_stop_extra_colour(&tc: &Timecycle, fade: Bool) {
+  tc.extra_colour_on = false;
+  if !fade { tc.extra_colour_inter = 0.0; }
+}
+
+fn extra_f(&tc: &Timecycle, &a: &Array[N32], col: I32, cur: F32) -> F32 {
+  let idx = (col as N32) * NUM_WEATHERS + WEATHER_EXTRACOLOURS;
+  let e = a.get(idx).assume() as F32;
+  tc.extra_colour_inter * e + (1.0 - tc.extra_colour_inter) * cur
+}
+
+fn extra_f_scl(&tc: &Timecycle, &a: &Array[N32], col: I32, scl: F32, cur: F32) -> F32 {
+  let idx = (col as N32) * NUM_WEATHERS + WEATHER_EXTRACOLOURS;
+  let e = a.get(idx).assume() as F32;
+  tc.extra_colour_inter * e / scl + (1.0 - tc.extra_colour_inter) * cur
+}
+
+fn min_f(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+
+/// CTimeCycle::Update.  Inputs replace reVC globals:
+///  - `hours/minutes/seconds` from CClock,
+///  - `old_weather/new_weather/interpolation` from CWeather,
+///  - `time_step` from CTimer::GetTimeStep(),
+///  - `camera_forward_z` from TheCamera.GetForward().z,
+///  - `no_rain_or_cutscene` = !bScriptsForceRain && (PlayerNoRain ||
+///    CamNoRain || CutsceneMgr::IsRunning()).
+/// Motion blur camera hook (`TheCamera.SetMotionBlur`) is left to the caller
+/// reading `current_blur_*`; shadow vector ring is filled via
+/// `shadows_calc_ped_shadow_values`.
+pub fn timecycle_update(
+  &tc: &Timecycle,
+  hours: N32,
+  minutes: N32,
+  seconds: N32,
+  old_weather: N32,
+  new_weather: N32,
+  weather_interp: F32,
+  time_step: F32,
+  camera_forward_z: F32,
+  no_rain_or_cutscene: Bool,
+) {
+  let h1 = hours % NUM_HOURS;
+  let h2 = (h1 + 1) % NUM_HOURS;
+  let w1 = if old_weather < NUM_WEATHERS { old_weather } else { 0 };
+  let w2 = if new_weather < NUM_WEATHERS { new_weather } else { 0 };
+  let time_interp = (minutes as F32 + (seconds as F32) / 60.0) / 60.0;
+  tc.interp_c0 = (1.0 - time_interp) * (1.0 - weather_interp);
+  tc.interp_c1 = time_interp * (1.0 - weather_interp);
+  tc.interp_c2 = (1.0 - time_interp) * weather_interp;
+  tc.interp_c3 = time_interp * weather_interp;
+
+  tc.current_sky_top_r = tc_interp_f(&tc, &tc.sky_top_r, h1, h2, w1, w2) as N32;
+  // C++ macro INTERP(v) = Interpolate(v[h1], v[h2]); note v is one table and
+  // the two hour rows come from the same array.  Recompute per table.
+  tc.current_sky_top_g = tc_interp_f(&tc, &tc.sky_top_g, h1, h2, w1, w2) as N32;
+  tc.current_sky_top_b = tc_interp_f(&tc, &tc.sky_top_b, h1, h2, w1, w2) as N32;
+  tc.current_sky_bottom_r = tc_interp_f(&tc, &tc.sky_bottom_r, h1, h2, w1, w2) as N32;
+  tc.current_sky_bottom_g = tc_interp_f(&tc, &tc.sky_bottom_g, h1, h2, w1, w2) as N32;
+  tc.current_sky_bottom_b = tc_interp_f(&tc, &tc.sky_bottom_b, h1, h2, w1, w2) as N32;
+
+  tc.current_ambient_r = tc_interp_f(&tc, &tc.amb_r, h1, h2, w1, w2);
+  tc.current_ambient_g = tc_interp_f(&tc, &tc.amb_g, h1, h2, w1, w2);
+  tc.current_ambient_b = tc_interp_f(&tc, &tc.amb_b, h1, h2, w1, w2);
+  tc.current_ambient_r_obj = tc_interp_f(&tc, &tc.amb_r_obj, h1, h2, w1, w2);
+  tc.current_ambient_g_obj = tc_interp_f(&tc, &tc.amb_g_obj, h1, h2, w1, w2);
+  tc.current_ambient_b_obj = tc_interp_f(&tc, &tc.amb_b_obj, h1, h2, w1, w2);
+  tc.current_ambient_r_bl = tc_interp_f(&tc, &tc.amb_r_bl, h1, h2, w1, w2);
+  tc.current_ambient_g_bl = tc_interp_f(&tc, &tc.amb_g_bl, h1, h2, w1, w2);
+  tc.current_ambient_b_bl = tc_interp_f(&tc, &tc.amb_b_bl, h1, h2, w1, w2);
+  tc.current_ambient_r_obj_bl = tc_interp_f(&tc, &tc.amb_r_obj_bl, h1, h2, w1, w2);
+  tc.current_ambient_g_obj_bl = tc_interp_f(&tc, &tc.amb_g_obj_bl, h1, h2, w1, w2);
+  tc.current_ambient_b_obj_bl = tc_interp_f(&tc, &tc.amb_b_obj_bl, h1, h2, w1, w2);
+  tc.current_directional_r = tc_interp_f(&tc, &tc.directional_r, h1, h2, w1, w2);
+  tc.current_directional_g = tc_interp_f(&tc, &tc.directional_g, h1, h2, w1, w2);
+  tc.current_directional_b = tc_interp_f(&tc, &tc.directional_b, h1, h2, w1, w2);
+
+  tc.current_sun_core_r = tc_interp_f(&tc, &tc.sun_core_r, h1, h2, w1, w2) as N32;
+  tc.current_sun_core_g = tc_interp_f(&tc, &tc.sun_core_g, h1, h2, w1, w2) as N32;
+  tc.current_sun_core_b = tc_interp_f(&tc, &tc.sun_core_b, h1, h2, w1, w2) as N32;
+  tc.current_sun_corona_r = tc_interp_f(&tc, &tc.sun_corona_r, h1, h2, w1, w2) as N32;
+  tc.current_sun_corona_g = tc_interp_f(&tc, &tc.sun_corona_g, h1, h2, w1, w2) as N32;
+  tc.current_sun_corona_b = tc_interp_f(&tc, &tc.sun_corona_b, h1, h2, w1, w2) as N32;
+  tc.current_sun_size = tc_interp_f(&tc, &tc.sun_size, h1, h2, w1, w2) / 10.0;
+  tc.current_sprite_size = tc_interp_f(&tc, &tc.sprite_size, h1, h2, w1, w2) / 10.0;
+  tc.current_sprite_brightness = tc_interp_f(&tc, &tc.sprite_brightness, h1, h2, w1, w2) / 10.0;
+  tc.current_shadow_strength = tc_interp_f(&tc, &tc.shadow_strength, h1, h2, w1, w2) as N32;
+  tc.current_light_shadow_strength = tc_interp_f(&tc, &tc.light_shadow_strength, h1, h2, w1, w2) as N32;
+  tc.current_pole_shadow_strength = tc_interp_f(&tc, &tc.pole_shadow_strength, h1, h2, w1, w2) as N32;
+  tc.current_far_clip = tc_interp_f(&tc, &tc.far_clip, h1, h2, w1, w2);
+  tc.current_fog_start = tc_interp_f(&tc, &tc.fog_start, h1, h2, w1, w2);
+  tc.current_lights_on_ground_brightness =
+    tc_interp_f(&tc, &tc.lights_on_ground_brightness, h1, h2, w1, w2) / 10.0;
+
+  tc.current_low_clouds_r = tc_interp_f(&tc, &tc.low_clouds_r, h1, h2, w1, w2) as N32;
+  tc.current_low_clouds_g = tc_interp_f(&tc, &tc.low_clouds_g, h1, h2, w1, w2) as N32;
+  tc.current_low_clouds_b = tc_interp_f(&tc, &tc.low_clouds_b, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_top_r = tc_interp_f(&tc, &tc.fluffy_top_r, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_top_g = tc_interp_f(&tc, &tc.fluffy_top_g, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_top_b = tc_interp_f(&tc, &tc.fluffy_top_b, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_bottom_r = tc_interp_f(&tc, &tc.fluffy_bottom_r, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_bottom_g = tc_interp_f(&tc, &tc.fluffy_bottom_g, h1, h2, w1, w2) as N32;
+  tc.current_fluffy_bottom_b = tc_interp_f(&tc, &tc.fluffy_bottom_b, h1, h2, w1, w2) as N32;
+  tc.current_blur_r = tc_interp_f(&tc, &tc.blur_r, h1, h2, w1, w2);
+  tc.current_blur_g = tc_interp_f(&tc, &tc.blur_g, h1, h2, w1, w2);
+  tc.current_blur_b = tc_interp_f(&tc, &tc.blur_b, h1, h2, w1, w2);
+  tc.current_water_r = tc_interp_f(&tc, &tc.water_r, h1, h2, w1, w2);
+  tc.current_water_g = tc_interp_f(&tc, &tc.water_g, h1, h2, w1, w2);
+  tc.current_water_b = tc_interp_f(&tc, &tc.water_b, h1, h2, w1, w2);
+  tc.current_water_a = tc_interp_f(&tc, &tc.water_a, h1, h2, w1, w2);
+
+  if tc.fog_reduction != +0 {
+    tc.current_far_clip = max_f(tc.current_far_clip, (tc.fog_reduction as F32) / 64.0 * 650.0);
+  }
+
+  tc.current_stored_value = (tc.current_stored_value + 1) & 0xF;
+
+  let sun_angle = TWO_PI * ((seconds as F32) / 60.0 + (minutes as F32) + (hours as F32) * 60.0) / (24.0 * 60.0);
+  let sun_raw = vec3(sin_f32(sun_angle), 1.0, 0.2 - cos_f32(sun_angle));
+  let sun_pos = vec3_normalize(sun_raw);
+  tc.vector_to_sun.at(tc.current_stored_value).assume().* = sun_pos;
+
+  if tc.extra_colour_on {
+    tc.extra_colour_inter = min_f(1.0, tc.extra_colour_inter + time_step / 120.0);
+  } else {
+    tc.extra_colour_inter = max_f(0.0, tc.extra_colour_inter - time_step / 120.0);
+  }
+  if tc.extra_colour_inter > 0.0 {
+    let col = tc.extra_colour;
+    if col >= +0 and col < +7 {
+      let eidx = (col as N32) * NUM_WEATHERS + WEATHER_EXTRACOLOURS;
+      if tc.sky_top_r.get(eidx).assume() != 0
+        or tc.sky_top_g.get(eidx).assume() != 0
+        or tc.sky_top_b.get(eidx).assume() != 0 {
+        tc.current_sky_top_r = extra_f(&tc, &tc.sky_top_r, col, tc.current_sky_top_r as F32) as N32;
+        tc.current_sky_top_g = extra_f(&tc, &tc.sky_top_g, col, tc.current_sky_top_g as F32) as N32;
+        tc.current_sky_top_b = extra_f(&tc, &tc.sky_top_b, col, tc.current_sky_top_b as F32) as N32;
+        tc.current_sky_bottom_r = extra_f(&tc, &tc.sky_bottom_r, col, tc.current_sky_bottom_r as F32) as N32;
+        tc.current_sky_bottom_g = extra_f(&tc, &tc.sky_bottom_g, col, tc.current_sky_bottom_g as F32) as N32;
+        tc.current_sky_bottom_b = extra_f(&tc, &tc.sky_bottom_b, col, tc.current_sky_bottom_b as F32) as N32;
+        tc.current_sun_core_r = extra_f(&tc, &tc.sun_core_r, col, tc.current_sun_core_r as F32) as N32;
+        tc.current_sun_core_g = extra_f(&tc, &tc.sun_core_g, col, tc.current_sun_core_g as F32) as N32;
+        tc.current_sun_core_b = extra_f(&tc, &tc.sun_core_b, col, tc.current_sun_core_b as F32) as N32;
+        tc.current_sun_corona_r = extra_f(&tc, &tc.sun_corona_r, col, tc.current_sun_corona_r as F32) as N32;
+        tc.current_sun_corona_g = extra_f(&tc, &tc.sun_corona_g, col, tc.current_sun_corona_g as F32) as N32;
+        tc.current_sun_corona_b = extra_f(&tc, &tc.sun_corona_b, col, tc.current_sun_corona_b as F32) as N32;
+        tc.current_sun_size = extra_f_scl(&tc, &tc.sun_size, col, 10.0, tc.current_sun_size);
+        tc.current_low_clouds_r = extra_f(&tc, &tc.low_clouds_r, col, tc.current_low_clouds_r as F32) as N32;
+        tc.current_low_clouds_g = extra_f(&tc, &tc.low_clouds_g, col, tc.current_low_clouds_g as F32) as N32;
+        tc.current_low_clouds_b = extra_f(&tc, &tc.low_clouds_b, col, tc.current_low_clouds_b as F32) as N32;
+        tc.current_fluffy_top_r = extra_f(&tc, &tc.fluffy_top_r, col, tc.current_fluffy_top_r as F32) as N32;
+        tc.current_fluffy_top_g = extra_f(&tc, &tc.fluffy_top_g, col, tc.current_fluffy_top_g as F32) as N32;
+        tc.current_fluffy_top_b = extra_f(&tc, &tc.fluffy_top_b, col, tc.current_fluffy_top_b as F32) as N32;
+        tc.current_fluffy_bottom_r = extra_f(&tc, &tc.fluffy_bottom_r, col, tc.current_fluffy_bottom_r as F32) as N32;
+        tc.current_fluffy_bottom_g = extra_f(&tc, &tc.fluffy_bottom_g, col, tc.current_fluffy_bottom_g as F32) as N32;
+        tc.current_fluffy_bottom_b = extra_f(&tc, &tc.fluffy_bottom_b, col, tc.current_fluffy_bottom_b as F32) as N32;
+        tc.current_water_r = extra_f(&tc, &tc.water_r, col, tc.current_water_r);
+        tc.current_water_g = extra_f(&tc, &tc.water_g, col, tc.current_water_g);
+        tc.current_water_b = extra_f(&tc, &tc.water_b, col, tc.current_water_b);
+        tc.current_water_a = extra_f(&tc, &tc.water_a, col, tc.current_water_a);
+      }
+    }
+    tc.current_ambient_r = extra_f(&tc, &tc.amb_r, col, tc.current_ambient_r);
+    tc.current_ambient_g = extra_f(&tc, &tc.amb_g, col, tc.current_ambient_g);
+    tc.current_ambient_b = extra_f(&tc, &tc.amb_b, col, tc.current_ambient_b);
+    tc.current_ambient_r_obj = extra_f(&tc, &tc.amb_r_obj, col, tc.current_ambient_r_obj);
+    tc.current_ambient_g_obj = extra_f(&tc, &tc.amb_g_obj, col, tc.current_ambient_g_obj);
+    tc.current_ambient_b_obj = extra_f(&tc, &tc.amb_b_obj, col, tc.current_ambient_b_obj);
+    tc.current_ambient_r_bl = extra_f(&tc, &tc.amb_r_bl, col, tc.current_ambient_r_bl);
+    tc.current_ambient_g_bl = extra_f(&tc, &tc.amb_g_bl, col, tc.current_ambient_g_bl);
+    tc.current_ambient_b_bl = extra_f(&tc, &tc.amb_b_bl, col, tc.current_ambient_b_bl);
+    tc.current_ambient_r_obj_bl = extra_f(&tc, &tc.amb_r_obj_bl, col, tc.current_ambient_r_obj_bl);
+    tc.current_ambient_g_obj_bl = extra_f(&tc, &tc.amb_g_obj_bl, col, tc.current_ambient_g_obj_bl);
+    tc.current_ambient_b_obj_bl = extra_f(&tc, &tc.amb_b_obj_bl, col, tc.current_ambient_b_obj_bl);
+    tc.current_directional_r = extra_f(&tc, &tc.directional_r, col, tc.current_directional_r);
+    tc.current_directional_g = extra_f(&tc, &tc.directional_g, col, tc.current_directional_g);
+    tc.current_directional_b = extra_f(&tc, &tc.directional_b, col, tc.current_directional_b);
+    tc.current_sprite_size = extra_f_scl(&tc, &tc.sprite_size, col, 10.0, tc.current_sprite_size);
+    tc.current_sprite_brightness = extra_f_scl(&tc, &tc.sprite_brightness, col, 10.0, tc.current_sprite_brightness);
+    tc.current_shadow_strength = extra_f(&tc, &tc.shadow_strength, col, tc.current_shadow_strength as F32) as N32;
+    tc.current_light_shadow_strength = extra_f(&tc, &tc.light_shadow_strength, col, tc.current_light_shadow_strength as F32) as N32;
+    tc.current_pole_shadow_strength = extra_f(&tc, &tc.pole_shadow_strength, col, tc.current_pole_shadow_strength as F32) as N32;
+    tc.current_far_clip = extra_f(&tc, &tc.far_clip, col, tc.current_far_clip);
+    tc.current_fog_start = extra_f(&tc, &tc.fog_start, col, tc.current_fog_start);
+    tc.current_lights_on_ground_brightness =
+      extra_f_scl(&tc, &tc.lights_on_ground_brightness, col, 10.0, tc.current_lights_on_ground_brightness);
+    tc.current_blur_r = extra_f(&tc, &tc.blur_r, col, tc.current_blur_r);
+    tc.current_blur_g = extra_f(&tc, &tc.blur_g, col, tc.current_blur_g);
+    tc.current_blur_b = extra_f(&tc, &tc.blur_b, col, tc.current_blur_b);
+  }
+
+  tc.current_fog_colour_r = (tc.current_sky_top_r + 2 * tc.current_sky_bottom_r) / 3;
+  tc.current_fog_colour_g = (tc.current_sky_top_g + 2 * tc.current_sky_bottom_g) / 3;
+  tc.current_fog_colour_b = (tc.current_sky_top_b + 2 * tc.current_sky_bottom_b) / 3;
+
+  tc.current_ambient_r /= 255.0;
+  tc.current_ambient_g /= 255.0;
+  tc.current_ambient_b /= 255.0;
+  tc.current_ambient_r_obj /= 255.0;
+  tc.current_ambient_g_obj /= 255.0;
+  tc.current_ambient_b_obj /= 255.0;
+  tc.current_ambient_r_bl /= 255.0;
+  tc.current_ambient_g_bl /= 255.0;
+  tc.current_ambient_b_bl /= 255.0;
+  tc.current_ambient_r_obj_bl /= 255.0;
+  tc.current_ambient_g_obj_bl /= 255.0;
+  tc.current_ambient_b_obj_bl /= 255.0;
+  tc.current_directional_r /= 255.0;
+  tc.current_directional_g /= 255.0;
+  tc.current_directional_b /= 255.0;
+
+  let sv = tc.current_stored_value;
+  let sh = shadows_calc_ped_shadow_values(sun_pos);
+  tc.shadow_front_x.at(sv).assume().* = sh.front_x;
+  tc.shadow_front_y.at(sv).assume().* = sh.front_y;
+  tc.shadow_side_x.at(sv).assume().* = sh.side_x;
+  tc.shadow_side_y.at(sv).assume().* = sh.side_y;
+  tc.shadow_displacement_x.at(sv).assume().* = sh.displacement_x;
+  tc.shadow_displacement_y.at(sv).assume().* = sh.displacement_y;
+
+  if camera_forward_z < -0.9 or no_rain_or_cutscene {
+    tc.fog_reduction = if tc.fog_reduction + +1 < +64 { tc.fog_reduction + +1 } else { +64 };
+  } else {
+    tc.fog_reduction = if tc.fog_reduction - +1 > +0 { tc.fog_reduction - +1 } else { +0 };
+  }
+}
+
+/// CTimeCycle::GetSunDirection (current ring slot).
+pub fn timecycle_get_sun_direction(&tc: &Timecycle) -> Vec3 {
+  tc.vector_to_sun.get(tc.current_stored_value).assume()
+}
+
+pub fn timecycle_get_shadow_front_x(&tc: &Timecycle) -> F32 { tc.shadow_front_x.get(tc.current_stored_value).assume() }
+pub fn timecycle_get_shadow_front_y(&tc: &Timecycle) -> F32 { tc.shadow_front_y.get(tc.current_stored_value).assume() }
+pub fn timecycle_get_shadow_side_x(&tc: &Timecycle) -> F32 { tc.shadow_side_x.get(tc.current_stored_value).assume() }
+pub fn timecycle_get_shadow_side_y(&tc: &Timecycle) -> F32 { tc.shadow_side_y.get(tc.current_stored_value).assume() }
+pub fn timecycle_get_shadow_displacement_x(&tc: &Timecycle) -> F32 { tc.shadow_displacement_x.get(tc.current_stored_value).assume() }
+pub fn timecycle_get_shadow_displacement_y(&tc: &Timecycle) -> F32 { tc.shadow_displacement_y.get(tc.current_stored_value).assume() }

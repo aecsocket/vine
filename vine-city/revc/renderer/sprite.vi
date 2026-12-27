@@ -1,0 +1,650 @@
+/// reVC `renderer/Sprite.cpp` / `Sprite.h` port.
+///
+/// `SpriteState` owns the per-frame 2D sprite buffer (64 sprites x 6 vertices),
+/// near/far screen Z, reciprocal near clip and the current screen/clip extents
+/// that reVC read from globals.  All draws route through `#librw::immediate`
+/// and the caller's RenderBackend; clipping, culling, colour/intensity and
+/// 2-colour rotation formulas follow the reference scalar code.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im2d, Im2DVertex};
+use #revc::math::{
+  Vec3, vec3, sin_f32, cos_f32, mat4_transform_point, Mat4,
+};
+
+pub const SPRITEBUFFERSIZE: N32 = 64;
+
+pub struct* SpriteRect(pub {
+  left: F32,
+  top: F32,
+  right: F32,
+  bottom: F32,
+});
+
+pub struct* SpriteState(pub {
+  near_screen_z: F32,
+  far_screen_z: F32,
+  recip_near_clip_plane: F32,
+  flush_sprite_buffer_switch_ztest: Bool,
+  buffer_index: N32,
+  buffer_verts: Array[Im2DVertex],
+  screen_width: F32,
+  screen_height: F32,
+  near_clip_z: F32,
+  far_clip_z: F32,
+  default_fov: F32,
+  fov: F32,
+  fix_sprites: Bool,
+  last_draw_count: N32,
+});
+
+fn zero_vertex() -> Im2DVertex { Im2DVertex::at(0.0, 0.0, 0) }
+
+pub fn sprite_state_new(screen_w: F32, screen_h: F32, near_clip_z: F32, far_clip_z: F32) -> SpriteState {
+  SpriteState({
+    near_screen_z: -1.0,
+    far_screen_z: 1.0,
+    recip_near_clip_plane: 1.0,
+    flush_sprite_buffer_switch_ztest: false,
+    buffer_index: 0,
+    buffer_verts: Array::new(SPRITEBUFFERSIZE * 6, zero_vertex()),
+    screen_width: screen_w,
+    screen_height: screen_h,
+    near_clip_z,
+    far_clip_z,
+    default_fov: 1.7,
+    fov: 1.7,
+    fix_sprites: false,
+    last_draw_count: 0,
+  })
+}
+
+/// CSprite::CalcHorizonCoors.
+pub fn sprite_calc_horizon_coors(
+  camera_pos: Vec3,
+  cam_front_x_norm: F32,
+  cam_front_y_norm: F32,
+  view: Mat4,
+  screen_height: F32,
+) -> F32 {
+  let p0 = vec3(
+    camera_pos.x + cam_front_x_norm * 3000.0,
+    camera_pos.y + cam_front_y_norm * 3000.0,
+    0.0,
+  );
+  let p = mat4_transform_point(&view, p0);
+  p.y * screen_height / p.z
+}
+
+/// CSprite::CalcScreenCoors.  Returns (ok, out, outw, outh).
+pub fn sprite_calc_screen_coors(
+  &st: &SpriteState,
+  in_pos: Vec3,
+  view: Mat4,
+  farclip: Bool,
+) -> (Bool, Vec3, F32, F32) {
+  let viewvec = mat4_transform_point(&view, in_pos);
+  if viewvec.z <= st.near_clip_z + 1.0 {
+    return (false, viewvec, 0.0, 0.0);
+  }
+  if farclip and viewvec.z >= st.far_clip_z {
+    return (false, viewvec, 0.0, 0.0);
+  }
+  let recip = 1.0 / viewvec.z;
+  let sx = viewvec.x * st.screen_width * recip;
+  let sy = viewvec.y * st.screen_height * recip;
+  let fov_scale = st.default_fov / st.fov;
+  let outw = if st.fix_sprites {
+    fov_scale * recip * st.screen_height
+  } else {
+    fov_scale * recip * st.screen_width
+  };
+  let outh = fov_scale * recip * st.screen_height;
+  (true, vec3(sx, sy, viewvec.z), outw, outh)
+}
+
+/// CSprite::InitSpriteBuffer.
+pub fn sprite_init_sprite_buffer(&st: &SpriteState, near_screen_z: F32, far_screen_z: F32) {
+  st.near_screen_z = near_screen_z;
+  st.far_screen_z = far_screen_z;
+}
+
+/// CSprite::InitSpriteBuffer2D.
+pub fn sprite_init_sprite_buffer_2d(&st: &SpriteState, near_clip: F32, near_screen_z: F32, far_screen_z: F32) {
+  st.recip_near_clip_plane = if near_clip != 0.0 { 1.0 / near_clip } else { 1.0 };
+  sprite_init_sprite_buffer(&st, near_screen_z, far_screen_z);
+}
+
+/// CSprite::FlushSpriteBuffer.
+pub fn sprite_flush_sprite_buffer[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+) -> N32 {
+  let drawn = 0;
+  if st.buffer_index > 0 {
+    let count = st.buffer_index * 6;
+    let verts: Array[Im2DVertex] = Array::empty;
+    let i = 0;
+    while i < count {
+      verts.push_back(st.buffer_verts.get(i).assume());
+      i += 1;
+    }
+    if st.flush_sprite_buffer_switch_ztest {
+      let old_zt = dev.backend_get_render_state(render::RS_ZTESTENABLE);
+      dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+      let _ = im2d::render_primitive(&dev, &color, &depth, &stencil, render::PRIM_TRILIST, &verts);
+      dev.backend_set_render_state(render::RS_ZTESTENABLE, if old_zt != 0 { 1 } else { 0 });
+    } else {
+      let _ = im2d::render_primitive(&dev, &color, &depth, &stencil, render::PRIM_TRILIST, &verts);
+    }
+    st.buffer_index = 0;
+    st.last_draw_count += 1;
+    drawn = 1;
+  }
+  drawn
+}
+
+fn screen_z(&st: &SpriteState, z: F32) -> F32 {
+  st.near_screen_z
+    + (z - st.near_clip_z) * (st.far_screen_z - st.near_screen_z) * st.far_clip_z
+      / ((st.far_clip_z - st.near_clip_z) * z)
+}
+
+fn xlu_color(r: N32, g: N32, b: N32, intens: I32, a: N32) -> N32 {
+  // r*intens>>8 in C++ where r is uint8 promoted int and intens int16.
+  let ri = (((r as I32) * intens) >> 8) as N32;
+  let gi = (((g as I32) * intens) >> 8) as N32;
+  let bi = (((b as I32) * intens) >> 8) as N32;
+  render::rgba(ri, gi, bi, a)
+}
+
+fn draw_immediate_quad[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  verts: Array[Im2DVertex],
+) {
+  let _ = im2d::render_primitive(&dev, &color, &depth, &stencil, render::PRIM_TRIFAN, &verts);
+}
+
+/// CSprite::RenderOneXLUSprite.
+pub fn sprite_render_one_xlu[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  recipz: F32,
+  a: N32,
+) {
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x - w; us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x - w; us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + w; us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + w; us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y - h; vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + h; vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + h; vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y - h; vs.at(3).assume().* = 0.0;
+  let i = 0;
+  while i < 4 {
+    let mut_x = xs.get(i).assume();
+    let mut_y = ys.get(i).assume();
+    let mut_u = us.get(i).assume();
+    let mut_v = vs.get(i).assume();
+    if mut_x < 0.0 {
+      mut_u = -mut_x / (2.0 * w);
+      mut_x = 0.0;
+    }
+    if mut_x > st.screen_width {
+      mut_u = 1.0 - (mut_x - st.screen_width) / (2.0 * w);
+      mut_x = st.screen_width;
+    }
+    if mut_y < 0.0 {
+      mut_v = -mut_y / (2.0 * h);
+      mut_y = 0.0;
+    }
+    if mut_y > st.screen_height {
+      mut_v = 1.0 - (mut_y - st.screen_height) / (2.0 * h);
+      mut_y = st.screen_height;
+    }
+    xs.at(i).assume().* = mut_x;
+    ys.at(i).assume().* = mut_y;
+    us.at(i).assume().* = mut_u;
+    vs.at(i).assume().* = mut_v;
+    i += 1;
+  }
+  let sz = screen_z(&st, z);
+  let col = xlu_color(r, g, b, intens, a);
+  let verts: Array[Im2DVertex] = Array::empty;
+  i = 0;
+  while i < 4 {
+    verts.push_back(Im2DVertex::new(
+      xs.get(i).assume(), ys.get(i).assume(), sz, z, col,
+      us.get(i).assume(), vs.get(i).assume(),
+    ));
+    i += 1;
+  }
+  draw_immediate_quad(&dev, &color, &depth, &stencil, verts);
+  st.last_draw_count += 1;
+}
+
+/// CSprite::RenderOneXLUSprite_Rotate_Aspect.
+pub fn sprite_render_one_xlu_rotate_aspect[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r_in: N32, g_in: N32, b_in: N32,
+  intens_in: I32,
+  recipz: F32,
+  rotation: F32,
+  a: N32,
+) {
+  let mut_r = r_in;
+  let mut_g = g_in;
+  let mut_b = b_in;
+  let mut_intens = intens_in;
+  if z < 2.3 {
+    if z < 1.3 { return; }
+    let f = ((z - 1.3) / (2.3 - 1.3) * 255.0) as I32;
+    mut_r = (((f * (mut_r as I32)) >> 8) as N32);
+    mut_g = (((f * (mut_g as I32)) >> 8) as N32);
+    mut_b = (((f * (mut_b as I32)) >> 8) as N32);
+    mut_intens = (f * mut_intens) >> 8;
+  }
+  let c = cos_f32(rotation);
+  let s = sin_f32(rotation);
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x + w * (-c - s); us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x + w * (-c + s); us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + w * (c + s); us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + w * (c - s); us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y + h * (-c + s); vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + h * (c + s); vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + h * (c - s); vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y + h * (-c - s); vs.at(3).assume().* = 0.0;
+  let x0 = xs.get(0).assume(); let x1 = xs.get(1).assume();
+  let x2 = xs.get(2).assume(); let x3 = xs.get(3).assume();
+  let y0 = ys.get(0).assume(); let y1 = ys.get(1).assume();
+  let y2 = ys.get(2).assume(); let y3 = ys.get(3).assume();
+  if x0 < 0.0 and x1 < 0.0 and x2 < 0.0 and x3 < 0.0 { return; }
+  if y0 < 0.0 and y1 < 0.0 and y2 < 0.0 and y3 < 0.0 { return; }
+  if x0 > st.screen_width and x1 > st.screen_width and x2 > st.screen_width and x3 > st.screen_width { return; }
+  if y0 > st.screen_height and y1 > st.screen_height and y2 > st.screen_height and y3 > st.screen_height { return; }
+  let sz = screen_z(&st, z);
+  let col = xlu_color(mut_r, mut_g, mut_b, mut_intens, a);
+  let verts: Array[Im2DVertex] = Array::empty;
+  let i = 0;
+  while i < 4 {
+    verts.push_back(Im2DVertex::new(
+      xs.get(i).assume(), ys.get(i).assume(), sz, z, col,
+      us.get(i).assume(), vs.get(i).assume(),
+    ));
+    i += 1;
+  }
+  draw_immediate_quad(&dev, &color, &depth, &stencil, verts);
+  st.last_draw_count += 1;
+}
+
+fn push_buffered_sprite(
+  &st: &SpriteState,
+  &xs: &Array[F32], &ys: &Array[F32], &us: &Array[F32], &vs: &Array[F32],
+  z: F32, col: N32,
+) {
+  let sz = screen_z(&st, z);
+  let base = st.buffer_index * 6;
+  let idx: Array[N32] = Array::new(6, 0);
+  idx.at(0).assume().* = 0; idx.at(1).assume().* = 1;
+  idx.at(2).assume().* = 2; idx.at(3).assume().* = 3;
+  idx.at(4).assume().* = 0; idx.at(5).assume().* = 2;
+  let i = 0;
+  while i < 6 {
+    let ii = idx.get(i).assume();
+    st.buffer_verts.at(base + i).assume().* = Im2DVertex::new(
+      xs.get(ii).assume(), ys.get(ii).assume(), sz, z, col,
+      us.get(ii).assume(), vs.get(ii).assume(),
+    );
+    i += 1;
+  }
+  st.buffer_index += 1;
+}
+
+/// CSprite::RenderBufferedOneXLUSprite.
+pub fn sprite_render_buffered_one_xlu[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  recipz: F32,
+  a: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = false;
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x - w; us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x - w; us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + w; us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + w; us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y - h; vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + h; vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + h; vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y - h; vs.at(3).assume().* = 0.0;
+  let i = 0;
+  while i < 4 {
+    let mut_x = xs.get(i).assume();
+    let mut_y = ys.get(i).assume();
+    let mut_u = us.get(i).assume();
+    let mut_v = vs.get(i).assume();
+    if mut_x < 0.0 {
+      mut_u = -mut_x / (2.0 * w);
+      mut_x = 0.0;
+    }
+    if mut_x > st.screen_width {
+      mut_u = 1.0 - (mut_x - st.screen_width) / (2.0 * w);
+      mut_x = st.screen_width;
+    }
+    if mut_y < 0.0 {
+      mut_v = -mut_y / (2.0 * h);
+      mut_y = 0.0;
+    }
+    if mut_y > st.screen_height {
+      mut_v = 1.0 - (mut_y - st.screen_height) / (2.0 * h);
+      mut_y = st.screen_height;
+    }
+    xs.at(i).assume().* = mut_x;
+    ys.at(i).assume().* = mut_y;
+    us.at(i).assume().* = mut_u;
+    vs.at(i).assume().* = mut_v;
+    i += 1;
+  }
+  let col = xlu_color(r, g, b, intens, a);
+  push_buffered_sprite(&st, &xs, &ys, &us, &vs, z, col);
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}
+
+fn cull_rotated_quad(&st: &SpriteState, &xs: &Array[F32], &ys: &Array[F32]) -> Bool {
+  let x0 = xs.get(0).assume(); let x1 = xs.get(1).assume();
+  let x2 = xs.get(2).assume(); let x3 = xs.get(3).assume();
+  let y0 = ys.get(0).assume(); let y1 = ys.get(1).assume();
+  let y2 = ys.get(2).assume(); let y3 = ys.get(3).assume();
+  if x0 < 0.0 and x1 < 0.0 and x2 < 0.0 and x3 < 0.0 { return false; }
+  if y0 < 0.0 and y1 < 0.0 and y2 < 0.0 and y3 < 0.0 { return false; }
+  if x0 > st.screen_width and x1 > st.screen_width and x2 > st.screen_width and x3 > st.screen_width { return false; }
+  if y0 > st.screen_height and y1 > st.screen_height and y2 > st.screen_height and y3 > st.screen_height { return false; }
+  true
+}
+
+/// CSprite::RenderBufferedOneXLUSprite_Rotate_Dimension.
+pub fn sprite_render_buffered_rotate_dimension[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  recipz: F32,
+  rotation: F32,
+  a: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = false;
+  let c = cos_f32(rotation);
+  let s = sin_f32(rotation);
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x - c * w - s * h; us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x - c * w + s * h; us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + c * w + s * h; us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + c * w - s * h; us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y - c * h + s * w; vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + c * h + s * w; vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + c * h - s * w; vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y - c * h - s * w; vs.at(3).assume().* = 0.0;
+  if !cull_rotated_quad(&st, &xs, &ys) { return; }
+  let col = xlu_color(r, g, b, intens, a);
+  push_buffered_sprite(&st, &xs, &ys, &us, &vs, z, col);
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}
+
+/// CSprite::RenderBufferedOneXLUSprite_Rotate_Aspect.
+pub fn sprite_render_buffered_rotate_aspect[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  recipz: F32,
+  rotation: F32,
+  a: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = false;
+  let c = cos_f32(rotation);
+  let s = sin_f32(rotation);
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x + w * (-c - s); us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x + w * (-c + s); us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + w * (c + s); us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + w * (c - s); us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y + h * (-c + s); vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + h * (c + s); vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + h * (c - s); vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y + h * (-c - s); vs.at(3).assume().* = 0.0;
+  if !cull_rotated_quad(&st, &xs, &ys) { return; }
+  let col = xlu_color(r, g, b, intens, a);
+  push_buffered_sprite(&st, &xs, &ys, &us, &vs, z, col);
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}
+
+fn clamp_f(v: F32, lo: F32, hi: F32) -> F32 {
+  if v < lo { lo } else { if v > hi { hi } else { v } }
+}
+
+/// CSprite::RenderBufferedOneXLUSprite_Rotate_2Colours.
+pub fn sprite_render_buffered_rotate_2colours[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, z: F32, w: F32, h: F32,
+  r1: N32, g1: N32, b1: N32,
+  r2: N32, g2: N32, b2: N32,
+  cx: F32, cy: F32,
+  recipz: F32,
+  rotation: F32,
+  a: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = false;
+  let c = cos_f32(rotation);
+  let s = sin_f32(rotation);
+  let xs: Array[F32] = Array::new(4, 0.0);
+  let ys: Array[F32] = Array::new(4, 0.0);
+  let us: Array[F32] = Array::new(4, 0.0);
+  let vs: Array[F32] = Array::new(4, 0.0);
+  let cf: Array[F32] = Array::new(4, 0.0);
+  xs.at(0).assume().* = x + w * (-c - s); us.at(0).assume().* = 0.0;
+  xs.at(1).assume().* = x + w * (-c + s); us.at(1).assume().* = 0.0;
+  xs.at(2).assume().* = x + w * (c + s); us.at(2).assume().* = 1.0;
+  xs.at(3).assume().* = x + w * (c - s); us.at(3).assume().* = 1.0;
+  ys.at(0).assume().* = y + h * (-c + s); vs.at(0).assume().* = 0.0;
+  ys.at(1).assume().* = y + h * (c + s); vs.at(1).assume().* = 1.0;
+  ys.at(2).assume().* = y + h * (c - s); vs.at(2).assume().* = 1.0;
+  ys.at(3).assume().* = y + h * (-c - s); vs.at(3).assume().* = 0.0;
+  if !cull_rotated_quad(&st, &xs, &ys) { return; }
+  cf.at(0).assume().* = clamp_f((cx * (-c - s) + cy * (-c + s)) * 0.5 + 0.5, 0.0, 1.0);
+  cf.at(1).assume().* = clamp_f((cx * (-c + s) + cy * (c + s)) * 0.5 + 0.5, 0.0, 1.0);
+  cf.at(2).assume().* = clamp_f((cx * (c + s) + cy * (c - s)) * 0.5 + 0.5, 0.0, 1.0);
+  cf.at(3).assume().* = clamp_f((cx * (c - s) + cy * (-c - s)) * 0.5 + 0.5, 0.0, 1.0);
+  let sz = screen_z(&st, z);
+  let base = st.buffer_index * 6;
+  let idx: Array[N32] = Array::new(6, 0);
+  idx.at(0).assume().* = 0; idx.at(1).assume().* = 1;
+  idx.at(2).assume().* = 2; idx.at(3).assume().* = 3;
+  idx.at(4).assume().* = 0; idx.at(5).assume().* = 2;
+  let i = 0;
+  while i < 6 {
+    let ii = idx.get(i).assume();
+    let f = cf.get(ii).assume();
+    let cr = ((r1 as F32) * f + (r2 as F32) * (1.0 - f)) as N32;
+    let cg = ((g1 as F32) * f + (g2 as F32) * (1.0 - f)) as N32;
+    let cb = ((b1 as F32) * f + (b2 as F32) * (1.0 - f)) as N32;
+    st.buffer_verts.at(base + i).assume().* = Im2DVertex::new(
+      xs.get(ii).assume(), ys.get(ii).assume(), sz, z,
+      render::rgba(cr, cg, cb, a),
+      us.get(ii).assume(), vs.get(ii).assume(),
+    );
+    i += 1;
+  }
+  st.buffer_index += 1;
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}
+
+/// CSprite::Set6Vertices2D(rect, c0..c3) returning 6 vertices.
+pub fn sprite_set6_vertices_2d_rect(
+  &st: &SpriteState,
+  r: SpriteRect,
+  c0: N32, c1: N32, c2: N32, c3: N32,
+) -> Array[Im2DVertex] {
+  let out: Array[Im2DVertex] = Array::empty;
+  let sz = st.near_screen_z;
+  let z = st.near_clip_z;
+  out.push_back(Im2DVertex::new(r.left, r.top, sz, z, c2, 0.0, 0.0));
+  out.push_back(Im2DVertex::new(r.right, r.top, sz, z, c3, 1.0, 0.0));
+  out.push_back(Im2DVertex::new(r.right, r.bottom, sz, z, c1, 1.0, 1.0));
+  out.push_back(Im2DVertex::new(r.left, r.bottom, sz, z, c0, 0.0, 1.0));
+  out.push_back(Im2DVertex::new(r.left, r.top, sz, z, c2, 0.0, 0.0));
+  out.push_back(Im2DVertex::new(r.right, r.bottom, sz, z, c1, 1.0, 1.0));
+  out
+}
+
+/// CSprite::Set6Vertices2D(corners, c0..c3) returning 6 vertices.
+pub fn sprite_set6_vertices_2d_corners(
+  &st: &SpriteState,
+  x1: F32, y1: F32, x2: F32, y2: F32,
+  x3: F32, y3: F32, x4: F32, y4: F32,
+  c0: N32, c1: N32, c2: N32, c3: N32,
+) -> Array[Im2DVertex] {
+  let out: Array[Im2DVertex] = Array::empty;
+  let sz = st.near_screen_z;
+  let z = st.near_clip_z;
+  out.push_back(Im2DVertex::new(x3, y3, sz, z, c2, 0.0, 0.0));
+  out.push_back(Im2DVertex::new(x4, y4, sz, z, c3, 1.0, 0.0));
+  out.push_back(Im2DVertex::new(x2, y2, sz, z, c1, 1.0, 1.0));
+  out.push_back(Im2DVertex::new(x1, y1, sz, z, c0, 0.0, 1.0));
+  out.push_back(Im2DVertex::new(x3, y3, sz, z, c2, 0.0, 0.0));
+  out.push_back(Im2DVertex::new(x2, y2, sz, z, c1, 1.0, 1.0));
+  out
+}
+
+/// CSprite::RenderBufferedOneXLUSprite2D.
+pub fn sprite_render_buffered_2d[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  alpha: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = true;
+  let cr = (((r as I32) * intens) >> 8) as N32;
+  let cg = (((g as I32) * intens) >> 8) as N32;
+  let cb = (((b as I32) * intens) >> 8) as N32;
+  let col = render::rgba(cr, cg, cb, alpha);
+  // Preserve reVC's rect quirk: right uses x+h, bottom uses y+h.
+  let rect = SpriteRect({ left: x - w, top: y - h, right: x + h, bottom: y + h });
+  let verts = sprite_set6_vertices_2d_rect(&st, rect, col, col, col, col);
+  let base = st.buffer_index * 6;
+  let i = 0;
+  while i < 6 {
+    st.buffer_verts.at(base + i).assume().* = verts.get(i).assume();
+    i += 1;
+  }
+  st.buffer_index += 1;
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}
+
+/// CSprite::RenderBufferedOneXLUSprite2D_Rotate_Dimension.
+pub fn sprite_render_buffered_2d_rotate[B; RenderBackend[B]](
+  &st: &SpriteState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  x: F32, y: F32, w: F32, h: F32,
+  r: N32, g: N32, b: N32,
+  intens: I32,
+  rotation: F32,
+  alpha: N32,
+) {
+  st.flush_sprite_buffer_switch_ztest = true;
+  let cr = (((r as I32) * intens) >> 8) as N32;
+  let cg = (((g as I32) * intens) >> 8) as N32;
+  let cb = (((b as I32) * intens) >> 8) as N32;
+  let col = render::rgba(cr, cg, cb, alpha);
+  let c = cos_f32(rotation);
+  let s = sin_f32(rotation);
+  let verts = sprite_set6_vertices_2d_corners(
+    &st,
+    x + c * w - s * h, y - c * h - s * w,
+    x + c * w + s * h, y + c * h - s * w,
+    x - c * w - s * h, y - c * h + s * w,
+    x - c * w + s * h, y + c * h + s * w,
+    col, col, col, col,
+  );
+  let base = st.buffer_index * 6;
+  let i = 0;
+  while i < 6 {
+    st.buffer_verts.at(base + i).assume().* = verts.get(i).assume();
+    i += 1;
+  }
+  st.buffer_index += 1;
+  if st.buffer_index >= SPRITEBUFFERSIZE {
+    let _ = sprite_flush_sprite_buffer(&st, &dev, &color, &depth, &stencil);
+  }
+}

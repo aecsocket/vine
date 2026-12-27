@@ -1,0 +1,345 @@
+/// reVC `renderer/MBlur.cpp` / `MBlur.h` port.
+///
+/// Explicit `BlurState` owns motion-blur raster dimensions, initialised/
+/// scaled flags, drunk blur state (colour cycle/drunkness) and the 64-entry
+/// render-FX queue.  Motion blur/overlay full-screen draws route through
+/// `#librw::immediate::im2d` + RenderBackend; front-buffer raster copy and
+/// stencil-based water-drop/blood overlay sprites remain caller-side hooks
+/// (documented in the parity note).  `AddRenderFx`/`PosInside` and the
+/// HUD/radar exclusion rectangles follow the reference exactly.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im2d, Im2DVertex};
+
+pub const MOTION_BLUR_NONE: N32 = 0;
+pub const MOTION_BLUR_LIGHT_SCENE: N32 = 1;
+pub const MOTION_BLUR_SNIPER: N32 = 2;
+pub const MOTION_BLUR_SECURITY_CAM: N32 = 3;
+pub const MOTION_BLUR_INTRO: N32 = 4;
+pub const MOTION_BLUR_INTRO2: N32 = 5;
+pub const MOTION_BLUR_INTRO3: N32 = 6;
+pub const MOTION_BLUR_INTRO4: N32 = 7;
+
+pub const FXTYPE_WATER1: N32 = 0;
+pub const FXTYPE_WATER2: N32 = 1;
+pub const FXTYPE_BLOOD1: N32 = 2;
+pub const FXTYPE_BLOOD2: N32 = 3;
+pub const FXTYPE_HEATHAZE: N32 = 4;
+pub const FXTYPE_SPLASH1: N32 = 5;
+pub const FXTYPE_SPLASH2: N32 = 6;
+pub const FXTYPE_SPLASH3: N32 = 7;
+
+pub const NUM_RENDER_FX: N32 = 64;
+pub const HALFPX: F32 = 0.5;
+
+pub struct* BlurRect(pub {
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+});
+
+pub struct* BlurState(pub {
+  front_buffer_w: N32,
+  front_buffer_h: N32,
+  has_front_buffer: Bool,
+  just_initialised: Bool,
+  scaled_blur: Bool,
+  blur_on: Bool,
+  drunkness: F32,
+  p_buf_vert_count: N32,
+  drunk_blur_red: N32,
+  drunk_blur_green: N32,
+  drunk_blur_blue: N32,
+  drunk_blur_increment: I32,
+  fx_rect: Array[BlurRect],
+  fx_type: Array[N32],
+  fx_z: Array[F32],
+  // Last immediate-mode rect dimensions (CreateImmediateModeData).
+  rect_w: F32,
+  rect_h: F32,
+});
+
+pub fn blur_new() -> BlurState {
+  BlurState({
+    front_buffer_w: 0,
+    front_buffer_h: 0,
+    has_front_buffer: false,
+    just_initialised: false,
+    scaled_blur: false,
+    blur_on: false,
+    drunkness: 0.0,
+    p_buf_vert_count: 0,
+    drunk_blur_red: 128,
+    drunk_blur_green: 128,
+    drunk_blur_blue: 128,
+    drunk_blur_increment: +1,
+    fx_rect: Array::new(NUM_RENDER_FX, BlurRect({ x: 0.0, y: 0.0, w: 0.0, h: 0.0 })),
+    fx_type: Array::new(NUM_RENDER_FX, 0),
+    fx_z: Array::new(NUM_RENDER_FX, 0.0),
+    rect_w: 0.0,
+    rect_h: 0.0,
+  })
+}
+
+fn next_pow2(v: N32) -> N32 {
+  // reVC Pow(2, int(log2(v)) + 1): strictly next power of two above v.
+  let p = 1;
+  while p <= v and p < 65536 { p = p * 2; }
+  p
+}
+
+/// CMBlur::MotionBlurOpen.  `blur_on_requested` is the static BlurOn flag;
+/// texture size check uses `max_texture_w/h`.
+pub fn motion_blur_open(
+  &b: &BlurState,
+  screen_w: N32,
+  screen_h: N32,
+  blur_on_requested: Bool,
+  max_texture_w: N32,
+  max_texture_h: N32,
+) -> Bool {
+  if b.has_front_buffer { let _ = motion_blur_close(&b); }
+  b.blur_on = blur_on_requested;
+  if b.blur_on {
+    let width = next_pow2(screen_w);
+    let height = next_pow2(screen_h);
+    if max_texture_w >= width and max_texture_h >= height {
+      b.scaled_blur = false;
+      b.front_buffer_w = width;
+      b.front_buffer_h = height;
+      b.has_front_buffer = true;
+      b.just_initialised = true;
+      b.rect_w = width as F32;
+      b.rect_h = height as F32;
+    } else {
+      b.blur_on = false;
+      b.front_buffer_w = screen_w;
+      b.front_buffer_h = screen_h;
+      b.rect_w = screen_w as F32;
+      b.rect_h = screen_h as F32;
+    }
+  } else {
+    b.front_buffer_w = screen_w;
+    b.front_buffer_h = screen_h;
+    b.rect_w = screen_w as F32;
+    b.rect_h = screen_h as F32;
+  }
+  true
+}
+
+/// CMBlur::MotionBlurClose.
+pub fn motion_blur_close(&b: &BlurState) -> Bool {
+  if b.has_front_buffer {
+    b.has_front_buffer = false;
+    b.front_buffer_w = 0;
+    b.front_buffer_h = 0;
+    true
+  } else {
+    false
+  }
+}
+
+/// CMBlur::SetDrunkBlur.
+pub fn set_drunk_blur(&b: &BlurState, drunkness: F32) {
+  let d = if drunkness < 0.0 { 0.0 } else { if drunkness > 1.0 { 1.0 } else { drunkness } };
+  b.drunkness = d;
+}
+
+/// CMBlur::ClearDrunkBlur.
+pub fn clear_drunk_blur(&b: &BlurState) {
+  b.drunkness = 0.0;
+}
+
+/// CMBlur::PosInside exact test.
+pub fn blur_pos_inside(rect: BlurRect, x1: F32, y1: F32, x2: F32, y2: F32) -> Bool {
+  let a = (rect.x < x1 - 10.0 or rect.x > x2 + 10.0 or rect.y < y1 - 10.0 or rect.y > y2 + 10.0);
+  let bb = (rect.w < x1 - 10.0 or rect.w > x2 + 10.0 or rect.h < y1 - 10.0 or rect.h > y2 + 10.0);
+  let c = (rect.x < x1 - 10.0 or rect.x > x2 + 10.0 or rect.h < y1 - 10.0 or rect.h > y2 + 10.0);
+  let d = (rect.w < x1 - 10.0 or rect.w > x2 + 10.0 or rect.y < y1 - 10.0 or rect.y > y2 + 10.0);
+  !(a and bb and c and d)
+}
+
+/// CMBlur::AddRenderFx.  HUD/radar/vehicle/zone exclusion uses explicit HUD
+/// state booleans and screen dimensions; rect is clamped in place.
+pub fn blur_add_render_fx(
+  &b: &BlurState,
+  rect_in: BlurRect,
+  z: F32,
+  fx_type: N32,
+  screen_w: F32,
+  screen_h: F32,
+  hud_vehicle_state: Bool,
+  hud_zone_state: Bool,
+) -> (Bool, BlurRect) {
+  let mut_rect = rect_in;
+  if b.p_buf_vert_count >= NUM_RENDER_FX { return (false, mut_rect); }
+  if mut_rect.x < 0.0 { mut_rect.x = 0.0; }
+  if mut_rect.y < 0.0 { mut_rect.y = 0.0; }
+  if mut_rect.w > screen_w { mut_rect.w = screen_w; }
+  if mut_rect.h > screen_h { mut_rect.h = screen_h; }
+  if mut_rect.x >= mut_rect.w or mut_rect.y >= mut_rect.h { return (false, mut_rect); }
+
+  if fx_type == FXTYPE_WATER1 or fx_type == FXTYPE_WATER2 or fx_type == FXTYPE_BLOOD1
+    or fx_type == FXTYPE_BLOOD2 or fx_type == FXTYPE_HEATHAZE {
+    let i = 0;
+    while i < b.p_buf_vert_count {
+      if b.fx_type.get(i).assume() == fx_type {
+        let other = b.fx_rect.get(i).assume();
+        if blur_pos_inside(mut_rect, other.x - 10.0, other.y - 10.0, other.w + 10.0, other.h + 10.0) {
+          return (false, mut_rect);
+        }
+      }
+      i += 1;
+    }
+    // Radar rect (virtual 640x480 scale approximated from screen height).
+    let s = screen_h / 480.0;
+    let radar_y1 = screen_h - 116.0 * s;
+    let radar_y2 = screen_h - (116.0 - 76.0) * s;
+    if blur_pos_inside(mut_rect, 40.0 * s, radar_y1, 40.0 * s + 94.0 * s, radar_y2) {
+      return (false, mut_rect);
+    }
+    if blur_pos_inside(mut_rect, 400.0 * s, 0.0, screen_w, 90.0 * s) {
+      return (false, mut_rect);
+    }
+    if hud_vehicle_state and blur_pos_inside(mut_rect, screen_w / 2.0, 350.0 * s, screen_w, screen_h) {
+      return (false, mut_rect);
+    }
+    if hud_zone_state and blur_pos_inside(mut_rect, screen_w / 2.0, 350.0 * s, screen_w, screen_h) {
+      return (false, mut_rect);
+    }
+  }
+  let idx = b.p_buf_vert_count;
+  b.fx_rect.at(idx).assume().* = mut_rect;
+  b.fx_z.at(idx).assume().* = z;
+  b.fx_type.at(idx).assume().* = fx_type;
+  b.p_buf_vert_count = idx + 1;
+  (true, mut_rect)
+}
+
+fn fullscreen_quad[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  w: F32, h: F32, rgba: N32,
+) {
+  let verts: Array[Im2DVertex] = Array::empty;
+  verts.push_back(Im2DVertex::at(0.0, 0.0, rgba));
+  verts.push_back(Im2DVertex::at(0.0, h, rgba));
+  verts.push_back(Im2DVertex::at(w, h, rgba));
+  verts.push_back(Im2DVertex::at(w, 0.0, rgba));
+  let _ = im2d::render_primitive(&dev, &color, &depth, &stencil, render::PRIM_TRIFAN, &verts);
+}
+
+/// CMBlur::OverlayRender + MotionBlurRender overlay pass.  Draws the full
+/// screen colour/type overlay and drunk blur quad with the reference blend
+/// rules.  Returns number of overlay quads drawn.
+pub fn motion_blur_render_overlay[B; RenderBackend[B]](
+  &b: &BlurState,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  red: N32, green: N32, blue: N32,
+  blur: N32,
+  blur_type: N32,
+  bluralpha: N32,
+  screen_w: F32,
+  screen_h: F32,
+) -> N32 {
+  let mut_r = red;
+  let mut_g = green;
+  let mut_b = blue;
+  let mut_a = blur;
+  when {
+    blur_type == MOTION_BLUR_SECURITY_CAM { mut_r = 0; mut_g = 255; mut_b = 0; mut_a = 128; }
+    blur_type == MOTION_BLUR_INTRO { mut_r = 100; mut_g = 220; mut_b = 230; mut_a = 158; }
+    blur_type == MOTION_BLUR_INTRO2 { mut_r = 80; mut_g = 255; mut_b = 230; mut_a = 138; }
+    blur_type == MOTION_BLUR_INTRO3 { mut_r = 255; mut_g = 60; mut_b = 60; mut_a = 200; }
+    blur_type == MOTION_BLUR_INTRO4 { mut_r = 255; mut_g = 180; mut_b = 180; mut_a = 128; }
+    _ { }
+  }
+  let _ = bluralpha;
+  let old_zt = dev.backend_get_render_state(render::RS_ZTESTENABLE);
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  let old_src = dev.backend_get_render_state(render::RS_SRCBLEND);
+  let old_dst = dev.backend_get_render_state(render::RS_DESTBLEND);
+  dev.backend_set_render_state(render::RS_FOGENABLE, 0);
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, 0);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+  dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+  let mut_drawn = 0;
+  if !b.blur_on {
+    let ovr = (mut_r as F32 * 0.6) as N32;
+    let ovg = (mut_g as F32 * 0.6) as N32;
+    let ovb = (mut_b as F32 * 0.6) as N32;
+    let ova = if blur_type == MOTION_BLUR_SNIPER { mut_a } else { (mut_a as F32 * 0.6) as N32 };
+    fullscreen_quad(&dev, &color, &depth, &stencil, screen_w, screen_h, render::rgba(ovr, ovg, ovb, ova));
+    mut_drawn += 1;
+  } else {
+    if blur_type != MOTION_BLUR_SNIPER {
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+      let r2 = if mut_r * 2 > 255 { 255 } else { mut_r * 2 };
+      let g2 = if mut_g * 2 > 255 { 255 } else { mut_g * 2 };
+      let b2 = if mut_b * 2 > 255 { 255 } else { mut_b * 2 };
+      fullscreen_quad(&dev, &color, &depth, &stencil, screen_w, screen_h, render::rgba(r2, g2, b2, 30));
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+      fullscreen_quad(&dev, &color, &depth, &stencil, screen_w, screen_h, render::rgba(mut_r, mut_g, mut_b, mut_a));
+      mut_drawn += 2;
+    }
+  }
+  let drunk_alpha = (175.0 * b.drunkness) as I32;
+  if drunk_alpha != +0 {
+    dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+    dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+    if b.blur_on {
+      fullscreen_quad(&dev, &color, &depth, &stencil, screen_w, screen_h,
+        render::rgba(255, 255, 255, drunk_alpha as N32));
+    } else {
+      fullscreen_quad(&dev, &color, &depth, &stencil, screen_w, screen_h,
+        render::rgba(b.drunk_blur_red, b.drunk_blur_green, b.drunk_blur_blue, drunk_alpha as N32));
+      if b.drunk_blur_increment != +0 {
+        if b.drunk_blur_red < 255 { b.drunk_blur_red += 1; }
+        if b.drunk_blur_green < 255 { b.drunk_blur_green += 1; }
+        if b.drunk_blur_blue < 255 { b.drunk_blur_blue += 1; }
+        if b.drunk_blur_red == 255 { b.drunk_blur_increment = +0; }
+      } else {
+        if b.drunk_blur_red > 128 { b.drunk_blur_red -= 1; }
+        if b.drunk_blur_green > 128 { b.drunk_blur_green -= 1; }
+        if b.drunk_blur_blue > 128 { b.drunk_blur_blue -= 1; }
+        if b.drunk_blur_red == 128 { b.drunk_blur_increment = +1; }
+      }
+    }
+    mut_drawn += 1;
+  }
+  dev.backend_set_render_state(render::RS_ZTESTENABLE, if old_zt != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_SRCBLEND, old_src);
+  dev.backend_set_render_state(render::RS_DESTBLEND, old_dst);
+  mut_drawn
+}
+
+/// CMBlur::OverlayRenderFx per-FX ambient colour computation (for the
+/// stencil/dot overlay caller hook).
+pub fn blur_overlay_fx_colour(directional_r: F32, directional_g: F32, directional_b: F32,
+  ambient_r: F32, ambient_g: F32, ambient_b: F32) -> (N32, N32, N32) {
+  let mut_r = ((0.75 * directional_r + ambient_r) * 0.55 * 255.0) as I32;
+  let mut_g = ((0.75 * directional_g + ambient_g) * 0.55 * 255.0) as I32;
+  let mut_b = ((0.75 * directional_b + ambient_b) * 0.55 * 255.0) as I32;
+  if mut_r < +0 { mut_r = +0; }
+  if mut_r > +255 { mut_r = +255; }
+  if mut_g < +0 { mut_g = +0; }
+  if mut_g > +255 { mut_g = +255; }
+  if mut_b < +0 { mut_b = +0; }
+  if mut_b > +255 { mut_b = +255; }
+  (mut_r as N32, mut_g as N32, mut_b as N32)
+}

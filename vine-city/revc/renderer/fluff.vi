@@ -1,0 +1,1319 @@
+/// reVC `renderer/Fluff.cpp` / `Fluff.h` port.
+///
+/// Explicit `Fluff` owns the world-fluff subsystems: plane trails/banners,
+/// smoke trails, script paths, moving things (lightbeam/radar/fans/blimp
+/// transforms), escalators (step position animation) and the arena scroll bar
+/// message state machine.  Entity/object pools, corona registrations and
+/// texture lookups are exposed as data/hooks for integration; trail and banner
+/// render passes emit real im3d geometry.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im3d, Im3DVertex, IM3D_VERTEXUV};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, vec3_length_sq,
+  vec3_cross, vec3_normalize, vec3_heading, sin_f32, cos_f32, atan2_f32, TWO_PI, PI,
+};
+
+pub const SCRIPT_PATH_DISABLED: N32 = 0;
+pub const SCRIPT_PATH_INITIALIZED: N32 = 1;
+pub const SCRIPT_PATH_ACTIVE: N32 = 2;
+pub const NUM_SCRIPT_PATHS: N32 = 3;
+pub const NUM_PLANE_TRAILS: N32 = 6;
+pub const NUM_PLANE_BANNERS: N32 = 5;
+pub const NUM_SMOKE_TRAILS: N32 = 3;
+pub const NUMMOVINGTHINGS: N32 = 48;
+pub const NUM_ESCALATORS: N32 = 22;
+pub const MAX_ESCALATOR_STEPS: N32 = 24;
+pub const SCROLL_ARENA_STRING: N32 = 0;
+pub const SCROLL_MESSAGE_BAR: N32 = 40;
+
+pub fn random_smoke(idx: N32) -> F32 {
+  when {
+    idx == 0 { 10.0 } idx == 1 { 5.0 } idx == 2 { -1.0 } idx == 3 { -9.0 }
+    idx == 4 { -7.0 } idx == 5 { -1.0 } idx == 6 { 0.0 } idx == 7 { 3.0 }
+    idx == 8 { 6.0 } idx == 9 { 7.0 } idx == 10 { 4.0 } idx == 11 { 2.0 }
+    idx == 12 { 5.0 } idx == 13 { 7.0 }
+    _ { 0.0 }
+  }
+}
+
+pub struct* PlaneTrail(pub {
+  pos: Array[Vec3],
+  time: Array[N32],
+});
+
+pub struct* PlaneBanner(pub {
+  pos: Array[Vec3],
+});
+
+pub struct* SmokeTrail(pub {
+  pos: Array[Vec3],
+  opacity: Array[F32],
+  time: Array[N32],
+  seed: I32,
+});
+
+pub struct* PathNode(pub {
+  t: F32,
+  pos: Vec3,
+});
+
+pub struct* ScriptPath(pub {
+  nodes: Array[PathNode],
+  num_nodes: N32,
+  total_length: F32,
+  speed: F32,
+  position: F32,
+  object_length: F32,
+  state: N32,
+  object_handles: Array[I32],
+  // Latest computed transform for controlled objects (6 slots).
+  object_pos: Array[Vec3],
+  object_right: Array[Vec3],
+  object_up: Array[Vec3],
+  object_forward: Array[Vec3],
+  object_speed: Array[Vec3],
+  object_turn_speed: Array[Vec3],
+});
+
+pub struct* MovingThing(pub {
+  thing_type: I32,
+  far_away: Bool,
+  pos: Vec3,
+  right: Vec3,
+  forward: Vec3,
+  up: Vec3,
+  entity_handle: I32,
+  in_close_list: Bool,
+});
+
+pub struct* Escalator(pub {
+  pos0: Vec3,
+  pos1: Vec3,
+  pos2: Vec3,
+  pos3: Vec3,
+  active: Bool,
+  moving_down: Bool,
+  steps_count: N32,
+  lower_end: F32,
+  upper_end: F32,
+  mid_point: Vec3,
+  radius: F32,
+  step_pos: Array[Vec3],
+  step_speed: Array[Vec3],
+  step_active: Array[Bool],
+});
+
+pub struct* ScrollBar(pub {
+  counter: N32,
+  message: String,
+  position: Vec3,
+  message_current_char: N32,
+  message_length: N32,
+  size: Vec3,
+  intensity: F32,
+  message_bar: Array[N32],
+  bar_type: N32,
+  visible: Bool,
+  red: N32,
+  green: N32,
+  blue: N32,
+  scale: F32,
+  tonights_event: N32,
+});
+
+pub struct* Fluff(pub {
+  plane_trails: Array[PlaneTrail],
+  plane_banners: Array[PlaneBanner],
+  smoke_trails: Array[SmokeTrail],
+  cig_on: Bool,
+  script_paths: Array[ScriptPath],
+  moving_things: Array[MovingThing],
+  num_moving_things: N32,
+  escalators: Array[Escalator],
+  num_escalators: N32,
+  scroll_bar: ScrollBar,
+  rng_state: N32,
+});
+
+fn empty_trail() -> PlaneTrail {
+  PlaneTrail({
+    pos: Array::new(16, vec3(0.0, 0.0, 0.0)),
+    time: Array::new(16, 0),
+  })
+}
+
+fn empty_banner() -> PlaneBanner {
+  PlaneBanner({ pos: Array::new(8, vec3(0.0, 0.0, 0.0)) })
+}
+
+fn empty_smoke() -> SmokeTrail {
+  SmokeTrail({
+    pos: Array::new(16, vec3(0.0, 0.0, 0.0)),
+    opacity: Array::new(16, 0.0),
+    time: Array::new(16, 0),
+    seed: +0,
+  })
+}
+
+fn empty_script_path() -> ScriptPath {
+  ScriptPath({
+    nodes: Array::empty,
+    num_nodes: 0,
+    total_length: 0.0,
+    speed: 1.0,
+    position: 0.0,
+    object_length: 0.0,
+    state: SCRIPT_PATH_DISABLED,
+    object_handles: Array::new(6, -1),
+    object_pos: Array::new(6, vec3(0.0, 0.0, 0.0)),
+    object_right: Array::new(6, vec3(1.0, 0.0, 0.0)),
+    object_up: Array::new(6, vec3(0.0, 0.0, 1.0)),
+    object_forward: Array::new(6, vec3(0.0, 1.0, 0.0)),
+    object_speed: Array::new(6, vec3(0.0, 0.0, 0.0)),
+    object_turn_speed: Array::new(6, vec3(0.0, 0.0, 0.0)),
+  })
+}
+
+fn empty_moving_thing() -> MovingThing {
+  MovingThing({
+    thing_type: +0,
+    far_away: false,
+    pos: vec3(0.0, 0.0, 0.0),
+    right: vec3(1.0, 0.0, 0.0),
+    forward: vec3(0.0, 1.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    entity_handle: -1,
+    in_close_list: false,
+  })
+}
+
+fn empty_escalator() -> Escalator {
+  Escalator({
+    pos0: vec3(0.0, 0.0, 0.0),
+    pos1: vec3(0.0, 0.0, 0.0),
+    pos2: vec3(0.0, 0.0, 0.0),
+    pos3: vec3(0.0, 0.0, 0.0),
+    active: false,
+    moving_down: false,
+    steps_count: 0,
+    lower_end: 0.0,
+    upper_end: 0.0,
+    mid_point: vec3(0.0, 0.0, 0.0),
+    radius: 0.0,
+    step_pos: Array::new(MAX_ESCALATOR_STEPS, vec3(0.0, 0.0, 0.0)),
+    step_speed: Array::new(MAX_ESCALATOR_STEPS, vec3(0.0, 0.0, 0.0)),
+    step_active: Array::new(MAX_ESCALATOR_STEPS, false),
+  })
+}
+
+fn empty_scroll_bar() -> ScrollBar {
+  ScrollBar({
+    counter: 0,
+    message: ". ",
+    position: vec3(0.0, 0.0, 0.0),
+    message_current_char: 0,
+    message_length: 2,
+    size: vec3(0.0, 0.0, 0.0),
+    intensity: 0.0,
+    message_bar: Array::new(SCROLL_MESSAGE_BAR, 0),
+    bar_type: SCROLL_ARENA_STRING,
+    visible: false,
+    red: 0, green: 0, blue: 0,
+    scale: 1.0,
+    tonights_event: 0,
+  })
+}
+
+pub fn fluff_new(rng_seed: N32) -> Fluff {
+  let trails: Array[PlaneTrail] = Array::empty;
+  let i = 0;
+  while i < NUM_PLANE_TRAILS { trails.push_back(empty_trail()); i += 1; }
+  let banners: Array[PlaneBanner] = Array::empty;
+  i = 0;
+  while i < NUM_PLANE_BANNERS { banners.push_back(empty_banner()); i += 1; }
+  let smokes: Array[SmokeTrail] = Array::empty;
+  i = 0;
+  while i < NUM_SMOKE_TRAILS { smokes.push_back(empty_smoke()); i += 1; }
+  let paths: Array[ScriptPath] = Array::empty;
+  i = 0;
+  while i < NUM_SCRIPT_PATHS { paths.push_back(empty_script_path()); i += 1; }
+  let moving: Array[MovingThing] = Array::empty;
+  i = 0;
+  while i < NUMMOVINGTHINGS { moving.push_back(empty_moving_thing()); i += 1; }
+  let esc: Array[Escalator] = Array::empty;
+  i = 0;
+  while i < NUM_ESCALATORS { esc.push_back(empty_escalator()); i += 1; }
+  Fluff({
+    plane_trails: trails,
+    plane_banners: banners,
+    smoke_trails: smokes,
+    cig_on: false,
+    script_paths: paths,
+    moving_things: moving,
+    num_moving_things: 0,
+    escalators: esc,
+    num_escalators: 0,
+    scroll_bar: empty_scroll_bar(),
+    rng_state: if rng_seed == 0 { 0xF1F1F1F1 } else { rng_seed },
+  })
+}
+
+pub fn fluff_rand(&f: &Fluff) -> N32 {
+  f.rng_state = f.rng_state * 1664525 + 1013904223;
+  (f.rng_state >> 16) & 0x7FFF
+}
+
+// ---------------------------------------------------------------------------
+// Plane trails / banners
+// ---------------------------------------------------------------------------
+
+pub fn plane_trail_init(&t: &PlaneTrail) {
+  let i = 0;
+  while i < 16 { t.time.at(i).assume().* = 0; i += 1; }
+}
+
+pub fn plane_trail_register(&t: &PlaneTrail, pos: Vec3, timer_ms: N32) {
+  let new_point = false;
+  let t0 = t.time.get(0).assume();
+  if t0 != 0 and timer_ms - t0 > 2000 {
+    new_point = true;
+    let i: I32 = +15;
+    while i > +0 {
+      let idx = i as N32;
+      t.pos.at(idx).assume().* = t.pos.get(idx - 1).assume();
+      t.time.at(idx).assume().* = t.time.get(idx - 1).assume();
+      i -= +1;
+    }
+  }
+  t.pos.at(0).assume().* = pos;
+  if new_point or t.time.get(0).assume() == 0 {
+    t.time.at(0).assume().* = timer_ms;
+  }
+}
+
+pub fn plane_trails_update(&f: &Fluff, timer_ms: N32) {
+  let phase = ((timer_ms & 0x1FFFF) as F32) / 131072.0 * TWO_PI;
+  let p3 = vec3(1590.0 * sin_f32(phase), 1200.0 * cos_f32(phase), 550.0);
+  plane_trail_register(f.plane_trails.at(3).assume(), p3, timer_ms);
+  let p4 = vec3(1000.0 * sin_f32(phase), -1600.0 * cos_f32(phase), 500.0);
+  plane_trail_register(f.plane_trails.at(4).assume(), p4, timer_ms);
+  let p5 = vec3(1100.0 * cos_f32(phase), 700.0 * sin_f32(phase), 600.0);
+  plane_trail_register(f.plane_trails.at(5).assume(), p5, timer_ms);
+}
+
+pub fn plane_trail_render[B; RenderBackend[B]](
+  &t: &PlaneTrail,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  visibility: F32,
+  timer_ms: N32,
+) -> N32 {
+  let alpha = (visibility * 110.0) as I32;
+  if alpha == +0 { return 0; }
+  let drawn = 0;
+  let mut_prev = false;
+  let mut_prev_p = vec3(0.0, 0.0, 0.0);
+  let mut_prev_a = 0;
+  let i = 0;
+  while i < 16 {
+    let mut_time = t.time.get(i).assume();
+    let elapsed = timer_ms - mut_time;
+    if elapsed > 30000 {
+      t.time.at(i).assume().* = 0;
+      mut_time = 0;
+    }
+    if mut_time != 0 {
+      let fade0 = (30000.0 - (elapsed as F32)) / 10000.0;
+      let fade = if fade0 < 1.0 { fade0 } else { 1.0 };
+      let a = ((alpha as F32) * fade) as N32;
+      let p = t.pos.get(i).assume();
+      if mut_prev {
+        let verts: Array[Im3DVertex] = Array::empty;
+        verts.push_back(Im3DVertex::new(render::V3::new(mut_prev_p.x, mut_prev_p.y, mut_prev_p.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(255, 255, 255, mut_prev_a), 0.0, 0.0));
+        verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0), render::rgba(255, 255, 255, a), 0.0, 0.0));
+        let attrib = im3d::transform(&dev, &verts, render::M4::identity(), 0);
+        let lights = render::LightSet::empty();
+        let _ = im3d::render_line(&dev, &color, &depth, &stencil, &attrib, 0, 1, &lights);
+        im3d::end(&attrib);
+        drawn += 1;
+      }
+      mut_prev = true;
+      mut_prev_p = p;
+      mut_prev_a = a;
+    }
+    i += 1;
+  }
+  drawn
+}
+
+pub fn plane_trails_render[B; RenderBackend[B]](
+  &f: &Fluff,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  foggyness: F32,
+  cloud_coverage: F32,
+  rain: F32,
+  sky_top_r: N32, sky_top_g: N32, sky_top_b: N32,
+  timer_ms: N32,
+) -> N32 {
+  let vis = 1.0 - foggyness;
+  if 1.0 - cloud_coverage < vis { vis = 1.0 - cloud_coverage; }
+  if 1.0 - rain < vis { vis = 1.0 - rain; }
+  let max_c = if sky_top_r > sky_top_g { sky_top_r } else { sky_top_g };
+  if sky_top_b > max_c { max_c = sky_top_b; }
+  let sky_vis = (max_c as F32) / 256.0;
+  if sky_vis < vis { vis = sky_vis; }
+  if vis > 0.0001 {
+    let drawn = 0;
+    let i = 0;
+    while i < NUM_PLANE_TRAILS {
+      drawn += plane_trail_render(f.plane_trails.at(i).assume(), &dev, &color, &depth, &stencil, vis, timer_ms);
+      i += 1;
+    }
+    drawn
+  } else { 0 }
+}
+
+pub fn plane_banner_init(&b: &PlaneBanner) {
+  let i = 0;
+  while i < 8 {
+    b.pos.at(i).assume().* = vec3(i as F32, 0.0, -60.0);
+    i += 1;
+  }
+}
+
+pub fn plane_banner_update(&b: &PlaneBanner, time_step: F32) {
+  if b.pos.get(0).assume().z > -50.0 {
+    let &p0 = b.pos.at(0).assume();
+    p0.z -= 0.05 * time_step;
+    if p0.z < -100.0 { p0.z = -100.0; }
+    let i = 1;
+    while i < 8 {
+      let prev = b.pos.get(i - 1).assume();
+      let cur = b.pos.get(i).assume();
+      let dist = vec3_sub(cur, prev);
+      let len = vec3_length(dist);
+      if len > 8.0 {
+        b.pos.at(i).assume().* = vec3_add(prev, vec3_scale(dist, 8.0 / len));
+      }
+      i += 1;
+    }
+  }
+}
+
+pub fn plane_banner_register(&b: &PlaneBanner, pos: Vec3) {
+  b.pos.at(0).assume().* = pos;
+}
+
+pub fn plane_banners_update(&f: &Fluff, time_step: F32) {
+  let i = 0;
+  while i < NUM_PLANE_BANNERS {
+    plane_banner_update(f.plane_banners.at(i).assume(), time_step);
+    i += 1;
+  }
+}
+
+pub fn plane_banners_init(&f: &Fluff) {
+  let i = 0;
+  while i < NUM_PLANE_BANNERS {
+    plane_banner_init(f.plane_banners.at(i).assume());
+    i += 1;
+  }
+}
+
+pub fn plane_banner_render[B; RenderBackend[B]](
+  &b: &PlaneBanner,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  camera_pos: Vec3,
+  camera_can_see: Bool,
+) -> N32 {
+  if !(b.pos.get(0).assume().z > -50.0) { return 0; }
+  let cam_dist = vec3_length(vec3_sub(camera_pos, b.pos.get(0).assume()));
+  if !camera_can_see or cam_dist >= 300.0 { return 0; }
+  let alpha = if cam_dist < 250.0 { 160 }
+    else { (((300.0 - cam_dist) / (300.0 - 250.0)) * 160.0) as N32 };
+  dev.backend_bind_texture(Some(tex));
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let p2 = b.pos.get(2).assume();
+  let c = render::rgba(255, 255, 255, alpha);
+  verts.push_back(Im3DVertex::new(render::V3::new(p2.x, p2.y, p2.z), render::V3::new(0.0, 0.0, 1.0), c, 0.0, 0.0));
+  verts.push_back(Im3DVertex::new(render::V3::new(p2.x, p2.y, p2.z - 4.0), render::V3::new(0.0, 0.0, 1.0), c, 0.0, 1.0));
+  let i = 2;
+  while i < 8 {
+    let p = b.pos.get(i).assume();
+    let base = verts.len();
+    let u = ((i - 2) as F32) / 5.0;
+    verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z), render::V3::new(0.0, 0.0, 1.0), c, u, 0.0));
+    verts.push_back(Im3DVertex::new(render::V3::new(p.x, p.y, p.z - 4.0), render::V3::new(0.0, 0.0, 1.0), c, u, 1.0));
+    idx.push_back(base - 2); idx.push_back(base - 1); idx.push_back(base + 1);
+    idx.push_back(base - 2); idx.push_back(base + 1); idx.push_back(base);
+    i += 1;
+  }
+  let attrib = im3d::transform(&dev, &verts, render::M4::identity(), IM3D_VERTEXUV);
+  let lights = render::LightSet::empty();
+  let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+  im3d::end(&attrib);
+  1
+}
+
+// ---------------------------------------------------------------------------
+// Smoke trails
+// ---------------------------------------------------------------------------
+
+pub fn smoke_trail_init(&s: &SmokeTrail, num: I32) {
+  let i = 0;
+  while i < 16 { s.time.at(i).assume().* = 0; i += 1; }
+  s.seed = num * +2;
+}
+
+pub fn smoke_trail_register(&s: &SmokeTrail, reg_position: Vec3, opacity: F32, timer_ms: N32) {
+  let added_new = false;
+  let t0 = s.time.get(0).assume();
+  if t0 != 0 and timer_ms - t0 > 150 {
+    added_new = true;
+    let i: I32 = +15;
+    while i > +0 {
+      let idx = i as N32;
+      s.pos.at(idx).assume().* = s.pos.get(idx - 1).assume();
+      s.time.at(idx).assume().* = s.time.get(idx - 1).assume();
+      s.opacity.at(idx).assume().* = s.opacity.get(idx - 1).assume();
+      i -= +1;
+    }
+    s.seed += +1;
+  }
+  s.pos.at(0).assume().* = reg_position;
+  if added_new or s.time.get(0).assume() == 0 {
+    s.time.at(0).assume().* = timer_ms;
+    let d = vec3_length(vec3_sub(s.pos.get(1).assume(), s.pos.get(2).assume()));
+    let density = if d > 0.0 { 0.1 / d } else { 1.0 };
+    s.opacity.at(1).assume().* = opacity * (if density < 1.0 { density } else { 1.0 });
+  }
+  s.opacity.at(0).assume().* = 0.0;
+}
+
+pub fn smoke_trails_init(&f: &Fluff) {
+  let i = 0;
+  while i < NUM_SMOKE_TRAILS {
+    smoke_trail_init(f.smoke_trails.at(i).assume(), i as I32);
+    i += 1;
+  }
+}
+
+pub fn smoke_trail_render[B; RenderBackend[B]](
+  &s: &SmokeTrail,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  camera_can_see: Bool,
+  timer_ms: N32,
+  wind: F32,
+) -> N32 {
+  if !camera_can_see { return 0; }
+  let verts: Array[Im3DVertex] = Array::empty;
+  let i = 0;
+  while i < 16 {
+    let mut_time = s.time.get(i).assume();
+    let elapsed = timer_ms - mut_time;
+    if elapsed > 2250 { s.time.at(i).assume().* = 0; mut_time = 0; }
+    if mut_time != 0 {
+      let alpha = ((1.0 - (elapsed as F32) / 2250.0) * 110.0 * s.opacity.get(i).assume()) as N32;
+      let offset = (elapsed as F32) * wind * 0.0001;
+      let idx0 = ((i as I32) - s.seed) & +15;
+      let idx1 = ((i as I32) - s.seed + +5) & +15;
+      let p = s.pos.get(i).assume();
+      let px = (p.x + (elapsed as F32) * random_smoke(idx0 as N32) * 0.00001) - offset;
+      let py = (p.y + (elapsed as F32) * random_smoke(idx1 as N32) * 0.00001) - offset;
+      let pz = p.z + (elapsed as F32) * 0.0004;
+      verts.push_back(Im3DVertex::new(render::V3::new(px, py, pz), render::V3::new(0.0, 0.0, 1.0), render::rgba(200, 200, 200, alpha), 0.0, 0.0));
+    }
+    i += 1;
+  }
+  let lights = render::LightSet::empty();
+  let drawn = 0;
+  let k = 0;
+  while k + 1 < verts.len() {
+    let pair: Array[Im3DVertex] = Array::empty;
+    pair.push_back(verts.get(k).assume());
+    pair.push_back(verts.get(k + 1).assume());
+    let attrib = im3d::transform(&dev, &pair, render::M4::identity(), 0);
+    let _ = im3d::render_line(&dev, &color, &depth, &stencil, &attrib, 0, 1, &lights);
+    im3d::end(&attrib);
+    k += 1;
+  }
+  drawn + 1
+}
+
+// ---------------------------------------------------------------------------
+// Script paths
+// ---------------------------------------------------------------------------
+
+pub fn script_path_clear(&p: &ScriptPath) {
+  p.nodes = Array::empty;
+  p.num_nodes = 0;
+  p.state = SCRIPT_PATH_DISABLED;
+  let i = 0;
+  while i < 6 {
+    p.object_handles.at(i).assume().* = -1;
+    i += 1;
+  }
+}
+
+pub fn script_path_initialise(&p: &ScriptPath, &nodes: &Array[PathNode], total_length: F32, object_length: F32) {
+  p.nodes = Array::empty;
+  let i = 0;
+  while i < nodes.len() {
+    p.nodes.push_back(nodes.get(i).assume());
+    i += 1;
+  }
+  p.num_nodes = p.nodes.len();
+  p.total_length = total_length;
+  p.speed = 1.0;
+  p.position = 0.0;
+  p.object_length = object_length;
+  p.state = SCRIPT_PATH_INITIALIZED;
+}
+
+pub fn script_path_set_object(&p: &ScriptPath, object_handle: I32) -> Bool {
+  let i = 0;
+  while i < 6 {
+    if p.object_handles.get(i).assume() < +0 {
+      p.object_handles.at(i).assume().* = object_handle;
+      p.state = SCRIPT_PATH_ACTIVE;
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+/// CScriptPath::FindCoorsFromDistanceOnPath.
+pub fn script_path_find_coors(&p: &ScriptPath, t_in: F32) -> Vec3 {
+  if p.num_nodes == 0 { return vec3(0.0, 0.0, 0.0); }
+  let t = t_in;
+  let mut_i: I32 = +0;
+  while mut_i < (p.num_nodes as I32) - +1 {
+    let n0 = p.nodes.get(mut_i as N32).assume();
+    let n1 = p.nodes.get((mut_i + +1) as N32).assume();
+    if n1.t >= t {
+      let f = (t - n0.t) / (n1.t - n0.t);
+      return vec3(
+        (1.0 - f) * n0.pos.x + f * n1.pos.x,
+        (1.0 - f) * n0.pos.y + f * n1.pos.y,
+        (1.0 - f) * n0.pos.z + f * n1.pos.z,
+      );
+    }
+    mut_i += +1;
+  }
+  p.nodes.get(p.num_nodes - 1).assume().pos
+}
+
+/// CScriptPath::Update.
+pub fn script_path_update(&p: &ScriptPath, time_step_seconds: F32, time_step: F32) {
+  if p.state != SCRIPT_PATH_ACTIVE { return; }
+  p.position += p.speed * time_step_seconds;
+  if p.position < 0.0 { p.position = 0.0; }
+  if p.position > p.total_length { p.position = p.total_length; }
+  let mut_any = false;
+  let oi = 0;
+  while oi < 6 {
+    if p.object_handles.get(oi).assume() >= +0 { mut_any = true; }
+    oi += 1;
+  }
+  if mut_any {
+    let t1_0 = p.position - p.object_length / 2.0;
+    let t1 = if t1_0 > 0.0 { t1_0 } else { 0.0 };
+    let pos1 = script_path_find_coors(&p, t1);
+    let t2_0 = p.position + p.object_length / 2.0;
+    let t2 = if t2_0 < p.total_length { t2_0 } else { p.total_length };
+    let pos2 = script_path_find_coors(&p, t2);
+    let new_up = vec3(0.0, 0.0, 1.0);
+    let new_forward = vec3_normalize(vec3_sub(pos2, pos1));
+    let new_right = vec3_normalize(vec3_cross(new_forward, new_up));
+    let new_up2 = vec3_cross(new_right, new_forward);
+    let center = vec3_scale(vec3_add(pos1, pos2), 0.5);
+    oi = 0;
+    while oi < 6 {
+      if p.object_handles.get(oi).assume() >= +0 {
+        let prev_pos = p.object_pos.get(oi).assume();
+        let prev_fwd = p.object_forward.get(oi).assume();
+        p.object_pos.at(oi).assume().* = center;
+        p.object_right.at(oi).assume().* = new_right;
+        p.object_up.at(oi).assume().* = new_up2;
+        p.object_forward.at(oi).assume().* = new_forward;
+        let inv_step = if time_step > 0.0 { 1.0 / time_step } else { 1.0 };
+        p.object_speed.at(oi).assume().* = vec3_scale(vec3_sub(center, prev_pos), inv_step);
+        let mut_da = vec3_heading(new_forward) - vec3_heading(prev_fwd);
+        while mut_da < -PI { mut_da += TWO_PI; }
+        while mut_da > PI { mut_da -= TWO_PI; }
+        p.object_turn_speed.at(oi).assume().* = vec3(0.0, 0.0, mut_da * inv_step);
+      }
+      oi += 1;
+    }
+  }
+}
+
+pub fn script_paths_update(&f: &Fluff, time_step_seconds: F32, time_step: F32) {
+  let i = 0;
+  while i < NUM_SCRIPT_PATHS {
+    script_path_update(f.script_paths.at(i).assume(), time_step_seconds, time_step);
+    i += 1;
+  }
+}
+
+pub fn script_paths_is_one_active(&f: &Fluff) -> Bool {
+  let i = 0;
+  while i < NUM_SCRIPT_PATHS {
+    let p = f.script_paths.get(i).assume();
+    if p.state == SCRIPT_PATH_ACTIVE and p.speed != 0.0 { return true; }
+    i += 1;
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Moving things
+// ---------------------------------------------------------------------------
+
+pub fn moving_things_register(&f: &Fluff, entity_handle: I32, thing_type: N32, pos: Vec3) -> Bool {
+  if f.num_moving_things >= NUMMOVINGTHINGS { return false; }
+  let idx = f.num_moving_things;
+  let &m = f.moving_things.at(idx).assume();
+  m.entity_handle = entity_handle;
+  m.thing_type = thing_type as I32;
+  m.far_away = false;
+  m.pos = pos;
+  m.in_close_list = true;
+  f.num_moving_things = idx + 1;
+  true
+}
+
+pub fn moving_thing_update(&m: &MovingThing, timer_ms: N32, camera_pos: Vec3) {
+  when {
+    m.thing_type == +1 {
+      let angle = ((timer_ms % 0x3FFF) as F32) * TWO_PI / 16383.0;
+      let s = sin_f32(angle);
+      let c = cos_f32(angle);
+      m.right = vec3(-s, c, 0.0);
+      m.forward = vec3(0.0, 0.0, 1.0);
+      m.up = vec3(c, s, 0.0);
+    }
+    m.thing_type == +2 {
+      let angle = ((timer_ms % 0x7FF) as F32) * TWO_PI / 2047.0;
+      let s = sin_f32(angle);
+      let c = cos_f32(angle);
+      m.right = vec3(c, s, 0.0);
+      m.forward = vec3(-s, c, 0.0);
+      m.up = vec3(0.0, 0.0, 1.0);
+    }
+    m.thing_type == +3 {
+      let angle = ((timer_ms % 0x3FF) as F32) * TWO_PI / 1023.0;
+      let s = sin_f32(angle);
+      let c = cos_f32(angle);
+      m.right = vec3(c, s, 0.0);
+      m.forward = vec3(-s, c, 0.0);
+      m.up = vec3(0.0, 0.0, 1.0);
+    }
+    m.thing_type == +4 {
+      let angle = ((timer_ms % 0x3FFFF) as F32) * TWO_PI / 262143.0;
+      let s = sin_f32(angle);
+      let c = cos_f32(angle);
+      m.right = vec3(-c, -s, 0.0);
+      m.forward = vec3(s, -c, 0.0);
+      m.up = vec3(0.0, 0.0, 1.0);
+      m.pos = vec3(350.0 * c - 465.0, 350.0 * s + 1163.0, 260.0);
+    }
+    _ { }
+  }
+  let max_dists = moving_max_update_dist(m.thing_type);
+  let dist2 = vec3_length_sq(vec3_sub(m.pos, camera_pos));
+  if dist2 < max_dists * max_dists {
+    m.far_away = false;
+    m.in_close_list = true;
+  } else {
+    m.far_away = true;
+    m.in_close_list = false;
+  }
+}
+
+fn moving_max_update_dist(t: I32) -> F32 {
+  when {
+    t == +1 { 1500.0 }
+    t == +2 { 400.0 }
+    t == +3 { 100.0 }
+    t == +4 { 2000.0 }
+    _ { 100.0 }
+  }
+}
+
+pub fn moving_things_update(&f: &Fluff, timer_ms: N32, camera_pos: Vec3) {
+  let i = 0;
+  while i < f.num_moving_things {
+    moving_thing_update(f.moving_things.at(i).assume(), timer_ms, camera_pos);
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Escalators
+// ---------------------------------------------------------------------------
+
+pub fn escalator_switch_off(&e: &Escalator) {
+  if e.active {
+    let i = 0;
+    while i < e.steps_count {
+      e.step_active.at(i).assume().* = false;
+      e.step_pos.at(i).assume().* = vec3(0.0, 0.0, 0.0);
+      e.step_speed.at(i).assume().* = vec3(0.0, 0.0, 0.0);
+      i += 1;
+    }
+    e.active = false;
+  }
+}
+
+pub fn escalator_add_this_one(
+  &e: &Escalator,
+  pos0_in: Vec3, pos1_in: Vec3, pos2_in: Vec3, pos3_in: Vec3,
+  moving_down: Bool,
+  step_height: F32,
+) {
+  let pos0 = vec3(pos0_in.x, pos0_in.y, pos0_in.z - step_height);
+  let pos1 = vec3(pos1_in.x, pos1_in.y, pos1_in.z - step_height);
+  let pos2 = vec3(pos2_in.x, pos2_in.y, pos2_in.z - step_height);
+  let pos3 = vec3(pos3_in.x, pos3_in.y, pos3_in.z - step_height);
+  e.pos0 = pos0; e.pos1 = pos1; e.pos2 = pos2; e.pos3 = pos3;
+  let m0 = vec3_length(vec3_sub(pos0, pos1));
+  let m1 = vec3_length(vec3_sub(pos1, pos2));
+  let m2 = vec3_length(vec3_sub(pos2, pos3));
+  let length = m0 + m1 + m2;
+  e.lower_end = if length > 0.0 { m0 / length } else { 0.0 };
+  e.upper_end = if length > 0.0 { (m0 + m1) / length } else { 0.0 };
+  let sc = length / 0.6;
+  e.steps_count = if sc < 24.0 { sc as N32 } else { 24 };
+  let dir = vec3_normalize(vec3(pos0.x - pos1.x, pos0.y - pos1.y, 0.0));
+  e.moving_down = moving_down;
+  e.mid_point = vec3_scale(vec3_add(pos0, pos3), 0.5);
+  e.radius = vec3_length(vec3_sub(pos0, e.mid_point));
+  let i = 0;
+  while i < MAX_ESCALATOR_STEPS {
+    e.step_active.at(i).assume().* = false;
+    i += 1;
+  }
+  let _ = dir;
+}
+
+pub fn escalators_add_one(
+  &f: &Fluff,
+  pos0: Vec3, pos1: Vec3, pos2: Vec3, pos3: Vec3,
+  moving_down: Bool,
+  step_height: F32,
+) -> I32 {
+  if f.num_escalators >= NUM_ESCALATORS { return -1; }
+  let idx = f.num_escalators;
+  escalator_add_this_one(f.escalators.at(idx).assume(), pos0, pos1, pos2, pos3, moving_down, step_height);
+  f.num_escalators = idx + 1;
+  idx as I32
+}
+
+pub fn escalator_update(&e: &Escalator, timer_ms: N32, time_step: F32, camera_pos: Vec3, camera_visible: Bool, free_spaces: N32) {
+  let cam_dist = vec3_length(vec3_sub(camera_pos, e.mid_point));
+  if !e.active {
+    if cam_dist < 25.0 and camera_visible and e.steps_count + 10 < free_spaces {
+      e.active = true;
+      let i = 0;
+      while i < e.steps_count {
+        e.step_active.at(i).assume().* = true;
+        e.step_pos.at(i).assume().* = e.pos1;
+        i += 1;
+      }
+    }
+  }
+  if e.active {
+    let time = ((timer_ms % 16384) as F32) / 16384.0;
+    let i = 0;
+    while i < e.steps_count {
+      if e.step_active.get(i).assume() {
+        let mut_t = (i as F32) / (e.steps_count as F32) + time;
+        if mut_t > 1.0 { mut_t -= 1.0; }
+        if e.moving_down { mut_t = 1.0 - mut_t; }
+        let old_pos = e.step_pos.get(i).assume();
+        let new_pos = if mut_t < e.lower_end {
+          let ratio = mut_t / e.lower_end;
+          vec3_add(vec3_scale(e.pos1, ratio), vec3_scale(e.pos0, 1.0 - ratio))
+        } else {
+          if mut_t < e.upper_end {
+            let ratio = (mut_t - e.lower_end) / (e.upper_end - e.lower_end);
+            vec3_add(vec3_scale(e.pos2, ratio), vec3_scale(e.pos1, 1.0 - ratio))
+          } else {
+            let denom = 1.0 - e.upper_end;
+            let ratio = if denom > 0.0 { (mut_t - e.upper_end) / denom } else { 0.0 };
+            vec3_add(vec3_scale(e.pos3, ratio), vec3_scale(e.pos2, 1.0 - ratio))
+          }
+        };
+        e.step_pos.at(i).assume().* = new_pos;
+        let max_step = if time_step > 1.0 { time_step } else { 1.0 };
+        e.step_speed.at(i).assume().* = vec3_scale(vec3_sub(new_pos, old_pos), 1.0 / max_step);
+      }
+      i += 1;
+    }
+    if cam_dist > 28.0 or !camera_visible {
+      escalator_switch_off(&e);
+    }
+  }
+}
+
+pub fn escalators_update(&f: &Fluff, timer_ms: N32, time_step: F32, camera_pos: Vec3, camera_visible: Bool, free_spaces: N32) {
+  let i = 0;
+  while i < NUM_ESCALATORS {
+    escalator_update(f.escalators.at(i).assume(), timer_ms, time_step, camera_pos, camera_visible, free_spaces);
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scroll bar (arena sign)
+// ---------------------------------------------------------------------------
+
+pub fn scroll_bar_init(&s: &ScrollBar, pos1: Vec3, pos2: Vec3, bar_type: N32, r: N32, g: N32, b: N32, scale: F32) {
+  let i = 0;
+  while i < SCROLL_MESSAGE_BAR {
+    s.message_bar.at(i).assume().* = 0;
+    i += 1;
+  }
+  s.message = ". ";
+  s.message_current_char = 0;
+  s.message_length = 2;
+  s.counter = 0;
+  s.visible = false;
+  s.position = pos1;
+  s.bar_type = bar_type;
+  s.size = vec3((pos2.x - pos1.x) * 0.025, (pos2.y - pos1.y) * 0.025, (pos2.z - pos1.z) * 0.2);
+  s.red = r; s.green = g; s.blue = b;
+  s.scale = scale;
+}
+
+fn find_time_message(hours: N32, minutes: N32) -> String {
+  // "THE TIME IS HH:MM    "
+  let h10 = (48 + hours / 10) as Char;
+  let h1 = (48 + hours % 10) as Char;
+  let m10 = (48 + minutes / 10) as Char;
+  let m1 = (48 + minutes % 10) as Char;
+  let chars: List[Char] = [];
+  for c in "THE TIME IS " { chars.push_back(c); }
+  chars.push_back(h10); chars.push_back(h1); chars.push_back(':'); chars.push_back(m10); chars.push_back(m1);
+  for c in "    " { chars.push_back(c); }
+  chars as String
+}
+
+pub fn scroll_bar_update(
+  &f: &Fluff,
+  camera_pos: Vec3,
+  timer_ms: N32,
+  hours: N32,
+  minutes: N32,
+) {
+  let _ = timer_ms;
+  let dist = vec3_length(vec3_sub(camera_pos, f.scroll_bar.position));
+  if dist > 100.0 {
+    f.scroll_bar.visible = false;
+    return;
+  }
+  f.scroll_bar.visible = true;
+  if dist < 75.0 {
+    f.scroll_bar.intensity = 1.0;
+  } else {
+    f.scroll_bar.intensity = 1.0 - 4.0 * (dist - 75.0) / 100.0;
+  }
+  f.scroll_bar.counter = (f.scroll_bar.counter + 1) % 8;
+  if f.scroll_bar.counter == 0 {
+    f.scroll_bar.message_current_char += 1;
+    if f.scroll_bar.message_current_char >= f.scroll_bar.message_length {
+      if f.scroll_bar.bar_type == SCROLL_ARENA_STRING {
+        let mut_choice = fluff_rand(&f) % 4;
+        // Avoid picking the same message text as previous (reference loops).
+        let mut_guard = 0;
+        while mut_guard < 8 {
+          when {
+            mut_choice == 0 {
+              if f.scroll_bar.tonights_event == 0 { f.scroll_bar.message = "MAIN EVENT TONIGHT: CAR RACING . . .   "; }
+              else { if f.scroll_bar.tonights_event == 1 { f.scroll_bar.message = "MAIN EVENT TONIGHT: DESTRUCTION DERBY . . .   "; }
+                else { if f.scroll_bar.tonights_event == 2 { f.scroll_bar.message = "MAIN EVENT TONIGHT: BIKE RACING . . .   "; } } }
+            }
+            mut_choice == 1 {
+              if f.scroll_bar.tonights_event == 0 { f.scroll_bar.message = "FOR TICKETS TO THE HOT RING EVENT CALL 555-3764 . . .   "; }
+              else { if f.scroll_bar.tonights_event == 1 { f.scroll_bar.message = "FOR TICKETS TO THE BLOOD RING EVENT CALL 555-3765 . . .   "; }
+                else { if f.scroll_bar.tonights_event == 2 { f.scroll_bar.message = "FOR TICKETS TO THE DIRT RING EVENT CALL 555-3766 . . .   "; } } }
+            }
+            mut_choice == 2 {
+              f.scroll_bar.message = "HYMAN MEMORIAL STADIUM. HOME TO SOME OF THE BIGGEST EVENTS OF THE WESTERN HEMISPHERE. ALSO AVAILABLE FOR CHILDREN PARTIES. . . ";
+            }
+            mut_choice == 3 { f.scroll_bar.message = find_time_message(hours, minutes); }
+            _ { }
+          }
+          mut_choice = fluff_rand(&f) % 4;
+          mut_guard += 1;
+        }
+      }
+      f.scroll_bar.message_length = f.scroll_bar.message.len();
+      f.scroll_bar.message_current_char = 0;
+    }
+  }
+  // Shift bar left and append new column.
+  let i = 0;
+  while i < SCROLL_MESSAGE_BAR - 1 {
+    f.scroll_bar.message_bar.at(i).assume().* = f.scroll_bar.message_bar.get(i + 1).assume();
+    i += 1;
+  }
+  let mut_new: N32 = 0;
+  if f.scroll_bar.counter < 5 and f.scroll_bar.message_length > 0 {
+    let chars = f.scroll_bar.message as List[Char];
+    if f.scroll_bar.message_current_char < chars.len() {
+      let ch = chars.get(f.scroll_bar.message_current_char).assume() as N32;
+      if ch >= 32 and ch <= 90 {
+        mut_new = scroll_char_set(ch - 32, f.scroll_bar.counter);
+      }
+    }
+  }
+  f.scroll_bar.message_bar.at(SCROLL_MESSAGE_BAR - 1).assume().* = mut_new;
+  let glitch = fluff_rand(&f) & 0xFF;
+  when {
+    glitch == 0x0D { f.scroll_bar.message_bar.at(SCROLL_MESSAGE_BAR - 1).assume().* = 0; }
+    glitch == 0xE3 { f.scroll_bar.message_bar.at(SCROLL_MESSAGE_BAR - 1).assume().* = 0xE3; }
+    glitch == 0x64 {
+      let cur = f.scroll_bar.message_bar.get(SCROLL_MESSAGE_BAR - 1).assume();
+      f.scroll_bar.message_bar.at(SCROLL_MESSAGE_BAR - 1).assume().* = (!cur) & 0x1F;
+    }
+    _ { }
+  }
+}
+
+// Generated ScrollCharSet table.
+pub fn scroll_char_set(idx: N32, col: N32) -> N32 {
+  // ScrollCharSet[59][5], row-major flat lookup.
+  let table: Array[N32] = scroll_char_table();
+  if idx >= 59 or col >= 5 { return 0; }
+  table.get(idx * 5 + col).assume()
+}
+
+fn scroll_char_table() -> Array[N32] {
+  let a: Array[N32] = Array::empty;
+  // Generated from reVC Fluff.cpp ScrollCharSet[59][5].
+  let vals: Array[N32] = Array::new(295, 0);
+  let i = 0;
+  while i < 295 { a.push_back(0); i += 1; }
+  // values
+  let src: Array[N32] = Array::empty;
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(29);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(10);
+  src.push_back(31);
+  src.push_back(10);
+  src.push_back(31);
+  src.push_back(10);
+  src.push_back(0);
+  src.push_back(9);
+  src.push_back(31);
+  src.push_back(18);
+  src.push_back(0);
+  src.push_back(24);
+  src.push_back(24);
+  src.push_back(0);
+  src.push_back(3);
+  src.push_back(3);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(1);
+  src.push_back(2);
+  src.push_back(4);
+  src.push_back(8);
+  src.push_back(16);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(24);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(21);
+  src.push_back(4);
+  src.push_back(31);
+  src.push_back(4);
+  src.push_back(21);
+  src.push_back(0);
+  src.push_back(4);
+  src.push_back(14);
+  src.push_back(4);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(3);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(4);
+  src.push_back(4);
+  src.push_back(4);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(1);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(14);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(14);
+  src.push_back(1);
+  src.push_back(9);
+  src.push_back(31);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(3);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(9);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(10);
+  src.push_back(2);
+  src.push_back(6);
+  src.push_back(10);
+  src.push_back(31);
+  src.push_back(2);
+  src.push_back(29);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(18);
+  src.push_back(14);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(18);
+  src.push_back(24);
+  src.push_back(16);
+  src.push_back(19);
+  src.push_back(20);
+  src.push_back(24);
+  src.push_back(10);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(10);
+  src.push_back(8);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(14);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(10);
+  src.push_back(0);
+  src.push_back(0);
+  src.push_back(24);
+  src.push_back(24);
+  src.push_back(0);
+  src.push_back(3);
+  src.push_back(3);
+  src.push_back(4);
+  src.push_back(8);
+  src.push_back(31);
+  src.push_back(8);
+  src.push_back(4);
+  src.push_back(0);
+  src.push_back(10);
+  src.push_back(10);
+  src.push_back(10);
+  src.push_back(0);
+  src.push_back(4);
+  src.push_back(2);
+  src.push_back(31);
+  src.push_back(2);
+  src.push_back(4);
+  src.push_back(16);
+  src.push_back(16);
+  src.push_back(21);
+  src.push_back(20);
+  src.push_back(29);
+  src.push_back(0);
+  src.push_back(28);
+  src.push_back(20);
+  src.push_back(28);
+  src.push_back(0);
+  src.push_back(15);
+  src.push_back(18);
+  src.push_back(18);
+  src.push_back(18);
+  src.push_back(15);
+  src.push_back(31);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(10);
+  src.push_back(14);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(10);
+  src.push_back(31);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(14);
+  src.push_back(31);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(31);
+  src.push_back(20);
+  src.push_back(20);
+  src.push_back(16);
+  src.push_back(16);
+  src.push_back(14);
+  src.push_back(17);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(6);
+  src.push_back(31);
+  src.push_back(4);
+  src.push_back(4);
+  src.push_back(4);
+  src.push_back(31);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(31);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(2);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(30);
+  src.push_back(31);
+  src.push_back(4);
+  src.push_back(12);
+  src.push_back(18);
+  src.push_back(1);
+  src.push_back(31);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(31);
+  src.push_back(8);
+  src.push_back(6);
+  src.push_back(8);
+  src.push_back(31);
+  src.push_back(31);
+  src.push_back(8);
+  src.push_back(4);
+  src.push_back(2);
+  src.push_back(31);
+  src.push_back(14);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(17);
+  src.push_back(14);
+  src.push_back(31);
+  src.push_back(18);
+  src.push_back(18);
+  src.push_back(18);
+  src.push_back(12);
+  src.push_back(12);
+  src.push_back(18);
+  src.push_back(18);
+  src.push_back(19);
+  src.push_back(13);
+  src.push_back(31);
+  src.push_back(20);
+  src.push_back(20);
+  src.push_back(22);
+  src.push_back(9);
+  src.push_back(9);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(21);
+  src.push_back(2);
+  src.push_back(16);
+  src.push_back(16);
+  src.push_back(31);
+  src.push_back(16);
+  src.push_back(16);
+  src.push_back(30);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(1);
+  src.push_back(30);
+  src.push_back(28);
+  src.push_back(2);
+  src.push_back(1);
+  src.push_back(2);
+  src.push_back(28);
+  src.push_back(30);
+  src.push_back(1);
+  src.push_back(6);
+  src.push_back(1);
+  src.push_back(30);
+  src.push_back(17);
+  src.push_back(10);
+  src.push_back(4);
+  src.push_back(10);
+  src.push_back(17);
+  src.push_back(24);
+  src.push_back(4);
+  src.push_back(3);
+  src.push_back(4);
+  src.push_back(24);
+  src.push_back(17);
+  src.push_back(19);
+  src.push_back(21);
+  src.push_back(25);
+  src.push_back(17);
+  let k = 0;
+  while k < 295 {
+    a.at(k).assume().* = src.get(k).assume();
+    k += 1;
+  }
+  a
+}

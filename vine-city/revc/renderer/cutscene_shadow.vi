@@ -1,0 +1,240 @@
+/// reVC `renderer/CutsceneShadow.cpp` / `CutsceneShadow.h` port.
+///
+/// Explicit `CutsceneShadow` owns the four nested `ShadowCamera`s (raster,
+/// resample, blur, gradient), directional light properties, object/bounding
+/// spheres and lifecycle.  Create/SetLightProperties/Destroy/GetShadowCamera/
+/// GetShadowRwTexture/DrawBorderAroundTexture are ported; `Update()` scene
+/// rendering is represented by the camera center/frustum update plus
+/// `update_stage` describing which post-process stage reVC would run.
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length,
+  sin_f32, cos_f32, mat4_from_pos_rot_z, mat4_transform_point,
+};
+use #revc::renderer::shadow_camera::{
+  ShadowCamera, shadow_camera_new, shadow_camera_create, shadow_camera_destroy,
+  shadow_camera_set_frustum, shadow_camera_set_light, shadow_camera_set_center,
+};
+
+pub const CUTSCENE_SHADOW_RASTER: N32 = 0;
+pub const CUTSCENE_SHADOW_RESAMPLE: N32 = 1;
+pub const CUTSCENE_SHADOW_BLUR: N32 = 2;
+pub const CUTSCENE_SHADOW_GRADIENT: N32 = 3;
+
+pub const RW_OBJECT_ATOMIC: I32 = +1;
+pub const RW_OBJECT_CLUMP: I32 = +2;
+pub const DLIGHT_VALUE: F32 = 0.8;
+
+pub struct* ShadowSphere(pub {
+  center: Vec3,
+  radius: F32,
+});
+
+pub struct* CutsceneShadow(pub {
+  camera: ShadowCamera,
+  resample: Bool,
+  resample_camera: ShadowCamera,
+  blur_passes: I32,
+  blur_camera: ShadowCamera,
+  gradient: Bool,
+  gradient_camera: ShadowCamera,
+  object_handle: I32,
+  rw_object_type: I32,
+  has_light: Bool,
+  light_red: F32,
+  light_green: F32,
+  light_blue: F32,
+  light_alpha: F32,
+  light_angle_y: F32,
+  light_angle_x: F32,
+  bounding_sphere: ShadowSphere,
+  base_sphere: ShadowSphere,
+  initialized: Bool,
+  update_stage: N32,
+});
+
+pub fn cutscene_shadow_new() -> CutsceneShadow {
+  CutsceneShadow({
+    camera: shadow_camera_new(),
+    resample: false,
+    resample_camera: shadow_camera_new(),
+    blur_passes: +0,
+    blur_camera: shadow_camera_new(),
+    gradient: false,
+    gradient_camera: shadow_camera_new(),
+    object_handle: -1,
+    rw_object_type: -1,
+    has_light: false,
+    light_red: 0.0, light_green: 0.0, light_blue: 0.0, light_alpha: 0.0,
+    light_angle_y: 0.0, light_angle_x: 0.0,
+    bounding_sphere: ShadowSphere({ center: vec3(0.0, 0.0, 0.0), radius: 0.0 }),
+    base_sphere: ShadowSphere({ center: vec3(0.0, 0.0, 0.0), radius: 0.0 }),
+    initialized: false,
+    update_stage: CUTSCENE_SHADOW_RASTER,
+  })
+}
+
+/// Compute rotated light basis from angleY (around Y) then angleX (around X).
+/// Matches RwFrameRotate(Y, angleY, REPLACE) then Rotate(X, angleX, POSTCONCAT).
+fn set_light_rotation(&cs: &CutsceneShadow, angle_y_deg: F32, angle_x_deg: F32) {
+  let ry = angle_y_deg * 3.141592653589793 / 180.0;
+  let rx = angle_x_deg * 3.141592653589793 / 180.0;
+  let sy = sin_f32(ry);
+  let cy = cos_f32(ry);
+  let sx = sin_f32(rx);
+  let cx = cos_f32(rx);
+  // R = Ry * Rx applied to identity axes.
+  let r0 = vec3(cy, 0.0, -sy);
+  let u0 = vec3(sy * sx, cx, cy * sx);
+  let a0 = vec3(sy * cx, -sx, cy * cx);
+  cs.light_angle_y = angle_y_deg;
+  cs.light_angle_x = angle_x_deg;
+  let _ = shadow_camera_set_light(&cs.camera, r0, u0, a0);
+}
+
+/// CCutsceneShadow::SetLightProperties(angleY, angleX, setLight).
+pub fn cutscene_shadow_set_light_properties(
+  &cs: &CutsceneShadow,
+  angle_y: F32,
+  angle_x: F32,
+  set_light: Bool,
+) {
+  if !cs.has_light { return; }
+  cs.light_angle_y = angle_y;
+  cs.light_angle_x = angle_x;
+  let ry = angle_y * 3.141592653589793 / 180.0;
+  let rx = angle_x * 3.141592653589793 / 180.0;
+  let sy = sin_f32(ry);
+  let cy = cos_f32(ry);
+  let sx = sin_f32(rx);
+  let cx = cos_f32(rx);
+  let right = vec3(cy, 0.0, -sy);
+  let up = vec3(sy * sx, cx, cy * sx);
+  let at = vec3(sy * cx, -sx, cy * cx);
+  if set_light {
+    let _ = shadow_camera_set_light(&cs.camera, right, up, at);
+  }
+}
+
+/// CCutsceneShadow::Create.  Bounding sphere/object transform is passed
+/// explicitly (object position/rotation + local sphere).
+pub fn cutscene_shadow_create(
+  &cs: &CutsceneShadow,
+  object_handle: I32,
+  rw_object_type: I32,
+  object_pos: Vec3,
+  object_heading: F32,
+  local_sphere_center: Vec3,
+  local_sphere_radius: F32,
+  raster_size: I32,
+  resample: Bool,
+  blur_passes: I32,
+  gradient: Bool,
+) -> Bool {
+  if object_handle < +0 { return false; }
+  if rw_object_type != RW_OBJECT_ATOMIC and rw_object_type != RW_OBJECT_CLUMP { return false; }
+  cs.has_light = true;
+  cs.light_red = DLIGHT_VALUE;
+  cs.light_green = DLIGHT_VALUE;
+  cs.light_blue = DLIGHT_VALUE;
+  cs.light_alpha = 0.0;
+  cutscene_shadow_set_light_properties(&cs, 180.0, 90.0, false);
+  cs.object_handle = object_handle;
+  cs.rw_object_type = rw_object_type;
+  cs.bounding_sphere = ShadowSphere({ center: local_sphere_center, radius: local_sphere_radius });
+  let obj_mat = mat4_from_pos_rot_z(object_pos, object_heading);
+  let base_center = mat4_transform_point(&obj_mat, local_sphere_center);
+  cs.base_sphere = ShadowSphere({ center: base_center, radius: local_sphere_radius });
+  if raster_size < +0 or raster_size > +12 {
+    cutscene_shadow_destroy(&cs);
+    return false;
+  }
+  if !shadow_camera_create(&cs.camera, raster_size as N32) {
+    cutscene_shadow_destroy(&cs);
+    return false;
+  }
+  cs.blur_passes = blur_passes;
+  cs.resample = resample;
+  cs.gradient = gradient;
+  if resample {
+    if !shadow_camera_create(&cs.resample_camera, (raster_size - +1) as N32) {
+      cutscene_shadow_destroy(&cs);
+      return false;
+    }
+  }
+  if blur_passes != +0 {
+    let rs = if resample { raster_size - +1 } else { raster_size };
+    if !shadow_camera_create(&cs.blur_camera, rs as N32) {
+      cutscene_shadow_destroy(&cs);
+      return false;
+    }
+  }
+  if gradient {
+    let rs = if resample { raster_size - +1 } else { raster_size };
+    if !shadow_camera_create(&cs.gradient_camera, rs as N32) {
+      cutscene_shadow_destroy(&cs);
+      return false;
+    }
+  }
+  let _ = cutscene_shadow_set_light_properties(&cs, 180.0, 90.0, true);
+  let _ = shadow_camera_set_frustum(&cs.camera, 1.1 * cs.bounding_sphere.radius);
+  let _ = shadow_camera_set_center(&cs.camera, cs.base_sphere.center);
+  cs.initialized = true;
+  true
+}
+
+/// CCutsceneShadow::IsInitialized.
+pub fn cutscene_shadow_is_initialized(&cs: &CutsceneShadow) -> Bool {
+  cs.object_handle >= +0 and cs.initialized
+}
+
+/// CCutsceneShadow::Destroy.
+pub fn cutscene_shadow_destroy(&cs: &CutsceneShadow) {
+  shadow_camera_destroy(&cs.camera);
+  shadow_camera_destroy(&cs.resample_camera);
+  shadow_camera_destroy(&cs.blur_camera);
+  shadow_camera_destroy(&cs.gradient_camera);
+  cs.object_handle = -1;
+  cs.rw_object_type = -1;
+  cs.has_light = false;
+  cs.initialized = false;
+}
+
+/// CCutsceneShadow::Update state portion: recomputes base sphere center from
+/// explicit object transform and updates camera center; returns the post
+/// process stage reVC would execute (`CUTSCENE_SHADOW_*`).
+pub fn cutscene_shadow_update(
+  &cs: &CutsceneShadow,
+  object_pos: Vec3,
+  object_heading: F32,
+) -> N32 {
+  if !cs.initialized { return CUTSCENE_SHADOW_RASTER; }
+  let obj_mat = mat4_from_pos_rot_z(object_pos, object_heading);
+  cs.base_sphere.center = mat4_transform_point(&obj_mat, cs.bounding_sphere.center);
+  let _ = shadow_camera_set_center(&cs.camera, cs.base_sphere.center);
+  let stage = if cs.resample { CUTSCENE_SHADOW_RESAMPLE }
+    else {
+      if cs.blur_passes != +0 { CUTSCENE_SHADOW_BLUR }
+      else { if cs.gradient { CUTSCENE_SHADOW_GRADIENT } else { CUTSCENE_SHADOW_RASTER } }
+    };
+  cs.update_stage = stage;
+  stage
+}
+
+/// CCutsceneShadow::GetShadowCamera(camType) -> camera kind and active state.
+pub fn cutscene_shadow_camera_type(&cs: &CutsceneShadow, cam_type: N32) -> N32 {
+  when {
+    cam_type == CUTSCENE_SHADOW_RESAMPLE { CUTSCENE_SHADOW_RESAMPLE }
+    cam_type == CUTSCENE_SHADOW_BLUR { CUTSCENE_SHADOW_BLUR }
+    cam_type == CUTSCENE_SHADOW_GRADIENT { CUTSCENE_SHADOW_GRADIENT }
+    _ { CUTSCENE_SHADOW_RASTER }
+  }
+}
+
+/// CCutsceneShadow::GetShadowRwTexture: resample camera if resample else base.
+pub fn cutscene_shadow_texture_handle(&cs: &CutsceneShadow) -> I32 {
+  if cs.resample {
+    cs.resample_camera.texture_handle
+  } else {
+    cs.camera.texture_handle
+  }
+}

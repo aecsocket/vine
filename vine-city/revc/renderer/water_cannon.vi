@@ -1,0 +1,253 @@
+/// reVC `renderer/WaterCannon.cpp` / `WaterCannon.h` port.
+///
+/// Explicit `WaterCannons` owns the 3 cannons x 16 segment points, lifetime
+/// recycling, gravity integration, new-input ring update and triangle-strip
+/// render geometry.  Fire extinguish / ped push interactions are exposed as
+/// data (`water_cannon_used_positions`) for caller-side integration.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im3d, Im3DVertex, IM3D_VERTEXUV};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_length, vec3_normalize,
+};
+
+pub const NUM_WATERCANNONS: N32 = 3;
+pub const NUM_SEGMENTPOINTS: N32 = 16;
+pub const WATERCANNON_GRAVITY: F32 = 0.009;
+pub const WATERCANNON_LIFETIME: N32 = 150;
+
+pub struct* WaterCannon(pub {
+  id: N32,
+  cur: I32,
+  time_created: N32,
+  pos: Array[Vec3],
+  velocity: Array[Vec3],
+  used: Array[Bool],
+});
+
+pub struct* WaterCannons(pub {
+  cannons: Array[WaterCannon],
+  // Scratch last-random V coordinate per frame (reference uses one shared).
+  last_v: F32,
+});
+
+fn empty_cannon() -> WaterCannon {
+  WaterCannon({
+    id: 0, cur: +0, time_created: 0,
+    pos: Array::new(NUM_SEGMENTPOINTS, vec3(0.0, 0.0, 0.0)),
+    velocity: Array::new(NUM_SEGMENTPOINTS, vec3(0.0, 0.0, 0.0)),
+    used: Array::new(NUM_SEGMENTPOINTS, false),
+  })
+}
+
+pub fn water_cannons_new() -> WaterCannons {
+  WaterCannons({ cannons: Array::new(NUM_WATERCANNONS, empty_cannon()), last_v: 0.0 })
+}
+
+fn cannon_init(&c: &WaterCannon, timer_ms: N32) {
+  c.id = 0;
+  c.cur = +0;
+  c.time_created = timer_ms;
+  let i = 0;
+  while i < NUM_SEGMENTPOINTS {
+    c.used.at(i).assume().* = false;
+    i += 1;
+  }
+}
+
+pub fn water_cannons_init(&wc: &WaterCannons, timer_ms: N32) {
+  let i = 0;
+  while i < NUM_WATERCANNONS {
+    cannon_init(wc.cannons.at(i).assume(), timer_ms);
+    i += 1;
+  }
+}
+
+fn cannon_update_new_input(&c: &WaterCannon, pos: Vec3, dir: Vec3) {
+  let idx = c.cur as N32;
+  c.pos.at(idx).assume().* = pos;
+  c.velocity.at(idx).assume().* = dir;
+  c.used.at(idx).assume().* = true;
+}
+
+/// CWaterCannon::Update_OncePerFrame.  Returns false when the cannon freed
+/// itself (id reset to 0), true otherwise.
+pub fn water_cannon_update_once(
+  &c: &WaterCannon,
+  index: N32,
+  timer_ms: N32,
+  frame_counter: N32,
+  time_step: F32,
+) -> Bool {
+  if timer_ms > c.time_created + WATERCANNON_LIFETIME {
+    c.cur = (c.cur + +1) % (NUM_SEGMENTPOINTS as I32);
+    c.used.at(c.cur as N32).assume().* = false;
+  }
+  let i = 0;
+  while i < NUM_SEGMENTPOINTS {
+    if c.used.get(i).assume() {
+      let &vel = c.velocity.at(i).assume();
+      vel.z = vel.z + (-WATERCANNON_GRAVITY * time_step);
+      let &p = c.pos.at(i).assume();
+      p.x = p.x + vel.x * time_step;
+      p.y = p.y + vel.y * time_step;
+      p.z = p.z + vel.z * time_step;
+    }
+    i += 1;
+  }
+  // gFireManager.ExtinguishPointWithWater hook is caller-side.
+  if ((index + frame_counter) & 3) == 0 {
+    // PushPeds hook is caller-side.
+  }
+  let mut_i: I32 = +0;
+  while mut_i < (NUM_SEGMENTPOINTS as I32) {
+    if c.used.get(mut_i as N32).assume() { return true; }
+    mut_i += +1;
+    if mut_i >= (NUM_SEGMENTPOINTS as I32) {
+      c.id = 0;
+      return false;
+    }
+  }
+  true
+}
+
+/// CWaterCannons::UpdateOne.
+pub fn water_cannons_update_one(&wc: &WaterCannons, id: N32, pos: Vec3, dir: Vec3, timer_ms: N32) {
+  let n = 0;
+  while n < NUM_WATERCANNONS and wc.cannons.get(n).assume().id != id { n += 1; }
+  if n < NUM_WATERCANNONS {
+    cannon_update_new_input(wc.cannons.at(n).assume(), pos, dir);
+    return;
+  }
+  n = 0;
+  while n < NUM_WATERCANNONS and wc.cannons.get(n).assume().id != 0 { n += 1; }
+  if n < NUM_WATERCANNONS {
+    let &c = wc.cannons.at(n).assume();
+    cannon_init(&c, timer_ms);
+    c.id = id;
+    cannon_update_new_input(&c, pos, dir);
+  }
+}
+
+/// CWaterCannons::Update.
+pub fn water_cannons_update(&wc: &WaterCannons, timer_ms: N32, frame_counter: N32, time_step: F32) {
+  let i = 0;
+  while i < NUM_WATERCANNONS {
+    let &c = wc.cannons.at(i).assume();
+    if c.id != 0 {
+      let _ = water_cannon_update_once(&c, i, timer_ms, frame_counter, time_step);
+    }
+    i += 1;
+  }
+}
+
+/// CWaterCannon::Render geometry pass.  Builds strip quads oriented by camera
+/// forward and draws through im3d with caller-bound water texture.
+pub fn water_cannons_render[B; RenderBackend[B]](
+  &wc: &WaterCannons,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  camera_forward: Vec3,
+  random_byte: N32,
+) -> N32 {
+  let mut_any = false;
+  let ci = 0;
+  while ci < NUM_WATERCANNONS {
+    if wc.cannons.get(ci).assume().id != 0 { mut_any = true; }
+    ci += 1;
+  }
+  if !mut_any { return 0; }
+  dev.backend_bind_texture(Some(tex));
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  let v = ((random_byte & 255) as F32) / 256.0;
+  let lights = render::LightSet::empty();
+  let drawn = 0;
+  ci = 0;
+  while ci < NUM_WATERCANNONS {
+    let c = wc.cannons.get(ci).assume();
+    if c.id != 0 {
+      let mut_point_a = c.cur % (NUM_SEGMENTPOINTS as I32);
+      let mut_point_b = mut_point_a - +1;
+      if mut_point_b < +0 { mut_point_b += NUM_SEGMENTPOINTS as I32; }
+      let mut_init = false;
+      let mut_norm = vec3(0.0, 0.0, 0.0);
+      let verts: Array[Im3DVertex] = Array::empty;
+      let idx: Array[N32] = Array::empty;
+      let seg_i = +0;
+      while seg_i < (NUM_SEGMENTPOINTS as I32) - +1 {
+        if c.used.get(mut_point_a as N32).assume() and c.used.get(mut_point_b as N32).assume() {
+          let pa = c.pos.get(mut_point_a as N32).assume();
+          let pb = c.pos.get(mut_point_b as N32).assume();
+          if !mut_init {
+            let cp = vec3_cross(vec3_sub(pb, pa), camera_forward);
+            let mag = vec3_length(cp);
+            mut_norm = if mag > 0.0 { vec3_scale(cp, 0.05 / mag) } else { vec3(0.0, 0.0, 0.0) };
+            mut_init = true;
+          }
+          let dist = ((seg_i * seg_i * seg_i) as F32) / 300.0 + 1.0;
+          let brightness = (seg_i as F32) / (NUM_SEGMENTPOINTS as F32);
+          let color_c = (((1.0 - brightness * brightness) * 255.0) as N32);
+          let offset = vec3_scale(mut_norm, dist);
+          let base = verts.len();
+          let p0 = vec3_sub(pa, offset);
+          let p1 = vec3_add(pa, offset);
+          let p2 = vec3_sub(pb, offset);
+          let p3 = vec3_add(pb, offset);
+          let col = render::rgba(color_c, color_c, color_c, color_c);
+          verts.push_back(Im3DVertex::new(render::V3::new(p0.x, p0.y, p0.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, v));
+          verts.push_back(Im3DVertex::new(render::V3::new(p1.x, p1.y, p1.z), render::V3::new(0.0, 0.0, 1.0), col, 1.0, v));
+          verts.push_back(Im3DVertex::new(render::V3::new(p2.x, p2.y, p2.z), render::V3::new(0.0, 0.0, 1.0), col, 0.0, v));
+          verts.push_back(Im3DVertex::new(render::V3::new(p3.x, p3.y, p3.z), render::V3::new(0.0, 0.0, 1.0), col, 1.0, v));
+          idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+          idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+        }
+        mut_point_a = mut_point_b;
+        mut_point_b -= +1;
+        if mut_point_b < +0 { mut_point_b += NUM_SEGMENTPOINTS as I32; }
+        seg_i += +1;
+      }
+      if verts.len() > 0 {
+        let attrib = im3d::transform(&dev, &verts, render::M4::identity(), IM3D_VERTEXUV);
+        let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+        im3d::end(&attrib);
+        drawn += 1;
+      }
+    }
+    ci += 1;
+  }
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  wc.last_v = v;
+  drawn
+}
+
+/// CWaterCannon::PushPeds bounds helper: min/max of used segment positions.
+pub fn water_cannon_bounds(&c: &WaterCannon) -> Option[(Vec3, Vec3)] {
+  let minx = 10000.0; let maxx = -10000.0;
+  let miny = 10000.0; let maxy = -10000.0;
+  let minz = 10000.0; let maxz = -10000.0;
+  let any = false;
+  let i = 0;
+  while i < NUM_SEGMENTPOINTS {
+    if c.used.get(i).assume() {
+      any = true;
+      let p = c.pos.get(i).assume();
+      if p.x < minx { minx = p.x; }
+      if p.x > maxx { maxx = p.x; }
+      if p.y < miny { miny = p.y; }
+      if p.y > maxy { maxy = p.y; }
+      if p.z < minz { minz = p.z; }
+      if p.z > maxz { maxz = p.z; }
+    }
+    i += 1;
+  }
+  if any { Some((vec3(minx, miny, minz), vec3(maxx, maxy, maxz))) } else { None() }
+}

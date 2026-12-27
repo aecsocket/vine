@@ -1,0 +1,329 @@
+/// reVC `renderer/WaterLevel.cpp` / `WaterLevel.h` port (data + queries).
+///
+/// Implements the water.dat loader (`AddWaterLevel`), fine-block rasterization
+/// and isolated-water removal, rectangle query, wave height/level queries,
+/// wave normal and depth.  Global `ms_aWaterZs`/`ms_aWaterRects`/
+/// `aWaterFineBlockList` become explicit `WaterLevel` state.  The world
+/// collision visibility pass (`TestVisibilityForFineWaterBlocks`), streaming
+/// water rendering geometry, and wavy/mask atomics are deferred to the
+/// world/render integration layer (no fake stubs).
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::gta::text::{buffer_lines, fields_of_line, parse_f32};
+use #revc::math::{
+  Vec3, vec3, vec3_cross, vec3_normalize, sin_f32, cos_f32, TWO_PI,
+};
+
+pub const WATER_X_OFFSET: F32 = 400.0;
+pub const WATER_Z_OFFSET: F32 = 0.5;
+pub const NO_WATER: I32 = -128;
+pub const MAX_WATER_LEVELS: N32 = 48;
+pub const MAX_SMALL_SECTORS: N32 = 128;
+pub const MAX_LARGE_SECTORS: N32 = 64;
+pub const MAX_HUGE_SECTORS: N32 = 32;
+pub const MAX_EXTRAHUGE_SECTORS: N32 = 16;
+pub const SMALL_SECTOR_SIZE: N32 = 32;
+pub const LARGE_SECTOR_SIZE: N32 = 64;
+pub const HUGE_SECTOR_SIZE: N32 = 128;
+pub const EXTRAHUGE_SECTOR_SIZE: N32 = 256;
+pub const WATER_START_X: F32 = -2048.0;
+pub const WATER_END_X: F32 = 2048.0;
+pub const WATER_START_Y: F32 = -2048.0;
+pub const WATER_END_Y: F32 = 2048.0;
+pub const WATER_WIDTH: F32 = WATER_END_X - WATER_START_X;
+pub const WATER_HEIGHT: F32 = WATER_END_Y - WATER_START_Y;
+pub const WATER_FINE_BLOCK_COUNT: N32 = MAX_SMALL_SECTORS * MAX_SMALL_SECTORS;
+
+pub struct* WaterRect(pub {
+  left: F32,
+  top: F32,
+  right: F32,
+  bottom: F32,
+});
+
+pub struct* WaterLevel(pub {
+  no_of_levels: N32,
+  water_zs: Array[F32],
+  water_rects: Array[WaterRect],
+  // Indexed x * MAX_SMALL_SECTORS + y; NO_WATER when dry.
+  fine_blocks: Array[I32],
+  waves_calculated_this_frame: Bool,
+  require_wavy_sector: Bool,
+  mask_calculated_this_frame: Bool,
+  pre_calculated_mask_posn: Vec3,
+  render_sea_bed: Bool,
+  render_water_layers: I32,
+  // Loader stats.
+  rects_loaded: N32,
+  land_removal_deferred: Bool,
+});
+
+pub fn water_level_new() -> WaterLevel {
+  let zs: Array[F32] = Array::new(MAX_WATER_LEVELS, 0.0);
+  let rects: Array[WaterRect] = Array::new(
+    MAX_WATER_LEVELS,
+    WaterRect({ left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }),
+  );
+  let blocks: Array[I32] = Array::new(WATER_FINE_BLOCK_COUNT, NO_WATER);
+  WaterLevel({
+    no_of_levels: 0,
+    water_zs: zs,
+    water_rects: rects,
+    fine_blocks: blocks,
+    waves_calculated_this_frame: false,
+    require_wavy_sector: false,
+    mask_calculated_this_frame: false,
+    pre_calculated_mask_posn: vec3(0.0, 0.0, 0.0),
+    render_sea_bed: false,
+    render_water_layers: +0,
+    rects_loaded: 0,
+    land_removal_deferred: false,
+  })
+}
+
+/// CWaterLevel::AddWaterLevel(fXLeft, fYBottom, fXRight, fYTop, fLevel).
+/// CRect ctor maps second arg to `top` and fourth to `bottom`.
+pub fn water_level_add(&wl: &WaterLevel, x_left: F32, y_bottom: F32, x_right: F32, y_top: F32, level: F32) {
+  if wl.no_of_levels >= MAX_WATER_LEVELS { return; }
+  let i = wl.no_of_levels;
+  wl.water_rects.at(i).assume().* = WaterRect({
+    left: x_left, top: y_bottom, right: x_right, bottom: y_top,
+  });
+  wl.water_zs.at(i).assume().* = level;
+  wl.no_of_levels = i + 1;
+}
+
+/// CWaterLevel::WaterLevelAccordingToRectangles.
+pub fn water_level_according_to_rectangles(&wl: &WaterLevel, x: F32, y: F32) -> Option[F32] {
+  if wl.no_of_levels <= 0 { return None(); }
+  let i = 0;
+  while i < wl.no_of_levels {
+    let r = wl.water_rects.get(i).assume();
+    if x >= r.left and x <= r.right and y >= r.top and y <= r.bottom {
+      return Some(wl.water_zs.get(i).assume());
+    }
+    i += 1;
+  }
+  None()
+}
+
+fn water_unsign_x(x: F32) -> F32 { x + WATER_WIDTH * 0.5 }
+fn water_unsign_y(y: F32) -> F32 { y + WATER_HEIGHT * 0.5 }
+
+/// WATER_TO_SMALL_SECTOR_X (also WATER_HUGE_X for 32-unit fine blocks).
+fn water_to_small_x(x: F32) -> I32 {
+  ((x + WATER_WIDTH * 0.5) / (SMALL_SECTOR_SIZE as F32)) as I32
+}
+fn water_to_small_y(y: F32) -> I32 {
+  ((y + WATER_HEIGHT * 0.5) / (SMALL_SECTOR_SIZE as F32)) as I32
+}
+
+/// WATER_HUGE_X used by the loader rasterization: unsign / MAX_HUGE_SECTORS
+/// (32) which is the same 32-unit fine sector grid.
+fn water_huge_x(x: F32) -> I32 {
+  ((x + WATER_WIDTH * 0.5) / (MAX_HUGE_SECTORS as F32)) as I32
+}
+fn water_huge_y(y: F32) -> I32 {
+  ((y + WATER_HEIGHT * 0.5) / (MAX_HUGE_SECTORS as F32)) as I32
+}
+
+fn clamp_i32(v: I32, lo: I32, hi: I32) -> I32 {
+  if v < lo { lo } else { if v > hi { hi } else { v } }
+}
+
+fn fine_index(x: N32, y: N32) -> N32 { x * MAX_SMALL_SECTORS + y }
+
+/// CWaterLevel::Initialise (non-MASTER water.dat path) without world
+/// collision visibility.  Parses `water.dat` (5 fields: level, xLeft,
+/// yBottom, xRight, yTop), rasterizes fine water blocks, and removes isolated
+/// 6.0-level patches.  Land-obscured tile culling requires world collision
+/// and is deferred (`land_removal_deferred = true`).
+pub fn water_level_initialise(&wl: &WaterLevel, &buf: &Buffer, len: N32) -> N32 {
+  wl.no_of_levels = 0;
+  let lines = buffer_lines(&buf, len);
+  let i = 0;
+  let done = false;
+  while i < lines.len() and !done {
+    let trimmed = lines.get(i).assume().trim();
+    i += 1;
+    if trimmed.len() > 0 and !trimmed.starts_with(&";") and !trimmed.starts_with(&"*") {
+      let f = fields_of_line(trimmed);
+      if f.len() >= 5 {
+        let z = parse_f32(f.get(0).assume(), 0.0);
+        let l = parse_f32(f.get(1).assume(), 0.0);
+        let b = parse_f32(f.get(2).assume(), 0.0);
+        let r = parse_f32(f.get(3).assume(), 0.0);
+        let t = parse_f32(f.get(4).assume(), 0.0);
+        water_level_add(&wl, l, b, r, t, z);
+      }
+    }
+  }
+  wl.rects_loaded = wl.no_of_levels;
+
+  let x = 0;
+  while x < MAX_SMALL_SECTORS {
+    let y = 0;
+    while y < MAX_SMALL_SECTORS {
+      wl.fine_blocks.at(fine_index(x as N32, y as N32)).assume().* = NO_WATER;
+      y += 1;
+    }
+    x += 1;
+  }
+
+  // Rasterize water rects into the fine block list.
+  let ri = 0;
+  while ri < wl.no_of_levels {
+    let r = wl.water_rects.get(ri).assume();
+    let l = clamp_i32(water_huge_x(r.left + WATER_X_OFFSET), +0, (MAX_SMALL_SECTORS as I32) - +1);
+    let rr = clamp_i32(water_huge_x(r.right + WATER_X_OFFSET) + +1, +0, (MAX_SMALL_SECTORS as I32) - +1);
+    let t = clamp_i32(water_huge_y(r.top), +0, (MAX_SMALL_SECTORS as I32) - +1);
+    let b = clamp_i32(water_huge_y(r.bottom) + +1, +0, (MAX_SMALL_SECTORS as I32) - +1);
+    let bx = l;
+    while bx <= rr {
+      let by = t;
+      while by <= b {
+        wl.fine_blocks.at(fine_index(bx as N32, by as N32)).assume().* = ri as I32;
+        by += +1;
+      }
+      bx += +1;
+    }
+    ri += 1;
+  }
+
+  // Land-collision tile culling is deferred; mark honestly.
+  wl.land_removal_deferred = true;
+
+  // RemoveIsolatedWater (exact flood fill from [0][0]).
+  let connected: Array[Bool] = Array::new(WATER_FINE_BLOCK_COUNT, false);
+  connected.at(fine_index(0, 0)).assume().* = true;
+  let keep_going = true;
+  while keep_going {
+    keep_going = false;
+    let cx = 0;
+    while cx < MAX_SMALL_SECTORS {
+      let cy = 0;
+      while cy < MAX_SMALL_SECTORS {
+        let idx = fine_index(cx as N32, cy as N32);
+        let b = wl.fine_blocks.get(idx).assume();
+        if b < +0 or connected.get(idx).assume() {
+          // skip
+        } else {
+          let mut_c = false;
+          if cx > 0 and connected.get(fine_index((cx - 1) as N32, cy as N32)).assume() { mut_c = true; }
+          if cy > 0 and connected.get(fine_index(cx as N32, (cy - 1) as N32)).assume() { mut_c = true; }
+          if cx + 1 < MAX_SMALL_SECTORS
+            and connected.get(fine_index((cx + 1) as N32, cy as N32)).assume() { mut_c = true; }
+          if cy + 1 < MAX_SMALL_SECTORS
+            and connected.get(fine_index(cx as N32, (cy + 1) as N32)).assume() { mut_c = true; }
+          if mut_c {
+            connected.at(idx).assume().* = true;
+            keep_going = true;
+          }
+        }
+        cy += 1;
+      }
+      cx += 1;
+    }
+  }
+  let rx = 0;
+  while rx < MAX_SMALL_SECTORS {
+    let ry = 0;
+    while ry < MAX_SMALL_SECTORS {
+      let idx = fine_index(rx as N32, ry as N32);
+      let b = wl.fine_blocks.get(idx).assume();
+      if b >= +0 and !connected.get(idx).assume() {
+        let z = wl.water_zs.get(b as N32).assume();
+        if z == 6.0 {
+          wl.fine_blocks.at(idx).assume().* = NO_WATER;
+        }
+      }
+      ry += 1;
+    }
+    rx += 1;
+  }
+
+  wl.no_of_levels
+}
+
+/// CWaterLevel::GetWaterLevel(fX, fY, fZ, &out, bDontCheckZ).
+/// Returns `(ok, level)`; on failure level is 0.0.
+pub fn water_level_get(
+  &wl: &WaterLevel,
+  x: F32, y: F32, z: F32,
+  dont_check_z: Bool,
+  timer_ms: N32,
+  wind_clipped: F32,
+) -> (Bool, F32) {
+  let sx = water_to_small_x(x + WATER_X_OFFSET);
+  let sy = water_to_small_y(y);
+  if sx < +0 or sx >= (MAX_SMALL_SECTORS as I32) or sy < +0 or sy >= (MAX_SMALL_SECTORS as I32) {
+    return (false, 0.0);
+  }
+  let block = wl.fine_blocks.get(fine_index(sx as N32, sy as N32)).assume();
+  if block == NO_WATER { return (false, 0.0); }
+  let mut_level = wl.water_zs.get(block as N32).assume();
+
+  let f_angle = ((timer_ms & 4095) as F32) * (TWO_PI / 4096.0);
+  let wave_phase =
+    (water_unsign_y(y) - (sy as F32) * (SMALL_SECTOR_SIZE as F32)
+      + water_unsign_x(x + WATER_X_OFFSET) - (sx as F32) * (SMALL_SECTOR_SIZE as F32))
+    * (TWO_PI / (SMALL_SECTOR_SIZE as F32)) + f_angle;
+  let wave = sin_f32(wave_phase);
+  let wind_factor = wind_clipped * 0.4 + 0.2;
+  mut_level += wave * wind_factor;
+  if !dont_check_z and (mut_level - z) > 3.0 {
+    return (false, 0.0);
+  }
+  (true, mut_level)
+}
+
+/// CWaterLevel::GetWaterLevelNoWaves.
+pub fn water_level_get_no_waves(&wl: &WaterLevel, x: F32, y: F32) -> Option[F32] {
+  let sx = water_to_small_x(x + WATER_X_OFFSET);
+  let sy = water_to_small_y(y);
+  if sx < +0 or sx >= (MAX_SMALL_SECTORS as I32) or sy < +0 or sy >= (MAX_SMALL_SECTORS as I32) {
+    return None();
+  }
+  let block = wl.fine_blocks.get(fine_index(sx as N32, sy as N32)).assume();
+  if block == NO_WATER { return None(); }
+  Some(wl.water_zs.get(block as N32).assume())
+}
+
+/// CWaterLevel::GetWaterWavesOnly(short x, short y).
+pub fn water_level_get_waves_only(x: N32, y: N32, timer_ms: N32, wind_clipped: F32) -> F32 {
+  let f_angle = ((timer_ms & 4095) as F32) * (TWO_PI / 4096.0);
+  let wind_factor = wind_clipped * 0.7 + 0.3;
+  let phase = (((4 * y + 4 * x) as F32) * (TWO_PI / (SMALL_SECTOR_SIZE as F32))) + f_angle;
+  sin_f32(phase) * wind_factor
+}
+
+/// CWaterLevel::GetWaterNormal (preserves reVC's missing X offset quirk).
+pub fn water_level_get_normal(x: F32, y: F32, timer_ms: N32, wind_clipped: F32) -> Vec3 {
+  let sx = water_to_small_x(x);
+  let sy = water_to_small_y(y);
+  let f_angle = ((timer_ms & 4095) as F32) * (TWO_PI / 4096.0);
+  let wind_factor = wind_clipped * 0.4 + 0.2;
+  let wave = (water_unsign_y(y) - (sy as F32) * (SMALL_SECTOR_SIZE as F32)
+    + water_unsign_x(x) - (sx as F32) * (SMALL_SECTOR_SIZE as F32))
+    * (TWO_PI / (SMALL_SECTOR_SIZE as F32)) + f_angle;
+  let dz = wind_factor * (TWO_PI / (SMALL_SECTOR_SIZE as F32)) * cos_f32(wave);
+  let va = vec3(1.0, 0.0, dz);
+  let vb = vec3(0.0, 1.0, dz);
+  vec3_normalize(vec3_cross(va, vb))
+}
+
+/// CWaterLevel::GetWaterDepth: level (no waves) minus ground level; missing
+/// ground defaults to -100.0 (reVC GetGroundLevel failure fallback).
+pub fn water_level_get_depth(
+  &wl: &WaterLevel,
+  pos: Vec3,
+  ground_z: Option[F32],
+) -> Option[(F32, F32, F32)] {
+  match water_level_get_no_waves(&wl, pos.x, pos.y) {
+    Some(level) {
+      let g = match ground_z { Some(g) { g } None() { -100.0 } };
+      Some((level - g, level, g))
+    }
+    None() { None() }
+  }
+}

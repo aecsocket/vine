@@ -1,0 +1,449 @@
+/// reVC `renderer/Rubbish.cpp` / `Rubbish.h` port.
+///
+/// Explicit `Rubbish` owns the 64 one-sheet particles and their three linked
+/// lists (empty/statics/movers), visibility fade, spawn-from-camera, wind
+/// animation, vehicle stir-up and a textured quad render pass.  Camera/world
+/// ground queries and frame/time inputs are provided through `RubbishWorld`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #librw::immediate::{im3d, Im3DVertex, IM3D_VERTEXUV};
+use #revc::renderer::sprite::{SpriteState, sprite_calc_screen_coors};
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length_sq_2d, vec3_dot,
+  sin_f32, cos_f32, atan2_f32, Mat4,
+};
+
+pub const NUM_RUBBISH_SHEETS: N32 = 64;
+pub const RUBBISH_MAX_DIST: F32 = 23.0;
+pub const RUBBISH_FADE_DIST: F32 = 20.0;
+pub const LIST_EMPTY: N32 = 0;
+pub const LIST_STATICS: N32 = 1;
+pub const LIST_MOVERS: N32 = 2;
+
+pub trait[W] RubbishWorld {
+  fn .rubbish_camera_pos(&self: &W) -> Vec3;
+  fn .rubbish_camera_orientation(&self: &W) -> F32;
+  fn .rubbish_frame_counter(&self: &W) -> N32;
+  fn .rubbish_time_step(&self: &W) -> F32;
+  fn .rubbish_find_ground_z(&self: &W, pos: Vec3) -> Option[F32];
+  fn .rubbish_is_no_rain_at(&self: &W, pos: Vec3) -> Bool;
+}
+
+pub struct* OneSheet(pub {
+  base_pos: Vec3,
+  animated_pos: Vec3,
+  target_z: F32,
+  state: N32,
+  animation_type: N32,
+  move_start: N32,
+  move_duration: N32,
+  anim_height: F32,
+  x_dist: F32,
+  y_dist: F32,
+  angle: F32,
+  is_visible: Bool,
+  target_is_visible: Bool,
+  next: I32,
+  prev: I32,
+  list_id: N32,
+});
+
+pub struct* Rubbish(pub {
+  sheets: Array[OneSheet],
+  head: Array[I32],
+  tail: Array[I32],
+  invisible: Bool,
+  visibility: N32,
+  rng_state: N32,
+});
+
+fn empty_sheet() -> OneSheet {
+  OneSheet({
+    base_pos: vec3(0.0, 0.0, 0.0),
+    animated_pos: vec3(0.0, 0.0, 0.0),
+    target_z: 0.0, state: 0, animation_type: 0,
+    move_start: 0, move_duration: 0, anim_height: 0.0,
+    x_dist: 0.0, y_dist: 0.0, angle: 0.0,
+    is_visible: false, target_is_visible: false,
+    next: -1, prev: -1, list_id: LIST_EMPTY,
+  })
+}
+
+pub fn rubbish_new() -> Rubbish {
+  let sheets: Array[OneSheet] = Array::new(NUM_RUBBISH_SHEETS, empty_sheet());
+  let head: Array[I32] = Array::new(3, -1);
+  let tail: Array[I32] = Array::new(3, -1);
+  Rubbish({
+    sheets, head, tail,
+    invisible: false,
+    visibility: 255,
+    rng_state: 0x0B0B0B0B,
+  })
+}
+
+fn rub_rand(&r: &Rubbish) -> N32 {
+  r.rng_state = r.rng_state * 1664525 + 1013904223;
+  (r.rng_state >> 16) & 0x7FFF
+}
+
+fn list_add(&r: &Rubbish, sheet_idx: N32, list_id: N32) {
+  let &s = r.sheets.at(sheet_idx).assume();
+  let tail = r.tail.get(list_id).assume();
+  s.list_id = list_id;
+  s.prev = tail;
+  s.next = -1;
+  if tail >= +0 {
+    let &t = r.sheets.at(tail as N32).assume();
+    t.next = sheet_idx as I32;
+  } else {
+    r.head.at(list_id).assume().* = sheet_idx as I32;
+  }
+  r.tail.at(list_id).assume().* = sheet_idx as I32;
+}
+
+fn list_remove(&r: &Rubbish, sheet_idx: N32) {
+  let &s = r.sheets.at(sheet_idx).assume();
+  let lid = s.list_id;
+  let prev = s.prev;
+  let next = s.next;
+  if prev >= +0 {
+    let &p = r.sheets.at(prev as N32).assume();
+    p.next = next;
+  } else {
+    r.head.at(lid).assume().* = next;
+  }
+  if next >= +0 {
+    let &n = r.sheets.at(next as N32).assume();
+    n.prev = prev;
+  } else {
+    r.tail.at(lid).assume().* = prev;
+  }
+  s.prev = -1;
+  s.next = -1;
+}
+
+/// CRubbish::Init.
+pub fn rubbish_init(&r: &Rubbish) {
+  let i = 0;
+  while i < 3 {
+    r.head.at(i).assume().* = -1;
+    r.tail.at(i).assume().* = -1;
+    i += 1;
+  }
+  i = 0;
+  while i < NUM_RUBBISH_SHEETS {
+    let &s = r.sheets.at(i).assume();
+    s.state = 0;
+    s.next = -1;
+    s.prev = -1;
+    list_add(&r, i, LIST_EMPTY);
+    i += 1;
+  }
+  r.visibility = 255;
+  r.invisible = false;
+}
+
+/// CRubbish::Shutdown.
+pub fn rubbish_shutdown(&r: &Rubbish) {
+  let i = 0;
+  while i < NUM_RUBBISH_SHEETS {
+    let &sh = r.sheets.at(i).assume();
+    sh.state = 0;
+    i += 1;
+  }
+}
+
+pub fn rubbish_set_visibility(&r: &Rubbish, visible: Bool) {
+  r.invisible = !visible;
+}
+
+fn anim_value(anim_type: N32, index: N32) -> F32 {
+  // aAnimations[3][34] rows 1 and 2; row 0 is all zeros.
+  if anim_type == 0 or anim_type > 2 { return 0.0; }
+  if index < 17 {
+    let xy_row1 = [0.0, 0.05, 0.12, 0.25, 0.42, 0.57, 0.68, 0.8, 0.86, 0.9, 0.93, 0.95, 0.96, 0.97, 0.98, 0.99, 1.0];
+    let xy_row2 = [0.0, 0.05, 0.12, 0.25, 0.42, 0.57, 0.68, 0.8, 0.95, 1.1, 1.15, 1.18, 1.15, 1.1, 1.05, 1.03, 1.0];
+    let arr = if anim_type == 1 { xy_row1 } else { xy_row2 };
+    return arr.get(index).assume();
+  }
+  let z_row = [0.15, 0.35, 0.6, 0.9, 1.2, 1.25, 1.3, 1.2, 1.1, 0.95, 0.8, 0.6, 0.45, 0.3, 0.2, 0.1, 0.0];
+  let zi = index - 17;
+  if zi < 17 { z_row.get(zi).assume() } else { 0.0 }
+}
+
+/// CRubbish::Update.
+pub fn rubbish_update[W; RubbishWorld[W]](&r: &Rubbish, &world: &W, timer_ms: N32, wind: F32) {
+  let cam_pos = world.rubbish_camera_pos();
+  let cam_orient = world.rubbish_camera_orientation();
+  let frame_counter = world.rubbish_frame_counter();
+  let time_step = world.rubbish_time_step();
+  if r.invisible {
+    r.visibility = if r.visibility > 5 { r.visibility - 5 } else { 0 };
+  } else {
+    r.visibility = if r.visibility + 5 < 255 { r.visibility + 5 } else { 255 };
+  }
+
+  // Spawn a new sheet into a free slot.
+  let empty_head = r.head.get(LIST_EMPTY).assume();
+  if empty_head >= +0 {
+    let idx = empty_head as N32;
+    let &s = r.sheets.at(idx).assume();
+    let spawn_dist = ((rub_rand(&r) & 0xFF) as F32) / 256.0 + RUBBISH_MAX_DIST;
+    let rr = rub_rand(&r);
+    let mut_angle = if (rr & 1) != 0 {
+      (((rub_rand(&r) & 0xFF) as F32) / 256.0) * 6.28
+    } else {
+      (((rr as I32) - +128) as F32) / 160.0 + cam_orient
+    };
+    let sx = cam_pos.x + spawn_dist * sin_f32(mut_angle);
+    let sy = cam_pos.y + spawn_dist * cos_f32(mut_angle);
+    match world.rubbish_find_ground_z(vec3(sx, sy, cam_pos.z)) {
+      Some(gz) {
+        s.base_pos = vec3(sx, sy, gz + 0.1);
+        s.angle = (((rub_rand(&r) & 0xFF) as F32) / 256.0) * 6.28;
+        s.state = 1;
+        s.is_visible = !world.rubbish_is_no_rain_at(s.base_pos);
+        list_remove(&r, idx);
+        list_add(&r, idx, LIST_STATICS);
+      }
+      None() { }
+    }
+  }
+
+  // Process movers animation.
+  let mut_cur = r.head.get(LIST_MOVERS).assume();
+  let guard = 0;
+  while mut_cur >= +0 and guard < 200 {
+    let idx = mut_cur as N32;
+    let &s = r.sheets.at(idx).assume();
+    let next = s.next;
+    let current_time = timer_ms - s.move_start;
+    if current_time < s.move_duration and s.move_duration > 0 {
+      let step = (16 * current_time / s.move_duration) as N32;
+      let step_time = s.move_duration / 16;
+      let step_s = ((current_time as I32) - ((step_time * step) as I32)) as F32 / (step_time as F32);
+      let t = (current_time as F32) / (s.move_duration as F32);
+      let fxy = anim_value(s.animation_type, step) * (1.0 - step_s)
+        + anim_value(s.animation_type, step + 1) * step_s;
+      let fz = anim_value(s.animation_type, step + 17) * (1.0 - step_s)
+        + anim_value(s.animation_type, step + 1 + 17) * step_s;
+      s.animated_pos = vec3(
+        s.base_pos.x + fxy * s.x_dist,
+        s.base_pos.y + fxy * s.y_dist,
+        (1.0 - t) * s.base_pos.z + t * s.target_z + fz * s.anim_height,
+      );
+      s.angle += time_step * 0.04;
+      if s.angle > 6.28 { s.angle -= 6.28; }
+    } else {
+      s.base_pos = vec3(s.base_pos.x + s.x_dist, s.base_pos.y + s.y_dist, s.target_z);
+      s.state = 1;
+      s.is_visible = s.target_is_visible;
+      list_remove(&r, idx);
+      list_add(&r, idx, LIST_STATICS);
+    }
+    mut_cur = next;
+  }
+
+  // Stir up a sheet by wind.
+  let freq: N32 = if wind < 0.1 { 31 }
+    else { if wind < 0.4 { 7 } else { if wind < 0.7 { 1 } else { 0 } } };
+  if (frame_counter & freq) == 0 {
+    let idx = (rub_rand(&r) % NUM_RUBBISH_SHEETS) as N32;
+    let &s = r.sheets.at(idx).assume();
+    if s.state == 1 {
+      s.move_start = timer_ms;
+      s.move_duration = (wind * 1500.0 + 1000.0) as N32;
+      s.anim_height = 0.2;
+      s.x_dist = 3.0 * wind;
+      s.y_dist = 3.0 * wind;
+      let tx = s.base_pos.x + s.x_dist;
+      let ty = s.base_pos.y + s.y_dist;
+      let tz = s.base_pos.z + 3.0;
+      match world.rubbish_find_ground_z(vec3(tx, ty, tz)) {
+        Some(gz) {
+          s.target_z = gz + 0.1;
+          s.target_is_visible = !world.rubbish_is_no_rain_at(vec3(tx, ty, s.target_z));
+          s.state = 2;
+          s.animation_type = 1;
+          list_remove(&r, idx);
+          list_add(&r, idx, LIST_MOVERS);
+        }
+        None() { }
+      }
+    }
+  }
+
+  // Remove sheets that are too far away (one 4-sheet group per frame).
+  let group = frame_counter % (NUM_RUBBISH_SHEETS / 4);
+  let first = group * 4;
+  let last = (group + 1) * 4;
+  let i = first;
+  while i < last {
+    let &s = r.sheets.at(i).assume();
+    if s.state == 1 {
+      let dist2 = vec3_length_sq_2d(vec3_sub(s.base_pos, cam_pos));
+      let lim = RUBBISH_MAX_DIST + 1.0;
+      if dist2 > lim * lim {
+        s.state = 0;
+        list_remove(&r, i);
+        list_add(&r, i, LIST_EMPTY);
+      }
+    }
+    i += 1;
+  }
+}
+
+/// CRubbish::StirUp: explicit vehicle state + ground lookup through world.
+pub fn rubbish_stir_up[W; RubbishWorld[W]](
+  &r: &Rubbish,
+  &world: &W,
+  vehicle_pos: Vec3,
+  move_speed: Vec3,
+  forward: Vec3,
+  right: Vec3,
+  bbox_max_x: F32,
+  bbox_max_y: F32,
+  random_seed: N32,
+  timer_ms: N32,
+) {
+  let frame_counter = world.rubbish_frame_counter();
+  if (frame_counter ^ (random_seed & 3)) == 0 { return; }
+  let cam_pos = world.rubbish_camera_pos();
+  if !(abs_f(vehicle_pos.x - cam_pos.x) < 20.0 and abs_f(vehicle_pos.y - cam_pos.y) < 20.0) {
+    return;
+  }
+  if !(abs_f(move_speed.x) > 0.05 or abs_f(move_speed.y) > 0.05) { return; }
+  let speed = (move_speed.x * move_speed.x + move_speed.y * move_speed.y).sqrt();
+  if !(speed > 0.05) { return; }
+  let moving_forward = (move_speed.x * forward.x + move_speed.y * forward.y) > 0.0;
+  let size_x = bbox_max_x;
+  let size_y = bbox_max_y;
+  let mut_cur = r.head.get(LIST_STATICS).assume();
+  let guard = 0;
+  while mut_cur >= +0 and guard < 200 {
+    let idx = mut_cur as N32;
+    let &s = r.sheets.at(idx).assume();
+    let next = s.next;
+    let car_to_sheet = vec3_sub(s.base_pos, vehicle_pos);
+    let dist_fwd = car_to_sheet.x * forward.x + car_to_sheet.y * forward.y;
+    let behind = (moving_forward and dist_fwd < -0.5 * size_y and dist_fwd > -1.5 * size_y)
+      or (!moving_forward and dist_fwd > 0.5 * size_y and dist_fwd < 1.5 * size_y);
+    if behind {
+      let dist_side_raw = car_to_sheet.x * right.x + car_to_sheet.y * right.y;
+      let dist_side = if dist_side_raw < 0.0 { -dist_side_raw } else { dist_side_raw };
+      if dist_side < 1.5 * size_x {
+        let speed_to_check = if dist_side < size_x { speed } else { speed * 0.5 };
+        if speed_to_check > 0.05 {
+          s.state = 2;
+          s.animation_type = if speed_to_check > 0.15 { 2 } else { 1 };
+          s.move_duration = 2000;
+          s.x_dist = move_speed.x;
+          s.y_dist = move_speed.y;
+          let dist = (s.x_dist * s.x_dist + s.y_dist * s.y_dist).sqrt();
+          let factor = if dist > 0.0 { 25.0 * speed / dist } else { 0.0 };
+          s.x_dist *= factor;
+          s.y_dist *= factor;
+          s.anim_height = 3.0 * speed;
+          s.move_start = timer_ms;
+          let tx = s.base_pos.x + s.x_dist;
+          let ty = s.base_pos.y + s.y_dist;
+          let tz = s.base_pos.z + 3.0;
+          match world.rubbish_find_ground_z(vec3(tx, ty, tz)) {
+            Some(gz) { s.target_z = gz + 0.1; }
+            None() { s.target_z = tz; }
+          }
+          list_remove(&r, idx);
+          list_add(&r, idx, LIST_MOVERS);
+        }
+      }
+    }
+    mut_cur = next;
+  }
+}
+
+fn abs_f(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+
+/// CRubbish::Render: builds quads for statics/movers and draws through im3d
+/// with caller-supplied texture using the sprite projection state/view.
+pub fn rubbish_render[B; RenderBackend[B]](
+  &r: &Rubbish,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  &st: &SpriteState,
+  view: Mat4,
+  camera_pos: Vec3,
+) -> N32 {
+  if r.visibility == 0 { return 0; }
+  dev.backend_bind_texture(Some(tex));
+  let old_zw = dev.backend_get_render_state(render::RS_ZWRITEENABLE);
+  let old_va = dev.backend_get_render_state(render::RS_VERTEXALPHA);
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, 0);
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+  let verts: Array[Im3DVertex] = Array::empty;
+  let idx: Array[N32] = Array::empty;
+  let drawn = 0;
+  let i = 0;
+  while i < NUM_RUBBISH_SHEETS {
+    let s = r.sheets.get(i).assume();
+    if s.state != 0 {
+      let mut_alpha: I32 = +100;
+      let mut_pos = s.base_pos;
+      if s.state == 1 {
+        if !s.is_visible { mut_alpha = +0; }
+      } else {
+        mut_pos = s.animated_pos;
+        if !s.is_visible or !s.target_is_visible {
+          let t = 0.5;
+          let f1 = if s.is_visible { 1.0 - t } else { 0.0 };
+          let f2 = if s.target_is_visible { t } else { 0.0 };
+          mut_alpha = (100.0 * (f1 + f2)) as I32;
+        }
+      }
+      let cam_dist = vec3_length_sq_2d(vec3_sub(mut_pos, camera_pos)).sqrt();
+      if cam_dist < RUBBISH_MAX_DIST and mut_alpha > +0 {
+        if cam_dist >= RUBBISH_FADE_DIST {
+          mut_alpha = mut_alpha - ((mut_alpha as F32) * (cam_dist - RUBBISH_FADE_DIST)
+            / (RUBBISH_MAX_DIST - RUBBISH_FADE_DIST)) as I32;
+        }
+        let final_a = ((r.visibility as I32) * mut_alpha) / +256;
+        let vx1 = 0.9 * sin_f32(s.angle);
+        let vy1 = 0.9 * cos_f32(s.angle);
+        let vx2 = 0.3 * cos_f32(s.angle);
+        let vy2 = -0.3 * sin_f32(s.angle);
+        let p0 = vec3(mut_pos.x + vx1 + vx2, mut_pos.y + vy1 + vy2, mut_pos.z);
+        let p1 = vec3(mut_pos.x + vx1 - vx2, mut_pos.y + vy1 - vy2, mut_pos.z);
+        let p2 = vec3(mut_pos.x - vx1 + vx2, mut_pos.y - vy1 + vy2, mut_pos.z);
+        let p3 = vec3(mut_pos.x - vx1 - vx2, mut_pos.y - vy1 - vy2, mut_pos.z);
+        let (ok0, q0, _w0, _h0) = sprite_calc_screen_coors(&st, p0, view, true);
+        let (ok1, q1, _w1, _h1) = sprite_calc_screen_coors(&st, p1, view, true);
+        let (ok2, q2, _w2, _h2) = sprite_calc_screen_coors(&st, p2, view, true);
+        let (ok3, q3, _w3, _h3) = sprite_calc_screen_coors(&st, p3, view, true);
+        if ok0 and ok1 and ok2 and ok3 {
+          let base = verts.len();
+          let c = render::rgba(255, 255, 255, final_a as N32);
+          verts.push_back(Im3DVertex::new(render::V3::new(q0.x, q0.y, q0.z), render::V3::new(0.0, 0.0, 1.0), c, 0.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(q1.x, q1.y, q1.z), render::V3::new(0.0, 0.0, 1.0), c, 1.0, 0.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(q2.x, q2.y, q2.z), render::V3::new(0.0, 0.0, 1.0), c, 0.0, 1.0));
+          verts.push_back(Im3DVertex::new(render::V3::new(q3.x, q3.y, q3.z), render::V3::new(0.0, 0.0, 1.0), c, 1.0, 1.0));
+          idx.push_back(base); idx.push_back(base + 1); idx.push_back(base + 2);
+          idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+        }
+      }
+    }
+    i += 1;
+  }
+  if verts.len() > 0 {
+    let attrib = im3d::transform(&dev, &verts, render::M4::identity(), IM3D_VERTEXUV);
+    let lights = render::LightSet::empty();
+    let _ = im3d::render_indexed_primitive(&dev, &color, &depth, &stencil, &attrib, render::PRIM_TRILIST, &idx, &lights);
+    im3d::end(&attrib);
+  }
+  dev.backend_set_render_state(render::RS_ZWRITEENABLE, if old_zw != 0 { 1 } else { 0 });
+  dev.backend_set_render_state(render::RS_VERTEXALPHA, if old_va != 0 { 1 } else { 0 });
+  drawn + verts.len() / 4
+}

@@ -1,0 +1,849 @@
+/// reVC `renderer/Shadows.cpp` / `Shadows.h` port (pools, store, fade, render).
+///
+/// Global shadow pools (`asShadowsStored`, `aStaticShadows`,
+/// `aPermanentShadows`, `aPolyBunches`) become explicit `Shadows` state.
+/// Raw `RwTexture*` handles become integer `texture_id`s (`-1` nil), with a
+/// caller-supplied texture used for the render pass.  Entity/collision-driven
+/// shadow polygon generation (`CastShadowEntity*`, `StoreShadowForVehicle/
+/// Ped/Tree/Pole`) is deferred to the world/entity integration layer; the
+/// store/fade/update/render state machines are ported faithfully.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #librw::render;
+use #librw::render::backend::RenderBackend;
+use #revc::math::{
+  Vec3, vec3, vec3_sub, vec3_length_sq_2d, mat4_transform_point, Mat4,
+  mat4_identity, sin_f32, cos_f32, atan2_f32,
+};
+use #revc::renderer::draw::{draw_sprite_rotated, draw_textured_quad_pts};
+
+pub const MAX_STOREDSHADOWS: N32 = 48;
+pub const MAX_POLYBUNCHES: N32 = 380;
+pub const MAX_STATICSHADOWS: N32 = 48;
+pub const MAX_PERMAMENTSHADOWS: N32 = 48;
+pub const SHADOW_BUNCH_VERTS: N32 = 7;
+
+pub const SHADOWTYPE_NONE: N32 = 0;
+pub const SHADOWTYPE_DARK: N32 = 1;
+pub const SHADOWTYPE_ADDITIVE: N32 = 2;
+pub const SHADOWTYPE_INVCOLOR: N32 = 3;
+
+pub const SHADOWTEX_NONE: N32 = 0;
+pub const SHADOWTEX_CAR: N32 = 1;
+pub const SHADOWTEX_PED: N32 = 2;
+pub const SHADOWTEX_EXPLOSION: N32 = 3;
+pub const SHADOWTEX_HELI: N32 = 4;
+pub const SHADOWTEX_HEADLIGHTS: N32 = 5;
+pub const SHADOWTEX_BLOOD: N32 = 6;
+
+pub const VEH_SHD_TYPE_CAR: N32 = 0;
+pub const VEH_SHD_TYPE_BIKE: N32 = 1;
+pub const VEH_SHD_TYPE_HELI: N32 = 2;
+pub const VEH_SHD_TYPE_SEAPLANE: N32 = 3;
+pub const VEH_SHD_TYPE_RCPLANE: N32 = 4;
+
+/// Result of CShadows::CalcPedShadowValues (six out-params in reVC).
+pub struct* PedShadowValues(pub {
+  front_x: F32,
+  front_y: F32,
+  side_x: F32,
+  side_y: F32,
+  displacement_x: F32,
+  displacement_y: F32,
+});
+
+pub struct* StoredShadow(pub {
+  pos: Vec3,
+  front_x: F32,
+  front_y: F32,
+  side_x: F32,
+  side_y: F32,
+  z_distance: F32,
+  scale: F32,
+  texture_id: I32,
+  cutscene_shadow: I32,
+  intensity: I32,
+  shadow_type: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+  draw_on_water: Bool,
+  rendered: Bool,
+  draw_on_buildings: Bool,
+});
+
+pub struct* PolyBunch(pub {
+  verts: Array[Vec3],
+  next: I32,
+  num_verts: N32,
+  u: Array[N32],
+  v: Array[N32],
+});
+
+pub struct* StaticShadow(pub {
+  id: N32,
+  poly_bunch: I32,
+  time_created: N32,
+  pos: Vec3,
+  front_x: F32,
+  front_y: F32,
+  side_x: F32,
+  side_y: F32,
+  z_distance: F32,
+  scale: F32,
+  texture_id: I32,
+  intensity: I32,
+  shadow_type: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+  just_created: Bool,
+  rendered: Bool,
+  temp: Bool,
+});
+
+pub struct* PermanentShadow(pub {
+  pos: Vec3,
+  front_x: F32,
+  front_y: F32,
+  side_x: F32,
+  side_y: F32,
+  z_distance: F32,
+  scale: F32,
+  time_created: N32,
+  life_time: N32,
+  texture_id: I32,
+  intensity: I32,
+  shadow_type: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+});
+
+pub struct* Shadows(pub {
+  stored_to_be_rendered: N32,
+  stored: Array[StoredShadow],
+  poly_bunches: Array[PolyBunch],
+  empty_bunch_head: I32,
+  static_shadows: Array[StaticShadow],
+  permanent_shadows: Array[PermanentShadow],
+});
+
+fn empty_stored() -> StoredShadow {
+  StoredShadow({
+    pos: vec3(0.0, 0.0, 0.0), front_x: 0.0, front_y: 0.0, side_x: 0.0, side_y: 0.0,
+    z_distance: 0.0, scale: 1.0, texture_id: -1, cutscene_shadow: -1,
+    intensity: +0, shadow_type: SHADOWTYPE_NONE, red: 0, green: 0, blue: 0,
+    draw_on_water: false, rendered: false, draw_on_buildings: false,
+  })
+}
+
+fn empty_bunch() -> PolyBunch {
+  let verts: Array[Vec3] = Array::new(SHADOW_BUNCH_VERTS, vec3(0.0, 0.0, 0.0));
+  let u: Array[N32] = Array::new(SHADOW_BUNCH_VERTS, 0);
+  let v: Array[N32] = Array::new(SHADOW_BUNCH_VERTS, 0);
+  PolyBunch({ verts, next: -1, num_verts: 0, u, v })
+}
+
+fn empty_static() -> StaticShadow {
+  StaticShadow({
+    id: 0, poly_bunch: -1, time_created: 0, pos: vec3(0.0, 0.0, 0.0),
+    front_x: 0.0, front_y: 0.0, side_x: 0.0, side_y: 0.0,
+    z_distance: 0.0, scale: 1.0, texture_id: -1, intensity: +0,
+    shadow_type: SHADOWTYPE_NONE, red: 0, green: 0, blue: 0,
+    just_created: false, rendered: false, temp: false,
+  })
+}
+
+fn empty_permanent() -> PermanentShadow {
+  PermanentShadow({
+    pos: vec3(0.0, 0.0, 0.0), front_x: 0.0, front_y: 0.0, side_x: 0.0, side_y: 0.0,
+    z_distance: 0.0, scale: 1.0, time_created: 0, life_time: 0, texture_id: -1,
+    intensity: +0, shadow_type: SHADOWTYPE_NONE, red: 0, green: 0, blue: 0,
+  })
+}
+
+/// CShadows::Init: zero all static/permanent slots and link empty bunch list.
+pub fn shadows_new() -> Shadows {
+  let stored: Array[StoredShadow] = Array::new(MAX_STOREDSHADOWS, empty_stored());
+  let bunches: Array[PolyBunch] = Array::new(MAX_POLYBUNCHES, empty_bunch());
+  let statics: Array[StaticShadow] = Array::new(MAX_STATICSHADOWS, empty_static());
+  let perms: Array[PermanentShadow] = Array::new(MAX_PERMAMENTSHADOWS, empty_permanent());
+  let s = Shadows({
+    stored_to_be_rendered: 0,
+    stored,
+    poly_bunches: bunches,
+    empty_bunch_head: +0,
+    static_shadows: statics,
+    permanent_shadows: perms,
+  });
+  let i = 0;
+  while i < MAX_POLYBUNCHES {
+    let next: I32 = if i == MAX_POLYBUNCHES - 1 { -1 } else { (i + 1) as I32 };
+    let &pb = s.poly_bunches.at(i).assume();
+    pb.next = next;
+    i += 1;
+  }
+  s
+}
+
+/// CShadows::Init (re-initialisation on existing state).
+pub fn shadows_init(&s: &Shadows) {
+  s.stored_to_be_rendered = 0;
+  let i = 0;
+  while i < MAX_STATICSHADOWS {
+    let &ss = s.static_shadows.at(i).assume();
+    ss.id = 0;
+    ss.poly_bunch = -1;
+    ss.just_created = false;
+    ss.rendered = false;
+    i += 1;
+  }
+  i = 0;
+  while i < MAX_POLYBUNCHES {
+    let next: I32 = if i == MAX_POLYBUNCHES - 1 { -1 } else { (i + 1) as I32 };
+    let &pb = s.poly_bunches.at(i).assume();
+    pb.next = next;
+    i += 1;
+  }
+  s.empty_bunch_head = +0;
+  i = 0;
+  while i < MAX_PERMAMENTSHADOWS {
+    let &ps = s.permanent_shadows.at(i).assume();
+    ps.shadow_type = SHADOWTYPE_NONE;
+    i += 1;
+  }
+}
+
+/// CShadows::Shutdown (texture handles owned by caller; pools reset).
+pub fn shadows_shutdown(&s: &Shadows) {
+  s.stored_to_be_rendered = 0;
+  let i = 0;
+  while i < MAX_STATICSHADOWS {
+    let &ss = s.static_shadows.at(i).assume();
+    ss.id = 0;
+    ss.poly_bunch = -1;
+    i += 1;
+  }
+  i = 0;
+  while i < MAX_PERMAMENTSHADOWS {
+    let &ps = s.permanent_shadows.at(i).assume();
+    ps.shadow_type = SHADOWTYPE_NONE;
+    i += 1;
+  }
+}
+
+/// CShadows::AddPermanentShadow: first free slot (m_nType == NONE).
+pub fn shadows_add_permanent_shadow(
+  &s: &Shadows,
+  shadow_type: N32,
+  texture_id: I32,
+  pos: Vec3,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity: I32,
+  red: N32, green: N32, blue: N32,
+  z_distance: F32,
+  time_ms: N32,
+  life_time: N32,
+  scale: F32,
+) {
+  let slot = 0;
+  while slot < MAX_PERMAMENTSHADOWS
+    and s.permanent_shadows.get(slot).assume().shadow_type != SHADOWTYPE_NONE {
+    slot += 1;
+  }
+  if slot < MAX_PERMAMENTSHADOWS {
+    let &p = s.permanent_shadows.at(slot).assume();
+    p.shadow_type = shadow_type;
+    p.texture_id = texture_id;
+    p.pos = pos;
+    p.front_x = front_x;
+    p.front_y = front_y;
+    p.side_x = side_x;
+    p.side_y = side_y;
+    p.intensity = intensity;
+    p.red = red;
+    p.green = green;
+    p.blue = blue;
+    p.z_distance = z_distance;
+    p.life_time = life_time;
+    p.time_created = time_ms;
+    p.scale = scale;
+  }
+}
+
+fn static_shadow_free(&s: &Shadows, slot: N32) {
+  let &ss = s.static_shadows.at(slot).assume();
+  if ss.poly_bunch >= +0 {
+    let bunch_idx = ss.poly_bunch as N32;
+    let &b = s.poly_bunches.at(bunch_idx).assume();
+    b.next = s.empty_bunch_head;
+    s.empty_bunch_head = ss.poly_bunch;
+  }
+  ss.poly_bunch = -1;
+  ss.id = 0;
+}
+
+/// CShadows::StoreStaticShadow.  `cam_pos` replaces TheCamera.GetPosition().
+/// Newly allocated slots require shadow polygon generation from world entity
+/// collision, which is not part of this renderer-only port; the function
+/// faithfully returns `poly_bunch >= 0` (false for new slots until an
+/// integration layer supplies polys through `shadows_set_static_poly_bunch`).
+pub fn shadows_store_static_shadow(
+  &s: &Shadows,
+  id: N32,
+  shadow_type: N32,
+  texture_id: I32,
+  pos: Vec3,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity_in: I32,
+  red_in: N32, green_in: N32, blue_in: N32,
+  z_distance: F32,
+  scale: F32,
+  draw_distance: F32,
+  temp_shadow: Bool,
+  up_distance: F32,
+  cam_pos: Vec3,
+  time_ms: N32,
+) -> Bool {
+  let dist_sq = vec3_length_sq_2d(vec3_sub(pos, cam_pos));
+  if draw_distance * draw_distance > dist_sq or draw_distance == 0.0 {
+    let mut_intensity = intensity_in;
+    let mut_red = red_in;
+    let mut_green = green_in;
+    let mut_blue = blue_in;
+    if draw_distance != 0.0 {
+      let dist = dist_sq.sqrt();
+      if dist >= draw_distance * (1.0 - 0.25) {
+        let mult = 1.0 - (4.0 / draw_distance) * (dist - draw_distance * (1.0 - 0.25));
+        mut_intensity = (mut_intensity as F32 * mult) as I32;
+        mut_red = (mut_red as F32 * mult) as N32;
+        mut_green = (mut_green as F32 * mult) as N32;
+        mut_blue = (mut_blue as F32 * mult) as N32;
+      }
+    }
+    let slot = 0;
+    while slot < MAX_STATICSHADOWS {
+      let &ss = s.static_shadows.at(slot).assume();
+      if id == ss.id and ss.poly_bunch >= +0 { break; }
+      slot += 1;
+    }
+    if slot < MAX_STATICSHADOWS {
+      let &ss = s.static_shadows.at(slot).assume();
+      let dx = pos.x - ss.pos.x;
+      let dy = pos.y - ss.pos.y;
+      let dz = pos.z - ss.pos.z;
+      let adx = if dx < 0.0 { -dx } else { dx };
+      let ady = if dy < 0.0 { -dy } else { dy };
+      let adz = if dz < 0.0 { -dz } else { dz };
+      if adx < up_distance and ady < up_distance {
+        ss.just_created = true;
+        ss.shadow_type = shadow_type;
+        ss.texture_id = texture_id;
+        ss.intensity = mut_intensity;
+        ss.red = mut_red;
+        ss.green = mut_green;
+        ss.blue = mut_blue;
+        ss.z_distance = z_distance;
+        ss.scale = scale;
+        ss.temp = temp_shadow;
+        ss.time_created = time_ms;
+        return true;
+      } else {
+        if adx < 0.05 and ady < 0.05 and adz < 2.0
+          and front_x == ss.front_x and front_y == ss.front_y
+          and side_x == ss.side_x and side_y == ss.side_y {
+          ss.just_created = true;
+          ss.shadow_type = shadow_type;
+          ss.texture_id = texture_id;
+          ss.intensity = mut_intensity;
+          ss.red = mut_red;
+          ss.green = mut_green;
+          ss.blue = mut_blue;
+          ss.z_distance = z_distance;
+          ss.scale = scale;
+          ss.temp = temp_shadow;
+          ss.time_created = time_ms;
+          return true;
+        } else {
+          static_shadow_free(&s, slot);
+          ss.id = id;
+          ss.shadow_type = shadow_type;
+          ss.texture_id = texture_id;
+          ss.intensity = mut_intensity;
+          ss.red = mut_red;
+          ss.green = mut_green;
+          ss.blue = mut_blue;
+          ss.z_distance = z_distance;
+          ss.scale = scale;
+          ss.pos = pos;
+          ss.front_x = front_x;
+          ss.front_y = front_y;
+          ss.side_x = side_x;
+          ss.side_y = side_y;
+          ss.just_created = true;
+          ss.temp = temp_shadow;
+          ss.time_created = time_ms;
+          return ss.poly_bunch >= +0;
+        }
+      }
+    } else {
+      let slot2 = 0;
+      while slot2 < MAX_STATICSHADOWS and s.static_shadows.get(slot2).assume().poly_bunch >= +0 {
+        slot2 += 1;
+      }
+      if slot2 != MAX_STATICSHADOWS {
+        let &ss = s.static_shadows.at(slot2).assume();
+        ss.id = id;
+        ss.shadow_type = shadow_type;
+        ss.texture_id = texture_id;
+        ss.intensity = mut_intensity;
+        ss.red = mut_red;
+        ss.green = mut_green;
+        ss.blue = mut_blue;
+        ss.z_distance = z_distance;
+        ss.scale = scale;
+        ss.pos = pos;
+        ss.front_x = front_x;
+        ss.front_y = front_y;
+        ss.side_x = side_x;
+        ss.side_y = side_y;
+        ss.just_created = true;
+        ss.temp = temp_shadow;
+        ss.time_created = time_ms;
+        return ss.poly_bunch >= +0;
+      }
+    }
+  }
+  true
+}
+
+/// Integration hook: assign a generated poly bunch (from a caller-side
+/// world/collision cast) to a static shadow slot so StoreStaticShadow returns
+/// true.  Returns false if slot/bunch are out of range.
+pub fn shadows_set_static_poly_bunch(&s: &Shadows, slot: N32, bunch: I32) -> Bool {
+  if slot >= MAX_STATICSHADOWS { return false; }
+  if bunch >= (MAX_POLYBUNCHES as I32) { return false; }
+  let &ss = s.static_shadows.at(slot).assume();
+  ss.poly_bunch = bunch;
+  true
+}
+
+/// CShadows::StoreShadowToBeRendered (texture-type overload).  Texture ids
+/// are caller-assigned handles for the particle TXD sprites.
+pub fn shadows_store_shadow_texture(
+  &s: &Shadows,
+  shadow_texture: N32,
+  pos: Vec3,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity: I32,
+  red: N32, green: N32, blue: N32,
+) {
+  when {
+    shadow_texture == SHADOWTEX_NONE { }
+    shadow_texture == SHADOWTEX_CAR {
+      shadows_store_shadow(&s, SHADOWTYPE_DARK, +0, pos, front_x, front_y, side_x, side_y,
+        intensity, red, green, blue, 15.0, false, 1.0, -1, false);
+    }
+    shadow_texture == SHADOWTEX_PED {
+      shadows_store_shadow(&s, SHADOWTYPE_DARK, +1, pos, front_x, front_y, side_x, side_y,
+        intensity, red, green, blue, 15.0, false, 1.0, -1, false);
+    }
+    shadow_texture == SHADOWTEX_EXPLOSION {
+      shadows_store_shadow(&s, SHADOWTYPE_ADDITIVE, +2, pos, front_x, front_y, side_x, side_y,
+        intensity, red, green, blue, 15.0, false, 1.0, -1, false);
+    }
+    shadow_texture == SHADOWTEX_HELI {
+      shadows_store_shadow(&s, SHADOWTYPE_DARK, +3, pos, front_x, front_y, side_x, side_y,
+        intensity, red, green, blue, 15.0, false, 1.0, -1, false);
+    }
+    shadow_texture == SHADOWTEX_HEADLIGHTS {
+      shadows_store_shadow(&s, SHADOWTYPE_ADDITIVE, +4, pos, front_x, front_y, side_x, side_y,
+        intensity, red, green, blue, 15.0, false, 1.0, -1, false);
+    }
+    shadow_texture == SHADOWTEX_BLOOD {
+      shadows_store_shadow(&s, SHADOWTYPE_DARK, +5, pos, front_x, front_y, side_x, side_y,
+        intensity, red, 150, 0, 15.0, false, 1.0, -1, false);
+    }
+    _ { }
+  }
+}
+
+/// CShadows::StoreShadowToBeRendered (full overload).
+pub fn shadows_store_shadow(
+  &s: &Shadows,
+  shadow_type: N32,
+  texture_id: I32,
+  pos: Vec3,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity: I32,
+  red: N32, green: N32, blue: N32,
+  z_distance: F32,
+  draw_on_water: Bool,
+  scale: F32,
+  cutscene_shadow: I32,
+  draw_on_buildings: Bool,
+) {
+  if s.stored_to_be_rendered < MAX_STOREDSHADOWS {
+    let &sh = s.stored.at(s.stored_to_be_rendered).assume();
+    sh.shadow_type = shadow_type;
+    sh.texture_id = texture_id;
+    sh.pos = pos;
+    sh.front_x = front_x;
+    sh.front_y = front_y;
+    sh.side_x = side_x;
+    sh.side_y = side_y;
+    sh.intensity = intensity;
+    sh.red = red;
+    sh.green = green;
+    sh.blue = blue;
+    sh.z_distance = z_distance;
+    sh.draw_on_water = draw_on_water;
+    sh.draw_on_buildings = draw_on_buildings;
+    sh.scale = scale;
+    sh.cutscene_shadow = cutscene_shadow;
+    s.stored_to_be_rendered += 1;
+  }
+}
+
+/// CShadows::StoreShadowForPed using explicit ped position + timecycle
+/// shadow vectors (displacement already applied to `pos` by caller or here).
+pub fn shadows_store_shadow_for_ped(
+  &s: &Shadows,
+  ped_pos: Vec3,
+  displacement_x: F32,
+  displacement_y: F32,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity: I32,
+) {
+  let p = vec3(ped_pos.x + displacement_x, ped_pos.y + displacement_y, ped_pos.z);
+  shadows_store_shadow(&s, SHADOWTYPE_DARK, +1, p, front_x, front_y, side_x, side_y,
+    intensity, 0, 0, 0, 15.0, false, 1.0, -1, false);
+}
+
+/// CShadows::StoreShadowForPole (pole geometry -> rectangular shadow).
+pub fn shadows_store_shadow_for_pole(
+  &s: &Shadows,
+  pole_pos: Vec3,
+  offset_x: F32, offset_y: F32, offset_z: F32,
+  pole_height: F32, pole_width: F32,
+  id: N32,
+  shadow_strength: I32,
+  cam_pos: Vec3,
+  time_ms: N32,
+) {
+  let p = vec3(pole_pos.x + offset_x, pole_pos.y + offset_y, pole_pos.z + offset_z);
+  let _ = shadows_store_static_shadow(
+    &s, id, SHADOWTYPE_DARK, +6, p,
+    pole_width * 0.5, 0.0, 0.0, pole_width * 0.5,
+    shadow_strength, 0, 0, 0, 0.0, 1.0, 40.0, false, 0.05,
+    cam_pos, time_ms,
+  );
+  let _ = pole_height;
+}
+
+/// CShadows::SetRenderModeForShadowType: applies reVC blend state mapping.
+pub fn shadows_set_render_mode_for_shadow_type[B; RenderBackend[B]](&dev: &B, shadow_type: N32) {
+  when {
+    shadow_type == SHADOWTYPE_DARK {
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+      dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+    }
+    shadow_type == SHADOWTYPE_ADDITIVE {
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_ONE);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ONE);
+      dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+    }
+    shadow_type == SHADOWTYPE_INVCOLOR {
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_INVDESTCOLOR);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_ZERO);
+      dev.backend_set_render_state(render::RS_VERTEXALPHA, 1);
+    }
+    _ {
+      dev.backend_set_render_state(render::RS_SRCBLEND, render::BLEND_SRCALPHA);
+      dev.backend_set_render_state(render::RS_DESTBLEND, render::BLEND_INVSRCALPHA);
+    }
+  }
+}
+
+/// CShadows::UpdateStaticShadows: frees stale static shadows (temp lifetime
+/// 5000ms) and clears just_created.
+pub fn shadows_update_static_shadows(&s: &Shadows, time_ms: N32) {
+  let i = 0;
+  while i < MAX_STATICSHADOWS {
+    let &ss = s.static_shadows.at(i).assume();
+    if ss.poly_bunch >= +0 and !ss.just_created
+      and (!ss.temp or time_ms > ss.time_created + 5000) {
+      static_shadow_free(&s, i);
+    }
+    ss.just_created = false;
+    i += 1;
+  }
+}
+
+/// CShadows::UpdatePermanentShadows: fades last quarter of lifetime into a
+/// static shadow store, clearing expired slots.
+pub fn shadows_update_permanent_shadows(&s: &Shadows, time_ms: N32, cam_pos: Vec3) {
+  let i = 0;
+  while i < MAX_PERMAMENTSHADOWS {
+    let &p = s.permanent_shadows.at(i).assume();
+    if p.shadow_type != SHADOWTYPE_NONE {
+      let passed = time_ms - p.time_created;
+      if passed >= p.life_time {
+        p.shadow_type = SHADOWTYPE_NONE;
+      } else {
+        let ok = false;
+        if passed >= (p.life_time * 3 / 4) {
+          let mult = 1.0 - (passed as F32 - (p.life_time * 3 / 4) as F32)
+            / ((p.life_time / 4) as F32);
+          ok = shadows_store_static_shadow(
+            &s, 0x80000000 | i, p.shadow_type, p.texture_id, p.pos,
+            p.front_x, p.front_y, p.side_x, p.side_y,
+            (p.intensity as F32 * mult) as I32,
+            (p.red as F32 * mult) as N32,
+            (p.green as F32 * mult) as N32,
+            (p.blue as F32 * mult) as N32,
+            p.z_distance, 1.0, 40.0, false, 0.0, cam_pos, time_ms,
+          );
+        } else {
+          ok = shadows_store_static_shadow(
+            &s, 0x80000000 | i, p.shadow_type, p.texture_id, p.pos,
+            p.front_x, p.front_y, p.side_x, p.side_y,
+            p.intensity, p.red, p.green, p.blue,
+            p.z_distance, 1.0, 40.0, false, 0.0, cam_pos, time_ms,
+          );
+        }
+        if !ok { p.shadow_type = SHADOWTYPE_NONE; }
+      }
+    }
+    i += 1;
+  }
+}
+
+/// CShadows::TidyUpShadows: reset stored shadow render count.
+pub fn shadows_tidy_up(&s: &Shadows) {
+  s.stored_to_be_rendered = 0;
+}
+
+/// CShadows::CalcPedShadowValues exact scalar port.
+pub fn shadows_calc_ped_shadow_values(light_dir: Vec3) -> PedShadowValues {
+  let front_x = -light_dir.x;
+  let front_y = -light_dir.y;
+  let dist = (front_y * front_y + front_x * front_x).sqrt();
+  let mult = (dist + 1.0) / dist;
+  let front_x2 = front_x * mult;
+  let front_y2 = front_y * mult;
+  let side_x = -light_dir.y / dist;
+  let side_y = light_dir.x / dist;
+  let disp_x = -light_dir.x;
+  let disp_y = -light_dir.y;
+  PedShadowValues({
+    front_x: front_x2 / 2.0,
+    front_y: front_y2 / 2.0,
+    side_x: side_x / 2.0,
+    side_y: side_y / 2.0,
+    displacement_x: disp_x / 2.0,
+    displacement_y: disp_y / 2.0,
+  })
+}
+
+/// Explicit view parameters for the renderer-only shadow pass.
+pub struct* ShadowView(pub {
+  view: Mat4,
+  screen_w: F32,
+  screen_h: F32,
+  near_z: F32,
+  focal: F32,
+});
+
+pub fn shadow_view_new(view: Mat4, screen_w: F32, screen_h: F32, near_z: F32, focal: F32) -> ShadowView {
+  ShadowView({ view, screen_w, screen_h, near_z, focal })
+}
+
+fn project_shadow_point(&v: &ShadowView, p: Vec3) -> Option[Vec3] {
+  let q = mat4_transform_point(&v.view, p);
+  if q.z <= v.near_z { return None(); }
+  let recip = 1.0 / q.z;
+  let sx = v.screen_w * 0.5 + q.x * recip * v.screen_h * 0.5;
+  let sy = v.screen_h * 0.5 - q.y * recip * v.screen_h * 0.5;
+  Some(vec3(sx, sy, q.z))
+}
+
+/// CShadows::RenderStoredShadows render pass: projects each stored shadow's
+/// oriented quad into screen space and draws it with the caller-supplied
+/// texture through RenderBackend immediate mode.  Per-shadow texture handle
+/// lookup is deferred; `texture_id` is still preserved on every record.
+pub fn shadows_render_stored[B; RenderBackend[B]](
+  &s: &Shadows,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  &v: &ShadowView,
+) -> N32 {
+  let drawn = 0;
+  let i = 0;
+  while i < s.stored_to_be_rendered {
+    let &sh = s.stored.at(i).assume();
+    if sh.shadow_type != SHADOWTYPE_NONE {
+      let fx = sh.front_x * sh.scale;
+      let fy = sh.front_y * sh.scale;
+      let sx = sh.side_x * sh.scale;
+      let sy = sh.side_y * sh.scale;
+      let p = sh.pos;
+      let c0 = vec3(p.x - fx - sx, p.y - fy - sy, p.z);
+      let c1 = vec3(p.x + fx - sx, p.y + fy - sy, p.z);
+      let c2 = vec3(p.x + fx + sx, p.y + fy + sy, p.z);
+      let c3 = vec3(p.x - fx + sx, p.y - fy + sy, p.z);
+      match project_shadow_point(&v, c0) {
+        Some(q0) {
+          match project_shadow_point(&v, c1) {
+            Some(q1) {
+              match project_shadow_point(&v, c2) {
+                Some(q2) {
+                  match project_shadow_point(&v, c3) {
+                    Some(q3) {
+                      let alpha = if sh.intensity < +0 { +0 }
+                        else { if sh.intensity > +255 { +255 } else { sh.intensity } };
+                      let col = render::rgba(sh.red, sh.green, sh.blue, alpha as N32);
+                      draw_textured_quad_pts(
+                        &dev, &color, &depth, &stencil, &tex,
+                        q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y,
+                        0.0, 0.0, 1.0, 1.0, col,
+                      );
+                      drawn += 1;
+                    }
+                    None() { }
+                  }
+                }
+                None() { }
+              }
+            }
+            None() { }
+          }
+        }
+        None() { }
+      }
+    }
+    i += 1;
+  }
+  drawn
+}
+
+/// CShadows::RenderStaticShadows render pass (projected quads).
+pub fn shadows_render_static[B; RenderBackend[B]](
+  &s: &Shadows,
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  &v: &ShadowView,
+) -> N32 {
+  let drawn = 0;
+  let i = 0;
+  while i < MAX_STATICSHADOWS {
+    let &ss = s.static_shadows.at(i).assume();
+    if ss.poly_bunch >= +0 and !ss.rendered {
+      let fx = ss.front_x * ss.scale;
+      let fy = ss.front_y * ss.scale;
+      let sx = ss.side_x * ss.scale;
+      let sy = ss.side_y * ss.scale;
+      let p = ss.pos;
+      let c0 = vec3(p.x - fx - sx, p.y - fy - sy, p.z);
+      let c1 = vec3(p.x + fx - sx, p.y + fy - sy, p.z);
+      let c2 = vec3(p.x + fx + sx, p.y + fy + sy, p.z);
+      let c3 = vec3(p.x - fx + sx, p.y - fy + sy, p.z);
+      match project_shadow_point(&v, c0) {
+        Some(q0) {
+          match project_shadow_point(&v, c1) {
+            Some(q1) {
+              match project_shadow_point(&v, c2) {
+                Some(q2) {
+                  match project_shadow_point(&v, c3) {
+                    Some(q3) {
+                      let alpha = if ss.intensity < +0 { +0 }
+                        else { if ss.intensity > +255 { +255 } else { ss.intensity } };
+                      draw_textured_quad_pts(
+                        &dev, &color, &depth, &stencil, &tex,
+                        q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y,
+                        0.0, 0.0, 1.0, 1.0,
+                        render::rgba(ss.red, ss.green, ss.blue, alpha as N32),
+                      );
+                      drawn += 1;
+                    }
+                    None() { }
+                  }
+                }
+                None() { }
+              }
+            }
+            None() { }
+          }
+        }
+        None() { }
+      }
+    }
+    i += 1;
+  }
+  drawn
+}
+
+/// CShadows::RenderIndicatorShadow: draws one temporary projected indicator
+/// quad (no pool mutation), returning true when drawn.
+pub fn shadows_render_indicator_shadow[B; RenderBackend[B]](
+  &dev: &B,
+  &color: &Buffer,
+  &depth: &Buffer,
+  &stencil: &Buffer,
+  &tex: &render::Texture,
+  &v: &ShadowView,
+  shadow_type: N32,
+  pos: Vec3,
+  front_x: F32, front_y: F32,
+  side_x: F32, side_y: F32,
+  intensity: I32,
+) -> Bool {
+  let _ = shadow_type;
+  let c0 = vec3(pos.x - front_x - side_x, pos.y - front_y - side_y, pos.z);
+  let c1 = vec3(pos.x + front_x - side_x, pos.y + front_y - side_y, pos.z);
+  let c2 = vec3(pos.x + front_x + side_x, pos.y + front_y + side_y, pos.z);
+  let c3 = vec3(pos.x - front_x + side_x, pos.y - front_y + side_y, pos.z);
+  match project_shadow_point(&v, c0) {
+    Some(q0) {
+      match project_shadow_point(&v, c1) {
+        Some(q1) {
+          match project_shadow_point(&v, c2) {
+            Some(q2) {
+              match project_shadow_point(&v, c3) {
+                Some(q3) {
+                  let alpha = if intensity < +0 { +0 }
+                    else { if intensity > +255 { +255 } else { intensity } };
+                  draw_textured_quad_pts(
+                    &dev, &color, &depth, &stencil, &tex,
+                    q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y,
+                    0.0, 0.0, 1.0, 1.0,
+                    render::rgba(0, 0, 0, alpha as N32),
+                  );
+                  return true;
+                }
+                None() { }
+              }
+            }
+            None() { }
+          }
+        }
+        None() { }
+      }
+    }
+    None() { }
+  }
+  false
+}
