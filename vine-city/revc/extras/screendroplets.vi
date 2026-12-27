@@ -1,0 +1,543 @@
+/// reVC `extras/screendroplets.cpp` / `screendroplets.h` portable state and
+/// update logic.
+///
+/// Ports the 2000-drop / 700-moving-drop pools as explicit index handles,
+/// NewDrop/Clear/FillScreen/FillScreenMoving/RegisterSplash,
+/// ProcessCameraMovement, SprayDrops (rain/hydrant/splash), NewTrace/MoveDrop/
+/// ProcessMoving, and Fade.  The global CGeneral RNG/host timer/camera/weather
+/// inputs become explicit fields/arguments; a deterministic reVC codewarrior
+/// LCG seed lives in the state (32-bit baseline documented).
+///
+/// GPU rendering (`InitDraw` textures/shaders, `Render`/AddToRenderList/
+/// Im2D UV2 vertex buffer, `Shutdown` texture/shader destroy) is deferred and
+/// documented; all drop simulation/state semantics are pure Vine with no
+/// host IO/threads/globals.
+
+use #root::data::Array;
+use #revc::math::{Vec3, vec3, vec3_sub, vec3_length, vec3_length_sq, vec3_dot, vec3_length_2d, acos_f32};
+
+pub const SCREEN_DROPLETS_MAXDROPS: N32 = 2000;
+pub const SCREEN_DROPLETS_MAXDROPSMOVING: N32 = 700;
+pub const SCREEN_DROPLETS_MAXSIZE: F32 = 15.0;
+pub const SCREEN_DROPLETS_MINSIZE: F32 = 4.0;
+pub const MYRAND_MAX_CODES: N32 = 32767;
+
+pub struct* DropColor(pub {
+  r: I32,
+  g: I32,
+  b: I32,
+  a: I32,
+});
+
+pub fn drop_color_new(r: I32, g: I32, b: I32, a: I32) -> DropColor {
+  DropColor({ r, g, b, a })
+}
+
+pub struct* ScreenDrop(pub {
+  x: F32,
+  y: F32,
+  time: F32,
+  size: F32,
+  magnification: F32,
+  lifetime: F32,
+  color: DropColor,
+  active: Bool,
+  fades: Bool,
+});
+
+pub fn screen_drop_new() -> ScreenDrop {
+  ScreenDrop({
+    x: 0.0, y: 0.0, time: 0.0, size: 0.0, magnification: 0.0,
+    lifetime: 0.0,
+    color: drop_color_new(+0, +0, +0, +0),
+    active: false,
+    fades: false,
+  })
+}
+
+pub struct* ScreenDropMoving(pub {
+  drop_index: I32, // -1 nil (replaces ScreenDrop*)
+  dist: F32,
+});
+
+pub fn screen_drop_moving_new() -> ScreenDropMoving {
+  ScreenDropMoving({ drop_index: -1, dist: 0.0 })
+}
+
+pub struct* ScreenDropletsState(pub {
+  initialised: Bool,
+  enabled: Bool,
+  moving_enabled: Bool,
+  drops: Array[ScreenDrop],
+  num_drops: N32,
+  drops_moving: Array[ScreenDropMoving],
+  num_drops_moving: N32,
+  prev_cam_up: Vec3,
+  prev_cam_pos: Vec3,
+  cam_move_delta: Vec3,
+  cam_move_dist: F32,
+  screen_move_delta: Vec3,
+  screen_move_dist: F32,
+  cam_up_angle: F32,
+  splash_duration: I32,
+  splash_object: I32, // handle / -1 nil (CParticleObject*)
+  rng_seed: N32,
+});
+
+pub fn screendroplets_new() -> ScreenDropletsState {
+  let drops: Array[ScreenDrop] = Array::empty;
+  let i: N32 = 0;
+  while i < SCREEN_DROPLETS_MAXDROPS {
+    drops.push_back(screen_drop_new());
+    i += 1;
+  }
+  let moving: Array[ScreenDropMoving] = Array::empty;
+  i = 0;
+  while i < SCREEN_DROPLETS_MAXDROPSMOVING {
+    moving.push_back(screen_drop_moving_new());
+    i += 1;
+  }
+  ScreenDropletsState({
+    initialised: false,
+    enabled: true,
+    moving_enabled: true,
+    drops,
+    num_drops: 0,
+    drops_moving: moving,
+    num_drops_moving: 0,
+    prev_cam_up: vec3(0.0, 0.0, 0.0),
+    prev_cam_pos: vec3(0.0, 0.0, 0.0),
+    cam_move_delta: vec3(0.0, 0.0, 0.0),
+    cam_move_dist: 0.0,
+    screen_move_delta: vec3(0.0, 0.0, 0.0),
+    screen_move_dist: 0.0,
+    cam_up_angle: 0.0,
+    splash_duration: -1,
+    splash_object: -1,
+    rng_seed: 1,
+  })
+}
+
+/// reVC myrand() codewarrior branch: seed = seed*1103515245 + 12345;
+/// return (seed>>16) & 0x7FFF.  Vine N32 arithmetic wraps at 32 bits.
+fn droplet_rand(&st: &ScreenDropletsState) -> N32 {
+  st.rng_seed = st.rng_seed * 1103515245 + 12345;
+  (st.rng_seed >> 16) & MYRAND_MAX_CODES
+}
+
+/// CGeneral::GetRandomNumberInRange(int low, int high):
+/// low + (high-low)*(GetRandomNumber()/float(MYRAND_MAX+1)) truncated.
+pub fn droplet_rand_range_int(&st: &ScreenDropletsState, low: I32, high: I32) -> I32 {
+  let r = droplet_rand(&st);
+  let v = (low as F32) + ((high - low) as F32) * ((r as F32) / ((MYRAND_MAX_CODES as I32 + +1) as F32));
+  v as I32
+}
+
+/// ScreenDroplets::Initialise: Clear + splash_duration=-1, splash_object=nil.
+pub fn screendroplets_initialise(&st: &ScreenDropletsState) {
+  screendroplets_clear(&st);
+  st.splash_duration = -1;
+  st.splash_object = -1;
+}
+
+/// InitDraw portable part: sets ms_initialised=1; texture/shader creation
+/// (CreateDropMask 64x64, screenTex, UV2 immediate + D3D9/GL3 shader) is
+/// deferred GPU backend work.
+pub fn screendroplets_init_draw(&st: &ScreenDropletsState) {
+  st.initialised = true;
+}
+
+pub fn screendroplets_shutdown(&st: &ScreenDropletsState) {
+  // RwTextureDestroy/screenDroplet shader/closeim2d_uv2 deferred; reference
+  // does not clear ms_initialised here.
+  let _ = st;
+}
+
+pub fn screendroplets_clear(&st: &ScreenDropletsState) {
+  let i: N32 = 0;
+  while i < SCREEN_DROPLETS_MAXDROPS {
+    let &d = st.drops.at(i).assume();
+    d.active = false;
+    i += 1;
+  }
+  st.num_drops = 0;
+}
+
+/// NewDrop: finds first inactive slot; returns drop index or -1.
+pub fn screendroplets_new_drop(
+  &st: &ScreenDropletsState,
+  x: F32,
+  y: F32,
+  size: F32,
+  lifetime: F32,
+  fades: Bool,
+  r: I32,
+  g: I32,
+  b: I32,
+) -> I32 {
+  let i: N32 = 0;
+  let found: I32 = -1;
+  while i < SCREEN_DROPLETS_MAXDROPS and found < +0 {
+    if !st.drops.at(i).assume().*.active {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  if found < +0 { return -1; }
+  st.num_drops += 1;
+  let &drop = st.drops.at(found as N32).assume();
+  drop.x = x;
+  drop.y = y;
+  drop.size = size;
+  drop.magnification = (SCREEN_DROPLETS_MAXSIZE - size + 1.0) / (SCREEN_DROPLETS_MAXSIZE - SCREEN_DROPLETS_MINSIZE + 1.0);
+  drop.fades = fades;
+  drop.active = true;
+  drop.color.r = r;
+  drop.color.g = g;
+  drop.color.b = b;
+  drop.color.a = +255;
+  drop.time = 0.0;
+  drop.lifetime = lifetime;
+  found
+}
+
+/// SetMoving: finds first nil moving slot; returns index or -1.
+pub fn screendroplets_set_moving(&st: &ScreenDropletsState, drop_index: I32) -> I32 {
+  let i: N32 = 0;
+  let found: I32 = -1;
+  while i < SCREEN_DROPLETS_MAXDROPSMOVING and found < +0 {
+    if st.drops_moving.at(i).assume().*.drop_index < +0 {
+      found = i as I32;
+    }
+    i += 1;
+  }
+  if found < +0 { return -1; }
+  st.num_drops_moving += 1;
+  let &m = st.drops_moving.at(found as N32).assume();
+  m.drop_index = drop_index;
+  m.dist = 0.0;
+  found
+}
+
+/// FillScreen(n).
+pub fn screendroplets_fill_screen(
+  &st: &ScreenDropletsState,
+  n: N32,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  if !st.initialised { return; }
+  st.num_drops = 0;
+  let i: N32 = 0;
+  while i < SCREEN_DROPLETS_MAXDROPS {
+    st.drops.at(i).assume().*.active = false;
+    if i < n {
+      let x = (droplet_rand(&st) % screen_width) as F32;
+      let y = (droplet_rand(&st) % screen_height) as F32;
+      let size = droplet_rand_range_int(&st, +4, +15) as F32;
+      let _ = screendroplets_new_drop(&st, x, y, size, 2000.0, true, +255, +255, +255);
+    }
+    i += 1;
+  }
+}
+
+/// FillScreenMoving(amount, isBlood).
+pub fn screendroplets_fill_screen_moving(
+  &st: &ScreenDropletsState,
+  amount: F32,
+  is_blood: Bool,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  let mult: F32 = if st.screen_move_delta.z > 5.0 { 1.5 } else { 1.0 };
+  let mut_n = (mult * amount * 20.0) as I32;
+  while mut_n > +0 {
+    mut_n -= +1;
+    if st.num_drops < SCREEN_DROPLETS_MAXDROPS
+       and st.num_drops_moving < SCREEN_DROPLETS_MAXDROPSMOVING {
+      let x = (droplet_rand(&st) % screen_width) as F32;
+      let y = (droplet_rand(&st) % screen_height) as F32;
+      let size = droplet_rand_range_int(&st, +4, +15) as F32;
+      let di = if is_blood {
+        screendroplets_new_drop(&st, x, y, size, 2000.0, true, +255, +0, +0)
+      } else {
+        screendroplets_new_drop(&st, x, y, size, 2000.0, true, +255, +255, +255)
+      };
+      if di >= +0 {
+        let _ = screendroplets_set_moving(&st, di);
+      }
+    }
+  }
+}
+
+/// RegisterSplash: object position within squared distance 50 of previous
+/// camera position schedules splash_duration=14 and stores handle.
+pub fn screendroplets_register_splash(
+  &st: &ScreenDropletsState,
+  object_pos: Vec3,
+  object_handle: I32,
+) {
+  let dist = vec3_sub(object_pos, st.prev_cam_pos);
+  if vec3_length_sq(dist) < 50.0 {
+    st.splash_duration = +14;
+    st.splash_object = object_handle;
+  }
+}
+
+fn clamp_f32(v: F32, lo: F32, hi: F32) -> F32 {
+  if v < lo { lo } else { if v > hi { hi } else { v } }
+}
+
+/// ProcessCameraMovement.
+pub fn screendroplets_process_camera_movement(
+  &st: &ScreenDropletsState,
+  cam_pos: Vec3,
+  cam_matrix_right: Vec3,
+  cam_matrix_up: Vec3,
+  cam_matrix_at: Vec3,
+  is_top_down: Bool,
+  is_looking_in_direction: Bool,
+) {
+  let cam_up = cam_matrix_at;
+  let delta = vec3_sub(cam_pos, st.prev_cam_pos);
+  st.cam_move_delta = delta;
+  st.cam_move_dist = vec3_length(delta);
+
+  st.prev_cam_up = cam_up;
+  st.prev_cam_pos = cam_pos;
+
+  let sdx = -vec3_dot(cam_matrix_right, delta);
+  let sdy = vec3_dot(cam_matrix_up, delta);
+  let sdz = vec3_dot(cam_matrix_at, delta);
+  st.screen_move_delta = vec3(sdx * 10.0, sdy * 10.0, sdz * 10.0);
+  st.screen_move_dist = vec3_length_2d(st.screen_move_delta);
+
+  st.enabled = !is_top_down and !is_looking_in_direction;
+  st.moving_enabled = !is_top_down and !is_looking_in_direction;
+
+  let up_z = clamp_f32(cam_up.z, -1.0, 1.0);
+  st.cam_up_angle = acos_f32(up_z) * (180.0 / 3.141592653589793);
+}
+
+fn splash_ndrops(index: I32) -> I32 {
+  when {
+    index == +0 { +125 }
+    index == +1 { +250 }
+    index == +2 { +500 }
+    index == +3 { +1000 }
+    index == +4 { +1000 }
+    _ { +0 }
+  }
+}
+
+/// SprayDrops (rain + explicit hydrant particle positions + splash).
+pub fn screendroplets_spray_drops(
+  &st: &ScreenDropletsState,
+  no_rain: Bool,
+  rain: F32,
+  &hydrant_positions: &Array[Vec3],
+  splash_object_pos: Vec3,
+  has_splash_object: Bool,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  if !no_rain and rain > 0.0 and st.enabled {
+    let angle_raw = 180.0 - st.cam_up_angle;
+    let angle = if angle_raw > 40.0 { angle_raw } else { 40.0 };
+    let amt = (angle - 40.0) / 150.0 * rain * 0.5;
+    screendroplets_fill_screen_moving(&st, amt, false, screen_width, screen_height);
+  }
+
+  let h: N32 = 0;
+  while h < hydrant_positions.len() {
+    let hp = hydrant_positions.get(h).assume();
+    let dist = vec3_sub(hp, st.prev_cam_pos);
+    if vec3_length_sq(dist) <= 40.0 and vec3_dot(dist, st.prev_cam_up) >= 0.0 {
+      screendroplets_fill_screen_moving(&st, 1.0, false, screen_width, screen_height);
+    }
+    h += 1;
+  }
+
+  if st.splash_duration >= +0 {
+    if st.num_drops < SCREEN_DROPLETS_MAXDROPS {
+      let mut_mult: F32 = 1.0;
+      if has_splash_object {
+        let dist = vec3_length(vec3_sub(splash_object_pos, st.prev_cam_pos));
+        mut_mult = 1.0 - (dist - 5.0) / 15.0;
+        if mut_mult < 0.0 { mut_mult = 0.0; }
+      }
+      let base = if st.splash_duration < +15 { splash_ndrops(st.splash_duration) } else { +0 };
+      let mut_n = ((base as F32) * mut_mult) as I32;
+      while mut_n > +0 {
+        mut_n -= +1;
+        if st.num_drops < SCREEN_DROPLETS_MAXDROPS {
+          let x = (droplet_rand(&st) % screen_width) as F32;
+          let y = (droplet_rand(&st) % screen_height) as F32;
+          let size = droplet_rand_range_int(&st, +4, +15) as F32;
+          let _ = screendroplets_new_drop(&st, x, y, size, 10000.0, false, +255, +255, +255);
+        }
+      }
+    }
+    st.splash_duration -= +1;
+  }
+}
+
+/// NewTrace: resets moving dist and adds a small trace drop at moving drop
+/// position/color if room exists.
+pub fn screendroplets_new_trace(&st: &ScreenDropletsState, moving_index: N32) {
+  if st.num_drops < SCREEN_DROPLETS_MAXDROPS {
+    let m = st.drops_moving.get(moving_index).assume();
+    let src_idx = m.drop_index;
+    if src_idx >= +0 {
+      let src = st.drops.get(src_idx as N32).assume();
+      st.drops_moving.at(moving_index).assume().*.dist = 0.0;
+      let _ = screendroplets_new_drop(
+        &st, src.x, src.y, SCREEN_DROPLETS_MINSIZE, 500.0, true,
+        src.color.r, src.color.g, src.color.b,
+      );
+    }
+  }
+}
+
+/// MoveDrop.  Copies records before mutating/calling helpers so no duplicate
+/// linear borrows of the state exist.
+pub fn screendroplets_move_drop(
+  &st: &ScreenDropletsState,
+  moving_index: N32,
+  mode_1st_person: Bool,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  if !st.moving_enabled { return; }
+  let m = st.drops_moving.get(moving_index).assume();
+  let drop_idx = m.drop_index;
+  if drop_idx < +0 { return; }
+  let d = st.drops.get(drop_idx as N32).assume();
+  if !d.active {
+    st.drops_moving.at(moving_index).assume().*.drop_index = -1;
+    st.num_drops_moving -= 1;
+    return;
+  }
+  let fw = screen_width as F32;
+  let fh = screen_height as F32;
+  if st.screen_move_delta.z > 0.0 and st.cam_move_dist > 0.3 {
+    let mut_x = d.x;
+    let mut_y = d.y;
+    if st.screen_move_dist > 0.5 and !mode_1st_person {
+      let ndist = m.dist + st.screen_move_dist;
+      st.drops_moving.at(moving_index).assume().*.dist = ndist;
+      if ndist > 20.0 and d.color.a > +100 {
+        screendroplets_new_trace(&st, moving_index);
+      }
+      mut_x = d.x - st.screen_move_delta.x;
+      mut_y = d.y + st.screen_move_delta.y;
+    } else {
+      let dd = st.screen_move_delta.z * 0.2;
+      let mut_dx = d.x - fw * 0.5 + st.screen_move_delta.x;
+      let mut_dy: F32 = if mode_1st_person {
+        d.y - fh * 1.2 - st.screen_move_delta.y
+      } else {
+        d.y - fh * 0.5 - st.screen_move_delta.y
+      };
+      let sum = (if mut_dx < 0.0 { -mut_dx } else { mut_dx })
+        + (if mut_dy < 0.0 { -mut_dy } else { mut_dy });
+      if sum > 0.001 {
+        mut_dx = mut_dx / sum;
+        mut_dy = mut_dy / sum;
+      }
+      let ndist = m.dist + dd;
+      st.drops_moving.at(moving_index).assume().*.dist = ndist;
+      if ndist > 20.0 and d.color.a > +100 {
+        screendroplets_new_trace(&st, moving_index);
+      }
+      mut_x = d.x + mut_dx * dd;
+      mut_y = d.y + mut_dy * dd;
+    }
+    st.drops.at(drop_idx as N32).assume().*.x = mut_x;
+    st.drops.at(drop_idx as N32).assume().*.y = mut_y;
+    if mut_x < 0.0 or mut_y < 0.0 or mut_x > fw or mut_y > fh {
+      st.drops_moving.at(moving_index).assume().*.drop_index = -1;
+      st.num_drops_moving -= 1;
+    }
+  }
+}
+
+pub fn screendroplets_process_moving(
+  &st: &ScreenDropletsState,
+  mode_1st_person: Bool,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  if !st.moving_enabled { return; }
+  let i: N32 = 0;
+  while i < SCREEN_DROPLETS_MAXDROPSMOVING {
+    let di = st.drops_moving.get(i).assume().drop_index;
+    if di >= +0 {
+      screendroplets_move_drop(&st, i, mode_1st_person, screen_width, screen_height);
+    }
+    i += 1;
+  }
+}
+
+/// ScreenDrop::Fade: returns true when fades completed (active should become
+/// false and num_drops decremented by caller).
+pub fn screendrop_fade(&drop: &ScreenDrop, time_step_ms: I32) -> Bool {
+  drop.time += time_step_ms as F32;
+  if drop.time < drop.lifetime {
+    let a = 255.0 - drop.time / drop.lifetime * 255.0;
+    drop.color.a = a as I32;
+    false
+  } else {
+    drop.fades
+  }
+}
+
+/// Fade over all active drops.
+pub fn screendroplets_fade(&st: &ScreenDropletsState, time_step_ms: I32) {
+  let i: N32 = 0;
+  while i < SCREEN_DROPLETS_MAXDROPS {
+    let d = st.drops.get(i).assume();
+    if d.active {
+      let expired = screendrop_fade(&d, time_step_ms);
+      if expired {
+        if st.num_drops > 0 { st.num_drops -= 1; } else { st.num_drops = 0; }
+        st.drops.at(i).assume().*.active = false;
+      } else {
+        st.drops.at(i).assume().* = d;
+      }
+    }
+    i += 1;
+  }
+}
+
+/// Process() ordering: ProcessCameraMovement, SprayDrops, ProcessMoving, Fade.
+pub fn screendroplets_process(
+  &st: &ScreenDropletsState,
+  cam_pos: Vec3,
+  cam_right: Vec3,
+  cam_up: Vec3,
+  cam_at: Vec3,
+  is_top_down: Bool,
+  is_looking_in_direction: Bool,
+  no_rain: Bool,
+  rain: F32,
+  &hydrant_positions: &Array[Vec3],
+  splash_object_pos: Vec3,
+  has_splash_object: Bool,
+  mode_1st_person: Bool,
+  time_step_ms: I32,
+  screen_width: N32,
+  screen_height: N32,
+) {
+  screendroplets_process_camera_movement(
+    &st, cam_pos, cam_right, cam_up, cam_at, is_top_down, is_looking_in_direction,
+  );
+  screendroplets_spray_drops(
+    &st, no_rain, rain, &hydrant_positions, splash_object_pos,
+    has_splash_object, screen_width, screen_height,
+  );
+  screendroplets_process_moving(&st, mode_1st_person, screen_width, screen_height);
+  screendroplets_fade(&st, time_step_ms);
+}
+
+pub const SCREEN_DROPLETS_GPU_RENDER_DEFERRED: Bool = true;

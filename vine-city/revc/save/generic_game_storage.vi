@@ -1,0 +1,738 @@
+/// reVC `save/GenericGameStorage.cpp` / `GenericGameStorage.h` portable save
+/// format, layout, block metadata and checksum/serializer logic.
+///
+/// Host CFileMgr/OpenFile/Read/Write calls are replaced by explicit decoded
+/// `Buffer` payloads.  The exact PC save variable layout (SIZE_OF_SIMPLEVARS =
+/// 0xE4, SIZE_OF_ONE_GAME_IN_BYTES = 201729, 22 save data blocks, script
+/// sub-block inside the first block, size/checksum framing) is preserved.
+/// Global variables become owned `GenericStorageState`, and radio station
+/// values are explicit inputs rather than a DMAudio global.
+///
+/// Serializer framing notes:
+///  - Flat chunk (`PcClassSaveRoutine`): 4-byte little-endian size + align4
+///    bytes of data; checksum adds the four size bytes plus every align4 data
+///    byte.
+///  - `WriteSaveDataBlock`: 4-byte outer size + outer payload containing the
+///    4-byte inner (logical) size + align4 inner bytes.
+///  - Padding loop: up to 4 zero chunks (data capped at WORK_BUFF_SIZE=55000)
+///    until the accumulated data size reaches SIZE_OF_ONE_GAME_IN_BYTES - 4,
+///    then the 4-byte checksum.
+///  - `CheckDataNotCorrupt` parses the same framing from an in-memory Buffer;
+///    its `work_buff+4` level extraction quirk is preserved verbatim.
+///
+/// Pure library: no host filesystem/IO/globals/threads.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::skel::crossplatform::{SystemTime, system_time_new};
+
+pub const SLOT_COUNT: N32 = 8;
+pub const BLOCK_COUNT: N32 = 22;
+pub const SIZE_OF_SIMPLEVARS: N32 = 0xE4;
+pub const SIZE_OF_ONE_GAME_IN_BYTES: N32 = 201729;
+pub const WORK_BUFF_SIZE: N32 = 55000;
+pub const SAVE_HEADER_SIZE: N32 = 8;
+pub const SAVE_NAME_WCHARS: N32 = 24;
+pub const NUM_RADIOS_PC: N32 = 10;
+pub const TOP_LINE_EMPTY_FILE: String = "THIS FILE IS NOT VALID YET";
+pub const MAX_SAVE_BLOCKS_CHECK: N32 = 40;
+
+// eLevelName (core/Game.h)
+pub const LEVEL_IGNORE: I32 = -1;
+pub const LEVEL_GENERIC: I32 = +0;
+pub const LEVEL_BEACH: I32 = +1;
+pub const LEVEL_MAINLAND: I32 = +2;
+pub const NUM_LEVELS: I32 = +3;
+
+pub fn align4bytes(size: I32) -> I32 {
+  (size + +3) & (+0xFFFFFFFC as I32)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer byte helpers (all little-endian, byte addressed)
+// ---------------------------------------------------------------------------
+
+fn rd_u8(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn rd_u16(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u16_le(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn rd_u32(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u32_le(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn rd_i32(&b: &Buffer, off: N32) -> I32 {
+  rd_u32(&b, off) as I32
+}
+fn rd_f32(&b: &Buffer, off: N32) -> F32 {
+  F32::from_bits(rd_u32(&b, off))
+}
+
+fn wr_u8(&b: &Buffer, off: N32, v: N32) {
+  let word = off / 4;
+  let shift = (off % 4) * 8;
+  let old = match b.load_u32(word) { Ok(x) { x } Err(_) { 0 } };
+  let mask = ((0xFF as N32) << shift);
+  let nw = (old & (0xFFFFFFFF - mask)) | ((v & 0xFF) << shift);
+  let _ = b.store_u32(word, nw);
+}
+fn wr_u16(&b: &Buffer, off: N32, v: N32) {
+  wr_u8(&b, off, v & 0xFF);
+  wr_u8(&b, off + 1, (v >> 8) & 0xFF);
+}
+fn wr_u32(&b: &Buffer, off: N32, v: N32) {
+  wr_u16(&b, off, v & 0xFFFF);
+  wr_u16(&b, off + 2, (v >> 16) & 0xFFFF);
+}
+fn wr_i32(&b: &Buffer, off: N32, v: I32) {
+  wr_u32(&b, off, v as N32);
+}
+fn wr_f32(&b: &Buffer, off: N32, v: F32) {
+  wr_u32(&b, off, v.to_bits());
+}
+
+fn i16_wrap(v: N32) -> I32 {
+  let x = (v & 0xFFFF) as I32;
+  if x >= +32768 { x - +65536 } else { x }
+}
+
+fn write_wchar_string(&b: &Buffer, off: N32, s: String, count: N32) {
+  let chars: List[Char] = s as List[Char];
+  let i: N32 = 0;
+  while i < count {
+    let code: N32 = if i < chars.len() {
+      (chars.get(i).assume() as N32) & 0xFFFF
+    } else {
+      0
+    };
+    wr_u16(&b, off + i * 2, code);
+    i += 1;
+  }
+}
+
+fn read_wchar_string(&b: &Buffer, off: N32, count: N32) -> String {
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  let stop = false;
+  while i < count and !stop {
+    let code = rd_u16(&b, off + i * 2);
+    if code == 0 { stop = true; } else { out.push_back(code as Char); }
+    i += 1;
+  }
+  out as String
+}
+
+// ---------------------------------------------------------------------------
+// Simple-vars block (0xE4 bytes) faithful layout
+// ---------------------------------------------------------------------------
+
+/// First block written by GenericSave: `wchar saveName[24]` +
+/// `SYSTEMTIME saveTime` + `int32 saveSize` + the remaining simple vars up
+/// to RadioStationPosition[NUM_RADIOS] (offset 0xE4).
+pub struct* SaveSimpleVars(pub {
+  save_name: String,
+  save_time: SystemTime,
+  save_size: N32,
+  level: I32,
+  cam_x: F32,
+  cam_y: F32,
+  cam_z: F32,
+  ms_per_game_minute: N32,
+  last_clock_tick: N32,
+  game_clock_hours: N32,
+  game_clock_minutes: N32,
+  pad_mode: I32,
+  timer_time_ms: N32,
+  timer_time_scale: F32,
+  timer_time_step: F32,
+  timer_time_step_non_clipped: F32,
+  timer_frame_counter: N32,
+  timestep_time_step: F32,
+  timestep_frames_per_update: F32,
+  timestep_time_scale: F32,
+  weather_old_type: I32,
+  weather_new_type: I32,
+  weather_forced_type: I32,
+  weather_interpolation_value: F32,
+  weather_type_in_list: N32,
+  car_zoom_indicator: F32,
+  ped_zoom_indicator: F32,
+  curr_area: I32,
+  all_taxis_have_nitro: Bool,
+  invert_look4pad: Bool,
+  extra_colour: I32,
+  extra_colour_on: I32,
+  extra_colour_inter: F32,
+  radio_positions: Array[I32],
+});
+
+pub fn save_simple_vars_new() -> SaveSimpleVars {
+  SaveSimpleVars({
+    save_name: "",
+    save_time: system_time_new(),
+    save_size: SIZE_OF_ONE_GAME_IN_BYTES,
+    level: LEVEL_GENERIC,
+    cam_x: 0.0,
+    cam_y: 0.0,
+    cam_z: 0.0,
+    ms_per_game_minute: 0,
+    last_clock_tick: 0,
+    game_clock_hours: 0,
+    game_clock_minutes: 0,
+    pad_mode: +0,
+    timer_time_ms: 0,
+    timer_time_scale: 1.0,
+    timer_time_step: 1.0,
+    timer_time_step_non_clipped: 1.0,
+    timer_frame_counter: 0,
+    timestep_time_step: 0.0,
+    timestep_frames_per_update: 0.0,
+    timestep_time_scale: 0.0,
+    weather_old_type: +0,
+    weather_new_type: +0,
+    weather_forced_type: +0,
+    weather_interpolation_value: 0.0,
+    weather_type_in_list: 0,
+    car_zoom_indicator: 0.0,
+    ped_zoom_indicator: 0.0,
+    curr_area: +0,
+    all_taxis_have_nitro: false,
+    invert_look4pad: false,
+    extra_colour: +0,
+    extra_colour_on: +0,
+    extra_colour_inter: 0.0,
+    radio_positions: Array::new(NUM_RADIOS_PC, +0),
+  })
+}
+
+/// Serialize exact reVC simple-vars byte layout at `offset`.  Returns
+/// `offset + SIZE_OF_SIMPLEVARS`.  Fields use the reference raw sizes: int16
+/// pad mode and weather types write 2 bytes in a 4-byte aligned slot; bools
+/// write 1 byte in a 4-byte aligned slot; padding remains zero.
+pub fn save_simple_vars_serialize(&b: &Buffer, offset: N32, &v: &SaveSimpleVars) -> N32 {
+  let base = offset;
+  write_wchar_string(&b, base + 0, v.save_name, SAVE_NAME_WCHARS);
+  // SYSTEMTIME 8 x uint16 at +48
+  wr_u16(&b, base + 48, v.save_time.year);
+  wr_u16(&b, base + 50, v.save_time.month);
+  wr_u16(&b, base + 52, v.save_time.day_of_week);
+  wr_u16(&b, base + 54, v.save_time.day);
+  wr_u16(&b, base + 56, v.save_time.hour);
+  wr_u16(&b, base + 58, v.save_time.minute);
+  wr_u16(&b, base + 60, v.save_time.second);
+  wr_u16(&b, base + 62, v.save_time.milliseconds);
+  wr_u32(&b, base + 64, v.save_size);
+  wr_i32(&b, base + 68, v.level);
+  wr_f32(&b, base + 72, v.cam_x);
+  wr_f32(&b, base + 76, v.cam_y);
+  wr_f32(&b, base + 80, v.cam_z);
+  wr_u32(&b, base + 84, v.ms_per_game_minute);
+  wr_u32(&b, base + 88, v.last_clock_tick);
+  wr_u32(&b, base + 92, v.game_clock_hours);
+  wr_u32(&b, base + 96, v.game_clock_minutes);
+  wr_u16(&b, base + 100, (v.pad_mode as N32) & 0xFFFF);
+  wr_u32(&b, base + 104, v.timer_time_ms);
+  wr_f32(&b, base + 108, v.timer_time_scale);
+  wr_f32(&b, base + 112, v.timer_time_step);
+  wr_f32(&b, base + 116, v.timer_time_step_non_clipped);
+  wr_u32(&b, base + 120, v.timer_frame_counter);
+  wr_f32(&b, base + 124, v.timestep_time_step);
+  wr_f32(&b, base + 128, v.timestep_frames_per_update);
+  wr_f32(&b, base + 132, v.timestep_time_scale);
+  wr_u16(&b, base + 136, (v.weather_old_type as N32) & 0xFFFF);
+  wr_u16(&b, base + 140, (v.weather_new_type as N32) & 0xFFFF);
+  wr_u16(&b, base + 144, (v.weather_forced_type as N32) & 0xFFFF);
+  wr_f32(&b, base + 148, v.weather_interpolation_value);
+  wr_u32(&b, base + 152, v.weather_type_in_list);
+  wr_f32(&b, base + 156, v.car_zoom_indicator);
+  wr_f32(&b, base + 160, v.ped_zoom_indicator);
+  wr_i32(&b, base + 164, v.curr_area);
+  wr_u8(&b, base + 168, if v.all_taxis_have_nitro { 1 } else { 0 });
+  wr_u8(&b, base + 172, if v.invert_look4pad { 1 } else { 0 });
+  wr_i32(&b, base + 176, v.extra_colour);
+  wr_i32(&b, base + 180, v.extra_colour_on);
+  wr_f32(&b, base + 184, v.extra_colour_inter);
+  let i: N32 = 0;
+  while i < NUM_RADIOS_PC and i < v.radio_positions.len() {
+    wr_i32(&b, base + 188 + i * 4, v.radio_positions.get(i).assume());
+    i += 1;
+  }
+  base + SIZE_OF_SIMPLEVARS
+}
+
+pub fn save_simple_vars_deserialize(&b: &Buffer, offset: N32, &v: &SaveSimpleVars) -> Bool {
+  if offset + SIZE_OF_SIMPLEVARS > avail_bytes(&b) { return false; }
+  let base = offset;
+  v.save_name = read_wchar_string(&b, base + 0, SAVE_NAME_WCHARS);
+  v.save_time.year = rd_u16(&b, base + 48);
+  v.save_time.month = rd_u16(&b, base + 50);
+  v.save_time.day_of_week = rd_u16(&b, base + 52);
+  v.save_time.day = rd_u16(&b, base + 54);
+  v.save_time.hour = rd_u16(&b, base + 56);
+  v.save_time.minute = rd_u16(&b, base + 58);
+  v.save_time.second = rd_u16(&b, base + 60);
+  v.save_time.milliseconds = rd_u16(&b, base + 62);
+  v.save_size = rd_u32(&b, base + 64);
+  v.level = rd_i32(&b, base + 68);
+  v.cam_x = rd_f32(&b, base + 72);
+  v.cam_y = rd_f32(&b, base + 76);
+  v.cam_z = rd_f32(&b, base + 80);
+  v.ms_per_game_minute = rd_u32(&b, base + 84);
+  v.last_clock_tick = rd_u32(&b, base + 88);
+  v.game_clock_hours = rd_u32(&b, base + 92);
+  v.game_clock_minutes = rd_u32(&b, base + 96);
+  v.pad_mode = i16_wrap(rd_u16(&b, base + 100));
+  v.timer_time_ms = rd_u32(&b, base + 104);
+  v.timer_time_scale = rd_f32(&b, base + 108);
+  v.timer_time_step = rd_f32(&b, base + 112);
+  v.timer_time_step_non_clipped = rd_f32(&b, base + 116);
+  v.timer_frame_counter = rd_u32(&b, base + 120);
+  v.timestep_time_step = rd_f32(&b, base + 124);
+  v.timestep_frames_per_update = rd_f32(&b, base + 128);
+  v.timestep_time_scale = rd_f32(&b, base + 132);
+  v.weather_old_type = i16_wrap(rd_u16(&b, base + 136));
+  v.weather_new_type = i16_wrap(rd_u16(&b, base + 140));
+  v.weather_forced_type = i16_wrap(rd_u16(&b, base + 144));
+  v.weather_interpolation_value = rd_f32(&b, base + 148);
+  v.weather_type_in_list = rd_u32(&b, base + 152);
+  v.car_zoom_indicator = rd_f32(&b, base + 156);
+  v.ped_zoom_indicator = rd_f32(&b, base + 160);
+  v.curr_area = rd_i32(&b, base + 164);
+  v.all_taxis_have_nitro = rd_u8(&b, base + 168) != 0;
+  v.invert_look4pad = rd_u8(&b, base + 172) != 0;
+  v.extra_colour = rd_i32(&b, base + 176);
+  v.extra_colour_on = rd_i32(&b, base + 180);
+  v.extra_colour_inter = rd_f32(&b, base + 184);
+  let i: N32 = 0;
+  while i < NUM_RADIOS_PC and i < v.radio_positions.len() {
+    let _ = v.radio_positions.at(i).assume().* = rd_i32(&b, base + 188 + i * 4);
+    i += 1;
+  }
+  true
+}
+
+fn avail_bytes(&b: &Buffer) -> N32 {
+  b.byte_len()
+}
+
+// ---------------------------------------------------------------------------
+// Save name / block metadata / state
+// ---------------------------------------------------------------------------
+
+/// GenericSave name construction: last mission passed string plus "..." with
+/// the FIX_BUGS truncation to 24 wchar units (max 23, suffix replaces from
+/// index 18 when len > 24 - sizeof(wchar[6]) = 18).
+pub fn generic_build_save_name(last_mission_text: String) -> String {
+  let chars: List[Char] = last_mission_text as List[Char];
+  let mut_len = chars.len();
+  if mut_len > 23 { mut_len = 23; }
+  let copy_len: N32 = if mut_len > 18 { 18 } else { mut_len };
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  while i < copy_len {
+    out.push_back(chars.get(i).assume());
+    i += 1;
+  }
+  if mut_len > 18 {
+    out.push_back('.');
+    out.push_back('.');
+    out.push_back('.');
+  }
+  out as String
+}
+
+/// Debug labels printed by WriteSaveDataBlock in GenericSave order.
+pub fn generic_block_name(index: N32) -> String {
+  when {
+    index == 0 { "PedPoolSize" }
+    index == 1 { "GaragesSize" }
+    index == 2 { "GameLogicSize" }
+    index == 3 { "VehPoolSize" }
+    index == 4 { "ObjectPoolSize" }
+    index == 5 { "ThePathsSize" }
+    index == 6 { "CranesSize" }
+    index == 7 { "PickUpsSize" }
+    index == 8 { "PhoneInfoSize" }
+    index == 9 { "RestartPointsBufferSize" }
+    index == 10 { "RadarBlipsBufferSize" }
+    index == 11 { "AllZonesBufferSize" }
+    index == 12 { "AllGangDataSize" }
+    index == 13 { "AllCarGeneratorsSize" }
+    index == 14 { "ParticlesSize" }
+    index == 15 { "AllAudioScriptObjectsSize" }
+    index == 16 { "ScriptPathsSize" }
+    index == 17 { "PlayerInfoSize" }
+    index == 18 { "StatsSize" }
+    index == 19 { "SetPiecesSize" }
+    index == 20 { "StreamingSize" }
+    index == 21 { "PedTypeSize" }
+    _ { "" }
+  }
+}
+
+/// Explicit replacement for GenericGameStorage globals (default save path,
+/// valid/load filenames, 8 slot names/dates/status, checksum, fade state,
+/// radio station saved positions).  `slots` values use PCSave SLOT_* ids
+/// (0 OK, 1 empty, 2 corrupted).
+pub struct* GenericStorageState(pub {
+  default_pc_save_file_name: String,
+  valid_save_name: String,
+  load_file_name: String,
+  slot_file_names: Array[String],
+  slot_save_dates: Array[String],
+  checksum: N32,
+  level_to_load: I32,
+  slots: Array[I32],
+  found_recent_saved_game_want_to_load: Bool,
+  just_loaded_dont_fade_in_yet: Bool,
+  still_to_fade_out: Bool,
+  time_started_counting_for_fade: N32,
+  time_to_stay_faded_before_fade_out: N32,
+  save_file_name_just_saved: String,
+  radio_station_positions: Array[I32],
+});
+
+pub fn generic_storage_state_new() -> GenericStorageState {
+  let names: Array[String] = Array::empty;
+  let dates: Array[String] = Array::empty;
+  let i: N32 = 0;
+  while i < SLOT_COUNT {
+    names.push_back("");
+    dates.push_back("");
+    i += 1;
+  }
+  GenericStorageState({
+    default_pc_save_file_name: "",
+    valid_save_name: "",
+    load_file_name: "",
+    slot_file_names: names,
+    slot_save_dates: dates,
+    checksum: 0,
+    level_to_load: LEVEL_GENERIC,
+    slots: Array::new(SLOT_COUNT, +1),
+    found_recent_saved_game_want_to_load: false,
+    just_loaded_dont_fade_in_yet: false,
+    still_to_fade_out: false,
+    time_started_counting_for_fade: 0,
+    time_to_stay_faded_before_fade_out: 1750,
+    save_file_name_just_saved: "",
+    radio_station_positions: Array::new(NUM_RADIOS_PC, -1),
+  })
+}
+
+pub fn generic_init_radio_station_positions(&s: &GenericStorageState) {
+  let i: N32 = 0;
+  while i < NUM_RADIOS_PC {
+    let _ = s.radio_station_positions.at(i).assume().* = -1;
+    i += 1;
+  }
+}
+
+pub fn generic_get_saved_radio_station_position(&s: &GenericStorageState, station: N32) -> I32 {
+  if station < s.radio_station_positions.len() {
+    s.radio_station_positions.get(station).assume()
+  } else {
+    -1
+  }
+}
+
+pub fn generic_populate_radio_station_positions(&s: &GenericStorageState, &source: &Array[I32]) {
+  let i: N32 = 0;
+  while i < NUM_RADIOS_PC {
+    let v: I32 = if i < source.len() { source.get(i).assume() } else { -1 };
+    let _ = s.radio_station_positions.at(i).assume().* = v;
+    i += 1;
+  }
+}
+
+/// MakeValidSaveName: DefaultPCSaveFileName + (slot+1) + ".b".
+pub fn generic_make_valid_save_name(&s: &GenericStorageState, slot: I32) -> String {
+  let name = "{s.default_pc_save_file_name}{slot + +1}.b";
+  s.valid_save_name = name;
+  name
+}
+
+pub fn generic_get_saved_game_date_and_time(&s: &GenericStorageState, slot: N32) -> String {
+  if slot < s.slot_save_dates.len() { s.slot_save_dates.get(slot).assume() } else { "" }
+}
+
+pub fn generic_get_name_of_saved_game(&s: &GenericStorageState, slot: N32) -> String {
+  if slot < s.slot_file_names.len() { s.slot_file_names.get(slot).assume() } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// Checksum + block writer / verifier
+// ---------------------------------------------------------------------------
+
+pub struct* GenericSaveState(pub {
+  checksum: N32,
+  total_size: I32,
+  block_count: N32,
+});
+
+pub fn generic_save_state_new() -> GenericSaveState {
+  GenericSaveState({ checksum: 0, total_size: +0, block_count: 0 })
+}
+
+fn checksum_add_u8(c: N32, v: N32) -> N32 {
+  c + (v & 0xFF)
+}
+
+fn checksum_add_size(c: N32, size: N32) -> N32 {
+  let x = checksum_add_u8(c, size);
+  let x = checksum_add_u8(x, size >> 8);
+  let x = checksum_add_u8(x, size >> 16);
+  checksum_add_u8(x, size >> 24)
+}
+
+fn checksum_add_range(c: N32, &b: &Buffer, off: N32, count: N32) -> N32 {
+  match b.read_bytes(off, count) {
+    Ok(bytes) {
+      let x = c;
+      for v in bytes {
+        x = checksum_add_u8(x, v);
+      }
+      x
+    }
+    Err(_) {
+      let x = c;
+      let i: N32 = 0;
+      while i < count {
+        x = checksum_add_u8(x, rd_u8(&b, off + i));
+        i += 1;
+      }
+      x
+    }
+  }
+}
+
+fn copy_bytes(&dst: &Buffer, dst_off: N32, &src: &Buffer, src_off: N32, src_len: N32, total_len: N32) {
+  let avail = src.byte_len();
+  let mut_n = src_len;
+  if src_off + mut_n > avail { mut_n = if avail > src_off { avail - src_off } else { 0 }; }
+  if mut_n > total_len { mut_n = total_len; }
+  if mut_n > 0 {
+    match src.read_bytes(src_off, mut_n) {
+      Ok(bytes) { let _ = dst.write_bytes(dst_off, bytes); }
+      Err(_) {
+        let bytes: List[N32] = [];
+        let i: N32 = 0;
+        while i < mut_n {
+          bytes.push_back(rd_u8(&src, src_off + i));
+          i += 1;
+        }
+        let _ = dst.write_bytes(dst_off, bytes);
+      }
+    }
+  }
+  if mut_n < total_len {
+    let zeros: List[N32] = [];
+    let i: N32 = mut_n;
+    while i < total_len {
+      zeros.push_back(0);
+      i += 1;
+    }
+    if zeros.len() > 0 {
+      let _ = dst.write_bytes(dst_off + mut_n, zeros);
+    }
+  }
+}
+
+/// PcClassSaveRoutine-framed flat chunk: writes 4-byte size at `offset`,
+/// align4(size) data bytes, updates checksum with size bytes + all align
+/// data bytes, and returns the next byte offset.
+pub fn generic_write_flat_chunk(
+  &out: &Buffer,
+  offset: N32,
+  &data: &Buffer,
+  data_offset: N32,
+  data_size: N32,
+  &st: &GenericSaveState,
+) -> N32 {
+  let aligned = align4bytes(data_size as I32) as N32;
+  wr_u32(&out, offset, data_size);
+  copy_bytes(&out, offset + 4, &data, data_offset, data_size, aligned);
+  st.checksum = checksum_add_size(st.checksum, data_size);
+  st.checksum = checksum_add_range(st.checksum, &out, offset + 4, aligned);
+  st.total_size += data_size as I32;
+  st.block_count += 1;
+  offset + 4 + aligned
+}
+
+/// WriteSaveDataBlock framing: outer 4-byte size (4 + align4(inner size)),
+/// then inner 4-byte logical size + padded data.  Checksum matches
+/// PcClassSaveRoutine over the outer payload.
+pub fn generic_write_block(
+  &out: &Buffer,
+  offset: N32,
+  &data: &Buffer,
+  data_offset: N32,
+  data_size: N32,
+  &st: &GenericSaveState,
+) -> N32 {
+  let aligned = align4bytes(data_size as I32) as N32;
+  let outer = 4 + aligned;
+  wr_u32(&out, offset, outer);
+  wr_u32(&out, offset + 4, data_size);
+  copy_bytes(&out, offset + 8, &data, data_offset, data_size, aligned);
+  st.checksum = checksum_add_size(st.checksum, outer);
+  st.checksum = checksum_add_range(st.checksum, &out, offset + 4, outer);
+  st.total_size += outer as I32;
+  st.block_count += 1;
+  offset + 4 + outer
+}
+
+fn generic_write_zero_chunk(&out: &Buffer, offset: N32, size: N32, &st: &GenericSaveState) -> N32 {
+  let aligned = align4bytes(size as I32) as N32;
+  wr_u32(&out, offset, size);
+  // out is zero-initialized by contract; explicitly zero the payload range.
+  let i: N32 = 0;
+  while i < aligned {
+    wr_u8(&out, offset + 4 + i, 0);
+    i += 1;
+  }
+  st.checksum = checksum_add_size(st.checksum, size);
+  // zero bytes do not change checksum
+  st.total_size += size as I32;
+  st.block_count += 1;
+  offset + 4 + aligned
+}
+
+/// GenericSave padding loop + final checksum write.  Returns final file byte
+/// offset.  The output Buffer must be large enough (zero-initialized).
+pub fn generic_save_finish(
+  &out: &Buffer,
+  offset_in: N32,
+  &st: &GenericSaveState,
+) -> N32 {
+  let offset = offset_in;
+  let i: I32 = +0;
+  while i < +4 {
+    let mut_size = align4bytes((SIZE_OF_ONE_GAME_IN_BYTES as I32) - st.total_size - +4);
+    if mut_size > (WORK_BUFF_SIZE as I32) { mut_size = WORK_BUFF_SIZE as I32; }
+    if mut_size > +4 {
+      offset = generic_write_zero_chunk(&out, offset, mut_size as N32, &st);
+    }
+    i += +1;
+  }
+  wr_u32(&out, offset, st.checksum);
+  offset + 4
+}
+
+/// Write simple vars + nested script block into a payload buffer, matching
+/// GenericSave's first work_buff construction.  `payload` needs at least
+/// 0xE4 + 4 + align4(script_size) bytes.  Returns the payload length.
+pub fn generic_build_simple_and_script_payload(
+  &payload: &Buffer,
+  &vars: &SaveSimpleVars,
+  &script_data: &Buffer,
+  script_offset: N32,
+  script_size: N32,
+) -> N32 {
+  let _ = save_simple_vars_serialize(&payload, 0, &vars);
+  wr_u32(&payload, SIZE_OF_SIMPLEVARS, script_size);
+  let aligned = align4bytes(script_size as I32) as N32;
+  copy_bytes(&payload, SIZE_OF_SIMPLEVARS + 4, &script_data, script_offset, script_size, aligned);
+  SIZE_OF_SIMPLEVARS + 4 + aligned
+}
+
+pub struct* SaveVerifyResult(pub {
+  valid: Bool,
+  level: I32,
+  checksum: N32,
+  stored_checksum: N32,
+  bytes_processed: I32,
+  blocks: N32,
+});
+
+pub fn save_verify_result_new() -> SaveVerifyResult {
+  SaveVerifyResult({
+    valid: false,
+    level: LEVEL_GENERIC,
+    checksum: 0,
+    stored_checksum: 0,
+    bytes_processed: +0,
+    blocks: 0,
+  })
+}
+
+/// `CheckDataNotCorrupt` over a decoded file Buffer.  Faithfully includes the
+/// reference quirks: blocksize clamp to WORK_BUFF_SIZE - 4, bytes_processed
+/// counts data bytes only, loop stops at SIZE - 4 bytes or 40 blocks, and
+/// level is copied from first block's work_buff+4.
+pub fn generic_check_data_not_corrupt(&b: &Buffer, byte_len: N32) -> SaveVerifyResult {
+  let res = save_verify_result_new();
+  let pos: N32 = 0;
+  let blocknum: N32 = 0;
+  let bytes_processed: I32 = +0;
+  let checksum: N32 = 0;
+  let level: I32 = LEVEL_GENERIC;
+  let failed = false;
+  while ((SIZE_OF_ONE_GAME_IN_BYTES as I32) - +4) > bytes_processed
+        and blocknum < MAX_SAVE_BLOCKS_CHECK and !failed {
+    if pos + 4 > byte_len {
+      failed = true;
+    } else {
+      let blocksize = rd_i32(&b, pos);
+      let mut_bs = blocksize;
+      let max_bs = align4bytes(WORK_BUFF_SIZE as I32);
+      if mut_bs > max_bs {
+        mut_bs = (WORK_BUFF_SIZE as I32) - +4;
+      }
+      if mut_bs < +0 {
+        failed = true;
+      } else {
+        let data_align = align4bytes(mut_bs) as N32;
+        if pos + 4 + data_align > byte_len {
+          failed = true;
+        } else {
+          checksum = checksum_add_size(checksum, mut_bs as N32);
+          checksum = checksum_add_range(checksum, &b, pos + 4, data_align);
+          if blocknum == 0 {
+            // Reference: memcpy(&level, work_buff+4, sizeof(level)).
+            // work_buff is the block payload at file pos+4, so file +8.
+            level = rd_i32(&b, pos + 8);
+          }
+          bytes_processed += data_align as I32;
+          pos = pos + 4 + data_align;
+          blocknum += 1;
+        }
+      }
+    }
+  }
+  res.bytes_processed = bytes_processed;
+  res.blocks = blocknum;
+  res.checksum = checksum;
+  if failed or pos + 4 > byte_len {
+    res.valid = false;
+    res.level = level;
+    return res;
+  }
+  let stored = rd_i32(&b, pos);
+  res.stored_checksum = stored as N32;
+  res.level = level;
+  res.valid = checksum == (stored as N32);
+  res
+}
+
+/// ReadInSizeofSaveFileBuffer equivalent over a file buffer: first u32 size.
+pub fn generic_read_in_size_of_save_file_buffer(&b: &Buffer) -> (Bool, N32) {
+  if b.byte_len() < 4 { (false, 0) }
+  else { (true, rd_u32(&b, 0)) }
+}
+
+/// RestoreForStartLoad equivalent for the decoded PC save file buffer:
+/// skips int32 size + wchar[24] + SYSTEMTIME + SIZE_OF_ONE_GAME_IN_BYTES and
+/// reads currLevel + camera xyz.  Returns (ok, level, x, y, z).
+pub fn generic_restore_for_start_load_fields(&b: &Buffer) -> (Bool, I32, F32, F32, F32) {
+  // Reference pointer arithmetic: sizeof(int32)+sizeof(wchar[24])+
+  // sizeof(SYSTEMTIME)+sizeof(SIZE_OF_ONE_GAME_IN_BYTES) = 4+48+16+201729
+  // = 201797, then ReadDataFromBufferPointer advances align4(4) each field.
+  let start = 4 + 48 + 16 + SIZE_OF_ONE_GAME_IN_BYTES;
+  if start + 16 > b.byte_len() { return (false, LEVEL_GENERIC, 0.0, 0.0, 0.0); }
+  let level = rd_i32(&b, start);
+  let x = rd_f32(&b, start + 4);
+  let y = rd_f32(&b, start + 8);
+  let z = rd_f32(&b, start + 12);
+  (true, level, x, y, z)
+}

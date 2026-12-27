@@ -1,0 +1,346 @@
+/// reVC `extras/postfx.cpp` / `postfx.h` (CPostFX) portable parameters/state.
+///
+/// Ports the effect switch/blur/motion-blur/intensity parameters, 20-sample
+/// colour smoothing ring, NeedBackBuffer/NeedFrontBuffer, UseBlurColours,
+/// per-frame render decision logic (motion-blur type smoothing, overlay
+/// selection, drunkness motion blur, bJustInitialised latch), buffer sizing
+/// math, and shader uniform color math.
+///
+/// GPU-specific pieces (RwRasterCreate/Destroy, D3D9 pixel shader creation,
+/// GL3 Shader creation/uniform binding, RwIm2D drawing, CMBlur global reads,
+/// INI load/save) are explicitly deferred; the render decisions expose what
+/// the backend should draw and its computed parameters.  No globals/IO.
+
+use #root::data::Array;
+
+pub const POSTFX_OFF: I32 = +0;
+pub const POSTFX_SIMPLE: I32 = +1;
+pub const POSTFX_NORMAL: I32 = +2;
+pub const POSTFX_MOBILE: I32 = +3;
+
+pub const POSTFX_NUMAVERAGE: N32 = 20;
+
+// FxType / Camera.h motion blur ids
+pub const MOTION_BLUR_NONE: I32 = +0;
+pub const MOTION_BLUR_SNIPER: I32 = +1;
+pub const MOTION_BLUR_LIGHT_SCENE: I32 = +2;
+pub const MOTION_BLUR_SECURITY_CAM: I32 = +3;
+pub const MOTION_BLUR_CUT_SCENE: I32 = +4;
+pub const MOTION_BLUR_INTRO: I32 = +5;
+pub const MOTION_BLUR_INTRO2: I32 = +6;
+pub const MOTION_BLUR_SNIPER_ZOOM: I32 = +7;
+pub const MOTION_BLUR_INTRO3: I32 = +8;
+pub const MOTION_BLUR_INTRO4: I32 = +9;
+
+// Portable overlay decision ids.
+pub const POSTFX_OVERLAY_NONE: I32 = +0;
+pub const POSTFX_OVERLAY_SNIPER: I32 = +1;
+pub const POSTFX_OVERLAY_BLUR: I32 = +2;
+pub const POSTFX_OVERLAY_SHADER: I32 = +3;
+
+pub struct* PostFx(pub {
+  // RwRaster* handles are opaque; -1 nil.  Actual GPU rasters are deferred.
+  front_buffer_handle: I32,
+  back_buffer_handle: I32,
+  buffer_width: N32,
+  buffer_height: N32,
+  buffer_depth: N32,
+  buffer_open: Bool,
+  init_once_called: Bool,
+  just_initialised: Bool,
+  effect_switch: I32,
+  blur_on: Bool,
+  motion_blur_on: Bool,
+  intensity: F32,
+  prev_red: Array[I32],
+  avg_red: I32,
+  prev_green: Array[I32],
+  avg_green: I32,
+  prev_blue: Array[I32],
+  avg_blue: I32,
+  prev_alpha: Array[I32],
+  avg_alpha: I32,
+  next: N32,
+  num_values: N32,
+});
+
+pub fn postfx_new() -> PostFx {
+  PostFx({
+    front_buffer_handle: -1,
+    back_buffer_handle: -1,
+    buffer_width: 0,
+    buffer_height: 0,
+    buffer_depth: 0,
+    buffer_open: false,
+    init_once_called: false,
+    just_initialised: false,
+    effect_switch: POSTFX_NORMAL,
+    blur_on: false,
+    motion_blur_on: false,
+    intensity: 1.0,
+    prev_red: Array::new(POSTFX_NUMAVERAGE, +0),
+    avg_red: +0,
+    prev_green: Array::new(POSTFX_NUMAVERAGE, +0),
+    avg_green: +0,
+    prev_blue: Array::new(POSTFX_NUMAVERAGE, +0),
+    avg_blue: +0,
+    prev_alpha: Array::new(POSTFX_NUMAVERAGE, +0),
+    avg_alpha: +0,
+    next: 0,
+    num_values: 0,
+  })
+}
+
+/// InitOnce registers shader uniforms; here it only records invocation
+/// (uniform registration handles are backend details).
+pub fn postfx_init_once(&p: &PostFx) {
+  p.init_once_called = true;
+}
+
+/// `Pow(2.0f, int32(log2(width)) + 1)` equivalent for positive integer sizes:
+/// smallest power of two strictly greater than width (512 -> 1024, 640 ->
+/// 1024, 480 -> 512).
+pub fn postfx_pow2_over(size: N32) -> N32 {
+  let r: N32 = 1;
+  while r <= size {
+    r = r * 2;
+  }
+  r
+}
+
+/// Open() buffer sizing state.  RwRasterCreate allocations are deferred; the
+/// computed size/depth and open flags are tracked.
+pub fn postfx_open(&p: &PostFx, raster_width: N32, raster_height: N32, depth: N32) {
+  if p.buffer_open {
+    postfx_close(&p);
+  }
+  p.buffer_width = postfx_pow2_over(raster_width);
+  p.buffer_height = postfx_pow2_over(raster_height);
+  p.buffer_depth = depth;
+  p.buffer_open = true;
+  p.front_buffer_handle = +1;
+  p.back_buffer_handle = +2;
+  p.just_initialised = true;
+}
+
+pub fn postfx_close(&p: &PostFx) {
+  p.front_buffer_handle = -1;
+  p.back_buffer_handle = -1;
+  p.buffer_open = false;
+}
+
+/// SmoothColor: ring of 20 samples; averages all populated samples with
+/// integer division exactly as reference.
+pub fn postfx_smooth_color(
+  &p: &PostFx,
+  red: N32,
+  green: N32,
+  blue: N32,
+  alpha: N32,
+) {
+  let idx = p.next;
+  let _ = p.prev_red.at(idx).assume().* = red as I32;
+  let _ = p.prev_green.at(idx).assume().* = green as I32;
+  let _ = p.prev_blue.at(idx).assume().* = blue as I32;
+  let _ = p.prev_alpha.at(idx).assume().* = alpha as I32;
+  p.next = (p.next + 1) % POSTFX_NUMAVERAGE;
+  let n = p.num_values + 1;
+  p.num_values = if n < POSTFX_NUMAVERAGE { n } else { POSTFX_NUMAVERAGE };
+
+  let mut_r: I32 = +0;
+  let mut_g: I32 = +0;
+  let mut_b: I32 = +0;
+  let mut_a: I32 = +0;
+  let i: N32 = 0;
+  while i < p.num_values {
+    mut_r += p.prev_red.get(i).assume();
+    mut_g += p.prev_green.get(i).assume();
+    mut_b += p.prev_blue.get(i).assume();
+    mut_a += p.prev_alpha.get(i).assume();
+    i += 1;
+  }
+  if p.num_values > 0 {
+    mut_r = mut_r / (p.num_values as I32);
+    mut_g = mut_g / (p.num_values as I32);
+    mut_b = mut_b / (p.num_values as I32);
+    mut_a = mut_a / (p.num_values as I32);
+  }
+  p.avg_red = mut_r;
+  p.avg_green = mut_g;
+  p.avg_blue = mut_b;
+  p.avg_alpha = mut_a;
+}
+
+/// UseBlurColours(): EffectSwitch != POSTFX_SIMPLE.
+pub fn postfx_use_blur_colours(&p: &PostFx) -> Bool {
+  p.effect_switch != POSTFX_SIMPLE
+}
+
+/// NeedBackBuffer.
+pub fn postfx_need_back_buffer(&p: &PostFx) -> Bool {
+  when {
+    p.effect_switch == POSTFX_OFF { false }
+    p.effect_switch == POSTFX_SIMPLE { false }
+    p.effect_switch == POSTFX_NORMAL { !p.motion_blur_on }
+    p.effect_switch == POSTFX_MOBILE { true }
+    _ { false }
+  }
+}
+
+/// NeedFrontBuffer(type): CMBlur::Drunkness > 0 or sniper type takes
+/// precedence; then effect switch.
+pub fn postfx_need_front_buffer(&p: &PostFx, blur_type: I32, drunkness: F32) -> Bool {
+  if drunkness > 0.0 { return true; }
+  if blur_type == MOTION_BLUR_SNIPER { return true; }
+  when {
+    p.effect_switch == POSTFX_OFF { false }
+    p.effect_switch == POSTFX_SIMPLE { false }
+    p.effect_switch == POSTFX_NORMAL { p.motion_blur_on }
+    p.effect_switch == POSTFX_MOBILE { false }
+    _ { false }
+  }
+}
+
+pub struct* PostFxFrame(pub {
+  red: N32,
+  green: N32,
+  blue: N32,
+  blur: N32,
+  alpha_arg: N32,
+  blur_type: I32,
+  need_back_buffer: Bool,
+  get_back_buffer: Bool,
+  overlay_kind: I32,
+  render_motion_blur: Bool,
+  motion_blur_value: N32,
+  need_front_buffer: Bool,
+  was_just_initialised: Bool,
+});
+
+pub fn postfx_frame_new() -> PostFxFrame {
+  PostFxFrame({
+    red: 0, green: 0, blue: 0, blur: 0, alpha_arg: 0, blur_type: +0,
+    need_back_buffer: false, get_back_buffer: false,
+    overlay_kind: POSTFX_OVERLAY_NONE, render_motion_blur: false,
+    motion_blur_value: 0, need_front_buffer: false,
+    was_just_initialised: false,
+  })
+}
+
+/// Portable Render() decision/state update:
+///  - smooths colours for MOTION_BLUR_LIGHT_SCENE
+///  - chooses NeedBackBuffer/GetBackBuffer
+///  - selects overlay (sniper priority; NORMAL shader/blur; MOBILE shader)
+///  - decides drunkness motion blur `175.0f * drunkness` and its truncation
+///  - updates bJustInitialised exactly as Render's tail.
+pub fn postfx_prepare_frame(
+  &p: &PostFx,
+  red_in: N32,
+  green_in: N32,
+  blue_in: N32,
+  blur_in: N32,
+  blur_type: I32,
+  bluralpha: N32,
+  drunkness: F32,
+) -> PostFxFrame {
+  let f = postfx_frame_new();
+  f.red = red_in;
+  f.green = green_in;
+  f.blue = blue_in;
+  f.blur = blur_in;
+  f.alpha_arg = bluralpha;
+  f.blur_type = blur_type;
+  f.was_just_initialised = p.just_initialised;
+
+  if blur_type == MOTION_BLUR_LIGHT_SCENE {
+    postfx_smooth_color(&p, red_in, green_in, blue_in, blur_in);
+    f.red = p.avg_red as N32;
+    f.green = p.avg_green as N32;
+    f.blue = p.avg_blue as N32;
+    f.blur = p.avg_alpha as N32;
+  }
+
+  f.need_back_buffer = postfx_need_back_buffer(&p);
+  f.get_back_buffer = f.need_back_buffer;
+
+  if blur_type == MOTION_BLUR_SNIPER {
+    if !p.just_initialised {
+      f.overlay_kind = POSTFX_OVERLAY_SNIPER;
+    }
+  } else {
+    when {
+      p.effect_switch == POSTFX_OFF { f.overlay_kind = POSTFX_OVERLAY_NONE; }
+      p.effect_switch == POSTFX_SIMPLE { f.overlay_kind = POSTFX_OVERLAY_NONE; }
+      p.effect_switch == POSTFX_NORMAL {
+        if p.motion_blur_on {
+          if !p.just_initialised { f.overlay_kind = POSTFX_OVERLAY_BLUR; }
+        } else {
+          f.overlay_kind = POSTFX_OVERLAY_SHADER;
+        }
+      }
+      p.effect_switch == POSTFX_MOBILE { f.overlay_kind = POSTFX_OVERLAY_SHADER; }
+      _ { f.overlay_kind = POSTFX_OVERLAY_NONE; }
+    }
+  }
+
+  if !p.just_initialised {
+    // RenderMotionBlur(cam, 175.0f * CMBlur::Drunkness) -> uint32 conversion.
+    let raw = 175.0 * drunkness;
+    let mb = if raw <= 0.0 { 0 } else { raw as I32 as N32 };
+    f.motion_blur_value = mb;
+    f.render_motion_blur = mb != 0;
+  }
+
+  f.need_front_buffer = postfx_need_front_buffer(&p, blur_type, drunkness);
+  // Render tail: if NeedFrontBuffer(type) { copy; bJustInitialised=false }
+  // else bJustInitialised=true.
+  p.just_initialised = !f.need_front_buffer;
+  f
+}
+
+pub struct* PostFxShaderUniforms(pub {
+  is_mobile_contrast: Bool,
+  mult_r: F32, mult_g: F32, mult_b: F32,
+  add_r: F32, add_g: F32, add_b: F32,
+  blur_r: F32, blur_g: F32, blur_b: F32, blur_a: F32,
+});
+
+pub fn postfx_shader_uniforms_new() -> PostFxShaderUniforms {
+  PostFxShaderUniforms({
+    is_mobile_contrast: false,
+    mult_r: 0.0, mult_g: 0.0, mult_b: 0.0,
+    add_r: 0.0, add_g: 0.0, add_b: 0.0,
+    blur_r: 0.0, blur_g: 0.0, blur_b: 0.0, blur_a: 0.0,
+  })
+}
+
+/// RenderOverlayShader uniform math: POSTFX_MOBILE computes contrast
+/// mult/add; otherwise blurcolors = color*Intensity/255 + alpha 30/255.
+pub fn postfx_shader_uniforms(
+  &p: &PostFx,
+  r: I32,
+  g: I32,
+  b: I32,
+  a: I32,
+) -> PostFxShaderUniforms {
+  let u = postfx_shader_uniforms_new();
+  let _ = a;
+  if p.effect_switch == POSTFX_MOBILE {
+    u.is_mobile_contrast = true;
+    u.mult_r = ((r - +64) as F32) / 256.0 + 1.4;
+    u.mult_g = ((g - +64) as F32) / 256.0 + 1.4;
+    u.mult_b = ((b - +64) as F32) / 256.0 + 1.4;
+    u.add_r = (r as F32) / 1536.0 - 0.05;
+    u.add_g = (g as F32) / 1536.0 - 0.05;
+    u.add_b = (b as F32) / 1536.0 - 0.05;
+  } else {
+    let f = p.intensity;
+    u.blur_r = (r as F32) * f / 255.0;
+    u.blur_g = (g as F32) * f / 255.0;
+    u.blur_b = (b as F32) * f / 255.0;
+    u.blur_a = 30.0 / 255.0;
+  }
+  u
+}
+
+pub const POSTFX_GPU_BACKEND_DEFERRED: Bool = true;

@@ -1,0 +1,792 @@
+/// reVC `save/MemoryCard.cpp` / `MemoryCard.h` portable state machine.
+///
+/// The reference file is guarded by PS2_MENU and implements PS2
+/// libcdvd/sifdev calls plus a GTA_PC fallback file path.  This port keeps:
+///  - `CMemoryCardInfo`/`CMemoryCard` records and constructor defaults
+///    (including the compile-date month Oct/Sep swap bug and 1750 fade time),
+///  - ASCII->SJIS tables and `Ascii2Sjis`,
+///  - card error/code enums, RES_SUCCESS/RES_FAILED and MCSTATE/SLOTINFO,
+///  - `CheckCardInserted`/`PopulateCardFlags`/`FormatCard` non-PS2 behavior
+///    plus explicit probe-driven card presence/formatted model,
+///  - `PopulateSlotInfo` table scan and date formatting,
+///  - `CheckDataNotCorrupt` block/checksum parser over explicit `Buffer`
+///    payloads (up to 8 blocks, level/language extraction, checksum),
+///  - `RestoreForStartLoad` payload decode and save/delete/load request state
+///    machine (`request_kind/stage/path` + explicit buffers),
+///  - `DoClassSaveRoutine` framing/checksum over Buffers,
+///  - `PopulateErrorMessage` GXT key mapping.
+///
+/// Deferred hardware/OS pieces: PS2 `sceMc*` calls, host file/folder
+/// creation/deletion, multi-file directory enumeration (`PopulateFileTable`
+/// consumes table entries filled by caller), icon file checks, and Sony RTC
+/// hack.  No host threads/IO/globals here.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::save::date::{Date, date_new, date_set, date_format_save, date_month_name};
+use #revc::save::generic_game_storage::{align4bytes, SAVE_NAME_WCHARS};
+
+pub const CARD_ONE: N32 = 0;
+pub const CARD_TWO: N32 = 1;
+pub const MAX_CARDS: N32 = 2;
+
+pub const GUFF_FILE_SIZE: N32 = 147096;
+pub const SAVE_FILE_SIZE: N32 = 201729;
+pub const MAX_SLOTS: N32 = 8;
+
+// CMemoryCard::MCSTATE
+pub const MCSTATE_OK: I32 = +0;
+pub const MCSTATE_NEED_500KB: I32 = +1;
+pub const MCSTATE_NEED_200KB: I32 = +2;
+pub const MCSTATE_NOCARD: I32 = +3;
+
+// CMemoryCard::SLOTINFO
+pub const SLOT_PRESENT: I32 = +0;
+pub const SLOT_NOTPRESENT: I32 = +1;
+pub const SLOT_CORRUPTED: I32 = +2;
+
+// CMemoryCard error codes
+pub const ERR_NONE: I32 = +0;
+pub const ERR_NOFORMAT: I32 = +1;
+pub const ERR_DIRNOENTRY: I32 = +2;
+pub const ERR_OPENNOENTRY: I32 = +3;
+pub const ERR_DELETENOENTRY: I32 = +4;
+pub const ERR_DELETEDENIED: I32 = +5;
+pub const ERR_DELETEFAILED: I32 = +6;
+pub const ERR_WRITEFULLDEVICE: I32 = +7;
+pub const ERR_WRITENOENTRY: I32 = +8;
+pub const ERR_WRITEDENIED: I32 = +9;
+pub const ERR_FLUSHNOENTRY: I32 = +10;
+pub const ERR_WRITEFAILED: I32 = +11;
+pub const ERR_FORMATFAILED: I32 = +12;
+pub const ERR_FILETABLENOENTRY: I32 = +13;
+pub const ERR_DIRFULLDEVICE: I32 = +14;
+pub const ERR_DIRBADENTRY: I32 = +15;
+pub const ERR_FILEFULLDEVICE: I32 = +16;
+pub const ERR_FILENOPATHENTRY: I32 = +17;
+pub const ERR_FILEDENIED: I32 = +18;
+pub const ERR_FILEUPLIMIT: I32 = +19;
+pub const ERR_READNOENTRY: I32 = +20;
+pub const ERR_READDENIED: I32 = +21;
+pub const ERR_LOADFAILED: I32 = +22;
+pub const ERR_SAVEFAILED: I32 = +23;
+pub const ERR_DATACORRUPTED: I32 = +24;
+pub const ERR_NOROOTDIR: I32 = +25;
+pub const NO_ERR_SUCCESS: I32 = +26;
+
+pub const RES_SUCCESS: I32 = +1;
+pub const RES_FAILED: I32 = -1;
+
+// Portable request state machine (replaces PS2/CFile calls in SaveSlot/
+// LoadSlotToBuffer/DeleteSlot/RestoreForStartLoad).
+pub const MC_REQUEST_NONE: N32 = 0;
+pub const MC_REQUEST_SAVE: N32 = 1;
+pub const MC_REQUEST_LOAD: N32 = 2;
+pub const MC_REQUEST_DELETE: N32 = 3;
+pub const MC_REQUEST_RESTORE_START_LOAD: N32 = 4;
+
+pub const MC_STAGE_IDLE: N32 = 0;
+pub const MC_STAGE_NEED_FILE: N32 = 1;
+pub const MC_STAGE_READY: N32 = 2;
+pub const MC_STAGE_DONE: N32 = 3;
+pub const MC_STAGE_FAILED: N32 = 4;
+
+pub const THE_GAME_ROOT_DIRECTORY: String = "/BESLES-50330GTA30000";
+
+// ---------------------------------------------------------------------------
+// SJIS conversion
+// ---------------------------------------------------------------------------
+
+/// Ascii2Sjis (MemoryCard.cpp).  Returns 0 for ASCII outside 0x20..0x7e.
+pub fn ascii2sjis(ascii_code: N32) -> N32 {
+  let stmp: N32 = 0;
+  let stmp2: N32 = 0;
+  let handled = false;
+  if ascii_code >= 0x20 and ascii_code <= 0x2f {
+    stmp2 = 1; handled = true;
+  }
+  if ascii_code >= 0x30 and ascii_code <= 0x39 {
+    stmp = 0; handled = true;
+  }
+  if ascii_code >= 0x3a and ascii_code <= 0x40 {
+    stmp2 = 11; handled = true;
+  }
+  if ascii_code >= 0x41 and ascii_code <= 0x5a {
+    stmp = 1; handled = true;
+  }
+  if ascii_code >= 0x5b and ascii_code <= 0x60 {
+    stmp2 = 37; handled = true;
+  }
+  if ascii_code >= 0x61 and ascii_code <= 0x7a {
+    stmp = 2; handled = true;
+  }
+  if ascii_code >= 0x7b and ascii_code <= 0x7e {
+    stmp2 = 63; handled = true;
+  }
+  if !handled {
+    return 0;
+  }
+  if stmp2 != 0 {
+    let codes: List[N32] = [
+      0x8140, 0x8149, 0x8168, 0x8194, 0x8190, 0x8193, 0x8195, 0x8166,
+      0x8169, 0x816A, 0x8196, 0x817B, 0x8143, 0x817C, 0x8144, 0x815E,
+      0x8146, 0x8147, 0x8171, 0x8181, 0x8172, 0x8148, 0x8197, 0x816D,
+      0x818F, 0x816E, 0x814F, 0x8151, 0x8165, 0x816F, 0x8162, 0x8170,
+      0x8150,
+    ];
+    let idx = ascii_code - 0x20 - (stmp2 - 1);
+    if idx < codes.len() { codes.get(idx).assume() } else { 0 }
+  } else {
+    let bases: List[N32] = [0x824F, 0x8260, 0x8281];
+    let lows: List[N32] = [0x30, 0x41, 0x61];
+    bases.get(stmp).assume() + ascii_code - lows.get(stmp).assume()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Card info / memory card records
+// ---------------------------------------------------------------------------
+
+pub struct* MemoryCardTime(pub {
+  sec: N32,
+  min: N32,
+  hour: N32,
+  day: N32,
+  month: N32,
+  year: N32,
+});
+
+pub fn memory_card_time_new() -> MemoryCardTime {
+  MemoryCardTime({ sec: 0, min: 0, hour: 0, day: 0, month: 0, year: 0 })
+}
+
+/// Non-PS2 CMemoryCardInfo::table entry (`_Create/_Modify` + FileSizeByte +
+/// AttrFile + EntryName[32]).
+pub struct* MemoryCardDirEntry(pub {
+  create_time: MemoryCardTime,
+  modify_time: MemoryCardTime,
+  file_size_byte: N32,
+  attr_file: N32,
+  entry_name: String,
+});
+
+pub fn memory_card_dir_entry_new() -> MemoryCardDirEntry {
+  MemoryCardDirEntry({
+    create_time: memory_card_time_new(),
+    modify_time: memory_card_time_new(),
+    file_size_byte: 0,
+    attr_file: 0,
+    entry_name: "",
+  })
+}
+
+pub struct* MemoryCardInfo(pub {
+  port: I32,
+  slot: I32,
+  type_: I32,
+  free: I32,
+  format: I32,
+  dir: String,
+  table: Array[MemoryCardDirEntry],
+});
+
+/// CMemoryCardInfo::CMemoryCardInfo: type/free/format 0, dir zeroed then
+/// strncpy(TheGameRootDirectory, sizeof(dir)-1).  port/slot remain 0 until
+/// CMemoryCard constructor sets Cards[0].port=0 and Cards[1].port=1.
+pub fn memory_card_info_new() -> MemoryCardInfo {
+  let table: Array[MemoryCardDirEntry] = Array::empty;
+  let i: N32 = 0;
+  while i < 15 {
+    table.push_back(memory_card_dir_entry_new());
+    i += 1;
+  }
+  MemoryCardInfo({
+    port: +0,
+    slot: +0,
+    type_: +0,
+    free: +0,
+    format: +0,
+    dir: THE_GAME_ROOT_DIRECTORY,
+    table,
+  })
+}
+
+pub struct* MemoryCard(pub {
+  unk0: I32,
+  unk1: I32,
+  want_to_load: Bool,
+  just_loaded_dont_fade_in_yet: Bool,
+  still_to_fade_out: Bool,
+  found_recent_saved_game_want_to_load: Bool,
+  time_started_counting_for_fade: N32,
+  time_to_stay_faded_before_fade_out: N32,
+  last_block_size: N32,
+  bunk2: Bool,
+  valid_save_name: String,
+  most_recent_file: String,
+  unk_name3: String,
+  save_file_name_just_saved: String,
+  p_error_msg: String,
+  unk4: String,
+  bunk5: Bool,
+  bunk6: Bool,
+  bunk7: Bool,
+  bunk8: Bool,
+  n_error: I32,
+  unk9: String,
+  load_file_name: String,
+  compile_date_and_time: Date,
+  language_to_load: I32,
+  level_to_load: I32,
+  current_card: N32,
+  cards: Array[MemoryCardInfo],
+  slots: Array[I32],
+  slot_file_names: Array[String],
+  slot_save_date: Array[String],
+  unk10: String,
+  check_sum: N32,
+  // Portable request state machine.
+  request_kind: N32,
+  request_slot: N32,
+  request_stage: N32,
+  request_path: String,
+  // Explicit probe result for card inventory tests (PS2 card state is
+  // externalized; defaults match the PC fallback: present/formatted/free).
+  card_present: Array[Bool],
+  card_formatted: Array[Bool],
+});
+
+/// Compile date/time from `"Oct  7 2001"` / `"15:48:32"` with reference bug:
+/// Oct and Sep year-month parsing is swapped (Oct=9, Sep=10).
+fn compile_datetime() -> Date {
+  let d = date_new();
+  date_set(&d, +32, +48, +15, +7, +9, +2001);
+  d
+}
+
+pub fn memory_card_new() -> MemoryCard {
+  let cards: Array[MemoryCardInfo] = Array::empty;
+  cards.push_back(memory_card_info_new());
+  cards.push_back(memory_card_info_new());
+  cards.at(CARD_ONE).assume().*.port = +0;
+  cards.at(CARD_TWO).assume().*.port = +1;
+  let names: Array[String] = Array::empty;
+  let dates: Array[String] = Array::empty;
+  let i: N32 = 0;
+  while i < MAX_SLOTS {
+    names.push_back("");
+    dates.push_back("");
+    i += 1;
+  }
+  MemoryCard({
+    unk0: +0,
+    unk1: +0,
+    want_to_load: false,
+    just_loaded_dont_fade_in_yet: false,
+    still_to_fade_out: false,
+    found_recent_saved_game_want_to_load: false,
+    time_started_counting_for_fade: 0,
+    time_to_stay_faded_before_fade_out: 1750,
+    last_block_size: 0,
+    bunk2: false,
+    valid_save_name: "",
+    most_recent_file: "",
+    unk_name3: "",
+    save_file_name_just_saved: "",
+    p_error_msg: "",
+    unk4: "",
+    bunk5: false,
+    bunk6: false,
+    bunk7: false,
+    bunk8: false,
+    n_error: ERR_NONE,
+    unk9: "",
+    load_file_name: "",
+    compile_date_and_time: compile_datetime(),
+    language_to_load: +0,
+    level_to_load: +0,
+    current_card: CARD_ONE,
+    cards,
+    slots: Array::new(MAX_SLOTS, SLOT_NOTPRESENT),
+    slot_file_names: names,
+    slot_save_date: dates,
+    unk10: "",
+    check_sum: 0,
+    request_kind: MC_REQUEST_NONE,
+    request_slot: 0,
+    request_stage: MC_STAGE_IDLE,
+    request_path: "",
+    card_present: Array::new(MAX_CARDS, true),
+    card_formatted: Array::new(MAX_CARDS, true),
+  })
+}
+
+pub fn memory_card_get_error(&mc: &MemoryCard) -> I32 { mc.n_error }
+
+/// PopulateErrorMessage maps error codes to GXT keys; the reference stores a
+/// wchar* from TheText.Get.  Here the resolved key is stored as a String
+/// (caller can resolve text), or text is supplied via `memory_card_get_error_message_key`.
+pub fn memory_card_populate_error_message(&mc: &MemoryCard) {
+  let key = memory_card_error_message_key(mc.n_error);
+  if key != "" { mc.p_error_msg = key; }
+}
+
+pub fn memory_card_error_message_key(error: I32) -> String {
+  when {
+    error == ERR_WRITEFULLDEVICE or error == ERR_DIRFULLDEVICE { "SLONDR" }
+    error == ERR_FORMATFAILED { "SLONFM" }
+    error == ERR_SAVEFAILED { "SLNSP" }
+    error == ERR_DELETEDENIED or error == ERR_NOFORMAT { "SLONNF" }
+    error == ERR_NONE { "SLONNO" }
+    _ { "" }
+  }
+}
+
+pub fn memory_card_get_error_message_key(&mc: &MemoryCard) -> String {
+  memory_card_error_message_key(mc.n_error)
+}
+
+/// CMemoryCard::Init (non-PS2 branch): host PCMCInit folder creation is
+/// deferred; returns RES_SUCCESS.
+pub fn memory_card_init(&mc: &MemoryCard) -> I32 {
+  let _ = mc;
+  RES_SUCCESS
+}
+
+/// CMemoryCard::CheckCardInserted non-PS2 branch always sets NO_ERR_SUCCESS.
+pub fn memory_card_check_card_inserted(&mc: &MemoryCard, card_id: N32) -> I32 {
+  let _ = card_id;
+  mc.n_error = NO_ERR_SUCCESS;
+  mc.n_error
+}
+
+/// Portable PS2-like card probe mapping using explicit inventory flags.
+/// present & formatted -> NO_ERR_SUCCESS; present & unformatted -> ERR_NOFORMAT;
+/// absent -> ERR_NONE.
+pub fn memory_card_check_card_probe(&mc: &MemoryCard, card_id: N32) -> I32 {
+  let present = if card_id < mc.card_present.len() { mc.card_present.get(card_id).assume() } else { false };
+  let formatted = if card_id < mc.card_formatted.len() { mc.card_formatted.get(card_id).assume() } else { false };
+  if present {
+    if formatted {
+      mc.n_error = NO_ERR_SUCCESS;
+    } else {
+      mc.n_error = ERR_NOFORMAT;
+    }
+  } else {
+    mc.n_error = ERR_NONE;
+  }
+  mc.n_error
+}
+
+pub fn memory_card_set_card_probe(&mc: &MemoryCard, card_id: N32, present: Bool, formatted: Bool, free: I32) {
+  if card_id < MAX_CARDS {
+    let _ = mc.card_present.at(card_id).assume().* = present;
+    let _ = mc.card_formatted.at(card_id).assume().* = formatted;
+    mc.cards.at(card_id).assume().*.free = free;
+  }
+}
+
+/// CMemoryCard::PopulateCardFlags non-PS2 branch.
+pub fn memory_card_populate_card_flags(
+  &mc: &MemoryCard,
+  card_id: N32,
+  b_slot: Bool,
+  b_type: Bool,
+  b_free: Bool,
+  b_format: Bool,
+) -> I32 {
+  let &info = mc.cards.at(card_id).assume();
+  info.type_ = +0;
+  info.free = +0;
+  info.format = +0;
+  if b_slot { info.slot = +0; }
+  if b_type { info.type_ = +0; }
+  if b_free { info.free = +4194304; }
+  if b_format { info.format = +0; }
+  mc.n_error = NO_ERR_SUCCESS;
+  mc.n_error
+}
+
+pub fn memory_card_format_card(&mc: &MemoryCard, card_id: N32) -> I32 {
+  let _ = card_id;
+  mc.n_error = NO_ERR_SUCCESS;
+  mc.n_error
+}
+
+/// PopulateSlotInfo over explicit directory table entries.  `default_date_text`
+/// is the resolved DEFDT text; month abbreviations resolve from the standard
+/// English GXT keys (JAN..DEC) via date_month_name.
+pub fn memory_card_populate_slot_info(&mc: &MemoryCard, card_id: N32, default_date_text: String) {
+  let i: N32 = 0;
+  while i < MAX_SLOTS {
+    let _ = mc.slots.at(i).assume().* = SLOT_NOTPRESENT;
+    let _ = mc.slot_file_names.at(i).assume().* = "";
+    let _ = mc.slot_save_date.at(i).assume().* = default_date_text;
+    i += 1;
+  }
+  let _ = memory_card_populate_card_flags(&mc, card_id, false, false, true, true);
+  if mc.n_error != NO_ERR_SUCCESS { return; }
+
+  // Reference always inspects Cards[CARD_ONE].table after PopulateFileTable.
+  let table = mc.cards.at(CARD_ONE).assume().*.table;
+  let slot: N32 = 0;
+  while slot < MAX_SLOTS {
+    let entry: N32 = 0;
+    while entry < table.len() {
+      let e = table.get(entry).assume();
+      if e.file_size_byte != 0 {
+        let want_char = 0x31 + slot; // '1'..'8'
+        let e0 = first_char_code(e.entry_name);
+        if e0 == want_char {
+          if e.file_size_byte >= SAVE_FILE_SIZE {
+            let _ = mc.slots.at(slot).assume().* = SLOT_PRESENT;
+            let _ = mc.slot_file_names.at(slot).assume().* = e.entry_name;
+            let d = date_new();
+            date_set(
+              &d,
+              e.create_time.sec as I32,
+              e.create_time.min as I32,
+              e.create_time.hour as I32,
+              e.create_time.day as I32,
+              e.create_time.month as I32,
+              e.create_time.year as I32,
+            );
+            let month = date_month_name(d.month);
+            let _ = mc.slot_save_date.at(slot).assume().* = date_format_save(&d, month);
+          } else {
+            let _ = mc.slots.at(slot).assume().* = SLOT_CORRUPTED;
+            let _ = mc.slot_file_names.at(slot).assume().* = e.entry_name;
+          }
+        }
+      }
+      entry += 1;
+    }
+    slot += 1;
+  }
+  mc.n_error = NO_ERR_SUCCESS;
+}
+
+fn first_char_code(s: String) -> N32 {
+  let chars: List[Char] = s as List[Char];
+  if chars.len() > 0 { chars.get(0).assume() as N32 } else { 0 }
+}
+
+pub fn memory_card_get_info_on_specific_slot(&mc: &MemoryCard, slot_id: N32) -> I32 {
+  if slot_id < mc.slots.len() { mc.slots.get(slot_id).assume() } else { SLOT_NOTPRESENT }
+}
+pub fn memory_card_get_date_and_time_of_saved_game(&mc: &MemoryCard, slot_id: N32) -> String {
+  if slot_id < mc.slot_save_date.len() { mc.slot_save_date.get(slot_id).assume() } else { "" }
+}
+pub fn memory_card_get_name_of_saved_game(&mc: &MemoryCard, slot_id: N32) -> String {
+  if slot_id < mc.slot_file_names.len() { mc.slot_file_names.get(slot_id).assume() } else { "" }
+}
+
+pub fn memory_card_get_language_to_load(&mc: &MemoryCard) -> I32 { mc.language_to_load }
+pub fn memory_card_get_level_to_load(&mc: &MemoryCard) -> I32 { mc.level_to_load }
+
+// ---------------------------------------------------------------------------
+// Buffer / block framing + CheckDataNotCorrupt
+// ---------------------------------------------------------------------------
+
+fn rd_i32(&b: &Buffer, off: N32) -> I32 {
+  match b.load_u32_le(off) { Ok(v) { v as I32 } Err(_) { +0 } }
+}
+fn rd_u8(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn wr_u8(&b: &Buffer, off: N32, v: N32) {
+  let word = off / 4;
+  let shift = (off % 4) * 8;
+  let old = match b.load_u32(word) { Ok(x) { x } Err(_) { 0 } };
+  let mask: N32 = 255 << shift;
+  let nw = (old & (0xFFFFFFFF - mask)) | ((v & 255) << shift);
+  let _ = b.store_u32(word, nw);
+}
+fn wr_u32(&b: &Buffer, off: N32, v: N32) {
+  wr_u8(&b, off, v & 255);
+  wr_u8(&b, off + 1, (v >> 8) & 255);
+  wr_u8(&b, off + 2, (v >> 16) & 255);
+  wr_u8(&b, off + 3, (v >> 24) & 255);
+}
+
+fn checksum_size(c: N32, size: N32) -> N32 {
+  let x = c + (size & 255);
+  let x = x + ((size >> 8) & 255);
+  let x = x + ((size >> 16) & 255);
+  x + ((size >> 24) & 255)
+}
+
+fn checksum_range(c: N32, &b: &Buffer, off: N32, count: N32) -> N32 {
+  match b.read_bytes(off, count) {
+    Ok(bytes) {
+      let x = c;
+      for v in bytes { x = x + (v & 255); }
+      x
+    }
+    Err(_) {
+      let x = c;
+      let i: N32 = 0;
+      while i < count { x = x + rd_u8(&b, off + i); i += 1; }
+      x
+    }
+  }
+}
+
+/// CMemoryCard::CheckDataNotCorrupt over a decoded card file buffer.
+/// Returns RES_SUCCESS / RES_FAILED and updates level/language/last block.
+pub fn memory_card_check_data_not_corrupt(
+  &mc: &MemoryCard,
+  &file_buf: &Buffer,
+  byte_len: N32,
+) -> I32 {
+  mc.check_sum = 0;
+  let lang: I32 = +0;
+  let level: I32 = +0;
+  mc.last_block_size = 0;
+  let pos: N32 = 0;
+  let bytes_processed: I32 = +0;
+  let blocknum: N32 = 0;
+  let lastblocksize: N32 = 0;
+  let failed = false;
+  while ((SAVE_FILE_SIZE as I32) - +4) > bytes_processed and blocknum < 8 and !failed {
+    if pos + 4 > byte_len {
+      failed = true;
+    } else {
+      let size = rd_i32(&file_buf, pos);
+      let aligned = align4bytes(size);
+      if size < +0 or pos + 4 + (aligned as N32) > byte_len {
+        failed = true;
+      } else {
+        let db = aligned as N32;
+        lastblocksize = db;
+        mc.check_sum = checksum_size(mc.check_sum, size as N32);
+        mc.check_sum = checksum_range(mc.check_sum, &file_buf, pos + 4, db);
+        bytes_processed += db as I32;
+        if blocknum == 0 {
+          // work_buff is data at pos+4:
+          // pBuf = work_buff + sizeof(uint32); read level -> data+4
+          // pBuf += sizeof(uint32)*29; read lang -> data+124
+          level = rd_i32(&file_buf, pos + 4 + 4);
+          lang = rd_i32(&file_buf, pos + 4 + 124);
+        }
+        pos += 4 + db;
+        blocknum += 1;
+      }
+    }
+  }
+  if failed {
+    mc.n_error = ERR_NONE;
+    return RES_FAILED;
+  }
+  if pos + 4 > byte_len {
+    mc.n_error = ERR_NONE;
+    return RES_FAILED;
+  }
+  let check_sum_file = rd_i32(&file_buf, pos);
+  if mc.check_sum == (check_sum_file as N32) {
+    mc.level_to_load = level;
+    mc.language_to_load = lang;
+    mc.last_block_size = lastblocksize;
+    mc.n_error = NO_ERR_SUCCESS;
+    RES_SUCCESS
+  } else {
+    mc.n_error = ERR_DATACORRUPTED;
+    RES_FAILED
+  }
+}
+
+/// CMemoryCard::DoClassSaveRoutine over Buffers: writes 4-byte size + align4
+/// data and updates `mc.check_sum`.  Returns NO_ERR_SUCCESS or ERR_NONE on
+/// short/out-of-bounds write (reference non-PS2 WritetoMemCard failure path).
+pub fn memory_card_do_class_save_routine(
+  &mc: &MemoryCard,
+  &out: &Buffer,
+  offset: N32,
+  &data: &Buffer,
+  data_offset: N32,
+  size: N32,
+) -> (I32, N32) {
+  let aligned = align4bytes(size as I32) as N32;
+  if offset + 4 + aligned > out.byte_len() {
+    mc.n_error = ERR_NONE;
+    mc.save_file_name_just_saved = mc.valid_save_name;
+    return (ERR_NONE, offset);
+  }
+  wr_u32(&out, offset, size);
+  let avail = data.byte_len();
+  let mut_n = size;
+  if data_offset + mut_n > avail { mut_n = if avail > data_offset { avail - data_offset } else { 0 }; }
+  if mut_n > 0 {
+    match data.read_bytes(data_offset, mut_n) {
+      Ok(bytes) { let _ = out.write_bytes(offset + 4, bytes); }
+      Err(_) {
+        let bytes: List[N32] = [];
+        let i: N32 = 0;
+        while i < mut_n { bytes.push_back(rd_u8(&data, data_offset + i)); i += 1; }
+        let _ = out.write_bytes(offset + 4, bytes);
+      }
+    }
+  }
+  if mut_n < aligned {
+    let zeros: List[N32] = [];
+    let i: N32 = mut_n;
+    while i < aligned { zeros.push_back(0); i += 1; }
+    if zeros.len() > 0 { let _ = out.write_bytes(offset + 4 + mut_n, zeros); }
+  }
+  mc.check_sum = checksum_size(mc.check_sum, size);
+  mc.check_sum = checksum_range(mc.check_sum, &out, offset + 4, aligned);
+  mc.n_error = NO_ERR_SUCCESS;
+  (NO_ERR_SUCCESS, offset + 4 + aligned)
+}
+
+pub fn memory_card_write_checksum(&mc: &MemoryCard, &out: &Buffer, offset: N32) -> N32 {
+  if offset + 4 <= out.byte_len() {
+    wr_u32(&out, offset, mc.check_sum);
+  }
+  offset + 4
+}
+
+// ---------------------------------------------------------------------------
+// RestoreForStartLoad + request state machine
+// ---------------------------------------------------------------------------
+
+pub struct* MemoryCardRestoreResult(pub {
+  ok: Bool,
+  level: I32,
+  cam_x: F32,
+  cam_y: F32,
+  cam_z: F32,
+});
+
+/// RestoreForStartLoad payload decode: reads first 29 bytes; pBuf starts at
+/// +8 (two uint32 skipped), then level + camera xyz.
+pub fn memory_card_restore_for_start_load_fields(
+  &file_buf: &Buffer,
+  byte_len: N32,
+) -> MemoryCardRestoreResult {
+  let res = MemoryCardRestoreResult({ ok: false, level: +0, cam_x: 0.0, cam_y: 0.0, cam_z: 0.0 });
+  if byte_len < 29 { return res; }
+  let rd = byte_len < 29 as N32; // 29-byte read guard
+  let _ = rd;
+  let off = 8;
+  res.level = rd_i32(&file_buf, off);
+  res.cam_x = F32::from_bits(match file_buf.load_u32_le(off + 4) { Ok(v) { v } Err(_) { 0 } });
+  res.cam_y = F32::from_bits(match file_buf.load_u32_le(off + 8) { Ok(v) { v } Err(_) { 0 } });
+  res.cam_z = F32::from_bits(match file_buf.load_u32_le(off + 12) { Ok(v) { v } Err(_) { 0 } });
+  res.ok = true;
+  res
+}
+
+/// RestoreForStartLoad request start: sets load filename from explicit
+/// filename (normally LoadFileName) and stages NEED_FILE.
+pub fn memory_card_request_restore_start_load(&mc: &MemoryCard, filename: String) -> String {
+  mc.load_file_name = filename;
+  mc.request_kind = MC_REQUEST_RESTORE_START_LOAD;
+  let cur = mc.current_card;
+  mc.request_path = card_file_path(&mc, cur, filename);
+  mc.request_slot = 0;
+  mc.request_stage = MC_STAGE_NEED_FILE;
+  mc.request_path
+}
+
+fn card_file_path(&mc: &MemoryCard, card_id: N32, filename: String) -> String {
+  let dir = if card_id < mc.cards.len() { mc.cards.get(card_id).assume().dir } else { "" };
+  "{dir}/{filename}"
+}
+
+/// CMemoryCard::SaveSlot name construction (FIX_BUGS branch: mission ASCII
+/// appended up to ValidSaveName capacity) + request save state.
+pub fn memory_card_save_slot(&mc: &MemoryCard, slot_id: N32, mission_ascii: String) -> String {
+  let name = "{slot_id + 1} ";
+  let name_chars: List[Char] = name as List[Char];
+  let mission_chars: List[Char] = mission_ascii as List[Char];
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  while i < name_chars.len() { out.push_back(name_chars.get(i).assume()); i += 1; }
+  let max_len: N32 = 29; // ValidSaveName[30] NUL-terminated
+  i = 0;
+  while i < mission_chars.len() and out.len() < max_len {
+    out.push_back(mission_chars.get(i).assume());
+    i += 1;
+  }
+  let valid = out as String;
+  mc.valid_save_name = valid;
+  mc.request_kind = MC_REQUEST_SAVE;
+  mc.request_slot = slot_id;
+  let cur = mc.current_card;
+  mc.request_path = card_file_path(&mc, cur, valid);
+  mc.request_stage = MC_STAGE_READY;
+  valid
+}
+
+pub fn memory_card_delete_slot(&mc: &MemoryCard, slot_id: N32) -> String {
+  let filename = if slot_id < mc.slot_file_names.len() {
+    mc.slot_file_names.get(slot_id).assume()
+  } else { "" };
+  mc.request_kind = MC_REQUEST_DELETE;
+  mc.request_slot = slot_id;
+  let cur = mc.current_card;
+  mc.request_path = card_file_path(&mc, cur, filename);
+  mc.request_stage = MC_STAGE_READY;
+  mc.request_path
+}
+
+pub fn memory_card_load_slot_to_buffer(&mc: &MemoryCard, slot_id: N32) -> String {
+  let filename = if slot_id < mc.slot_file_names.len() {
+    mc.slot_file_names.get(slot_id).assume()
+  } else { "" };
+  mc.load_file_name = filename;
+  mc.request_kind = MC_REQUEST_LOAD;
+  mc.request_slot = slot_id;
+  let cur = mc.current_card;
+  mc.request_path = card_file_path(&mc, cur, filename);
+  mc.request_stage = MC_STAGE_NEED_FILE;
+  mc.request_path
+}
+
+pub fn memory_card_complete_load(
+  &mc: &MemoryCard,
+  &file_buf: &Buffer,
+  byte_len: N32,
+) -> I32 {
+  let r = memory_card_check_data_not_corrupt(&mc, &file_buf, byte_len);
+  if r == RES_SUCCESS {
+    mc.request_stage = MC_STAGE_DONE;
+  } else {
+    mc.request_stage = MC_STAGE_FAILED;
+  }
+  r
+}
+
+/// Portable card startup state machine using explicit quick-probe inputs
+/// (directory presence / recent-file corruption).  Mirrors the reference
+/// decision tree's MCSTATE outcomes; host directory checks are externalized.
+pub fn memory_card_check_card_state_at_game_start_up(
+  &mc: &MemoryCard,
+  card_id: N32,
+  directory_present: Bool,
+  recent_file_found: Bool,
+  recent_file_corrupt: Bool,
+) -> I32 {
+  let _ = memory_card_check_card_inserted(&mc, card_id);
+  if !directory_present {
+    let _ = mc;
+    if mc.cards.at(card_id).assume().*.free < +500 { return MCSTATE_NEED_500KB; }
+    return MCSTATE_OK;
+  }
+  let r = memory_card_check_card_probe(&mc, CARD_ONE);
+  if r == ERR_NOFORMAT { return MCSTATE_OK; }
+  if r == ERR_NONE { return MCSTATE_NOCARD; }
+  if r == NO_ERR_SUCCESS {
+    if !recent_file_found or recent_file_corrupt {
+      let _ = memory_card_populate_card_flags(&mc, card_id, false, false, true, true);
+      if mc.cards.at(mc.current_card).assume().*.free < +200 {
+        return MCSTATE_NEED_200KB;
+      }
+    }
+  }
+  if memory_card_check_card_probe(&mc, CARD_ONE) != NO_ERR_SUCCESS {
+    return MCSTATE_NOCARD;
+  }
+  MCSTATE_OK
+}

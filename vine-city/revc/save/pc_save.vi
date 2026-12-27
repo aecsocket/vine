@@ -1,0 +1,324 @@
+/// reVC `save/PCSave.cpp` / `PCSave.h` (C_PcSave).
+///
+/// Host file open/read/write/delete are replaced by explicit in-memory
+/// `Buffer` operations and deferred host hooks; the slot metadata state
+/// machine, header layout, error codes, date formatting and
+/// PcClassSaveRoutine checksum framing are faithful.
+///
+/// PC slot header layout (read directly from file start by PopulateSlotInfo):
+///   int32 block_size (4)
+///   wchar FileName[24] (48, uint16 code units; serialized in a zero-terminated
+///     slot-name field, [24]=NUL)
+///   SYSTEMTIME SaveDateTime (16, eight uint16 fields)
+/// = 68 bytes before the first block payload.
+///
+/// Pure library: no host IO/globals/paths accessed; `SetSaveDirectory` only
+/// records the caller-provided path string.
+
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::save::date::{Date, date_new, date_set, date_format_save, date_month_name};
+use #revc::skel::crossplatform::{SystemTime, system_time_new};
+use #revc::save::generic_game_storage::{
+  GenericSaveState, generic_write_flat_chunk, generic_check_data_not_corrupt,
+  generic_make_valid_save_name, generic_storage_state_new,
+  align4bytes, SLOT_COUNT, TOP_LINE_EMPTY_FILE,
+};
+
+pub const SAVESTATUS_SUCCESSFUL: I32 = +0;
+pub const SAVESTATUS_ERR_SAVE_CREATE: I32 = +1;
+pub const SAVESTATUS_ERR_SAVE_WRITE: I32 = +2;
+pub const SAVESTATUS_ERR_SAVE_CLOSE: I32 = +3;
+pub const SAVESTATUS_ERR_LOAD_OPEN: I32 = +4;
+pub const SAVESTATUS_ERR_LOAD_READ: I32 = +5;
+pub const SAVESTATUS_ERR_LOAD_CLOSE: I32 = +6;
+pub const SAVESTATUS_ERR_DATA_INVALID: I32 = +7;
+pub const SAVESTATUS_DELETEFAILED8: I32 = +8;
+pub const SAVESTATUS_DELETEFAILED9: I32 = +9;
+pub const SAVESTATUS_DELETEFAILED10: I32 = +10;
+
+pub const SLOT_OK: I32 = +0;
+pub const SLOT_EMPTY: I32 = +1;
+pub const SLOT_CORRUPTED: I32 = +2;
+
+pub const PC_SLOT_HEADER_SIZE: N32 = 68;
+pub const FEC_SLC_KEY: String = "FEC_SLC";
+
+pub struct* PcSave(pub {
+  n_error_code: I32,
+  default_save_file_name: String,
+  valid_save_name: String,
+  save_file_name_just_saved: String,
+  slots: Array[I32],
+  slot_file_names: Array[String],
+  slot_save_dates: Array[String],
+  corrupted_slot: I32,
+  corrupted_message_key: String,
+});
+
+pub fn pc_save_new() -> PcSave {
+  let names: Array[String] = Array::empty;
+  let dates: Array[String] = Array::empty;
+  let i: N32 = 0;
+  while i < SLOT_COUNT {
+    names.push_back("");
+    dates.push_back("");
+    i += 1;
+  }
+  PcSave({
+    n_error_code: SAVESTATUS_SUCCESSFUL,
+    default_save_file_name: "",
+    valid_save_name: "",
+    save_file_name_just_saved: "",
+    slots: Array::new(SLOT_COUNT, SLOT_EMPTY),
+    slot_file_names: names,
+    slot_save_dates: dates,
+    corrupted_slot: -1,
+    corrupted_message_key: "",
+  })
+}
+
+pub fn pc_save_get_error(&p: &PcSave) -> I32 { p.n_error_code }
+
+/// C_PcSave::SetSaveDirectory: non-Android/Apple branch uses `\`.
+pub fn pc_save_set_save_directory(&p: &PcSave, path: String) {
+  p.default_save_file_name = "{path}\\GTAVCsf";
+}
+
+/// MakeValidSaveName state helper (DefaultPCSaveFileName + slot+1 + ".b").
+pub fn pc_save_make_valid_save_name(&p: &PcSave, slot: I32) -> String {
+  let name = "{p.default_save_file_name}{slot + +1}.b";
+  p.valid_save_name = name;
+  name
+}
+
+pub fn pc_save_slot_filename(&p: &PcSave, slot: N32) -> String {
+  "{p.default_save_file_name}{slot + 1}.b"
+}
+
+/// DeleteSlot metadata effect: clears slot date and returns true.  Actual
+/// DeleteFile is a host hook (no raw host IO in library).
+pub fn pc_save_delete_slot(&p: &PcSave, slot: I32) -> Bool {
+  p.n_error_code = SAVESTATUS_SUCCESSFUL;
+  if slot >= +0 and (slot as N32) < p.slot_save_dates.len() {
+    let _ = p.slot_save_dates.at(slot as N32).assume().* = "";
+  }
+  true
+}
+
+/// PcClassSaveRoutine over Buffers: writes 4-byte size + align4(size) data,
+/// updates checksum in `st` exactly as C_PcSave::PcClassSaveRoutine, and
+/// returns (ok, new_offset).  `out` must have room for 4+align4(size).
+pub fn pc_save_class_save_routine(
+  &p: &PcSave,
+  &out: &Buffer,
+  offset: N32,
+  &data: &Buffer,
+  data_offset: N32,
+  size: N32,
+  &st: &GenericSaveState,
+) -> (Bool, N32) {
+  let need = 4 + align4bytes(size as I32) as N32;
+  if offset + need > out.byte_len() {
+    p.n_error_code = SAVESTATUS_ERR_SAVE_WRITE;
+    p.save_file_name_just_saved = p.valid_save_name;
+    return (false, offset);
+  }
+  let next = generic_write_flat_chunk(&out, offset, &data, data_offset, size, &st);
+  (true, next)
+}
+
+fn read_wchar_cstr(&b: &Buffer, off: N32, max_chars: N32) -> String {
+  let out: List[Char] = [];
+  let i: N32 = 0;
+  let stop = false;
+  while i < max_chars and !stop {
+    let lo = match b.load_u8(off + i * 2) { Ok(v) { v } Err(_) { 0 } };
+    let hi = match b.load_u8(off + i * 2 + 1) { Ok(v) { v } Err(_) { 0 } };
+    let code = lo | (hi << 8);
+    if code == 0 { stop = true; } else { out.push_back(code as Char); i += 1; }
+  }
+  out as String
+}
+
+fn decode_system_time(&b: &Buffer, off: N32) -> SystemTime {
+  let st = system_time_new();
+  st.year = u16le(&b, off + 0);
+  st.month = u16le(&b, off + 2);
+  st.day_of_week = u16le(&b, off + 4);
+  st.day = u16le(&b, off + 6);
+  st.hour = u16le(&b, off + 8);
+  st.minute = u16le(&b, off + 10);
+  st.second = u16le(&b, off + 12);
+  st.milliseconds = u16le(&b, off + 14);
+  st
+}
+
+fn u16le(&b: &Buffer, off: N32) -> N32 {
+  let lo = match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } };
+  let hi = match b.load_u8(off + 1) { Ok(v) { v } Err(_) { 0 } };
+  lo | (hi << 8)
+}
+
+fn i32le(&b: &Buffer, off: N32) -> I32 {
+  let v = match b.load_u32_le(off) { Ok(x) { x } Err(_) { 0 } };
+  v as I32
+}
+
+pub struct* PcSlotHeader(pub {
+  block_size: I32,
+  file_name: String,
+  save_date_time: SystemTime,
+  is_empty_marker: Bool,
+});
+
+pub fn pc_slot_header_new() -> PcSlotHeader {
+  PcSlotHeader({
+    block_size: +0,
+    file_name: "",
+    save_date_time: system_time_new(),
+    is_empty_marker: false,
+  })
+}
+
+/// Decode the PCSave slot header struct from a file buffer.
+pub fn pc_save_decode_slot_header(&file_buf: &Buffer, byte_len: N32) -> PcSlotHeader {
+  let h = pc_slot_header_new();
+  if byte_len < PC_SLOT_HEADER_SIZE { return h; }
+  h.block_size = i32le(&file_buf, 0);
+  h.file_name = read_wchar_cstr(&file_buf, 4, 24);
+  h.save_date_time = decode_system_time(&file_buf, 52);
+  h.is_empty_marker = pc_save_has_empty_marker(&file_buf);
+  h
+}
+
+fn pc_save_has_empty_marker(&file_buf: &Buffer) -> Bool {
+  let lit: List[Char] = TOP_LINE_EMPTY_FILE as List[Char];
+  let n = lit.len();
+  let i: N32 = 0;
+  while i < n {
+    let b = match file_buf.load_u8(i) { Ok(v) { v } Err(_) { 0 } };
+    let c = lit.get(i).assume() as N32;
+    if b != (c & 0xFF) { return false; }
+    i += 1;
+  }
+  true
+}
+
+/// PopulateSlotInfo reset stage.
+pub fn pc_save_reset_slot_info(&p: &PcSave) {
+  let i: N32 = 0;
+  while i < SLOT_COUNT {
+    let _ = p.slots.at(i).assume().* = SLOT_EMPTY;
+    let _ = p.slot_file_names.at(i).assume().* = "";
+    let _ = p.slot_save_dates.at(i).assume().* = "";
+    i += 1;
+  }
+  p.corrupted_slot = -1;
+  p.corrupted_message_key = "";
+}
+
+/// PopulateSlotInfo per-slot processing over a decoded save file Buffer.
+/// Returns SLOT_OK / SLOT_EMPTY / SLOT_CORRUPTED.  Checksum validation uses
+/// GenericGameStorage::CheckDataNotCorrupt; FixSave (FIX_INCOMPATIBLE_SAVES)
+/// is intentionally deferred.
+pub fn pc_save_populate_slot_from_buffer(
+  &p: &PcSave,
+  slot: N32,
+  &file_buf: &Buffer,
+  byte_len: N32,
+) -> I32 {
+  if slot >= SLOT_COUNT { return SLOT_EMPTY; }
+  let h = pc_save_decode_slot_header(&file_buf, byte_len);
+  if byte_len < PC_SLOT_HEADER_SIZE or h.is_empty_marker {
+    let _ = p.slots.at(slot).assume().* = SLOT_EMPTY;
+    return SLOT_EMPTY;
+  }
+  let _ = p.slots.at(slot).assume().* = SLOT_OK;
+  let _ = p.slot_file_names.at(slot).assume().* = h.file_name;
+  let verify = generic_check_data_not_corrupt(&file_buf, byte_len);
+  if !verify.valid {
+    let _ = p.slots.at(slot).assume().* = SLOT_CORRUPTED;
+    p.corrupted_slot = slot as I32;
+    p.corrupted_message_key = FEC_SLC_KEY;
+    return SLOT_CORRUPTED;
+  }
+  let d = date_from_system_time(&h.save_date_time);
+  let month = date_month_name(d.month);
+  let _ = p.slot_save_dates.at(slot).assume().* = date_format_save(&d, month);
+  SLOT_OK
+}
+
+pub fn date_from_system_time(&st: &SystemTime) -> Date {
+  let d = date_new();
+  date_set(
+    &d,
+    st.second as I32,
+    st.minute as I32,
+    st.hour as I32,
+    st.day as I32,
+    st.month as I32,
+    st.year as I32,
+  );
+  d
+}
+
+/// CheckSlotDataValid over a file buffer.
+pub fn pc_save_check_slot_data_valid(
+  &p: &PcSave,
+  &file_buf: &Buffer,
+  byte_len: N32,
+) -> Bool {
+  p.n_error_code = SAVESTATUS_SUCCESSFUL;
+  let verify = generic_check_data_not_corrupt(&file_buf, byte_len);
+  if verify.valid { true }
+  else {
+    p.n_error_code = SAVESTATUS_ERR_DATA_INVALID;
+    false
+  }
+}
+
+/// SaveSlot state-machine begin: validates slot, marks success and creates
+/// the valid save name.  Returns save filename, or "" on invalid slot.
+pub fn pc_save_begin_save(&p: &PcSave, slot: I32) -> String {
+  if slot < +0 or (slot as N32) >= SLOT_COUNT {
+    p.n_error_code = SAVESTATUS_ERR_SAVE_CREATE;
+    return "";
+  }
+  p.n_error_code = SAVESTATUS_SUCCESSFUL;
+  pc_save_make_valid_save_name(&p, slot)
+}
+
+pub fn pc_save_handle_open_failure(&p: &PcSave) -> Bool {
+  p.n_error_code = SAVESTATUS_ERR_SAVE_CREATE;
+  false
+}
+
+/// SaveSlot state-machine completion (GenericSave result + CloseFile result).
+/// Returns the int8 result from C_PcSave::SaveSlot (0 success, 2 save fail,
+/// false/0 on open fail represented by caller via handle_open_failure).
+pub fn pc_save_finish_save(
+  &p: &PcSave,
+  generic_save_ok: Bool,
+  close_ok: Bool,
+) -> I32 {
+  if generic_save_ok {
+    if !close_ok { p.n_error_code = SAVESTATUS_ERR_SAVE_CLOSE; }
+    +0
+  } else {
+    +2
+  }
+}
+
+pub fn pc_save_get_slot_status(&p: &PcSave, slot: N32) -> I32 {
+  if slot < p.slots.len() { p.slots.get(slot).assume() } else { SLOT_EMPTY }
+}
+pub fn pc_save_get_slot_file_name(&p: &PcSave, slot: N32) -> String {
+  if slot < p.slot_file_names.len() { p.slot_file_names.get(slot).assume() } else { "" }
+}
+pub fn pc_save_get_slot_save_date(&p: &PcSave, slot: N32) -> String {
+  if slot < p.slot_save_dates.len() { p.slot_save_dates.get(slot).assume() } else { "" }
+}
+
+// Keep imported names referenced in pure docs/helpers.
+pub const PC_SAVE_DEFAULT_EXT: String = ".b";
