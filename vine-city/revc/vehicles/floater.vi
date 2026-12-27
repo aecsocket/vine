@@ -11,8 +11,8 @@
 /// Pure library code: no host IO, no globals, no threads.
 use #root::data::Array;
 use #revc::math::{
-  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_length,
-  mat4_multiply3x3,
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
+  vec3_length, mat4_multiply3x3,
 };
 
 // tWaterLevel
@@ -33,22 +33,33 @@ pub const MI_DINGHY: I32 = +203;
 pub const MI_MARQUIS: I32 = +214;
 pub const MI_JETMAX: I32 = +223;
 
-// Volume distribution tables (Floater.cpp), laid out row-major [3*3] indexed
-// by i = ix (0..2) with 3 y samples each.
-fn volume_multiplier_default(i: N32) -> F32 {
-  if i == 0 { 0.75 } else { if i == 1 { 0.95 } else { 0.4 } }
+// Exact 9-entry volume distribution tables from Floater.cpp:12-41.
+// Reference loop starts i = ix and advances i += 3 per y step, so the flat
+// index is ix + 3*iy.
+fn volume_table_default(i: N32) -> F32 {
+  if i == 0 { 0.75 } else { if i == 1 { 0.9 } else { if i == 2 { 0.75 }
+  else { if i == 3 { 0.95 } else { if i == 4 { 1.0 } else { if i == 5 { 0.95 }
+  else { if i == 6 { 0.4 } else { if i == 7 { 0.7 } else { 0.4 } } } } } } } }
 }
-fn volume_multiplier_cat(i: N32) -> F32 {
-  if i == 0 { 0.9 } else { if i == 1 { 1.0 } else { 0.95 } }
+fn volume_table_cat(i: N32) -> F32 {
+  if i == 0 { 0.9 } else { if i == 1 { 0.3 } else { if i == 2 { 0.9 }
+  else { if i == 3 { 1.0 } else { if i == 4 { 0.5 } else { if i == 5 { 1.0 }
+  else { if i == 6 { 0.95 } else { if i == 7 { 0.4 } else { 0.95 } } } } } } } }
 }
-fn volume_multiplier_sail(i: N32) -> F32 {
-  if i == 0 { 0.55 } else { if i == 1 { 0.75 } else { 0.3 } }
+fn volume_table_sail(i: N32) -> F32 {
+  if i == 0 { 0.55 } else { if i == 1 { 0.95 } else { if i == 2 { 0.55 }
+  else { if i == 3 { 0.75 } else { if i == 4 { 1.1 } else { if i == 5 { 0.75 }
+  else { if i == 6 { 0.3 } else { if i == 7 { 0.8 } else { 0.3 } } } } } } } }
 }
-fn volume_multiplier_dinghy(i: N32) -> F32 {
-  if i == 0 { 0.65 } else { if i == 1 { 0.85 } else { 0.65 } }
+fn volume_table_dinghy(i: N32) -> F32 {
+  if i == 0 { 0.65 } else { if i == 1 { 0.85 } else { if i == 2 { 0.65 }
+  else { if i == 3 { 0.85 } else { if i == 4 { 1.1 } else { if i == 5 { 0.85 }
+  else { if i == 6 { 0.65 } else { if i == 7 { 0.95 } else { 0.65 } } } } } } } }
 }
-fn volume_multiplier_speed(i: N32) -> F32 {
-  if i == 0 { 0.7 } else { if i == 1 { 0.95 } else { 0.6 } }
+fn volume_table_speed(i: N32) -> F32 {
+  if i == 0 { 0.7 } else { if i == 1 { 0.9 } else { if i == 2 { 0.7 }
+  else { if i == 3 { 0.95 } else { if i == 4 { 1.0 } else { if i == 5 { 0.95 }
+  else { if i == 6 { 0.6 } else { if i == 7 { 0.7 } else { 0.6 } } } } } } } }
 }
 
 /// Explicit water-surface replacement for CWaterLevel.  Patches are flat
@@ -422,25 +433,49 @@ pub fn buoyancy_process(
   (applied, point, impulse)
 }
 
-/// cBuoyancy::ProcessBuoyancyBoat.  `veh_position`, `matrix`, `move_speed`,
-/// `buoyancy`, `damping` explicit; returns `(applied, point, impulse)` and
-/// updates b.last_water_position/normal and b.vol_multiplier.
-pub fn buoyancy_process_boat(
+/// Result of ProcessBuoyancyBoat including the explicit ApplyTurnForce
+/// equivalent: `turn_impulse` is the summed world torque impulse
+/// cross(point - centre_of_mass, impulse*normal) and `turn_speed` is the
+/// resulting angular velocity after each per-sample force is applied
+/// sequentially (later samples observe the updated turn speed, as in reVC).
+pub struct* BuoyancyBoatResult(pub {
+  applied: Bool,
+  point: Vec3,
+  impulse: Vec3,
+  turn_impulse: Vec3,
+  turn_speed: Vec3,
+});
+
+/// cBuoyancy::ProcessBuoyancyBoat (Floater.cpp:76-125) with explicit vehicle
+/// linear/angular state and ApplyTurnForce equivalent.  `turn_speed` is the
+/// vehicle angular velocity (reVC m_vecTurnSpeed), `centre_of_mass` is local
+/// to `matrix`, `turn_mass` is m_fTurnMass.  When `no_turn_force` is false,
+/// each submerged cell applies ApplyTurnForce(finalImpulse*waterNormal,
+/// Multiply3x3(matrix, waterLevel)) before the next cell's GetSpeed.
+pub fn buoyancy_process_boat_turning(
   &b: &Buoyancy, &water: &WaterSurface,
   model_index: I32, bbox_min: Vec3, bbox_max: Vec3,
   position: Vec3, matrix: Mat4,
-  move_speed: Vec3, damping: F32,
-  buoyancy: F32, no_turn_force: Bool, time_step: F32,
-) -> (Bool, Vec3, Vec3) {
+  move_speed: Vec3, turn_speed: Vec3,
+  centre_of_mass: Vec3, turn_mass: F32,
+  damping: F32, buoyancy: F32, no_turn_force: Bool, time_step: F32,
+) -> BuoyancyBoatResult {
   b.num_steps = 2.0;
   match water_surface_get_level(&water, position.x, position.y) {
     Some(level) { b.waterlevel = level; }
-    None() { return (false, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)); }
+    None() {
+      return BuoyancyBoatResult({
+        applied: false, point: vec3(0.0, 0.0, 0.0), impulse: vec3(0.0, 0.0, 0.0),
+        turn_impulse: vec3(0.0, 0.0, 0.0), turn_speed: turn_speed,
+      });
+    }
   }
   b.matrix = matrix;
   buoyancy_precalc_setup(&b, true, model_index, bbox_min, bbox_max, buoyancy, position, matrix);
 
   let mut_impulse = vec3(0.0, 0.0, 0.0);
+  let mut_turn_impulse = vec3(0.0, 0.0, 0.0);
+  let mut_turn_speed = turn_speed;
   let steps = b.num_steps + 1.0;
   let vol_div = 1.0 / ((b.dim_max.z - b.dim_min.z) * (steps * steps));
   let mut_ix: N32 = 0;
@@ -453,7 +488,7 @@ pub fn buoyancy_process_boat(
   let mut_x = b.dim_min.x;
   let guard_x = 0;
   while mut_x <= max_x and guard_x < 1000 {
-    let i_base = mut_ix * 3;
+    let mut_iy: N32 = 0;
     let mut_y = min_y;
     let guard_y = 0;
     while mut_y <= max_y and guard_y < 1000 {
@@ -463,41 +498,37 @@ pub fn buoyancy_process_boat(
       );
       b.last_water_position = wpos;
       b.last_water_normal = water_n;
-      // fVolMultiplier selected by model index (MODELID_MI table).
-      if model_index == MI_RIO {
-        b.vol_multiplier = volume_multiplier_cat(mut_ix);
-      } else {
-        if model_index == MI_SQUALO or model_index == MI_SPEEDER or model_index == MI_JETMAX {
-          b.vol_multiplier = volume_multiplier_speed(mut_ix);
-        } else {
-          if model_index == MI_COASTG or model_index == MI_DINGHY {
-            b.vol_multiplier = volume_multiplier_dinghy(mut_ix);
-          } else {
-            if model_index == MI_MARQUIS {
-              b.vol_multiplier = volume_multiplier_sail(mut_ix);
-            } else {
-              b.vol_multiplier = volume_multiplier_default(mut_ix);
-            }
-          }
-        }
-      }
-      let _ = i_base;
+      // fVolMultiplier selected by model index (MODELID_MI table).  Reference
+      // loop index i starts at ix and advances += 3 per y step.
+      let table_i = mut_ix + 3 * mut_iy;
+      b.vol_multiplier = floater_volume_multiplier(model_index, table_i);
       if wpos != FLOATER_ABOVE_WATER {
         let volume = buoyancy_simple_sum(&b, water_level, wpos);
         let up_impulse = volume * vol_div * buoyancy * time_step;
         let local_r = mat4_multiply3x3(&b.matrix, vec3(mut_x, mut_y, 0.0));
-        // GetSpeed(local offset) = move_speed + cross(turn, r); buoyancy only
-        // receives move_speed (turn contribution deferred).
-        let speed = move_speed;
+        // CVehicle::GetSpeed(Multiply3x3(matrix, localPoint)) =
+        // move_speed + cross(turnSpeed, r).
+        let speed = vec3_add(move_speed, vec3_cross(mut_turn_speed, local_r));
         let mut_damp = 1.0 - vec3_dot(speed, water_n) * damping;
         let damp_clamped = max_f32(mut_damp, 0.0);
         let final_impulse = up_impulse * damp_clamped;
         mut_impulse.z = mut_impulse.z + final_impulse;
-        // Turn force application is left to caller unless no_turn_force.
         if !no_turn_force {
-          // Returned impulse only; caller applies turn force using point.
+          // CPhysical::ApplyTurnForce(finalImpulse*waterNormal,
+          // Multiply3x3(m_matrix, waterLevel)).
+          let force = vec3_scale(water_n, final_impulse);
+          let world_point = mat4_multiply3x3(&b.matrix, water_level);
+          let com = mat4_multiply3x3(&b.matrix, centre_of_mass);
+          let torque = vec3_cross(vec3_sub(world_point, com), force);
+          mut_turn_impulse = vec3_add(mut_turn_impulse, torque);
+          if turn_mass > 0.000001 {
+            mut_turn_speed = vec3_add(
+              mut_turn_speed, vec3_scale(torque, 1.0 / turn_mass),
+            );
+          }
         }
       }
+      mut_iy += 1;
       mut_y = mut_y + step_y;
     }
     mut_ix += 1;
@@ -506,17 +537,47 @@ pub fn buoyancy_process_boat(
 
   b.volume_under_water = b.volume_under_water * vol_div;
   let point = mat4_multiply3x3(&b.matrix, b.impulse_point);
-  (b.is_boat or b.have_volume, point, mut_impulse)
+  BuoyancyBoatResult({
+    applied: b.is_boat or b.have_volume,
+    point,
+    impulse: mut_impulse,
+    turn_impulse: mut_turn_impulse,
+    turn_speed: mut_turn_speed,
+  })
 }
 
-/// Convenience mirroring the reference global fVolMultiplier application in
-/// ProcessBuoyancyBoat: returns the per-x multiplier used for tests.
-pub fn floater_volume_multiplier(model_index: I32, ix: N32) -> F32 {
-  if model_index == MI_RIO { volume_multiplier_cat(ix) }
+/// Legacy tuple-return wrapper without vehicle rotational state.  Callers
+/// needing reference turn-force behavior must use `buoyancy_process_boat_turning`.
+pub fn buoyancy_process_boat(
+  &b: &Buoyancy, &water: &WaterSurface,
+  model_index: I32, bbox_min: Vec3, bbox_max: Vec3,
+  position: Vec3, matrix: Mat4,
+  move_speed: Vec3, damping: F32,
+  buoyancy: F32, no_turn_force: Bool, time_step: F32,
+) -> (Bool, Vec3, Vec3) {
+  let _ = no_turn_force;
+  let r = buoyancy_process_boat_turning(
+    &b, &water, model_index, bbox_min, bbox_max, position, matrix,
+    move_speed, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0,
+    damping, buoyancy, true, time_step,
+  );
+  (r.applied, r.point, r.impulse)
+}
+
+/// Select the 9-entry distribution table for a boat model at flat index
+/// i = ix + 3*iy (reference fBoatVolumeDistribution*[i]).
+pub fn floater_volume_multiplier(model_index: I32, i: N32) -> F32 {
+  if model_index == MI_RIO { volume_table_cat(i) }
   else { if model_index == MI_SQUALO or model_index == MI_SPEEDER or model_index == MI_JETMAX {
-    volume_multiplier_speed(ix)
+    volume_table_speed(i)
   } else { if model_index == MI_COASTG or model_index == MI_DINGHY {
-    volume_multiplier_dinghy(ix)
-  } else { if model_index == MI_MARQUIS { volume_multiplier_sail(ix) }
-  else { volume_multiplier_default(ix) } } } }
+    volume_table_dinghy(i)
+  } else { if model_index == MI_MARQUIS { volume_table_sail(i) }
+  else { volume_table_default(i) } } } }
+}
+
+/// Convenience cell accessor for a 3x3 grid coordinate (reference loop uses
+/// table index ix + 3*iy).
+pub fn floater_volume_multiplier_cell(model_index: I32, ix: N32, iy: N32) -> F32 {
+  floater_volume_multiplier(model_index, ix + 3 * iy)
 }

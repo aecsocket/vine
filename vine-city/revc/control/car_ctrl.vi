@@ -33,6 +33,13 @@ use #revc::math::{
   sin_f32, cos_f32, atan2_f32, PI, TWO_PI, HALF_PI,
 };
 use #revc::collision::collision_dist_to_line;
+use #revc::core::pools::{
+  Pool, pool_new, pool_alloc_slot, pool_free_slot, pool_handle_for_slot,
+  pool_slot_for_handle, pool_slot_get, pool_entry, pool_used_count,
+};
+use #revc::modelinfo::model_indices::{
+  MI_TAXI, MI_CABBIE, MI_ZEBRA, MI_KAUFMAN, MI_STRETCH, MI_LOVEFIST, MI_BUS,
+};
 use #revc::entities::entity::{
   STATUS_PLAYER, STATUS_PLAYER_PLAYBACKFROMBUFFER, STATUS_SIMPLE, STATUS_PHYSICS,
   STATUS_ABANDONED, STATUS_WRECKED, STATUS_TRAIN_MOVING, STATUS_TRAIN_NOT_MOVING,
@@ -248,20 +255,113 @@ pub fn car_model_ids_new() -> CarModelIds {
 // Control vehicle / occupants records
 // ---------------------------------------------------------------------------
 
+// Ped state constants used by occupant attachment (control_defs/Ped.h).
+pub const PED_IDLE: N32 = 1;
+pub const PED_DRIVING: N32 = 50;
+pub const PEDTYPE_CIVMALE: N32 = 4;
+pub const PEDTYPE_CIVFEMALE: N32 = 5;
+
 pub struct* CarOccupant(pub {
   handle: I32,
   is_player: Bool,
   objective: N32,
   leave_car_timer: N32,
   miami_vice_cop: Bool,
+  // Real ped pool attachment state (CVehicle::SetUpDriver/SetupPassenger).
+  vehicle_handle: I32,
+  seat: I32, // -1 = driver, >=0 = passenger slot n
+  in_vehicle: Bool,
+  ped_state: N32,
+  ped_type: N32,
+  model_index: I32,
+  render_ped_in_car: Bool,
 });
 
 pub fn car_occupant_new(handle: I32) -> CarOccupant {
   CarOccupant({
     handle, is_player: false, objective: OBJECTIVE_NONE,
     leave_car_timer: 0, miami_vice_cop: false,
+    vehicle_handle: -1, seat: -1, in_vehicle: false,
+    ped_state: PED_IDLE, ped_type: PEDTYPE_CIVMALE, model_index: -1,
+    render_ped_in_car: true,
   })
 }
+
+/// Explicit ped pool/context replacing CPopulation::AddPedInCar and the ped
+/// CPool.  Allocation returns real CPool handles ((slot << 8) | id7) and
+/// records attachment state (vehicle handle, seat, in_vehicle, ped_state).
+/// The four metadata fields are callback-as-data for spawn selection; real
+/// ped entity creation is the caller's hook (documented in slop note).
+pub struct* ControlPedPool(pub {
+  pool: Pool[CarOccupant],
+  driver_ped_type: N32,
+  driver_model: I32,
+  passenger_ped_type: N32,
+  passenger_model: I32,
+});
+
+pub fn control_ped_pool_new(size: N32) -> ControlPedPool {
+  ControlPedPool({
+    pool: pool_new(size, car_occupant_new(-1)),
+    driver_ped_type: PEDTYPE_CIVMALE,
+    driver_model: -1,
+    passenger_ped_type: PEDTYPE_CIVMALE,
+    passenger_model: -1,
+  })
+}
+
+pub fn control_ped_pool_used(&pool: &ControlPedPool) -> N32 {
+  pool_used_count(&pool.pool)
+}
+
+pub fn control_ped_pool_alloc(
+  &pool: &ControlPedPool,
+  vehicle_handle: I32, seat: I32, is_player: Bool,
+  ped_type: N32, model_index: I32,
+) -> I32 {
+  let slot = pool_alloc_slot(&pool.pool);
+  if slot < +0 { return -1; }
+  let handle = pool_handle_for_slot(&pool.pool, slot);
+  let occ = car_occupant_new(handle);
+  occ.vehicle_handle = vehicle_handle;
+  occ.seat = seat;
+  occ.in_vehicle = true;
+  occ.ped_state = PED_DRIVING;
+  occ.is_player = is_player;
+  occ.ped_type = ped_type;
+  occ.model_index = model_index;
+  occ.render_ped_in_car = true;
+  pool.pool.entries.at(slot as N32).assume().* = occ;
+  handle
+}
+
+pub fn control_ped_pool_get(&pool: &ControlPedPool, handle: I32) -> Option[CarOccupant] {
+  let slot = pool_slot_for_handle(&pool.pool, handle);
+  if slot < +0 { return None(); }
+  pool_slot_get(&pool.pool, slot)
+}
+
+pub fn control_ped_pool_slot(&pool: &ControlPedPool, handle: I32) -> I32 {
+  pool_slot_for_handle(&pool.pool, handle)
+}
+
+pub fn control_ped_pool_release(&pool: &ControlPedPool, handle: I32) -> Bool {
+  let slot = pool_slot_for_handle(&pool.pool, handle);
+  if slot < +0 { return false; }
+  pool_free_slot(&pool.pool, slot);
+  pool.pool.entries.at(slot as N32).assume().* = car_occupant_new(-1);
+  true
+}
+
+/// Write an updated occupant record back into its ped pool slot.
+pub fn control_ped_pool_update(&pool: &ControlPedPool, &occ: &CarOccupant) {
+  let slot = pool_slot_for_handle(&pool.pool, occ.handle);
+  if slot >= +0 {
+    pool.pool.entries.at(slot as N32).assume().* = occ;
+  }
+}
+
+
 
 pub struct* ControlVehicle(pub {
   handle: I32,
@@ -321,7 +421,10 @@ pub struct* ControlVehicle(pub {
   driver: CarOccupant,
   has_driver: Bool,
   max_passengers: N32,
+  num_passengers: N32,
   passengers: Array[CarOccupant],
+  // Fallback per-vehicle ped pool for the legacy no-context setup wrappers.
+  occupant_pool: ControlPedPool,
   // Target collision tracking (replaces CPhysical collision records lookup).
   collided_handle: I32,
   collided_flag: Bool,
@@ -388,7 +491,9 @@ pub fn control_vehicle_new(
     driver: car_occupant_new(-1),
     has_driver: false,
     max_passengers: 1,
+    num_passengers: 0,
     passengers,
+    occupant_pool: control_ped_pool_new(8),
     collided_handle: -1,
     collided_flag: false,
     autopilot: auto_pilot_new(time_ms),
@@ -411,23 +516,178 @@ pub fn control_vehicle_get_has_collided_with(&v: &ControlVehicle, other: I32) ->
   (v.collided_flag and v.collided_handle == other) or (v.collided_handle == other and other >= +0)
 }
 
-/// CVehicle::SetUpDriver (pure stub of ped creation; marks occupant slot).
-pub fn control_vehicle_setup_driver(&v: &ControlVehicle) -> I32 {
-  v.has_driver = true;
-  v.driver = car_occupant_new(v.handle * +100 + +1);
-  v.driver.handle
+fn control_vehicle_is_taxi_or_limo(&v: &ControlVehicle) -> Bool {
+  let m = v.model_index;
+  m == MI_TAXI or m == MI_CABBIE or m == MI_ZEBRA or m == MI_KAUFMAN
+    or m == MI_STRETCH or m == MI_LOVEFIST
 }
 
-/// CVehicle::SetupPassenger(seat).  Returns created occupant handle (-1 if
-/// seat out of range) and records it in `passengers`.
-pub fn control_vehicle_setup_passenger(&v: &ControlVehicle, seat: I32) -> I32 {
+/// CVehicle::SetUpDriver (Vehicle.cpp:1788-1802) using explicit ped pool:
+/// returns existing driver; only RANDOM_VEHICLE spawns; attaches vehicle/seat
+/// (-1 driver), in_vehicle=true, ped_state=PED_DRIVING, bus hides render flag.
+pub fn control_vehicle_setup_driver_with_pool(
+  &v: &ControlVehicle, &pool: &ControlPedPool,
+) -> I32 {
+  if v.has_driver { return v.driver.handle; }
+  if v.created_by != RANDOM_VEHICLE { return -1; }
+  let h = control_ped_pool_alloc(
+    &pool, v.handle, -1, false, pool.driver_ped_type, pool.driver_model,
+  );
+  if h < +0 { return -1; }
+  let occ = car_occupant_new(h);
+  occ.vehicle_handle = v.handle;
+  occ.seat = -1;
+  occ.in_vehicle = true;
+  occ.ped_state = PED_DRIVING;
+  occ.ped_type = pool.driver_ped_type;
+  occ.model_index = pool.driver_model;
+  if v.model_index == MI_BUS { occ.render_ped_in_car = false; }
+  control_ped_pool_update(&pool, &occ);
+  v.driver = occ;
+  v.has_driver = true;
+  h
+}
+
+/// CVehicle::SetupPassenger (Vehicle.cpp:1806-1834) using explicit ped pool.
+/// Returns existing occupant, -1 for invalid seat/taxi front seat/pool failure.
+/// Preserves reference duplicate civilian same-model cleanup and unconditional
+/// m_nNumPassengers increment.
+pub fn control_vehicle_setup_passenger_with_pool(
+  &v: &ControlVehicle, seat: I32, &pool: &ControlPedPool,
+) -> I32 {
   if seat < +0 or seat >= (v.max_passengers as I32) { return -1; }
-  while v.passengers.len() <= seat as N32 {
+  let s = seat as N32;
+  while v.passengers.len() <= s {
     v.passengers.push_back(car_occupant_new(-1));
   }
-  let h = v.handle * +100 + +2 + seat;
-  v.passengers.at(seat as N32).assume().* = car_occupant_new(h);
+  let existing = v.passengers.get(s).assume();
+  if existing.handle >= +0 { return existing.handle; }
+
+  if control_vehicle_is_taxi_or_limo(&v) and seat == +0 {
+    v.passengers.at(s).assume().* = car_occupant_new(-1);
+    v.num_passengers = v.num_passengers + 1;
+    return -1;
+  }
+
+  let ped_type = pool.passenger_ped_type;
+  let model_index = pool.passenger_model;
+  let h = control_ped_pool_alloc(
+    &pool, v.handle, seat, false, ped_type, model_index,
+  );
+  if h < +0 { return -1; }
+  let mut_occ = car_occupant_new(h);
+  mut_occ.vehicle_handle = v.handle;
+  mut_occ.seat = seat;
+  mut_occ.in_vehicle = true;
+  mut_occ.ped_state = PED_DRIVING;
+  mut_occ.ped_type = ped_type;
+  mut_occ.model_index = model_index;
+
+  // Duplicate civilian model cleanup against prior passenger seats.
+  let mut_remove_new = false;
+  if (ped_type == PEDTYPE_CIVMALE or ped_type == PEDTYPE_CIVFEMALE)
+    and model_index >= +0 {
+    let i: I32 = +0;
+    while i < seat {
+      if (i as N32) < v.passengers.len() {
+        let p = v.passengers.get(i as N32).assume();
+        if p.handle >= +0
+          and (p.ped_type == PEDTYPE_CIVMALE or p.ped_type == PEDTYPE_CIVFEMALE)
+          and p.model_index == model_index {
+          mut_remove_new = true;
+        }
+      }
+      i += +1;
+    }
+  }
+  if mut_remove_new {
+    let _ = control_ped_pool_release(&pool, h);
+    mut_occ = car_occupant_new(-1);
+  } else {
+    if v.model_index == MI_BUS { mut_occ.render_ped_in_car = false; }
+    control_ped_pool_update(&pool, &mut_occ);
+  }
+  v.passengers.at(s).assume().* = mut_occ;
+  v.num_passengers = v.num_passengers + 1;
+  mut_occ.handle
+}
+
+/// Compatibility wrappers using the vehicle's embedded ped pool.  Prefer
+/// `_with_pool` with a shared ControlPedPool for globally unique handles.
+/// Implemented without passing &v and &v.occupant_pool in the same call
+/// (Vine linearity/cycle constraint).
+pub fn control_vehicle_setup_driver(&v: &ControlVehicle) -> I32 {
+  if v.has_driver { return v.driver.handle; }
+  if v.created_by != RANDOM_VEHICLE { return -1; }
+  let vh = v.handle;
+  let pt = v.occupant_pool.driver_ped_type;
+  let mi = v.occupant_pool.driver_model;
+  let h = control_ped_pool_alloc(&v.occupant_pool, vh, -1, false, pt, mi);
+  if h < +0 { return -1; }
+  let occ = car_occupant_new(h);
+  occ.vehicle_handle = vh;
+  occ.seat = -1;
+  occ.in_vehicle = true;
+  occ.ped_state = PED_DRIVING;
+  occ.ped_type = pt;
+  occ.model_index = mi;
+  if v.model_index == MI_BUS { occ.render_ped_in_car = false; }
+  control_ped_pool_update(&v.occupant_pool, &occ);
+  v.driver = occ;
+  v.has_driver = true;
   h
+}
+
+pub fn control_vehicle_setup_passenger(&v: &ControlVehicle, seat: I32) -> I32 {
+  if seat < +0 or seat >= (v.max_passengers as I32) { return -1; }
+  let s = seat as N32;
+  while v.passengers.len() <= s {
+    v.passengers.push_back(car_occupant_new(-1));
+  }
+  let existing = v.passengers.get(s).assume();
+  if existing.handle >= +0 { return existing.handle; }
+  if control_vehicle_is_taxi_or_limo(&v) and seat == +0 {
+    v.passengers.at(s).assume().* = car_occupant_new(-1);
+    v.num_passengers = v.num_passengers + 1;
+    return -1;
+  }
+  let vh = v.handle;
+  let pt = v.occupant_pool.passenger_ped_type;
+  let mi = v.occupant_pool.passenger_model;
+  let h = control_ped_pool_alloc(&v.occupant_pool, vh, seat, false, pt, mi);
+  if h < +0 { return -1; }
+  let mut_occ = car_occupant_new(h);
+  mut_occ.vehicle_handle = vh;
+  mut_occ.seat = seat;
+  mut_occ.in_vehicle = true;
+  mut_occ.ped_state = PED_DRIVING;
+  mut_occ.ped_type = pt;
+  mut_occ.model_index = mi;
+  let mut_remove_new = false;
+  if (pt == PEDTYPE_CIVMALE or pt == PEDTYPE_CIVFEMALE) and mi >= +0 {
+    let i: I32 = +0;
+    while i < seat {
+      if (i as N32) < v.passengers.len() {
+        let p = v.passengers.get(i as N32).assume();
+        if p.handle >= +0
+          and (p.ped_type == PEDTYPE_CIVMALE or p.ped_type == PEDTYPE_CIVFEMALE)
+          and p.model_index == mi {
+          mut_remove_new = true;
+        }
+      }
+      i += +1;
+    }
+  }
+  if mut_remove_new {
+    let _ = control_ped_pool_release(&v.occupant_pool, h);
+    mut_occ = car_occupant_new(-1);
+  } else {
+    if v.model_index == MI_BUS { mut_occ.render_ped_in_car = false; }
+    control_ped_pool_update(&v.occupant_pool, &mut_occ);
+  }
+  v.passengers.at(s).assume().* = mut_occ;
+  v.num_passengers = v.num_passengers + 1;
+  mut_occ.handle
 }
 
 // ---------------------------------------------------------------------------

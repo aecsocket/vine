@@ -16,6 +16,7 @@ use #root::data::Array;
 use #revc::entities::entity::{
   STATUS_PLAYER, STATUS_PLAYER_REMOTE, STATUS_SIMPLE, STATUS_PHYSICS,
   STATUS_ABANDONED, STATUS_WRECKED, STATUS_PLAYER_DISABLED,
+  STATUS_PLAYER_PLAYBACKFROMBUFFER,
 };
 use #revc::math::{
   Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross,
@@ -99,10 +100,13 @@ use #revc::vehicles::door::{
   door_is_closed, DOORST_SWINGING, DOORST_OPEN, DOORST_CLOSED,
 };
 use #revc::core::surface_table::{
-  SURFACE_WHEELBASE, SURFACE_DEFAULT, surface_is_soft_landing,
-  surface_get_adhesion_group,
+  SURFACE_WHEELBASE, SURFACE_DEFAULT, ADHESIVE_SAND,
+  surface_is_soft_landing, surface_get_adhesion_group,
 };
-use #revc::vehicles::transmission::transmission_calculate_drive_acceleration;
+use #revc::vehicles::transmission::{
+  transmission_calculate_drive_acceleration,
+  transmission_calculate_gear_for_simple_car,
+};
 
 fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
 fn clamp_f32(x: F32, lo: F32, hi: F32) -> F32 {
@@ -831,9 +835,12 @@ pub fn vehicle_yaw_rate(&v: &Vehicle) -> F32 {
   vec3_dot(v.angular_velocity, u)
 }
 
-/// Free-roam physics step with explicit controls.
+/// Free-roam physics step with explicit raw controls (legacy convenience API).
 /// `gas`/`brake`/`handbrake` in [0,1], `steer` in [-1,1] (+left), `time_step`
-/// is CTimer::ms_fTimeStep (1.0 at 50Hz, 50/30 at 30Hz).
+/// is CTimer::ms_fTimeStep (1.0 at 50Hz, 50/30 at 30Hz).  Reference steering
+/// formula has NO speed-sensitive lock factor.  CAutomobile::ProcessControl
+/// uses automobile_process_control_inputs + vehicle_physics_step_processed
+/// instead so already-processed pedals/steer angle are not recomputed.
 pub fn vehicle_update_physics_inputs(
   &v: &Vehicle,
   &h: &HandlingData,
@@ -849,7 +856,6 @@ pub fn vehicle_update_physics_inputs(
   if time_step <= 0.000001 {
     return;
   }
-
   let mut_gas = clamp_f32(gas, 0.0, 1.0);
   let mut_brake = clamp_f32(brake, 0.0, 1.0);
   let mut_hand = clamp_f32(handbrake, 0.0, 1.0);
@@ -860,26 +866,15 @@ pub fn vehicle_update_physics_inputs(
     mut_hand = 0.0;
     mut_steer = 0.0;
   }
-
-  // Steering smoothing + wheel angle (ProcessControlInputs).  A mild
-  // speed-sensitive lock reduction keeps high-speed steering controllable.
+  // Reference ProcessControlInputs steering smoothing + squared steer lock.
   v.steering = v.steering + (mut_steer - v.steering) *
     (SLICE_STEER_RESPONSE * time_step);
   v.steering = clamp_f32(v.steering, -1.0, 1.0);
   let sq_s = v.steering * v.steering;
   let signed_sq = if v.steering < 0.0 { 0.0 - sq_s } else { sq_s };
-  let fwd_vec0 = v.matrix.forward;
-  let fwd_speed0 = vec3_dot(v.velocity, fwd_vec0);
-  let maxv = if h.transmission.max_velocity > 0.01 {
-    h.transmission.max_velocity
-  } else {
-    1.0
-  };
-  let speed_ratio = clamp_f32(abs_f32(fwd_speed0) / maxv, 0.0, 1.0);
-  let steer_sens = 1.0 / (1.0 + 0.35 * speed_ratio);
-  v.steer_angle = (h.steering_lock * DEG_TO_RAD) * signed_sq * steer_sens;
+  v.steer_angle = (h.steering_lock * DEG_TO_RAD) * signed_sq;
 
-  // Pedal direction logic (ProcessControlInputs).
+  let fwd_speed0 = vec3_dot(v.velocity, v.matrix.forward);
   let accel_input = mut_gas - mut_brake;
   let gas_pedal: F32;
   let brake_pedal: F32;
@@ -900,6 +895,27 @@ pub fn vehicle_update_physics_inputs(
   v.handbrake = mut_hand;
   v.handbrake_on = mut_hand > 0.0;
   v.horn = false;
+  vehicle_physics_step_processed(&v, &h, &db, &w, time_step);
+}
+
+/// Core rigid-body update using already-processed vehicle state
+/// (gas_pedal/brake_pedal/handbrake_on/steer_angle).  Shared by legacy
+/// vehicle_update_physics_inputs and CAutomobile::ProcessControl.
+pub fn vehicle_physics_step_processed(
+  &v: &Vehicle,
+  &h: &HandlingData,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+) {
+  v.handling_id = h.identifier;
+  if time_step <= 0.000001 {
+    return;
+  }
+  let gas_pedal = v.gas_pedal;
+  let brake_pedal = v.brake_pedal;
+  let fwd_vec0 = v.matrix.forward;
+  let fwd_speed0 = vec3_dot(v.velocity, fwd_vec0);
 
   // Transmission / drive acceleration (real handling.cfg converted units).
   let (drive_accel, new_gear) = transmission_calculate_drive_acceleration(
@@ -1226,6 +1242,9 @@ pub struct* Automobile(pub {
   // Deferred render/object hooks: component groups requested to spawn.
   flying_components: Array[N32],
   rng_state: N32,
+  // Remote-control flags (CVehicle.h bDisableRemoteDetonation*).
+  disable_remote_detonation: Bool,
+  disable_remote_detonation_on_contact: Bool,
 });
 
 fn auto_abs(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
@@ -1465,6 +1484,8 @@ pub fn automobile_new_geometry(
     wheel_local_positions: wheel_local,
     flying_components: Array::empty,
     rng_state: mut_rng,
+    disable_remote_detonation: false,
+    disable_remote_detonation_on_contact: false,
   });
 
   // Constructor tail: suspension lines, police locks, model-specific flags.
@@ -2240,10 +2261,55 @@ pub fn automobile_update_wheel_col_points(
   }
 }
 
-/// CAutomobile::ProcessControl combined with the existing deterministic
-/// free-roam rigid-body physics step.  Adds wheel timers/states/rotation,
-/// spring-ratio tracking, fire countdown/blow-up, swinging doors and delayed
-/// explosion.  Audio/particle/render hooks are external.
+fn automobile_sand_effect(
+  &a: &Automobile, &h: &HandlingData, time_step: F32, physics_status: Bool,
+) -> Bool {
+  let model = a.vehicle.model_id as I32;
+  // PLAYER excludes MI_RCBANDIT/MI_RHINO; PHYSICS excludes
+  // MI_RCBANDIT/MI_SANDKING/MI_BFINJECT (Automobile.cpp:436,505).
+  if physics_status {
+    if model == +171 or model == +225 or model == +154 { return false; }
+  } else {
+    if model == +171 or model == +162 { return false; }
+  }
+  let mut_on_sand = false;
+  let i: N32 = 0;
+  while i < 4 {
+    if a.suspension_spring_ratio.get(i).assume() < 1.0
+      and surface_get_adhesion_group(a.wheel_col_points.get(i).assume().surface_b) == ADHESIVE_SAND {
+      mut_on_sand = true;
+    }
+    i += 1;
+  }
+  if !mut_on_sand { return false; }
+  let up = a.vehicle.matrix.up;
+  let v = a.vehicle.velocity;
+  let parallel_raw = vec3_sub(v, vec3_scale(up, vec3_dot(v, up)));
+  let fsq = vec3_length_sq(parallel_raw);
+  let mut_parallel = parallel_raw;
+  let mut_slowdown: F32 = 0.01;
+  if fsq > 0.3 * 0.3 {
+    let fs = fsq.sqrt();
+    mut_parallel = vec3_scale(mut_parallel, 0.3 / fs);
+    let t = 1.0 - 2.0 * fs;
+    mut_slowdown = 0.01 * (if t > 0.2 { t } else { 0.2 });
+  } else {
+    a.stuck_in_sand = true;
+    mut_slowdown = 0.01;
+  }
+  if (h.flags & HANDLING_GOOD_INSAND) != 0 { mut_slowdown = mut_slowdown * 0.5; }
+  a.vehicle.velocity = vec3_add(a.vehicle.velocity, vec3_scale(mut_parallel, -time_step * mut_slowdown));
+  true
+}
+
+/// CAutomobile::ProcessControl (Automobile.cpp:264-760) status switch +
+/// reference ProcessControlInputs, followed by the deterministic rigid-body
+/// step using the processed pedals/steer angle (never re-deriving raw pad
+/// inputs).  Adds wheel timers/states/rotation, spring-ratio tracking, fire
+/// countdown/blow-up, swinging doors and delayed explosion.  Audio/particle/
+/// render hooks (UpdateCarAI/UpdateCarOnRails/SteerAICarWithPhysics, remote
+/// contact wheel check, wet-road sand multiplier, horn timers) are external or
+/// deferred.
 pub fn automobile_process_control(
   &a: &Automobile,
   &h: &HandlingData,
@@ -2258,39 +2324,113 @@ pub fn automobile_process_control(
   a.doing_burnout = +0;
   a.stuck_in_sand = false;
   a.vehicle.resting_on_physical = false;
-  if player_controlled {
-    automobile_process_control_inputs(&a, &h, &pad, time_step);
+  let status = a.vehicle.status;
+  let mut_driving_in_sand = false;
+
+  // STATUS_PLAYER_REMOTE (Automobile.cpp:380-400) falls through to PLAYER.
+  if status == STATUS_PLAYER_REMOTE {
+    if pad_get_car_gun_just_down(&pad) and !a.disable_remote_detonation {
+      let _ = automobile_blow_up_car(&a, -1);
+    }
+    if a.vehicle.model_id == 171
+      and !a.disable_remote_detonation_on_contact and a.vehicle.is_in_water {
+      let _ = automobile_blow_up_car(&a, -1);
+    }
+  }
+
+  if status == STATUS_PLAYER_REMOTE or status == STATUS_PLAYER {
+    // Reference gates input on playerRemote || driver present and not exiting/
+    // arrested.  player_controlled is the explicit equivalent (ped states are
+    // not owned by this module).
+    if player_controlled {
+      automobile_process_control_inputs(&a, &h, &pad, time_step);
+      mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, false);
+      // CarGunJustDown -> ActivateBomb is a deferred script/bomb hook.
+    }
   } else {
-    // Simple/abandoned/wrecked control states.
-    if a.vehicle.status == STATUS_ABANDONED {
-      if vec3_length_sq(a.vehicle.velocity) < 0.1 * 0.1 { a.vehicle.brake_pedal = 0.2; }
-      else { a.vehicle.brake_pedal = 0.0; }
-      a.vehicle.handbrake_on = false;
-      a.vehicle.steer_angle = 0.0;
-      a.vehicle.gas_pedal = 0.0;
+    if status == STATUS_SIMPLE {
+      // CCarAI::UpdateCarAI and CCarCtrl::UpdateCarOnRails are control-module
+      // hooks; CPhysical::ProcessControl skips gravity/air for STATUS_SIMPLE.
+      a.wheels_on_ground = 4;
+      a.drive_wheels_on_ground_prev = a.drive_wheels_on_ground;
+      a.drive_wheels_on_ground = 4;
+      a.vehicle.wheel_contact_count = 4;
+      a.vehicle.gear = transmission_calculate_gear_for_simple_car(
+        &h.transmission, a.vehicle.autopilot.max_traffic_speed / 50.0, a.vehicle.gear,
+      );
+      let wheel_rot = vehicle_process_wheel_rotation(
+        WHEEL_STATE_NORMAL, a.vehicle.matrix.forward, a.vehicle.velocity, 0.35, time_step,
+      );
+      let wi: N32 = 0;
+      while wi < 4 {
+        a.wheel_rotation.at(wi).assume().* = a.wheel_rotation.get(wi).assume() + wheel_rot;
+        wi += 1;
+      }
+      a.vehicle.vehicle_col_processed = false;
+      a.vehicle.audio_changing_gear = false;
+      let _ = progress_100;
+      let _ = is_player_vehicle;
+      let _ = db;
+      let _ = w;
+      return;
     } else {
-      if a.vehicle.status == STATUS_WRECKED {
-        a.vehicle.brake_pedal = 0.05;
-        a.vehicle.handbrake_on = true;
-        a.vehicle.steer_angle = 0.0;
-        a.vehicle.gas_pedal = 0.0;
+      if status == STATUS_PHYSICS {
+        // CCarAI::UpdateCarAI / CCarCtrl::SteerAICarWithPhysics deferred hooks.
+        if a.vehicle.is_being_carjacked {
+          a.vehicle.gas_pedal = 0.0;
+          a.vehicle.brake_pedal = 1.0;
+          a.vehicle.handbrake_on = true;
+        }
+        mut_driving_in_sand = automobile_sand_effect(&a, &h, time_step, true);
+      } else {
+        if status == STATUS_ABANDONED {
+          if vec3_length_sq(a.vehicle.velocity) < 0.1 * 0.1 {
+            a.vehicle.brake_pedal = 0.2;
+          } else { a.vehicle.brake_pedal = 0.0; }
+          a.vehicle.handbrake_on = false;
+          a.vehicle.steer_angle = 0.0;
+          a.vehicle.gas_pedal = 0.0;
+          if a.vehicle.is_being_carjacked {
+            a.vehicle.gas_pedal = 0.0;
+            a.vehicle.brake_pedal = 1.0;
+            a.vehicle.handbrake_on = true;
+          }
+        } else {
+          if status == STATUS_WRECKED {
+            a.vehicle.brake_pedal = 0.05;
+            a.vehicle.handbrake_on = true;
+            a.vehicle.steer_angle = 0.0;
+            a.vehicle.gas_pedal = 0.0;
+          } else {
+            if status == STATUS_PLAYER_DISABLED {
+              // Driver arrested/drag/exit condition depends on ped state;
+              // explicit deterministic equivalent is low-speed => full brake.
+              if vec3_length_sq(a.vehicle.velocity) < 0.1 * 0.1 {
+                a.vehicle.handbrake_on = true;
+                a.vehicle.brake_pedal = 1.0;
+                a.vehicle.gas_pedal = 0.0;
+              } else {
+                a.vehicle.brake_pedal = 0.0;
+                a.vehicle.handbrake_on = false;
+              }
+              a.vehicle.steer_angle = 0.0;
+              a.vehicle.gas_pedal = 0.0;
+            } else {
+              if status == STATUS_PLAYER_PLAYBACKFROMBUFFER {
+                // Reference switch default: no status override; stored
+                // processed pedals/steer angle drive the physics step.
+              } else {
+                // Other statuses (train/heli/plane/ghost) use default break.
+              }
+            }
+          }
+        }
       }
     }
   }
-  // Convert processed pedals to raw inputs for the existing physics core.
-  let gas_in = if a.vehicle.gas_pedal >= 0.0 { auto_clamp(a.vehicle.gas_pedal, 0.0, 1.0) } else { 0.0 };
-  let brake_in = if a.vehicle.brake_pedal >= 0.0 { auto_clamp(a.vehicle.brake_pedal, 0.0, 1.0) } else { 0.0 };
-  // Existing physics handles reverse via brake-at-rest; pass raw gas/brake
-  // from Pad when player-controlled to preserve deterministic free-roam.
-  let raw_gas = if player_controlled { (pad_get_accelerate(&pad) as F32) / 255.0 } else { gas_in };
-  let raw_brake = if player_controlled { (pad_get_brake(&pad) as F32) / 255.0 } else { brake_in };
-  let raw_hand = if a.vehicle.handbrake_on { 1.0 } else { 0.0 };
-  let raw_steer = if player_controlled {
-    0.0 - ((pad_get_steering_left_right(&pad) as F32) / 128.0)
-  } else { 0.0 };
-  vehicle_update_physics_inputs(
-    &a.vehicle, &h, raw_gas, raw_brake, raw_hand, raw_steer, &db, &w, time_step,
-  );
+  a.vehicle.handbrake = if a.vehicle.handbrake_on { 1.0 } else { 0.0 };
+  let _ = mut_driving_in_sand;
+  vehicle_physics_step_processed(&a.vehicle, &h, &db, &w, time_step);
 
   // Wheel timers and spring ratio bookkeeping.
   let wheel_a = 0;
@@ -2403,9 +2543,15 @@ pub fn automobile_process_control(
 }
 
 /// Convenience constructor + process for tests/free-roam with explicit flags.
+/// Compatibility wrapper: a freshly constructed car defaults to STATUS_SIMPLE,
+/// while this helper promises player-style physics, so promote SIMPLE to
+/// STATUS_PLAYER before running the reference status switch.
 pub fn automobile_update_physics(
   &a: &Automobile, &h: &HandlingData, &pad: &Pad,
   &db: &CollisionDB, &w: &CollisionWorld, time_step: F32,
 ) {
+  if a.vehicle.status == STATUS_SIMPLE {
+    a.vehicle.status = STATUS_PLAYER;
+  }
   automobile_process_control(&a, &h, &pad, &db, &w, time_step, true, true, false);
 }
