@@ -1,0 +1,657 @@
+/// reVC `rw/Lights.h` / `Lights.cpp` port (RpWorld lighting registry).
+///
+/// C++ globals `pAmbient`, `pDirect`, `pExtraDirectionals[4]`,
+/// `LightStrengths[4]`, `NumExtraDirLightsInWorld`, the frame-colour caches
+/// and the colour values become fields of an explicit `LightsState`.  Light
+/// records themselves are the existing `#librw::light` `Light` structure;
+/// frame handles are synthetic `I32` ids with explicit frame matrices stored
+/// in the state (librw has no standalone frame store).  TimeCycle/Weather/
+/// CullZones/Frontend/MBlur globals are passed explicitly in
+/// `LightEnvironmentInput`; `lights_sync_to_world` copies the state's light
+/// records into a librw `World`'s light table after updates.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #librw::base::{Matrix, V3d, COMBINE_PRECONCAT};
+use #librw::plugins::math::{RGBAf, rgbaf};
+use #librw::light::{
+  Light, light_create, light_set_color_rgba, light_set_flags, light_set_radius,
+  light_set_frame, LIGHT_AMBIENT, LIGHT_DIRECTIONAL, LIGHT_POINT, LIGHT_SPOT,
+  LIGHT_FLAG_ATOMICS,
+};
+use #librw::world::{
+  World, WorldLight, world_find_light_idx, world_add_light, world_remove_light,
+};
+
+pub const NUMEXTRADIRECTIONALS: N32 = 4;
+
+pub fn full_light() -> RGBAf { rgbaf(1.0, 1.0, 1.0, 1.0) }
+
+pub fn indicate_r(idx: I32) -> N32 {
+  when {
+    idx == +0 { 0 }
+    idx == +1 { 255 }
+    idx == +2 { 0 }
+    idx == +3 { 0 }
+    idx == +4 { 255 }
+    idx == +5 { 255 }
+    _ { 0 }
+  }
+}
+pub fn indicate_g(idx: I32) -> N32 {
+  when {
+    idx == +0 { 0 }
+    idx == +1 { 0 }
+    idx == +2 { 255 }
+    idx == +3 { 0 }
+    idx == +4 { 255 }
+    idx == +5 { 0 }
+    _ { 255 }
+  }
+}
+pub fn indicate_b(idx: I32) -> N32 {
+  when {
+    idx == +0 { 0 }
+    idx == +1 { 0 }
+    idx == +2 { 0 }
+    idx == +3 { 255 }
+    idx == +4 { 0 }
+    idx == +5 { 255 }
+    _ { 255 }
+  }
+}
+
+fn min1(x: F32) -> F32 { if x > 1.0 { 1.0 } else { x } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn min_n32(a: N32, b: N32) -> N32 { if a < b { a } else { b } }
+
+/// Explicit inputs normally read from CTimeCycle / CCoronas / CWeather /
+/// CCullZones / CMenuManager / CMBlur in reference.
+pub struct* LightEnvironmentInput(pub {
+  ambient_red: F32,
+  ambient_green: F32,
+  ambient_blue: F32,
+  ambient_obj_red: F32,
+  ambient_obj_green: F32,
+  ambient_obj_blue: F32,
+  ambient_bl_red: F32,
+  ambient_bl_green: F32,
+  ambient_bl_blue: F32,
+  ambient_obj_bl_red: F32,
+  ambient_obj_bl_green: F32,
+  ambient_obj_bl_blue: F32,
+  directional_red: F32,
+  directional_green: F32,
+  directional_blue: F32,
+  sun: V3d,
+  lights_mult: F32,
+  use_blur_colours: Bool,
+  lightning_flash: Bool,
+  cam_no_rain: Bool,
+  pref_brightness: N32,
+  fix_bugs: Bool,
+});
+
+pub fn light_environment_new() -> LightEnvironmentInput {
+  LightEnvironmentInput({
+    ambient_red: 0.0, ambient_green: 0.0, ambient_blue: 0.0,
+    ambient_obj_red: 0.0, ambient_obj_green: 0.0, ambient_obj_blue: 0.0,
+    ambient_bl_red: 0.0, ambient_bl_green: 0.0, ambient_bl_blue: 0.0,
+    ambient_obj_bl_red: 0.0, ambient_obj_bl_green: 0.0, ambient_obj_bl_blue: 0.0,
+    directional_red: 0.0, directional_green: 0.0, directional_blue: 0.0,
+    sun: V3d({ x: 0.0, y: 0.0, z: -1.0 }),
+    lights_mult: 1.0,
+    use_blur_colours: false,
+    lightning_flash: false,
+    cam_no_rain: false,
+    pref_brightness: 256,
+    fix_bugs: true,
+  })
+}
+
+pub struct* LightsState(pub {
+  ambient: Option[Light],
+  direct: Option[Light],
+  extra_directionals: Array[Light],
+  extra_present: Array[Bool],
+  direct_frame_id: I32,
+  direct_frame_matrix: Matrix,
+  extra_frame_ids: Array[I32],
+  extra_frame_matrices: Array[Matrix],
+  light_strengths: Array[I32],
+  num_extra_dir_lights_in_world: N32,
+  ambient_colour_for_frame: RGBAf,
+  ambient_colour_for_frame_peds: RGBAf,
+  directional_colour_for_frame: RGBAf,
+  ambient_colour: RGBAf,
+  directional_colour: RGBAf,
+  next_frame_id: I32,
+  world_ambient_id: I32,
+  world_direct_id: I32,
+  extra_world_ids: Array[I32],
+});
+
+pub fn lights_state_new() -> LightsState {
+  let extra: Array[Light] = Array::empty;
+  let i = 0;
+  while i < NUMEXTRADIRECTIONALS {
+    extra.push_back(light_create(LIGHT_DIRECTIONAL));
+    i += 1;
+  }
+  let mats: Array[Matrix] = Array::empty;
+  i = 0;
+  while i < NUMEXTRADIRECTIONALS { mats.push_back(Matrix::identity()); i += 1; }
+  LightsState({
+    ambient: None(),
+    direct: None(),
+    extra_directionals: extra,
+    extra_present: Array::new(NUMEXTRADIRECTIONALS, false),
+    direct_frame_id: -1,
+    direct_frame_matrix: Matrix::identity(),
+    extra_frame_ids: Array::new(NUMEXTRADIRECTIONALS, -1),
+    extra_frame_matrices: mats,
+    light_strengths: Array::new(NUMEXTRADIRECTIONALS, +0),
+    num_extra_dir_lights_in_world: 0,
+    ambient_colour_for_frame: rgbaf(0.0, 0.0, 0.0, 1.0),
+    ambient_colour_for_frame_peds: rgbaf(0.0, 0.0, 0.0, 1.0),
+    directional_colour_for_frame: rgbaf(0.0, 0.0, 0.0, 1.0),
+    ambient_colour: rgbaf(0.0, 0.0, 0.0, 1.0),
+    directional_colour: rgbaf(0.0, 0.0, 0.0, 1.0),
+    next_frame_id: +0,
+    world_ambient_id: -1,
+    world_direct_id: -1,
+    extra_world_ids: Array::new(NUMEXTRADIRECTIONALS, -1),
+  })
+}
+
+fn alloc_frame_id(&state: &LightsState) -> I32 {
+  state.next_frame_id += +1;
+  state.next_frame_id
+}
+
+fn set_light_color(&light: &Light, c: RGBAf) {
+  light_set_color_rgba(&light, c);
+}
+
+fn set_ambient_light_color(&state: &LightsState, c: RGBAf) {
+  match state.ambient {
+    Some(l) {
+      set_light_color(&l, c);
+      state.ambient = Some(l);
+    }
+    None() {}
+  }
+}
+
+fn set_direct_light_color(&state: &LightsState, c: RGBAf) {
+  match state.direct {
+    Some(l) {
+      set_light_color(&l, c);
+      state.direct = Some(l);
+    }
+    None() {}
+  }
+}
+
+fn set_direct_light_flags(&state: &LightsState, flags: N32) {
+  match state.direct {
+    Some(l) {
+      light_set_flags(&l, flags);
+      state.direct = Some(l);
+    }
+    None() {}
+  }
+}
+
+fn sync_one_world_light(&world: &World, id: I32, light: Light) {
+  if id < +0 { return; }
+  let idx = world_find_light_idx(&world, id as N32);
+  if idx >= +0 {
+    let wl = world.lights.get(idx as N32).assume();
+    world.lights.at(idx as N32).assume().* = WorldLight({
+      id: wl.id, light, linked: wl.linked,
+    });
+  }
+}
+
+/// Copy current state lights into a librw World's light table (world light
+/// entries are value copies in Vine, unlike reVC's shared RpLight pointers).
+pub fn lights_sync_to_world(&state: &LightsState, &world: &World) {
+  match state.ambient {
+    Some(l) { sync_one_world_light(&world, state.world_ambient_id, l); }
+    None() {}
+  }
+  match state.direct {
+    Some(l) { sync_one_world_light(&world, state.world_direct_id, l); }
+    None() {}
+  }
+  let i = 0;
+  while i < NUMEXTRADIRECTIONALS {
+    if state.extra_present.get(i).assume() {
+      let l = state.extra_directionals.get(i).assume();
+      let wid = state.extra_world_ids.get(i).assume();
+      sync_one_world_light(&world, wid, l);
+    }
+    i += 1;
+  }
+}
+
+/// `LightsCreate(RpWorld*)`.
+pub fn lights_create(&state: &LightsState, &world: &World) -> Bool {
+  let amb = light_create(LIGHT_AMBIENT);
+  light_set_flags(&amb, LIGHT_FLAG_ATOMICS);
+  let c = rgbaf(0.25, 0.25, 0.2, 1.0);
+  set_light_color(&amb, c);
+  let aid = world_add_light(&world, amb);
+  amb.world = aid;
+  state.ambient = Some(amb);
+  state.world_ambient_id = aid;
+
+  let dir = light_create(LIGHT_DIRECTIONAL);
+  light_set_flags(&dir, LIGHT_FLAG_ATOMICS);
+  let c2 = rgbaf(1.0, 0.85, 0.45, 1.0);
+  set_light_color(&dir, c2);
+  light_set_radius(&dir, 2.0);
+  let fid = alloc_frame_id(&state);
+  let axis = V3d({ x: 1.0, y: 1.0, z: 0.0 });
+  let mat = Matrix::rotate(Matrix::identity(), axis, 160.0, COMBINE_PRECONCAT);
+  state.direct_frame_id = fid;
+  state.direct_frame_matrix = mat;
+  light_set_frame(&dir, fid);
+  let did = world_add_light(&world, dir);
+  dir.world = did;
+  state.direct = Some(dir);
+  state.world_direct_id = did;
+
+  let i = 0;
+  while i < NUMEXTRADIRECTIONALS {
+    let extra = light_create(LIGHT_DIRECTIONAL);
+    light_set_flags(&extra, 0);
+    let c3 = rgbaf(1.0, 0.5, 0.0, 1.0);
+    set_light_color(&extra, c3);
+    light_set_radius(&extra, 2.0);
+    let efid = alloc_frame_id(&state);
+    light_set_frame(&extra, efid);
+    let eid = world_add_light(&world, extra);
+    extra.world = eid;
+    state.extra_directionals.at(i).assume().* = extra;
+    state.extra_present.at(i).assume().* = true;
+    state.extra_frame_ids.at(i).assume().* = efid;
+    state.extra_frame_matrices.at(i).assume().* = Matrix::identity();
+    state.extra_world_ids.at(i).assume().* = eid;
+    i += 1;
+  }
+  true
+}
+
+/// `LightsDestroy(RpWorld*)`.
+pub fn lights_destroy(&state: &LightsState, &world: &World) {
+  match state.ambient {
+    Some(_) {
+      if state.world_ambient_id >= +0 {
+        world_remove_light(&world, state.world_ambient_id as N32);
+      }
+      state.ambient = None();
+      state.world_ambient_id = -1;
+    }
+    None() {}
+  }
+  match state.direct {
+    Some(_) {
+      if state.world_direct_id >= +0 {
+        world_remove_light(&world, state.world_direct_id as N32);
+      }
+      state.direct = None();
+      state.direct_frame_id = -1;
+      state.world_direct_id = -1;
+    }
+    None() {}
+  }
+  let i = 0;
+  while i < NUMEXTRADIRECTIONALS {
+    if state.extra_present.get(i).assume() {
+      let wid = state.extra_world_ids.get(i).assume();
+      if wid >= +0 { world_remove_light(&world, wid as N32); }
+      let l = state.extra_directionals.get(i).assume();
+      light_set_flags(&l, 0);
+      state.extra_directionals.at(i).assume().* = l;
+      state.extra_present.at(i).assume().* = false;
+      state.extra_frame_ids.at(i).assume().* = -1;
+      state.extra_world_ids.at(i).assume().* = -1;
+    }
+    i += 1;
+  }
+}
+
+/// `SetLightsWithTimeOfDayColour(RpWorld*)` (world arg unused in reference).
+pub fn set_lights_with_time_of_day_colour(
+  &state: &LightsState,
+  &env: &LightEnvironmentInput,
+) {
+  let has_ambient = match state.ambient { Some(_) { true } None() { false } };
+  if has_ambient {
+    if env.use_blur_colours {
+      state.ambient_colour_for_frame.red = env.ambient_bl_red * env.lights_mult;
+      state.ambient_colour_for_frame.green = env.ambient_bl_green * env.lights_mult;
+      state.ambient_colour_for_frame.blue = env.ambient_bl_blue * env.lights_mult;
+    } else {
+      state.ambient_colour_for_frame.red = env.ambient_red * env.lights_mult;
+      state.ambient_colour_for_frame.green = env.ambient_green * env.lights_mult;
+      state.ambient_colour_for_frame.blue = env.ambient_blue * env.lights_mult;
+    }
+    if env.use_blur_colours {
+      state.ambient_colour_for_frame_peds.red = env.ambient_obj_bl_red * env.lights_mult;
+      state.ambient_colour_for_frame_peds.green = env.ambient_obj_bl_green * env.lights_mult;
+      state.ambient_colour_for_frame_peds.blue = env.ambient_obj_bl_blue * env.lights_mult;
+    } else {
+      state.ambient_colour_for_frame_peds.red = env.ambient_obj_red * env.lights_mult;
+      state.ambient_colour_for_frame_peds.green = env.ambient_obj_green * env.lights_mult;
+      state.ambient_colour_for_frame_peds.blue = env.ambient_obj_blue * env.lights_mult;
+    }
+    if env.lightning_flash and !env.cam_no_rain {
+      state.ambient_colour_for_frame.red = 1.0;
+      state.ambient_colour_for_frame.green = 1.0;
+      state.ambient_colour_for_frame.blue = 1.0;
+      state.ambient_colour_for_frame_peds.red = 1.0;
+      state.ambient_colour_for_frame_peds.green = 1.0;
+      state.ambient_colour_for_frame_peds.blue = 1.0;
+    }
+    let c = state.ambient_colour_for_frame;
+    set_ambient_light_color(&state, c);
+  }
+  let has_direct = match state.direct { Some(_) { true } None() { false } };
+  if has_direct {
+    state.directional_colour_for_frame.red = env.directional_red * env.lights_mult;
+    state.directional_colour_for_frame.green = env.directional_green * env.lights_mult;
+    state.directional_colour_for_frame.blue = env.directional_blue * env.lights_mult;
+    let dc = state.directional_colour_for_frame;
+    set_direct_light_color(&state, dc);
+    let vecsun = env.sun;
+    let vec1_0 = V3d({ x: 0.0, y: 0.0, z: 1.0 });
+    let vec2_0 = V3d::cross(vec1_0, vecsun);
+    let vec2 = V3d::normalize(vec2_0);
+    let vec1 = V3d::cross(vec2, vecsun);
+    let mat = Matrix({
+      right: V3d({ x: vec1.x, y: vec1.y, z: vec1.z }),
+      flags: Matrix::TYPE_ORTHONORMAL,
+      up: V3d({ x: vec2.x, y: vec2.y, z: vec2.z }),
+      pad1: 0,
+      at: V3d({ x: -vecsun.x, y: -vecsun.y, z: -vecsun.z }),
+      pad2: 0,
+      pos: V3d({ x: 0.0, y: 0.0, z: 0.0 }),
+      pad3: 0,
+    });
+    state.direct_frame_matrix = mat;
+  }
+  if env.pref_brightness > 256 {
+    let br = (env.pref_brightness as F32) / 256.0;
+    let f1 = 2.0 * (br - 1.0) * 0.6 + 1.0;
+    let f2 = 3.0 * (br - 1.0) * 0.6 + 1.0;
+    state.ambient_colour_for_frame.red = min1(state.ambient_colour_for_frame.red * f2);
+    state.ambient_colour_for_frame.green = min1(state.ambient_colour_for_frame.green * f2);
+    state.ambient_colour_for_frame.blue = min1(state.ambient_colour_for_frame.blue * f2);
+    state.ambient_colour_for_frame_peds.red = min1(state.ambient_colour_for_frame_peds.red * f1);
+    state.ambient_colour_for_frame_peds.green = min1(state.ambient_colour_for_frame_peds.green * f1);
+    state.ambient_colour_for_frame_peds.blue = min1(state.ambient_colour_for_frame_peds.blue * f1);
+    if env.fix_bugs {
+      state.directional_colour_for_frame.red = min1(state.directional_colour_for_frame.red * f1);
+      state.directional_colour_for_frame.green = min1(state.directional_colour_for_frame.green * f1);
+      state.directional_colour_for_frame.blue = min1(state.directional_colour_for_frame.blue * f1);
+    } else {
+      state.directional_colour_for_frame.red = min1(state.ambient_colour_for_frame.red * f1);
+      state.directional_colour_for_frame.green = min1(state.ambient_colour_for_frame.green * f1);
+      state.directional_colour_for_frame.blue = min1(state.ambient_colour_for_frame.blue * f1);
+    }
+  }
+}
+
+/// `WorldReplaceNormalLightsWithScorched`.
+pub fn world_replace_normal_lights_with_scorched(&state: &LightsState, l: F32) {
+  let c = rgbaf(l, l, l, 1.0);
+  set_ambient_light_color(&state, c);
+  set_direct_light_flags(&state, 0);
+}
+
+/// `WorldReplaceScorchedLightsWithNormal`.
+pub fn world_replace_scorched_lights_with_normal(&state: &LightsState) {
+  let c = state.ambient_colour_for_frame;
+  set_ambient_light_color(&state, c);
+  set_direct_light_flags(&state, LIGHT_FLAG_ATOMICS);
+}
+
+/// `AddAnExtraDirectionalLight`.
+pub fn add_an_extra_directional_light(
+  &state: &LightsState,
+  dirx: F32, diry: F32, dirz: F32,
+  red: F32, green: F32, blue: F32,
+) {
+  let strength = max_f32(max_f32(red, green), blue);
+  let strength_i = strength as I32;
+  let mut_n: I32 = -1;
+  if state.num_extra_dir_lights_in_world < NUMEXTRADIRECTIONALS {
+    mut_n = state.num_extra_dir_lights_in_world as I32;
+  } else {
+    let mut_weakest = strength_i;
+    let i = 0;
+    while i < NUMEXTRADIRECTIONALS {
+      let ls = state.light_strengths.get(i).assume();
+      if ls < mut_weakest {
+        mut_weakest = ls;
+        mut_n = i as I32;
+      }
+      i += 1;
+    }
+  }
+  if mut_n < +0 { return; }
+  let n = mut_n as N32;
+  let c = rgbaf(red, green, blue, 1.0);
+  let l = state.extra_directionals.get(n).assume();
+  set_light_color(&l, c);
+  let mut_mat = state.extra_frame_matrices.get(n).assume();
+  mut_mat.at = V3d({ x: -dirx, y: -diry, z: -dirz });
+  mut_mat.flags = Matrix::TYPE_ORTHONORMAL;
+  state.extra_frame_matrices.at(n).assume().* = mut_mat;
+  light_set_flags(&l, LIGHT_FLAG_ATOMICS);
+  state.extra_directionals.at(n).assume().* = l;
+  state.light_strengths.at(n).assume().* = strength_i;
+  state.num_extra_dir_lights_in_world = min_n32(
+    state.num_extra_dir_lights_in_world + 1, NUMEXTRADIRECTIONALS,
+  );
+}
+
+/// `RemoveExtraDirectionalLights`.
+pub fn remove_extra_directional_lights(&state: &LightsState) {
+  let i = 0;
+  while i < state.num_extra_dir_lights_in_world {
+    let l = state.extra_directionals.get(i).assume();
+    light_set_flags(&l, 0);
+    state.extra_directionals.at(i).assume().* = l;
+    i += 1;
+  }
+  state.num_extra_dir_lights_in_world = 0;
+}
+
+/// `SetAmbientAndDirectionalColours(float f)`.
+pub fn set_ambient_and_directional_colours(&state: &LightsState, f: F32) {
+  state.ambient_colour.red = state.ambient_colour_for_frame.red * f;
+  state.ambient_colour.green = state.ambient_colour_for_frame.green * f;
+  state.ambient_colour.blue = state.ambient_colour_for_frame.blue * f;
+  state.directional_colour.red = state.directional_colour_for_frame.red * f;
+  state.directional_colour.green = state.directional_colour_for_frame.green * f;
+  state.directional_colour.blue = state.directional_colour_for_frame.blue * f;
+  let ac = state.ambient_colour;
+  let dc = state.directional_colour;
+  set_ambient_light_color(&state, ac);
+  set_direct_light_color(&state, dc);
+}
+
+/// `SetFlashyColours` (unused reference helper; time_ms replaces CTimer).
+pub fn set_flashy_colours(&state: &LightsState, f: F32, time_ms: N32) {
+  if (time_ms & 0x100) != 0 {
+    state.ambient_colour.red = 1.0;
+    state.ambient_colour.green = 1.0;
+    state.ambient_colour.blue = 1.0;
+    state.directional_colour.red = state.directional_colour_for_frame.red;
+    state.directional_colour.green = state.directional_colour_for_frame.green;
+    state.directional_colour.blue = state.directional_colour_for_frame.blue;
+    let ac = state.ambient_colour;
+    let dc = state.directional_colour;
+    set_ambient_light_color(&state, ac);
+    set_direct_light_color(&state, dc);
+  } else {
+    set_ambient_and_directional_colours(&state, f * 0.75);
+  }
+}
+
+/// `SetFlashyColours_Mild`.
+pub fn set_flashy_colours_mild(&state: &LightsState, f: F32, time_ms: N32) {
+  if (time_ms & 0x100) != 0 {
+    state.ambient_colour.red = 0.65;
+    state.ambient_colour.green = 0.65;
+    state.ambient_colour.blue = 0.65;
+    state.directional_colour.red = state.directional_colour_for_frame.red;
+    state.directional_colour.green = state.directional_colour_for_frame.green;
+    state.directional_colour.blue = state.directional_colour_for_frame.blue;
+    let ac = state.ambient_colour;
+    let dc = state.directional_colour;
+    set_ambient_light_color(&state, ac);
+    set_direct_light_color(&state, dc);
+  } else {
+    set_ambient_and_directional_colours(&state, f * 0.9);
+  }
+}
+
+/// `SetBrightMarkerColours(float f)`.
+pub fn set_bright_marker_colours(&state: &LightsState, _f: F32) {
+  state.ambient_colour.red = 0.6;
+  state.ambient_colour.green = 0.6;
+  state.ambient_colour.blue = 0.6;
+  state.directional_colour.red = (1.0 - state.directional_colour_for_frame.red) * 0.4 + state.directional_colour_for_frame.red;
+  state.directional_colour.green = (1.0 - state.directional_colour_for_frame.green) * 0.4 + state.directional_colour_for_frame.green;
+  state.directional_colour.blue = (1.0 - state.directional_colour_for_frame.blue) * 0.4 + state.directional_colour_for_frame.blue;
+  let ac = state.ambient_colour;
+  let dc = state.directional_colour;
+  set_ambient_light_color(&state, ac);
+  set_direct_light_color(&state, dc);
+}
+
+/// `ReSetAmbientAndDirectionalColours`.
+pub fn reset_ambient_and_directional_colours(&state: &LightsState) {
+  let ac = state.ambient_colour_for_frame;
+  let dc = state.directional_colour_for_frame;
+  set_ambient_light_color(&state, ac);
+  set_direct_light_color(&state, dc);
+}
+
+/// `DeActivateDirectional`.
+pub fn deactivate_directional(&state: &LightsState) {
+  set_direct_light_flags(&state, 0);
+}
+
+/// `ActivateDirectional`.
+pub fn activate_directional(&state: &LightsState) {
+  set_direct_light_flags(&state, LIGHT_FLAG_ATOMICS);
+}
+
+/// `SetFullAmbient`.
+pub fn set_full_ambient(&state: &LightsState) {
+  set_ambient_light_color(&state, full_light());
+}
+
+/// `SetAmbientColours`.
+pub fn set_ambient_colours(&state: &LightsState) {
+  let c = state.ambient_colour_for_frame;
+  set_ambient_light_color(&state, c);
+}
+
+/// `SetAmbientColoursForPedsCarsAndObjects`.
+pub fn set_ambient_colours_for_peds_cars_and_objects(&state: &LightsState) {
+  let c = state.ambient_colour_for_frame_peds;
+  set_ambient_light_color(&state, c);
+}
+
+/// `SetAmbientColoursToIndicateRoadGroup`.
+pub fn set_ambient_colours_to_indicate_road_group(&state: &LightsState, i: I32) {
+  let idx = i % +7;
+  let idx2 = if idx < +0 { idx + +7 } else { idx };
+  state.ambient_colour.red = (indicate_r(idx2) as F32) / 255.0;
+  state.ambient_colour.green = (indicate_g(idx2) as F32) / 255.0;
+  state.ambient_colour.blue = (indicate_b(idx2) as F32) / 255.0;
+  let c = state.ambient_colour;
+  set_ambient_light_color(&state, c);
+}
+
+/// `SetAmbientColours(RwRGBAReal *color)`.
+pub fn set_ambient_colours_rgba(&state: &LightsState, color: RGBAf) {
+  set_ambient_light_color(&state, color);
+}
+
+// ---------------------------------------------------------------------------
+// Light creation / point attenuation helpers
+// ---------------------------------------------------------------------------
+
+pub fn lights_make_light(kind: N32, color: RGBAf, radius: F32) -> Light {
+  let l = light_create(kind);
+  light_set_color_rgba(&l, color);
+  light_set_radius(&l, radius);
+  l
+}
+
+pub fn lights_make_ambient(color: RGBAf) -> Light {
+  let l = lights_make_light(LIGHT_AMBIENT, color, 0.0);
+  light_set_flags(&l, LIGHT_FLAG_ATOMICS);
+  l
+}
+
+pub fn lights_make_directional(color: RGBAf, radius: F32) -> Light {
+  let l = lights_make_light(LIGHT_DIRECTIONAL, color, radius);
+  light_set_flags(&l, LIGHT_FLAG_ATOMICS);
+  l
+}
+
+pub fn lights_make_point(color: RGBAf, radius: F32) -> Light {
+  lights_make_light(LIGHT_POINT, color, radius)
+}
+
+pub fn lights_make_spot(color: RGBAf, radius: F32, angle_rad: F32) -> Light {
+  let l = lights_make_light(LIGHT_SPOT, color, radius);
+  #librw::light::light_set_angle(&l, angle_rad);
+  l
+}
+
+/// Distance falloff `1 - d/radius` matching librw `light_evaluate_vertex`
+/// point/spot contribution; zero at/after radius.
+pub fn lights_point_attenuation(radius: F32, distance: F32) -> F32 {
+  if radius <= 0.0 or distance >= radius { 0.0 }
+  else { if distance <= 0.0 { 1.0 } else { 1.0 - distance / radius } }
+}
+
+pub fn lights_get_ambient(&state: &LightsState) -> Option[Light] { state.ambient }
+pub fn lights_get_direct(&state: &LightsState) -> Option[Light] { state.direct }
+pub fn lights_get_extra(&state: &LightsState, i: N32) -> Option[Light] {
+  if i >= NUMEXTRADIRECTIONALS { None() }
+  else { if state.extra_present.get(i).assume() { Some(state.extra_directionals.get(i).assume()) } else { None() } }
+}
+pub fn lights_num_extra_in_world(&state: &LightsState) -> N32 {
+  state.num_extra_dir_lights_in_world
+}
+pub fn lights_get_strength(&state: &LightsState, i: N32) -> I32 {
+  if i >= NUMEXTRADIRECTIONALS { +0 } else { state.light_strengths.get(i).assume() }
+}
+pub fn lights_get_direct_frame_id(&state: &LightsState) -> I32 { state.direct_frame_id }
+pub fn lights_get_direct_frame_matrix(&state: &LightsState) -> Matrix { state.direct_frame_matrix }
+pub fn lights_get_extra_frame_matrix(&state: &LightsState, i: N32) -> Matrix {
+  if i >= NUMEXTRADIRECTIONALS { Matrix::identity() }
+  else { state.extra_frame_matrices.get(i).assume() }
+}
+pub fn lights_ambient_colour_for_frame(&state: &LightsState) -> RGBAf {
+  state.ambient_colour_for_frame
+}
+pub fn lights_ambient_colour_for_frame_peds(&state: &LightsState) -> RGBAf {
+  state.ambient_colour_for_frame_peds
+}
+pub fn lights_directional_colour_for_frame(&state: &LightsState) -> RGBAf {
+  state.directional_colour_for_frame
+}
+pub fn lights_ambient_colour(&state: &LightsState) -> RGBAf { state.ambient_colour }
+pub fn lights_directional_colour(&state: &LightsState) -> RGBAf { state.directional_colour }

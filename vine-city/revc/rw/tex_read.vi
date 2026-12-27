@@ -1,0 +1,334 @@
+/// reVC `rw/TexRead.cpp` (.h) port: GTA TXD/texture stream helpers and
+/// video-card caps compatibility.
+///
+/// `RwTextureGtaStreamRead`, `RwTexDictionaryGtaStreamRead{,1,2}` are ported
+/// over caller-owned decoded `Buffer` windows using `#librw::texture`'s
+/// `parse_texture_native`; dictionaries insert textures at the front like
+/// `RwTexDictionaryAddTexture(dict, tex)` (addFront).  The file-static
+/// `numberTextures`/`streamPosition` become `TexReadState`, and
+/// `texLoadTime`/`texNumLoaded` become explicit `TexReadStats`.
+///
+/// Host file/caps/UI/streaming conversion paths from the original
+/// (`ConvertingTexturesScreen`, `DealWithTxdWriteError`,
+/// `CreateTxdImageForVideoCard`, OpenGL/D3D8 caps queries) are documented
+/// deferred hooks; pure helpers parse/serialize caps records and compute TXD
+/// directory sector entries without host IO.  `RwMallocAlign`-style pending
+/// allocations are not needed here.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #hivm::buffer::Buffer;
+use #librw::base::{
+  PLATFORM_GL, PLATFORM_GL3,
+};
+use #librw::stream::{ChunkHdr, find_chunk, find_struct, u32_at, i32_at};
+use #librw::texture::{
+  Texture, TexDictionary, empty_txd, parse_texture_native,
+};
+use #librw::plugins::stream::{
+  ByteWriter, writer_new, w_u32, ld_u32,
+  ID_STRUCT, ID_TEXTURENATIVE, ID_TEXDICTIONARY,
+};
+
+pub const CAPSVERSION: N32 = 0;
+pub const CDSTREAM_SECTOR_SIZE: N32 = 2048;
+pub const TXD_DIR_NAME_LEN: N32 = 24;
+pub const GS_INIT_PLAYING_GAME: N32 = 8; // crossplatform.h eGameState
+
+/// `texLoadTime`/`texNumLoaded` globals replaced by explicit state.
+pub struct* TexReadStats(pub {
+  tex_load_time: F32,
+  tex_num_loaded: I32,
+});
+
+pub fn tex_read_stats_new() -> TexReadStats {
+  TexReadStats({ tex_load_time: 0.0, tex_num_loaded: +0 })
+}
+
+/// `RwTextureGtaStreamRead`: find ID_TEXTURENATIVE at/after `start`, parse it,
+/// update timing when `in_init_playing_game` is true.
+pub fn tex_read_texture_stats(
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &stats: &TexReadStats,
+  in_init_playing_game: Bool,
+  preload_ms: F32,
+  post_ms: F32,
+) -> Option[(Texture, N32)] {
+  let tn = find_chunk(&buf, start, end, ID_TEXTURENATIVE);
+  if !tn.ok { return None(); }
+  let tex = parse_texture_native(&buf, tn);
+  if in_init_playing_game {
+    let n = stats.tex_num_loaded;
+    let nf = n as F32;
+    let load = (nf * stats.tex_load_time + (post_ms - preload_ms)) / (nf + 1.0);
+    stats.tex_load_time = load;
+    stats.tex_num_loaded += +1;
+  }
+  Some((tex, tn.end))
+}
+
+/// `RwTextureGtaStreamRead` without timing state.
+pub fn tex_read_texture(&buf: &Buffer, start: N32, end: N32) -> Option[(Texture, N32)] {
+  let tn = find_chunk(&buf, start, end, ID_TEXTURENATIVE);
+  if !tn.ok { return None(); }
+  let tex = parse_texture_native(&buf, tn);
+  Some((tex, tn.end))
+}
+
+/// `destroyTexture` callback equivalent: texture value ownership is dropped
+/// by the caller; present for parity of conversion paths.
+pub fn tex_read_destroy_texture(&_tex: &Texture) -> Bool { true }
+
+fn add_texture_front(&dict: &TexDictionary, tex: Texture) {
+  dict.textures.push_front(tex);
+  dict.num_textures = dict.textures.len();
+}
+
+fn read_texture_loop(
+  &buf: &Buffer,
+  cursor_in: N32,
+  end: N32,
+  &dict: &TexDictionary,
+  count_in: N32,
+  &stats: &TexReadStats,
+  in_init_playing_game: Bool,
+  preload_ms: F32,
+  post_ms: F32,
+) -> (Bool, N32) {
+  let mut_cursor = cursor_in;
+  let mut_left = count_in;
+  let ok = true;
+  while mut_left > 0 and ok {
+    match tex_read_texture_stats(
+      &buf, mut_cursor, end, &stats, in_init_playing_game, preload_ms, post_ms,
+    ) {
+      None() { ok = false; }
+      Some(v) {
+        let (tex, next) = v;
+        add_texture_front(&dict, tex);
+        mut_cursor = next;
+        mut_left -= 1;
+      }
+    }
+  }
+  (ok, mut_cursor)
+}
+
+/// `RwTexDictionaryGtaStreamRead`: `start` is after the ID_TEXDICTIONARY chunk
+/// header (payload start), `end` is the chunk end.  `numTextures` is read from
+/// the immediate ID_STRUCT child.
+pub fn tex_read_dictionary(&buf: &Buffer, start: N32, end: N32) -> Option[TexDictionary] {
+  let st = find_chunk(&buf, start, end, ID_STRUCT);
+  if !st.ok or st.length < 4 { return None(); }
+  let num_textures = i32_at(&buf, st.payload);
+  if num_textures < +0 { return None(); }
+  let dict = empty_txd();
+  let stats = tex_read_stats_new();
+  let (ok, _cursor) = read_texture_loop(
+    &buf, st.end, end, &dict, num_textures as N32, &stats, false, 0.0, 0.0,
+  );
+  if !ok { None() } else { Some(dict) }
+}
+
+/// Partial-load static state (`numberTextures`, `streamPosition`).
+pub struct* TexReadState(pub {
+  number_textures: I32,
+  stream_position: N32,
+  active: Bool,
+});
+
+pub fn tex_read_state_new() -> TexReadState {
+  TexReadState({ number_textures: -1, stream_position: 0, active: false })
+}
+
+/// `RwTexDictionaryGtaStreamRead1`: read first half of textures.
+pub fn tex_read_dictionary_1(
+  &state: &TexReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+) -> Option[TexDictionary] {
+  state.number_textures = +0;
+  state.active = false;
+  let st = find_chunk(&buf, start, end, ID_STRUCT);
+  if !st.ok or st.length < 4 { return None(); }
+  let num_textures = i32_at(&buf, st.payload);
+  if num_textures < +0 { return None(); }
+  let dict = empty_txd();
+  state.number_textures = num_textures / +2;
+  let mut_num = num_textures;
+  let stats = tex_read_stats_new();
+  let mut_cursor = st.end;
+  let ok = true;
+  while mut_num > state.number_textures and ok {
+    mut_num -= +1;
+    match tex_read_texture_stats(&buf, mut_cursor, end, &stats, false, 0.0, 0.0) {
+      None() { ok = false; }
+      Some(v) {
+        let (tex, next) = v;
+        add_texture_front(&dict, tex);
+        mut_cursor = next;
+      }
+    }
+  }
+  if !ok { return None(); }
+  state.number_textures = mut_num;
+  state.stream_position = mut_cursor;
+  state.active = true;
+  Some(dict)
+}
+
+/// `RwTexDictionaryGtaStreamRead2`: resume at saved position, read remaining
+/// `state.number_textures` textures into `dict`.
+pub fn tex_read_dictionary_2(
+  &state: &TexReadState,
+  &buf: &Buffer,
+  start: N32,
+  end: N32,
+  &dict: &TexDictionary,
+) -> Option[TexDictionary] {
+  if !state.active { return None(); }
+  let mut_cursor = if state.stream_position > 0 { state.stream_position } else { start };
+  let stats = tex_read_stats_new();
+  let mut_left: N32 = state.number_textures as N32;
+  let ok = true;
+  while mut_left > 0 and ok {
+    match tex_read_texture_stats(&buf, mut_cursor, end, &stats, false, 0.0, 0.0) {
+      None() { ok = false; }
+      Some(v) {
+        let (tex, next) = v;
+        add_texture_front(&dict, tex);
+        mut_cursor = next;
+        mut_left -= 1;
+      }
+    }
+  }
+  state.number_textures = if ok { +0 } else { mut_left as I32 };
+  state.active = false;
+  if !ok { None() } else { Some(dict) }
+}
+
+// ---------------------------------------------------------------------------
+// Video card caps compatibility (LIBRW GPUcaps + legacy D3D8 4-cap branch)
+// ---------------------------------------------------------------------------
+
+pub struct* GPUcaps(pub {
+  version: N32,
+  platform: N32,
+  subplatform: N32,
+  dxt_support: N32,
+});
+
+pub fn gpu_caps_new(platform: N32, subplatform: N32, dxt_support: N32) -> GPUcaps {
+  GPUcaps({ version: CAPSVERSION, platform, subplatform, dxt_support })
+}
+
+pub fn read_video_card_caps_file(&buf: &Buffer, len: N32) -> GPUcaps {
+  let zero = GPUcaps({ version: 0, platform: 0, subplatform: 0, dxt_support: 0 });
+  if len < 16 { return zero; }
+  GPUcaps({
+    version: u32_at(&buf, 0),
+    platform: u32_at(&buf, 4),
+    subplatform: u32_at(&buf, 8),
+    dxt_support: u32_at(&buf, 12),
+  })
+}
+
+pub fn check_video_card_caps(&caps: &GPUcaps, &filecaps: &GPUcaps) -> Bool {
+  caps.version != filecaps.version
+    or caps.platform != filecaps.platform
+    or caps.subplatform != filecaps.subplatform
+    or caps.dxt_support != filecaps.dxt_support
+}
+
+pub fn write_video_card_caps_file_bytes(&caps: &GPUcaps) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, caps.version);
+  w_u32(&w, caps.platform);
+  w_u32(&w, caps.subplatform);
+  w_u32(&w, caps.dxt_support);
+  w
+}
+
+/// LIBRW `CanVideoCardDoDXT`: `RW_OPENGL` builds return false; other builds
+/// return true (TODO in reference for finer caps).  Vine software renderer
+/// has no GL dependency unless explicitly marked as GL/GL3 platform.
+pub fn can_video_card_do_dxt(platform: N32) -> Bool {
+  platform != PLATFORM_GL and platform != PLATFORM_GL3
+}
+
+pub struct* VideoCardCaps4(pub {
+  cap32: N32,
+  cap24: N32,
+  cap16: N32,
+  cap8: N32,
+});
+
+pub fn read_video_card_caps_file4(&buf: &Buffer, len: N32) -> VideoCardCaps4 {
+  let max: N32 = 0xFFFFFFFF;
+  if len < 16 {
+    VideoCardCaps4({ cap32: max, cap24: max, cap16: max, cap8: max })
+  } else {
+    VideoCardCaps4({
+      cap32: u32_at(&buf, 0),
+      cap24: u32_at(&buf, 4),
+      cap16: u32_at(&buf, 8),
+      cap8: u32_at(&buf, 12),
+    })
+  }
+}
+
+pub fn check_video_card_caps4(&caps: &VideoCardCaps4, &filecaps: &VideoCardCaps4) -> Bool {
+  caps.cap32 != filecaps.cap32 or caps.cap24 != filecaps.cap24
+    or caps.cap16 != filecaps.cap16 or caps.cap8 != filecaps.cap8
+}
+
+pub fn write_video_card_caps_file4_bytes(&caps: &VideoCardCaps4) -> ByteWriter {
+  let w = writer_new();
+  w_u32(&w, caps.cap32);
+  w_u32(&w, caps.cap24);
+  w_u32(&w, caps.cap16);
+  w_u32(&w, caps.cap8);
+  w
+}
+
+// ---------------------------------------------------------------------------
+// TXD image conversion helpers (host UI/streaming loop deferred)
+// ---------------------------------------------------------------------------
+
+pub struct* TxdDirEntry(pub {
+  offset: N32,
+  size: N32,
+  name: String,
+});
+
+pub fn txd_dir_name_for(slot_name: String) -> String {
+  slot_name ++ ".txd"
+}
+
+/// `CreateTxdImageForVideoCard` per-entry size/offset math (reference:
+/// `size = posEnd-posStart; num = size % 2048; size /= 2048; if num != 0 {
+/// size++; num = 2048 - num; write num zero/pad bytes; } dirInfo.offset =
+/// posStart / 2048; dirInfo.size = size; filename = name + ".txd"`).
+pub fn txd_image_dir_entry(
+  pos_start: N32,
+  pos_end: N32,
+  slot_name: String,
+) -> (TxdDirEntry, N32) {
+  let raw_size = if pos_end > pos_start { pos_end - pos_start } else { 0 };
+  let rem = raw_size % CDSTREAM_SECTOR_SIZE;
+  let mut_size = raw_size / CDSTREAM_SECTOR_SIZE;
+  let pad_bytes = if rem != 0 {
+    mut_size += 1;
+    CDSTREAM_SECTOR_SIZE - rem
+  } else {
+    0
+  };
+  let entry = TxdDirEntry({
+    offset: pos_start / CDSTREAM_SECTOR_SIZE,
+    size: mut_size,
+    name: txd_dir_name_for(slot_name),
+  });
+  (entry, pad_bytes)
+}

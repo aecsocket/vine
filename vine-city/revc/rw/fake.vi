@@ -1,0 +1,241 @@
+/// reVC `fakerw/fake.cpp` compatibility layer (portable parts).
+///
+/// The original `fake.cpp` is mostly thin wrapper functions mapping reVC's
+/// legacy RenderWare C API onto librw.  This port keeps the compatibility
+/// logic that is not already a direct `#librw` API:
+///  - legacy `RwRenderState` enum values and `RwRenderStateGet/Set` mapping
+///    (including the R/B swap for FOGCOLOR and unsupported-state returns);
+///  - `RwObjectGetType`/`rwObjectGetParent` on an explicit object header;
+///  - `RtQuatRotate` degree-to-radian conversion (3.14159 constant) and
+///    `RtQuatConvertToMatrix`;
+///  - engine memory wrappers with zero-size malloc -> nil semantics;
+///  - `RwTexDictionaryAddTexture` addFront ordering helper.
+///
+/// Thin wrappers that simply forward to existing `#librw` functions (camera,
+/// raster, texture, world, geometry, stream, engine, anim, skin, charset,
+/// image BMP/PNG file IO) are intentionally not duplicated; callers use the
+/// librw modules directly.  Host file/image wrappers are excluded by the pure
+/// library rules.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #librw::base::{
+  Quat, Matrix, V3d, COMBINE_REPLACE,
+};
+use #librw::render::{
+  RenderState,
+  RS_TEXTUREADDRESS, RS_TEXTUREADDRESSU, RS_TEXTUREADDRESSV,
+  RS_TEXTUREFILTER, RS_VERTEXALPHA, RS_SRCBLEND, RS_DESTBLEND,
+  RS_ZTESTENABLE, RS_ZWRITEENABLE, RS_FOGENABLE, RS_FOGCOLOR,
+  RS_CULLMODE, ADDRESS_WRAP, FILTER_NEAREST, FILTER_LINEAR,
+  FILTER_MIPNEAREST, FILTER_MIPLINEAR, FILTER_LINEARMIPNEAREST,
+  FILTER_LINEARMIPLINEAR, ADDRESS_MIRROR, ADDRESS_CLAMP, ADDRESS_BORDER,
+  BLEND_ZERO, BLEND_ONE, BLEND_SRCCOLOR, BLEND_INVSRCCOLOR,
+  BLEND_SRCALPHA, BLEND_INVSRCALPHA, BLEND_DESTALPHA, BLEND_INVDESTALPHA,
+  BLEND_DESTCOLOR, BLEND_INVDESTCOLOR, BLEND_SRCALPHASAT,
+  CULL_NONE, CULL_BACK, CULL_FRONT, SHADE_SMOOTH, SHADE_FLAT,
+  PRIM_NONE, PRIM_LINELIST, PRIM_POLYLINE, PRIM_TRILIST, PRIM_TRISTRIP,
+  PRIM_TRIFAN, PRIM_POINTLIST,
+};
+use #librw::texture::{Texture, TexDictionary};
+use #librw::plugins::math::rgba as rw_rgba_native;
+use #revc::rw::memory_mgr::{
+  MemoryMgr, memory_mgr_malloc, memory_mgr_calloc, memory_mgr_free,
+  memory_mgr_realloc,
+};
+
+// rwplcore.h RwRenderState enum exact values.
+pub const RW_RENDERSTATENARENDERSTATE: N32 = 0;
+pub const RW_RENDERSTATETEXTURERASTER: N32 = 1;
+pub const RW_RENDERSTATETEXTUREADDRESS: N32 = 2;
+pub const RW_RENDERSTATETEXTUREADDRESSU: N32 = 3;
+pub const RW_RENDERSTATETEXTUREADDRESSV: N32 = 4;
+pub const RW_RENDERSTATETEXTUREPERSPECTIVE: N32 = 5;
+pub const RW_RENDERSTATEZTESTENABLE: N32 = 6;
+pub const RW_RENDERSTATESHADEMODE: N32 = 7;
+pub const RW_RENDERSTATEZWRITEENABLE: N32 = 8;
+pub const RW_RENDERSTATETEXTUREFILTER: N32 = 9;
+pub const RW_RENDERSTATESRCBLEND: N32 = 10;
+pub const RW_RENDERSTATEDESTBLEND: N32 = 11;
+pub const RW_RENDERSTATEVERTEXALPHAENABLE: N32 = 12;
+pub const RW_RENDERSTATEBORDERCOLOR: N32 = 13;
+pub const RW_RENDERSTATEFOGENABLE: N32 = 14;
+pub const RW_RENDERSTATEFOGCOLOR: N32 = 15;
+pub const RW_RENDERSTATEFOGTYPE: N32 = 16;
+pub const RW_RENDERSTATEFOGDENSITY: N32 = 17;
+pub const RW_RENDERSTATEFOGTABLE: N32 = 18;
+pub const RW_RENDERSTATEALPHAPRIMITIVEBUFFER: N32 = 19;
+pub const RW_RENDERSTATECULLMODE: N32 = 20;
+pub const RW_RENDERSTATESTENCILENABLE: N32 = 21;
+pub const RW_RENDERSTATESTENCILFAIL: N32 = 22;
+pub const RW_RENDERSTATESTENCILZFAIL: N32 = 23;
+pub const RW_RENDERSTATESTENCILPASS: N32 = 24;
+pub const RW_RENDERSTATESTENCILFUNCTION: N32 = 25;
+pub const RW_RENDERSTATESTENCILFUNCTIONREF: N32 = 26;
+pub const RW_RENDERSTATESTENCILFUNCTIONMASK: N32 = 27;
+pub const RW_RENDERSTATESTENCILFUNCTIONWRITEMASK: N32 = 28;
+
+// Legacy rwplcore enums mapped onto librw numeric values where applicable.
+pub const RW_SHADEMODENASHADEMODE: N32 = 0;
+pub const RW_SHADEMODEFLAT: N32 = 1;
+pub const RW_SHADEMODEGOURAUD: N32 = 2;
+pub const RW_FOGTYPENAFOGTYPE: N32 = 0;
+pub const RW_FOGTYPELINEAR: N32 = 1;
+pub const RW_FOGTYPEEXPONENTIAL: N32 = 2;
+pub const RW_FOGTYPEEXPONENTIAL2: N32 = 3;
+pub const RW_CULLMODENACULLMODE: N32 = 0;
+pub const RW_CULLMODECULLNONE: N32 = CULL_NONE;
+pub const RW_CULLMODECULLBACK: N32 = CULL_BACK;
+pub const RW_CULLMODECULLFRONT: N32 = CULL_FRONT;
+pub const RW_PRIMTYPENAPRIMTYPE: N32 = PRIM_NONE;
+pub const RW_PRIMTYPELINELIST: N32 = PRIM_LINELIST;
+pub const RW_PRIMTYPEPOLYLINE: N32 = PRIM_POLYLINE;
+pub const RW_PRIMTYPETRILIST: N32 = PRIM_TRILIST;
+pub const RW_PRIMTYPETRISTRIP: N32 = PRIM_TRISTRIP;
+pub const RW_PRIMTYPETRIFAN: N32 = PRIM_TRIFAN;
+pub const RW_PRIMTYPEPOINTLIST: N32 = PRIM_POINTLIST;
+
+/// `RWRGBALONG(r,g,b,a)` macro in reference rwplcore.h.
+pub fn rw_rgba_long(r: N32, g: N32, b: N32, a: N32) -> N32 {
+  ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+/// `RwRenderStateGet`: returns None where reference returns false;
+/// FOGCOLOR swaps R/B back to legacy 0xAARRGGBB layout.
+pub fn rw_render_state_get(&rs: &RenderState, state: N32) -> Option[N32] {
+  when {
+    state == RW_RENDERSTATETEXTURERASTER { Some(0) }
+    state == RW_RENDERSTATETEXTUREADDRESS { Some(rs.get(RS_TEXTUREADDRESS)) }
+    state == RW_RENDERSTATETEXTUREADDRESSU { Some(rs.get(RS_TEXTUREADDRESSU)) }
+    state == RW_RENDERSTATETEXTUREADDRESSV { Some(rs.get(RS_TEXTUREADDRESSV)) }
+    state == RW_RENDERSTATETEXTUREPERSPECTIVE { Some(1) }
+    state == RW_RENDERSTATEZTESTENABLE { Some(rs.get(RS_ZTESTENABLE)) }
+    state == RW_RENDERSTATESHADEMODE { Some(RW_SHADEMODEGOURAUD) }
+    state == RW_RENDERSTATEZWRITEENABLE { Some(rs.get(RS_ZWRITEENABLE)) }
+    state == RW_RENDERSTATETEXTUREFILTER { Some(rs.get(RS_TEXTUREFILTER)) }
+    state == RW_RENDERSTATESRCBLEND { Some(rs.get(RS_SRCBLEND)) }
+    state == RW_RENDERSTATEDESTBLEND { Some(rs.get(RS_DESTBLEND)) }
+    state == RW_RENDERSTATEVERTEXALPHAENABLE { Some(rs.get(RS_VERTEXALPHA)) }
+    state == RW_RENDERSTATEBORDERCOLOR { Some(0) }
+    state == RW_RENDERSTATEFOGENABLE { Some(rs.get(RS_FOGENABLE)) }
+    state == RW_RENDERSTATEFOGCOLOR {
+      let fog = rs.get(RS_FOGCOLOR);
+      let swapped = ((fog >> 16) & 0xFF)
+        | ((fog & 0xFF) << 16)
+        | (fog & 0xFF00)
+        | (fog & 0xFF000000);
+      Some(swapped)
+    }
+    state == RW_RENDERSTATEFOGTYPE { Some(RW_FOGTYPELINEAR) }
+    state == RW_RENDERSTATEFOGDENSITY { Some(1.0.to_bits()) }
+    state == RW_RENDERSTATECULLMODE { Some(rs.get(RS_CULLMODE)) }
+    _ { None() }
+  }
+}
+
+/// `RwRenderStateSet`: returns true for all states (unsupported ignored).
+pub fn rw_render_state_set(&rs: &RenderState, state: N32, value: N32) -> Bool {
+  when {
+    state == RW_RENDERSTATETEXTURERASTER { let _ = rs.bind_texture(None()); true }
+    state == RW_RENDERSTATETEXTUREADDRESS { let _ = rs.set(RS_TEXTUREADDRESS, value); true }
+    state == RW_RENDERSTATETEXTUREADDRESSU { let _ = rs.set(RS_TEXTUREADDRESSU, value); true }
+    state == RW_RENDERSTATETEXTUREADDRESSV { let _ = rs.set(RS_TEXTUREADDRESSV, value); true }
+    state == RW_RENDERSTATETEXTUREPERSPECTIVE { true }
+    state == RW_RENDERSTATEZTESTENABLE { let _ = rs.set(RS_ZTESTENABLE, value); true }
+    state == RW_RENDERSTATESHADEMODE { true }
+    state == RW_RENDERSTATEZWRITEENABLE { let _ = rs.set(RS_ZWRITEENABLE, value); true }
+    state == RW_RENDERSTATETEXTUREFILTER { let _ = rs.set(RS_TEXTUREFILTER, value); true }
+    state == RW_RENDERSTATESRCBLEND { let _ = rs.set(RS_SRCBLEND, value); true }
+    state == RW_RENDERSTATEDESTBLEND { let _ = rs.set(RS_DESTBLEND, value); true }
+    state == RW_RENDERSTATEVERTEXALPHAENABLE { let _ = rs.set(RS_VERTEXALPHA, value); true }
+    state == RW_RENDERSTATEBORDERCOLOR { true }
+    state == RW_RENDERSTATEFOGENABLE { let _ = rs.set(RS_FOGENABLE, value); true }
+    state == RW_RENDERSTATEFOGCOLOR {
+      let native = ((value >> 16) & 0xFF)
+        | ((value & 0xFF) << 16)
+        | (value & 0xFF00)
+        | (value & 0xFF000000);
+      let _ = rs.set(RS_FOGCOLOR, native);
+      true
+    }
+    state == RW_RENDERSTATEFOGTYPE { true }
+    state == RW_RENDERSTATEFOGDENSITY { true }
+    state == RW_RENDERSTATEFOGTABLE { true }
+    state == RW_RENDERSTATEALPHAPRIMITIVEBUFFER { true }
+    state == RW_RENDERSTATECULLMODE { let _ = rs.set(RS_CULLMODE, value); true }
+    _ { true }
+  }
+}
+
+/// Legacy `RwRenderStateSet` typo alias for convenience? not needed.
+
+// Legacy RenderState numeric value helpers (kept explicit for callers).
+pub fn rw_legacy_blend_zero() -> N32 { BLEND_ZERO }
+pub fn rw_legacy_blend_one() -> N32 { BLEND_ONE }
+pub fn rw_legacy_blend_src_alpha() -> N32 { BLEND_SRCALPHA }
+pub fn rw_legacy_blend_inv_src_alpha() -> N32 { BLEND_INVSRCALPHA }
+pub fn rw_legacy_filter_linear() -> N32 { FILTER_LINEAR }
+pub fn rw_legacy_filter_nearest() -> N32 { FILTER_NEAREST }
+pub fn rw_legacy_address_wrap() -> N32 { ADDRESS_WRAP }
+
+/// Legacy `RwObject` header (`type` byte + parent frame handle).
+pub struct* FakeObject(pub {
+  typ: N32,
+  parent: I32,
+});
+
+pub fn fake_object_new(typ: N32, parent: I32) -> FakeObject {
+  FakeObject({ typ, parent })
+}
+
+pub fn rw_object_get_type(&obj: &FakeObject) -> N32 { obj.typ & 0xFF }
+pub fn rw_object_get_parent(&obj: &FakeObject) -> I32 { obj.parent }
+
+// ---------------------------------------------------------------------------
+// RtQuat helpers (rtquat.h + fake.cpp)
+// ---------------------------------------------------------------------------
+
+/// `RtQuatRotate`: reference converts degrees to radians with /180*3.14159f.
+pub fn rt_quat_rotate(
+  &quat: &Quat,
+  axis: V3d,
+  angle_degrees: F32,
+  combine_op: N32,
+) -> Quat {
+  let rad = angle_degrees / 180.0 * 3.14159;
+  Quat::rotate(quat, axis, rad, combine_op)
+}
+
+/// `RtQuatConvertToMatrix`: `mpMatrix->rotate(quat, COMBINEREPLACE)`.
+pub fn rt_quat_convert_to_matrix(&quat: &Quat) -> Matrix {
+  Matrix::rotate_quat(Matrix::identity(), quat, COMBINE_REPLACE)
+}
+
+// ---------------------------------------------------------------------------
+// Engine memory wrappers (fake.cpp mallocWrap/reallocWrap semantics)
+// ---------------------------------------------------------------------------
+
+pub fn fake_rw_malloc(&mgr: &MemoryMgr, size: N32) -> I32 {
+  if size == 0 { -1 } else { memory_mgr_malloc(&mgr, size) }
+}
+
+pub fn fake_rw_realloc(&mgr: &MemoryMgr, ptr: I32, size: N32) -> I32 {
+  memory_mgr_realloc(&mgr, ptr, size)
+}
+
+pub fn fake_rw_calloc(&mgr: &MemoryMgr, num: N32, size: N32) -> I32 {
+  if num * size == 0 { -1 } else { memory_mgr_calloc(&mgr, num, size) }
+}
+
+pub fn fake_rw_free(&mgr: &MemoryMgr, ptr: I32) {
+  memory_mgr_free(&mgr, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// TexDictionary addFront helper (RwTexDictionaryAddTexture)
+// ---------------------------------------------------------------------------
+
+pub fn rw_tex_dictionary_add_texture(&dict: &TexDictionary, tex: Texture) -> I32 {
+  dict.textures.push_front(tex);
+  dict.num_textures = dict.textures.len();
+  +0
+}

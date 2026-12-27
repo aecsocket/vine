@@ -1,0 +1,372 @@
+/// reVC `rw/RwMatFX.cpp` (.h) port (MatFX plugin glue / PS2 effect render).
+///
+/// The original is compiled only for `!LIBRW`/`PS2_MATFX`; librw owns the
+/// canonical stream-level `MatFXMaterial`/`MatFXEffect` records.  This module
+/// reuses those structures and ports the portable game-layer logic:
+///  - explicit plugin offsets replacing `MatFXMaterialDataOffset` /
+///    `MatFXAtomicDataOffset` (registered via `#librw::plugins::matfx`);
+///  - the D3D8/PS2 plugin extension layout (`MatFXExt` with explicit texture
+///    and frame handles) and `RpMatFXMaterial*` setup helpers;
+///  - PS2 environment-map texture matrix math (`ApplyEnvMapTextureMatrix`,
+///    `scalenormal`/`scalenormal_flipU`) and effect selection/force-black
+///    decisions from `_rwD3D8AtomicMatFXRenderCallback`.
+///
+/// D3D8 draw-call callbacks/render pipeline registration
+/// (`ReplaceMatFxCallback`, raw RxD3D8InstanceData rendering) are deferred
+/// renderer hooks; the decision/matrix helpers below are pure and tested.
+/// Pure library code: no host IO/globals/threads.
+use #root::data::Array;
+use #librw::base::{Matrix, V3d};
+use #librw::plugins::registry::PluginList;
+use #librw::plugins::matfx::{
+  MatFXMaterial, MatFXTextureRef, MatFXEffect,
+  matfx_material_new, matfx_set_effects,
+  matfx_get_effects, matfx_get_env_coefficient,
+  register_matfx_material_plugin, register_matfx_atomic_plugin,
+  MATFX_NOTHING, MATFX_BUMPMAP, MATFX_ENVMAP, MATFX_BUMPENVMAP,
+  MATFX_DUAL, MATFX_UVTRANSFORM, MATFX_DUALUVTRANSFORM,
+};
+
+pub struct* MatFXPluginState(pub {
+  material_offset: I32,
+  atomic_offset: I32,
+  attached: Bool,
+});
+
+pub fn matfx_plugin_state_new() -> MatFXPluginState {
+  MatFXPluginState({ material_offset: -1, atomic_offset: -1, attached: false })
+}
+
+/// Attach MatFX material/atomic plugins on explicit plugin lists.  Returns
+/// success and records both offsets.
+pub fn matfx_plugin_attach(
+  &state: &MatFXPluginState,
+  &material_list: &PluginList,
+  &atomic_list: &PluginList,
+) -> Bool {
+  let moff = register_matfx_material_plugin(&material_list);
+  let aoff = register_matfx_atomic_plugin(&atomic_list);
+  state.material_offset = moff;
+  state.atomic_offset = aoff;
+  state.attached = moff != -1 and aoff != -1;
+  state.attached
+}
+
+pub fn matfx_material_data_offset(&state: &MatFXPluginState) -> I32 {
+  state.material_offset
+}
+pub fn matfx_atomic_data_offset(&state: &MatFXPluginState) -> I32 {
+  state.atomic_offset
+}
+
+// ---------------------------------------------------------------------------
+// Plugin extension union layout (MatFXNothing/MatFXBump/MatFXEnv/MatFXDual)
+// ---------------------------------------------------------------------------
+
+pub struct* MatFXEffectSlot(pub {
+  effect: N32,
+  bump_frame: I32,
+  bumped_tex: I32,
+  bump_tex: I32,
+  neg_bump_coefficient: F32,
+  env_frame: I32,
+  env_tex: I32,
+  env_coefficient: F32,
+  env_fb_alpha: Bool,
+  dual_tex: I32,
+  dual_src_blend: N32,
+  dual_dst_blend: N32,
+});
+
+pub fn matfx_effect_slot_new() -> MatFXEffectSlot {
+  MatFXEffectSlot({
+    effect: MATFX_NOTHING,
+    bump_frame: -1, bumped_tex: -1, bump_tex: -1, neg_bump_coefficient: 0.0,
+    env_frame: -1, env_tex: -1, env_coefficient: 0.0, env_fb_alpha: false,
+    dual_tex: -1, dual_src_blend: 0, dual_dst_blend: 0,
+  })
+}
+
+/// `MatFX` (two union slots + effects flags); handles are explicit I32.
+pub struct* MatFXExt(pub {
+  fx0: MatFXEffectSlot,
+  fx1: MatFXEffectSlot,
+  effects: N32,
+});
+
+pub fn matfx_ext_new() -> MatFXExt {
+  MatFXExt({
+    fx0: matfx_effect_slot_new(),
+    fx1: matfx_effect_slot_new(),
+    effects: MATFX_NOTHING,
+  })
+}
+
+fn slot_effect_for(effects: N32, slot: N32) -> N32 {
+  when {
+    effects == MATFX_BUMPMAP { if slot == 0 { MATFX_BUMPMAP } else { MATFX_NOTHING } }
+    effects == MATFX_ENVMAP { if slot == 0 { MATFX_ENVMAP } else { MATFX_NOTHING } }
+    effects == MATFX_DUAL { if slot == 0 { MATFX_DUAL } else { MATFX_NOTHING } }
+    effects == MATFX_UVTRANSFORM { if slot == 0 { MATFX_UVTRANSFORM } else { MATFX_NOTHING } }
+    effects == MATFX_BUMPENVMAP {
+      if slot == 0 { MATFX_BUMPMAP } else { MATFX_ENVMAP }
+    }
+    effects == MATFX_DUALUVTRANSFORM {
+      if slot == 0 { MATFX_UVTRANSFORM } else { MATFX_DUAL }
+    }
+    _ { MATFX_NOTHING }
+  }
+}
+
+pub fn matfx_ext_set_effects(&ext: &MatFXExt, effects: N32) {
+  ext.effects = effects;
+  let e0 = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: slot_effect_for(effects, 0),
+    bump_frame: e0.bump_frame, bumped_tex: e0.bumped_tex, bump_tex: e0.bump_tex,
+    neg_bump_coefficient: e0.neg_bump_coefficient,
+    env_frame: e0.env_frame, env_tex: e0.env_tex, env_coefficient: e0.env_coefficient,
+    env_fb_alpha: e0.env_fb_alpha,
+    dual_tex: e0.dual_tex, dual_src_blend: e0.dual_src_blend, dual_dst_blend: e0.dual_dst_blend,
+  });
+  let e1 = ext.fx1;
+  ext.fx1 = MatFXEffectSlot({
+    effect: slot_effect_for(effects, 1),
+    bump_frame: e1.bump_frame, bumped_tex: e1.bumped_tex, bump_tex: e1.bump_tex,
+    neg_bump_coefficient: e1.neg_bump_coefficient,
+    env_frame: e1.env_frame, env_tex: e1.env_tex, env_coefficient: e1.env_coefficient,
+    env_fb_alpha: e1.env_fb_alpha,
+    dual_tex: e1.dual_tex, dual_src_blend: e1.dual_src_blend, dual_dst_blend: e1.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_get_effects(&ext: &MatFXExt) -> N32 { ext.effects }
+
+/// `RpMatFXMaterialSetupEnvMap(material, texture, frame, fbAlpha, coef)`;
+/// note reference ignores `useFrameBufferAlpha` here (it calls setEnvTexture/
+/// setEnvFrame/setEnvCoefficient only).
+pub fn matfx_ext_setup_env_map(
+  &ext: &MatFXExt,
+  texture: I32,
+  frame: I32,
+  _use_frame_buffer_alpha: Bool,
+  coeff: F32,
+) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: e.bump_frame, bumped_tex: e.bumped_tex, bump_tex: e.bump_tex,
+    neg_bump_coefficient: e.neg_bump_coefficient,
+    env_frame: frame, env_tex: texture, env_coefficient: coeff,
+    env_fb_alpha: e.env_fb_alpha,
+    dual_tex: e.dual_tex, dual_src_blend: e.dual_src_blend, dual_dst_blend: e.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_set_env_frame(&ext: &MatFXExt, frame: I32) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: e.bump_frame, bumped_tex: e.bumped_tex, bump_tex: e.bump_tex,
+    neg_bump_coefficient: e.neg_bump_coefficient,
+    env_frame: frame, env_tex: e.env_tex, env_coefficient: e.env_coefficient,
+    env_fb_alpha: e.env_fb_alpha,
+    dual_tex: e.dual_tex, dual_src_blend: e.dual_src_blend, dual_dst_blend: e.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_set_env_fb_alpha(&ext: &MatFXExt, fb_alpha: Bool) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: e.bump_frame, bumped_tex: e.bumped_tex, bump_tex: e.bump_tex,
+    neg_bump_coefficient: e.neg_bump_coefficient,
+    env_frame: e.env_frame, env_tex: e.env_tex, env_coefficient: e.env_coefficient,
+    env_fb_alpha: fb_alpha,
+    dual_tex: e.dual_tex, dual_src_blend: e.dual_src_blend, dual_dst_blend: e.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_set_env_coefficient(&ext: &MatFXExt, coeff: F32) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: e.bump_frame, bumped_tex: e.bumped_tex, bump_tex: e.bump_tex,
+    neg_bump_coefficient: e.neg_bump_coefficient,
+    env_frame: e.env_frame, env_tex: e.env_tex, env_coefficient: coeff,
+    env_fb_alpha: e.env_fb_alpha,
+    dual_tex: e.dual_tex, dual_src_blend: e.dual_src_blend, dual_dst_blend: e.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_get_env_coefficient(&ext: &MatFXExt) -> F32 {
+  ext.fx0.env_coefficient
+}
+
+pub fn matfx_ext_set_bump(&ext: &MatFXExt, frame: I32, bumped_tex: I32, bump_tex: I32, coef: F32) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: frame, bumped_tex, bump_tex, neg_bump_coefficient: coef,
+    env_frame: e.env_frame, env_tex: e.env_tex, env_coefficient: e.env_coefficient,
+    env_fb_alpha: e.env_fb_alpha,
+    dual_tex: e.dual_tex, dual_src_blend: e.dual_src_blend, dual_dst_blend: e.dual_dst_blend,
+  });
+}
+
+pub fn matfx_ext_set_dual(&ext: &MatFXExt, tex: I32, src_blend: N32, dst_blend: N32) {
+  let e = ext.fx0;
+  ext.fx0 = MatFXEffectSlot({
+    effect: e.effect, bump_frame: e.bump_frame, bumped_tex: e.bumped_tex, bump_tex: e.bump_tex,
+    neg_bump_coefficient: e.neg_bump_coefficient,
+    env_frame: e.env_frame, env_tex: e.env_tex, env_coefficient: e.env_coefficient,
+    env_fb_alpha: e.env_fb_alpha,
+    dual_tex: tex, dual_src_blend: src_blend, dual_dst_blend: dst_blend,
+  });
+}
+
+/// Bridge convenience: build a librw MatFXMaterial from effect type.
+pub fn matfx_librw_material_from_effects(effects: N32) -> MatFXMaterial {
+  matfx_set_effects(effects)
+}
+
+pub fn matfx_librw_material_effects(&m: &MatFXMaterial) -> N32 {
+  matfx_get_effects(&m)
+}
+
+pub fn matfx_librw_env_coefficient(&m: &MatFXMaterial) -> F32 {
+  matfx_get_env_coefficient(&m)
+}
+
+// ---------------------------------------------------------------------------
+// PS2/D3D8 env-map matrices and render decision
+// ---------------------------------------------------------------------------
+
+/// `scalenormal`: map [-1,1] -> [0,1], flip V.
+pub fn matfx_scalenormal() -> Matrix {
+  Matrix({
+    right: V3d({ x: 0.5, y: 0.0, z: 0.0 }), flags: Matrix::TYPE_ORTHONORMAL,
+    up: V3d({ x: 0.0, y: -0.5, z: 0.0 }), pad1: 0,
+    at: V3d({ x: 0.0, y: 0.0, z: 1.0 }), pad2: 0,
+    pos: V3d({ x: 0.5, y: 0.5, z: 0.0 }), pad3: 0,
+  })
+}
+
+/// `scalenormal_flipU`: flipped U for PS2.
+pub fn matfx_scalenormal_flip_u() -> Matrix {
+  Matrix({
+    right: V3d({ x: -0.5, y: 0.0, z: 0.0 }), flags: Matrix::TYPE_ORTHONORMAL,
+    up: V3d({ x: 0.0, y: -0.5, z: 0.0 }), pad1: 0,
+    at: V3d({ x: 0.0, y: 0.0, z: 1.0 }), pad2: 0,
+    pos: V3d({ x: 0.5, y: 0.5, z: 0.0 }), pad3: 0,
+  })
+}
+
+/// `ApplyEnvMapTextureMatrix` (RwMatFX.cpp PS2 branch).
+pub fn matfx_apply_env_map_texture_matrix(
+  env_frame_ltm: Option[Matrix],
+  camera_ltm: Matrix,
+) -> Matrix {
+  match env_frame_ltm {
+    None() { matfx_scalenormal() }
+    Some(frame_ltm) {
+      let inv_pair = Matrix::invert(frame_ltm);
+      let (envframemat, _ok) = inv_pair;
+      let cam = camera_ltm;
+      let tmp = Matrix({
+        right: V3d({ x: -cam.right.x, y: -cam.right.y, z: -cam.right.z }),
+        flags: 0,
+        up: cam.up, pad1: 0,
+        at: cam.at, pad2: 0,
+        pos: V3d({ x: 0.0, y: 0.0, z: 0.0 }), pad3: 0,
+      });
+      let envmat = Matrix::mult(tmp, envframemat);
+      let tmp2 = Matrix({
+        right: envmat.right, flags: 0, up: envmat.up, pad1: 0,
+        at: envmat.at, pad2: 0,
+        pos: V3d({ x: 0.0, y: 0.0, z: 0.0 }), pad3: 0,
+      });
+      Matrix::mult(tmp2, matfx_scalenormal_flip_u())
+    }
+  }
+}
+
+/// `(uint8)(envCoeff * 255.0f)` intensity in PS2 env render.
+pub fn matfx_env_render_intensity(env_coeff: F32) -> N32 {
+  (env_coeff * 255.0) as N32 & 0xFF
+}
+
+/// Reference `if (lighting || flags & rpGEOMETRYPRELIT) forceBlack = FALSE
+/// else forceBlack = TRUE`.
+pub fn matfx_force_black(lighting: Bool, geometry_prelit: Bool) -> Bool {
+  !(lighting or geometry_prelit)
+}
+
+pub const GEO_PRELIT: N32 = 0x08;
+
+/// Effect selection from `_rwD3D8AtomicMatFXRenderCallback`.
+pub fn matfx_select_effect(material_effects: N32) -> N32 {
+  when {
+    material_effects == MATFX_BUMPMAP { MATFX_BUMPMAP }
+    material_effects == MATFX_ENVMAP { MATFX_ENVMAP }
+    material_effects == MATFX_BUMPENVMAP { MATFX_BUMPENVMAP }
+    material_effects == MATFX_DUAL { MATFX_DUAL }
+    _ { MATFX_NOTHING }
+  }
+}
+
+pub struct* MatFXRenderPlan(pub {
+  force_black: Bool,
+  effect: N32,
+  default_pass: Bool,
+  env_ps2_pass: Bool,
+  bump_pass: Bool,
+  bump_env_pass: Bool,
+  dual_pass: Bool,
+  env_map_skipped: Bool,
+});
+
+/// Build render-pass plan for one material/instance.  `sel` is the effect
+/// slot for the PS2 env helper (reference passes 0).
+pub fn matfx_render_plan(
+  lighting: Bool,
+  geometry_prelit: Bool,
+  material_effects: N32,
+  env_map_present: Bool,
+  env_coeff: F32,
+  sel: N32,
+) -> MatFXRenderPlan {
+  let fb = matfx_force_black(lighting, geometry_prelit);
+  let effect = matfx_select_effect(material_effects);
+  if fb {
+    return MatFXRenderPlan({
+      force_black: true, effect, default_pass: false, env_ps2_pass: false,
+      bump_pass: false, bump_env_pass: false, dual_pass: false, env_map_skipped: false,
+    });
+  }
+  let mut_default = false;
+  let mut_env_ps2 = false;
+  let mut_bump = false;
+  let mut_bump_env = false;
+  let mut_dual = false;
+  let mut_env_skipped = false;
+  when {
+    effect == MATFX_BUMPMAP { mut_bump = true; }
+    effect == MATFX_ENVMAP {
+      let intens = matfx_env_render_intensity(env_coeff);
+      if intens == 0 or !env_map_present {
+        mut_env_skipped = true;
+        if sel == 0 { mut_default = true; }
+      } else {
+        mut_env_ps2 = true;
+      }
+    }
+    effect == MATFX_BUMPENVMAP { mut_bump_env = true; }
+    effect == MATFX_DUAL { mut_dual = true; }
+    _ { mut_default = true; }
+  }
+  MatFXRenderPlan({
+    force_black: false, effect,
+    default_pass: mut_default, env_ps2_pass: mut_env_ps2,
+    bump_pass: mut_bump, bump_env_pass: mut_bump_env,
+    dual_pass: mut_dual, env_map_skipped: mut_env_skipped,
+  })
+}
+
+/// `ReplaceMatFxCallback` is a D3D8 pipeline hook deferred to the renderer.
+pub const MATFX_REPLACE_CALLBACK_DEFERRED: Bool = true;

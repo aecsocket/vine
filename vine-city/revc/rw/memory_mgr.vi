@@ -1,0 +1,211 @@
+/// reVC `rw/MemoryMgr.h` / `MemoryMgr.cpp` port.
+///
+/// `usecustomallocator` is represented by caller choice; regardless of the C++
+/// `USE_CUSTOM_ALLOCATOR` branch, this pure Vine library routes every
+/// allocation through an explicit `MemoryHeap` accounting arena (simulated
+/// addresses are arena offsets; `-1` = nil).  No host raw allocation is made.
+/// `memFuncs` becomes a small explicit hook-id descriptor, and `pMemoryTop`
+/// becomes `MemoryMgr.memory_top` (high-water synthetic address).
+///
+/// `RwMallocAlign`/`RwFreeAlign` follow the FIX_BUGS layout (extra pointer +
+/// alignment slack, storing the original pointer immediately before the
+/// aligned address).  Pure library code: no host IO/globals/threads.
+use #revc::rw::memory_heap::{
+  MemoryHeap, memory_heap_new, memory_heap_malloc, memory_heap_realloc,
+  memory_heap_free, memory_heap_write_word, memory_heap_read_word,
+  memory_heap_total_used, memory_heap_total_blocks_used,
+  memory_heap_get_memory_used, memory_heap_get_blocks_used,
+  memory_heap_get_largest_free_block, MEMID_GAME,
+};
+
+pub const ALIGN_PTR_BYTES: N32 = 8;
+
+// Legacy RwMemoryFunctions hook descriptors (data only; no function pointers).
+pub const MEMFUNC_MALLOC: N32 = 1;
+pub const MEMFUNC_FREE: N32 = 2;
+pub const MEMFUNC_REALLOC: N32 = 3;
+pub const MEMFUNC_CALLOC: N32 = 4;
+
+pub struct* MemoryMgrFuncs(pub {
+  rwmalloc: N32,
+  rwfree: N32,
+  rwrealloc: N32,
+  rwcalloc: N32,
+});
+
+pub struct* MemoryMgr(pub {
+  heap: MemoryHeap,
+  use_custom_allocator: Bool,
+  memory_top: N32,
+  malloc_calls: N32,
+  realloc_calls: N32,
+  calloc_calls: N32,
+  free_calls: N32,
+  align_alloc_calls: N32,
+  align_free_calls: N32,
+});
+
+pub fn memory_mgr_new(total: N32) -> MemoryMgr {
+  MemoryMgr({
+    heap: memory_heap_new(total),
+    use_custom_allocator: true,
+    memory_top: 0,
+    malloc_calls: 0,
+    realloc_calls: 0,
+    calloc_calls: 0,
+    free_calls: 0,
+    align_alloc_calls: 0,
+    align_free_calls: 0,
+  })
+}
+
+/// `InitMemoryMgr`: default reVC PC branch allocates a 128 MiB heap.
+pub fn init_memory_mgr(use_custom_allocator: Bool) -> MemoryMgr {
+  let m = memory_mgr_new(128 * 1024 * 1024);
+  m.use_custom_allocator = use_custom_allocator;
+  m
+}
+
+pub fn memory_mgr_default() -> MemoryMgr {
+  memory_mgr_new(128 * 1024 * 1024)
+}
+
+/// reVC `memFuncs` descriptor (mapping to the functions in this module).
+pub fn memory_mgr_mem_funcs() -> MemoryMgrFuncs {
+  MemoryMgrFuncs({
+    rwmalloc: MEMFUNC_MALLOC,
+    rwfree: MEMFUNC_FREE,
+    rwrealloc: MEMFUNC_REALLOC,
+    rwcalloc: MEMFUNC_CALLOC,
+  })
+}
+
+fn update_memory_top(&m: &MemoryMgr, ptr: I32, size: N32) {
+  if ptr < +0 { return; }
+  let end = (ptr as N32) + size;
+  if end > m.memory_top { m.memory_top = end; }
+}
+
+/// `MemoryMgrMalloc(size)`.
+pub fn memory_mgr_malloc(&m: &MemoryMgr, size: N32) -> I32 {
+  m.malloc_calls += 1;
+  let ptr = memory_heap_malloc(&m.heap, size);
+  update_memory_top(&m, ptr, size);
+  ptr
+}
+
+/// `MemoryMgrRealloc(ptr,size)`.
+pub fn memory_mgr_realloc(&m: &MemoryMgr, ptr: I32, size: N32) -> I32 {
+  m.realloc_calls += 1;
+  let np = memory_heap_realloc(&m.heap, ptr, size);
+  update_memory_top(&m, np, size);
+  np
+}
+
+/// `MemoryMgrCalloc(num,size)` with FIX_BUGS zero-fill and the reference
+/// `pMemoryTop` update using `size` (preserves original quirk).
+pub fn memory_mgr_calloc(&m: &MemoryMgr, num: N32, size: N32) -> I32 {
+  m.calloc_calls += 1;
+  let total = num * size;
+  let ptr = memory_heap_malloc(&m.heap, total);
+  if ptr >= +0 {
+    let words = (total + 3) / 4;
+    let i = 0;
+    while i < words {
+      memory_heap_write_word(&m.heap, ptr, i, 0);
+      i += 1;
+    }
+  }
+  // reference FIX_BUGS: check uses `size`, not num*size
+  update_memory_top(&m, ptr, size);
+  ptr
+}
+
+/// `MemoryMgrFree(ptr)` (FIX_BUGS ignores nil).
+pub fn memory_mgr_free(&m: &MemoryMgr, ptr: I32) {
+  m.free_calls += 1;
+  if ptr < +0 { return; }
+  memory_heap_free(&m.heap, ptr);
+}
+
+fn mem_read_at(&m: &MemoryMgr, addr: N32) -> N32 {
+  let i = 0;
+  let found = false;
+  let out: N32 = 0;
+  while i < m.heap.blocks.len() and !found {
+    let b = m.heap.blocks.get(i).assume();
+    if b.mem_id != +0 and addr >= b.offset + 16 and addr + 4 <= b.offset + 16 + b.size {
+      let base = (b.offset + 16) as I32;
+      let widx = (addr - (b.offset + 16)) / 4;
+      out = memory_heap_read_word(&m.heap, base, widx);
+      found = true;
+    }
+    i += 1;
+  }
+  out
+}
+
+fn mem_write_at(&m: &MemoryMgr, addr: N32, value: N32) {
+  let i = 0;
+  let found = false;
+  while i < m.heap.blocks.len() and !found {
+    let b = m.heap.blocks.get(i).assume();
+    if b.mem_id != +0 and addr >= b.offset + 16 and addr + 4 <= b.offset + 16 + b.size {
+      let base = (b.offset + 16) as I32;
+      let widx = (addr - (b.offset + 16)) / 4;
+      memory_heap_write_word(&m.heap, base, widx, value);
+      found = true;
+    }
+    i += 1;
+  }
+}
+
+/// `RwMallocAlign(size,align)` (FIX_BUGS layout; synthetic addresses).
+pub fn memory_mgr_rw_malloc_align(&m: &MemoryMgr, size: N32, align: N32) -> I32 {
+  m.align_alloc_calls += 1;
+  let a = if align <= 1 { 1 } else { align };
+  let ptralign = a - 1;
+  let total = size + ALIGN_PTR_BYTES + ptralign;
+  let mem = memory_mgr_malloc(&m, total);
+  if mem < +0 { return -1; }
+  let raw = (mem as N32) + ALIGN_PTR_BYTES + ptralign;
+  let aligned = raw & (0xFFFFFFFF - ptralign);
+  // Store original pointer immediately before aligned address.
+  let slot_addr = aligned - ALIGN_PTR_BYTES;
+  if slot_addr >= (mem as N32) {
+    mem_write_at(&m, slot_addr, mem as N32);
+  }
+  aligned as I32
+}
+
+/// `RwFreeAlign(mem)`.
+pub fn memory_mgr_rw_free_align(&m: &MemoryMgr, ptr: I32) {
+  m.align_free_calls += 1;
+  if ptr < +0 { return; }
+  let slot_addr = (ptr as N32) - ALIGN_PTR_BYTES;
+  let orig = mem_read_at(&m, slot_addr);
+  if orig != 0 { memory_mgr_free(&m, orig as I32); }
+}
+
+pub fn memory_mgr_get_heap(&m: &MemoryMgr) -> &MemoryHeap { &m.heap }
+pub fn memory_mgr_memory_top(&m: &MemoryMgr) -> N32 { m.memory_top }
+pub fn memory_mgr_total_used(&m: &MemoryMgr) -> N32 { memory_heap_total_used(&m.heap) }
+pub fn memory_mgr_total_blocks_used(&m: &MemoryMgr) -> N32 {
+  memory_heap_total_blocks_used(&m.heap)
+}
+pub fn memory_mgr_memory_used_id(&m: &MemoryMgr, id: I32) -> N32 {
+  memory_heap_get_memory_used(&m.heap, id)
+}
+pub fn memory_mgr_blocks_used_id(&m: &MemoryMgr, id: I32) -> N32 {
+  memory_heap_get_blocks_used(&m.heap, id)
+}
+pub fn memory_mgr_largest_free_block(&m: &MemoryMgr) -> N32 {
+  memory_heap_get_largest_free_block(&m.heap)
+}
+pub fn memory_mgr_set_current_mem_id(&m: &MemoryMgr, id: I32) {
+  m.heap.current_mem_id = id;
+}
+pub fn memory_mgr_current_mem_id(&m: &MemoryMgr) -> I32 { m.heap.current_mem_id }
+pub fn memory_mgr_game_used(&m: &MemoryMgr) -> N32 {
+  memory_heap_get_memory_used(&m.heap, MEMID_GAME)
+}

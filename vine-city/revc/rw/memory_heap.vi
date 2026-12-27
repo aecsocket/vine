@@ -1,0 +1,930 @@
+/// reVC `rw/MemoryHeap.h` / `MemoryHeap.cpp` (CMemoryHeap) port.
+///
+/// The C++ allocator is a simulated byte arena with block descriptors:
+///  - descriptor offsets / data pointers are explicit `I32` handles
+///    (`-1` = nil); no host raw pointer or host allocation is used;
+///  - `HeapBlock` records replace `HeapBlockDesc` (size/memId/ptrListIndex/
+///    free-list membership); blocks are kept sorted by arena offset;
+///  - the general free list is kept sorted by block size (ascending) and the
+///    six fixed-size classes keep their LIFO lists, matching `CommonSize`;
+///  - block payload bytes are stored sparsely in `words` keyed by absolute
+///    word address so large arenas do not allocate host buffers;
+///  - registered pointers (`gPtrList`/`m_ptrListIndexStack`) become explicit
+///    slots in `ptr_values`; TidyHeap updates those slot values.
+/// Streaming/Game memory-pressure callbacks (`CStreaming::MakeSpaceFor`,
+/// `CGame::TidyUpMemory`, `ParseHeap` heap.txt write) are documented deferred
+/// hooks: Malloc returns nil on exhaustion instead of invoking game subsystems.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #root::data::Map;
+
+// MemoryHeap.h MEMID_* exact values.
+pub const MEMID_FREE: I32 = +0;
+pub const MEMID_GAME: I32 = +1;
+pub const MEMID_WORLD: I32 = +2;
+pub const MEMID_ANIMATION: I32 = +3;
+pub const MEMID_POOLS: I32 = +4;
+pub const MEMID_DEF_MODELS: I32 = +5;
+pub const MEMID_STREAM: I32 = +6;
+pub const MEMID_STREAM_MODELS: I32 = +7;
+pub const MEMID_STREAM_LODS: I32 = +8;
+pub const MEMID_STREAM_TEXUTRES: I32 = +9;
+pub const MEMID_STREAM_COLLISION: I32 = +10;
+pub const MEMID_STREAM_ANIMATION: I32 = +11;
+pub const MEMID_TEXTURES: I32 = +12;
+pub const MEMID_COLLISION: I32 = +13;
+pub const MEMID_PRE_ALLOC: I32 = +14;
+pub const MEMID_GAME_PROCESS: I32 = +15;
+pub const MEMID_SCRIPT: I32 = +16;
+pub const MEMID_CARS: I32 = +17;
+pub const MEMID_RENDER: I32 = +18;
+pub const MEMID_PED_ATTR: I32 = +19;
+pub const NUM_MEMIDS: N32 = 20;
+pub const NUM_FIXED_MEMBLOCKS: N32 = 6;
+pub const HEAP_BLOCK_DESC_SIZE: N32 = 16;
+pub const MAX_HEAP_PTRS: N32 = 4000;
+pub const HEAP_ID_STACK_MAX: N32 = 16;
+pub const HEAP_FIXED_SIZES_0: N32 = 0x10;
+pub const HEAP_FIXED_SIZES_1: N32 = 0x20;
+pub const HEAP_FIXED_SIZES_2: N32 = 0xE0;
+pub const HEAP_FIXED_SIZES_3: N32 = 0x60;
+pub const HEAP_FIXED_SIZES_4: N32 = 0x1C0;
+pub const HEAP_FIXED_SIZES_5: N32 = 0x50;
+
+// HeapBlockDesc replacement.  `list_kind`: -2 end sentinel, -1 allocated,
+// 0 general free list, 1..6 fixed-size free list (index+1).
+pub struct* HeapBlock(pub {
+  offset: N32,
+  size: N32,
+  mem_id: I32,
+  ptr_list_index: I32,
+  free: Bool,
+  list_kind: I32,
+});
+
+/// CStack<int32,16> replacement for `m_idStack` (top at end).
+pub struct* CommonSize(pub {
+  free_list: Array[N32],
+  size: N32,
+  failed: N32,
+  remaining: N32,
+});
+
+pub fn common_size_new(size: N32) -> CommonSize {
+  CommonSize({ free_list: Array::empty, size, failed: 0, remaining: 0 })
+}
+
+pub fn common_size_malloc(&cs: &CommonSize) -> I32 {
+  if cs.free_list.len() == 0 {
+    cs.failed += 1;
+    -1
+  } else {
+    let off = cs.free_list.pop_back().assume();
+    cs.remaining -= 1;
+    off as I32
+  }
+}
+
+pub fn common_size_free(&cs: &CommonSize, off: N32) {
+  cs.free_list.push_back(off);
+  cs.remaining += 1;
+}
+
+pub struct* MemoryHeap(pub {
+  total: N32,
+  initialized: Bool,
+  start_offset: N32,
+  end_offset: N32,
+  blocks: Array[HeapBlock],
+  free_list: Array[N32],
+  fixed: Array[CommonSize],
+  total_mem_used: N32,
+  mem_used: Array[N32],
+  blocks_used: Array[N32],
+  total_blocks_used: N32,
+  id_stack: Array[I32],
+  current_mem_id: I32,
+  unk_mem_id: I32,
+  words: Map[N32, N32],
+  ptr_values: Array[I32],
+  ptr_index_stack: Array[I32],
+  ptr_registered_count: N32,
+  mem_moved: N32,
+  malloc_calls: N32,
+  malloc_failed: N32,
+  free_calls: N32,
+});
+
+fn fixed_size_at(i: N32) -> N32 {
+  when {
+    i == 0 { HEAP_FIXED_SIZES_0 }
+    i == 1 { HEAP_FIXED_SIZES_1 }
+    i == 2 { HEAP_FIXED_SIZES_2 }
+    i == 3 { HEAP_FIXED_SIZES_3 }
+    i == 4 { HEAP_FIXED_SIZES_4 }
+    _ { HEAP_FIXED_SIZES_5 }
+  }
+}
+
+/// Allocate an uninitialized heap record (use `memory_heap_new` to init).
+pub fn memory_heap_empty() -> MemoryHeap {
+  let fixed: Array[CommonSize] = Array::empty;
+  let i = 0;
+  while i < NUM_FIXED_MEMBLOCKS {
+    fixed.push_back(common_size_new(fixed_size_at(i)));
+    i += 1;
+  }
+  MemoryHeap({
+    total: 0,
+    initialized: false,
+    start_offset: 0,
+    end_offset: 0,
+    blocks: Array::empty,
+    free_list: Array::empty,
+    fixed,
+    total_mem_used: 0,
+    mem_used: Array::new(NUM_MEMIDS, 0),
+    blocks_used: Array::new(NUM_MEMIDS, 0),
+    total_blocks_used: 0,
+    id_stack: Array::empty,
+    current_mem_id: MEMID_FREE,
+    unk_mem_id: -1,
+    words: Map::empty,
+    ptr_values: Array::new(MAX_HEAP_PTRS, -1),
+    ptr_index_stack: Array::empty,
+    ptr_registered_count: 0,
+    mem_moved: 0,
+    malloc_calls: 0,
+    malloc_failed: 0,
+    free_calls: 0,
+  })
+}
+
+pub fn memory_heap_new(total: N32) -> MemoryHeap {
+  let h = memory_heap_empty();
+  memory_heap_init(&h, total);
+  h
+}
+
+// ---------------------------------------------------------------------------
+// Block table helpers (kept sorted by offset)
+// ---------------------------------------------------------------------------
+
+fn block_index_of(&h: &MemoryHeap, off: N32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < h.blocks.len() and found < +0 {
+    if h.blocks.get(i).assume().offset == off { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+fn block_at_offset(&h: &MemoryHeap, off: N32) -> Option[HeapBlock] {
+  let i = block_index_of(&h, off);
+  if i < +0 { None() } else { Some(h.blocks.get(i as N32).assume()) }
+}
+
+fn block_put(&h: &MemoryHeap, idx: N32, b: HeapBlock) {
+  h.blocks.at(idx).assume().* = b;
+}
+
+fn block_add_sorted(&h: &MemoryHeap, b: HeapBlock) {
+  let out: Array[HeapBlock] = Array::empty;
+  let inserted = false;
+  let i = 0;
+  while i < h.blocks.len() {
+    let cur = h.blocks.get(i).assume();
+    if !inserted and b.offset < cur.offset {
+      out.push_back(b);
+      inserted = true;
+    }
+    out.push_back(cur);
+    i += 1;
+  }
+  if !inserted { out.push_back(b); }
+  h.blocks = out;
+}
+
+fn block_remove(&h: &MemoryHeap, off: N32) {
+  let out: Array[HeapBlock] = Array::empty;
+  let i = 0;
+  while i < h.blocks.len() {
+    let cur = h.blocks.get(i).assume();
+    if cur.offset != off { out.push_back(cur); }
+    i += 1;
+  }
+  h.blocks = out;
+}
+
+fn next_consecutive_offset(b: HeapBlock) -> N32 {
+  b.offset + HEAP_BLOCK_DESC_SIZE + b.size
+}
+
+fn data_ptr_of(off: N32) -> I32 { (off + HEAP_BLOCK_DESC_SIZE) as I32 }
+fn desc_offset_of(ptr: I32) -> N32 {
+  if ptr < +0 { 0 } else { (ptr as N32) - HEAP_BLOCK_DESC_SIZE }
+}
+
+fn size_between_blocks(a: HeapBlock, b: HeapBlock) -> N32 {
+  if b.offset <= a.offset { 0 } else { b.offset - a.offset - HEAP_BLOCK_DESC_SIZE }
+}
+
+// ---------------------------------------------------------------------------
+// Free-list helpers
+// ---------------------------------------------------------------------------
+
+fn free_list_remove_offset(&h: &MemoryHeap, off: N32) {
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < h.free_list.len() {
+    let o = h.free_list.get(i).assume();
+    if o != off { out.push_back(o); }
+    i += 1;
+  }
+  h.free_list = out;
+}
+
+fn free_list_insert_sorted(&h: &MemoryHeap, off: N32, bsize: N32) {
+  let out: Array[N32] = Array::empty;
+  let inserted = false;
+  let i = 0;
+  while i < h.free_list.len() {
+    let o = h.free_list.get(i).assume();
+    let bi = block_index_of(&h, o);
+    let sz = if bi >= +0 { h.blocks.get(bi as N32).assume().size } else { 0 };
+    if !inserted and bsize < sz {
+      out.push_back(off);
+      inserted = true;
+    }
+    out.push_back(o);
+    i += 1;
+  }
+  if !inserted { out.push_back(off); }
+  h.free_list = out;
+}
+
+fn fixed_list_remove(&h: &MemoryHeap, fi: N32, off: N32) {
+  let cs = h.fixed.get(fi).assume();
+  let out: Array[N32] = Array::empty;
+  let i = 0;
+  while i < cs.free_list.len() {
+    let o = cs.free_list.get(i).assume();
+    if o != off { out.push_back(o); }
+    i += 1;
+  }
+  let removed = out.len() != cs.free_list.len();
+  cs.free_list = out;
+  h.fixed.at(fi).assume().* = cs;
+  if removed {
+    let cs2 = h.fixed.get(fi).assume();
+    if cs2.remaining > 0 { cs2.remaining -= 1; h.fixed.at(fi).assume().* = cs2; }
+  }
+}
+
+fn fixed_index_for_size(&h: &MemoryHeap, size: N32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < NUM_FIXED_MEMBLOCKS and found < +0 {
+    if h.fixed.get(i).assume().size == size { found = i as I32; }
+    i += 1;
+  }
+  found
+}
+
+/// `HeapBlockDesc::RemoveHeapFreeBlock` for a tracked free block.
+fn remove_free_block(&h: &MemoryHeap, off: N32, list_kind: I32) {
+  if list_kind == +0 {
+    free_list_remove_offset(&h, off);
+  } else {
+    if list_kind > +0 and list_kind <= (NUM_FIXED_MEMBLOCKS as I32) {
+      fixed_list_remove(&h, (list_kind - +1) as N32, off);
+    }
+  }
+}
+
+/// `CMemoryHeap::FreeBlock`: insert a block into its fixed/general free list.
+fn free_block_to_lists(&h: &MemoryHeap, off: N32) {
+  let bi = block_index_of(&h, off);
+  if bi < +0 { return; }
+  let b = h.blocks.get(bi as N32).assume();
+  let fi = fixed_index_for_size(&h, b.size);
+  if fi >= +0 {
+    let cs = h.fixed.get(fi as N32).assume();
+    cs.free_list.push_back(off);
+    cs.remaining += 1;
+    h.fixed.at(fi as N32).assume().* = cs;
+    let b2 = h.blocks.get(bi as N32).assume();
+    block_put(&h, bi as N32, HeapBlock({
+      offset: b2.offset, size: b2.size, mem_id: MEMID_FREE,
+      ptr_list_index: b2.ptr_list_index, free: true, list_kind: fi + +1,
+    }));
+  } else {
+    free_list_insert_sorted(&h, off, b.size);
+    let b2 = h.blocks.get(bi as N32).assume();
+    block_put(&h, bi as N32, HeapBlock({
+      offset: b2.offset, size: b2.size, mem_id: MEMID_FREE,
+      ptr_list_index: b2.ptr_list_index, free: true, list_kind: +0,
+    }));
+  }
+}
+
+/// `FindSmallestFreeBlock(size)`: first general free block with size >= size.
+/// Returns offset or -1 (sentinel INT_MAX).
+fn find_smallest_free_block(&h: &MemoryHeap, size: N32) -> I32 {
+  let i = 0;
+  let found: I32 = -1;
+  while i < h.free_list.len() and found < +0 {
+    let off = h.free_list.get(i).assume();
+    let bi = block_index_of(&h, off);
+    if bi >= +0 and h.blocks.get(bi as N32).assume().size >= size {
+      found = off as I32;
+    }
+    i += 1;
+  }
+  found
+}
+
+// ---------------------------------------------------------------------------
+// Accounting
+// ---------------------------------------------------------------------------
+
+fn register_malloc(&h: &MemoryHeap, bidx: N32) {
+  let b = h.blocks.get(bidx).assume();
+  let b2 = HeapBlock({
+    offset: b.offset, size: b.size, mem_id: h.current_mem_id,
+    ptr_list_index: b.ptr_list_index, free: b.free, list_kind: b.list_kind,
+  });
+  block_put(&h, bidx, b2);
+  if h.current_mem_id == MEMID_FREE { return; }
+  let inc = b2.size + HEAP_BLOCK_DESC_SIZE;
+  h.total_mem_used += inc;
+  let mid = h.current_mem_id as N32;
+  if mid < NUM_MEMIDS {
+    let cur = h.mem_used.get(mid).assume();
+    h.mem_used.at(mid).assume().* = cur + inc;
+    let cbl = h.blocks_used.get(mid).assume();
+    h.blocks_used.at(mid).assume().* = cbl + 1;
+  }
+  h.total_blocks_used += 1;
+}
+
+fn register_free(&h: &MemoryHeap, b: HeapBlock) {
+  if b.mem_id == MEMID_FREE { return; }
+  let dec = b.size + HEAP_BLOCK_DESC_SIZE;
+  if h.total_mem_used >= dec { h.total_mem_used -= dec; } else { h.total_mem_used = 0; }
+  let mid = b.mem_id as N32;
+  if mid < NUM_MEMIDS {
+    let cur = h.mem_used.get(mid).assume();
+    h.mem_used.at(mid).assume().* = if cur >= dec { cur - dec } else { 0 };
+    let cbl = h.blocks_used.get(mid).assume();
+    h.blocks_used.at(mid).assume().* = if cbl > 0 { cbl - 1 } else { 0 };
+  }
+  if h.total_blocks_used > 0 { h.total_blocks_used -= 1; }
+}
+
+// ---------------------------------------------------------------------------
+// Sparse payload words (keyed by absolute word address)
+// ---------------------------------------------------------------------------
+
+pub fn memory_heap_write_word(&h: &MemoryHeap, ptr: I32, word_index: N32, value: N32) {
+  if ptr < +0 { return; }
+  let desc = desc_offset_of(ptr);
+  let bi = block_index_of(&h, desc);
+  if bi < +0 { return; }
+  let b = h.blocks.get(bi as N32).assume();
+  if word_index * 4 + 4 > b.size { return; }
+  let addr = (b.offset + HEAP_BLOCK_DESC_SIZE) / 4 + word_index;
+  let _ = h.words.insert(addr, value);
+}
+
+pub fn memory_heap_read_word(&h: &MemoryHeap, ptr: I32, word_index: N32) -> N32 {
+  if ptr < +0 { return 0; }
+  let desc = desc_offset_of(ptr);
+  let bi = block_index_of(&h, desc);
+  if bi < +0 { return 0; }
+  let b = h.blocks.get(bi as N32).assume();
+  if word_index * 4 + 4 > b.size { return 0; }
+  let addr = (b.offset + HEAP_BLOCK_DESC_SIZE) / 4 + word_index;
+  match h.words.get(&addr) {
+    Some(v) { v }
+    None() { 0 }
+  }
+}
+
+fn clear_words_range(&h: &MemoryHeap, base_offset: N32, byte_size: N32) {
+  if h.words.len() == 0 { return; }
+  let w0 = (base_offset + HEAP_BLOCK_DESC_SIZE) / 4;
+  let n = (byte_size + 3) / 4;
+  let w1 = w0 + n;
+  let nw: Map[N32, N32] = Map::empty;
+  for &(k, v) in &h.words {
+    if k < w0 or k >= w1 { let _ = nw.insert(k, v); }
+  }
+  h.words = nw;
+}
+
+fn copy_words(&h: &MemoryHeap, src_off: N32, dst_off: N32, byte_size: N32) {
+  let s0 = (src_off + HEAP_BLOCK_DESC_SIZE) / 4;
+  let d0 = (dst_off + HEAP_BLOCK_DESC_SIZE) / 4;
+  let n = (byte_size + 3) / 4;
+  if n == 0 { return; }
+  let nw: Map[N32, N32] = Map::empty;
+  for &(k, v) in &h.words { let _ = nw.insert(k, v); }
+  let i = 0;
+  while i < n {
+    match h.words.get(&(s0 + i)) {
+      Some(v) { let _ = nw.insert(d0 + i, v); }
+      None() {}
+    }
+    i += 1;
+  }
+  h.words = nw;
+}
+
+// ---------------------------------------------------------------------------
+// CMemoryHeap methods
+// ---------------------------------------------------------------------------
+
+/// `CMemoryHeap::Init(total)` with the same zeroed-state setup and the two
+/// unaccounted control-block allocations (`MEMID_FREE` current id) as reVC.
+pub fn memory_heap_init(&h: &MemoryHeap, total: N32) {
+  h.total = total;
+  h.initialized = true;
+  h.blocks = Array::empty;
+  h.free_list = Array::empty;
+  h.total_mem_used = 0;
+  h.mem_used = Array::new(NUM_MEMIDS, 0);
+  h.blocks_used = Array::new(NUM_MEMIDS, 0);
+  h.total_blocks_used = 0;
+  h.id_stack = Array::empty;
+  h.current_mem_id = MEMID_FREE;
+  h.unk_mem_id = -1;
+  h.words = Map::empty;
+  h.ptr_values = Array::new(MAX_HEAP_PTRS, -1);
+  h.ptr_index_stack = Array::empty;
+  h.ptr_registered_count = 0;
+  h.mem_moved = 0;
+  h.malloc_calls = 0;
+  h.malloc_failed = 0;
+  h.free_calls = 0;
+  let fi = 0;
+  while fi < NUM_FIXED_MEMBLOCKS {
+    h.fixed.at(fi).assume().* = common_size_new(fixed_size_at(fi));
+    fi += 1;
+  }
+  if total < 4 * HEAP_BLOCK_DESC_SIZE { return; }
+  // m_start / m_end descriptors.
+  let start_off: N32 = 0;
+  let end_off: N32 = total - HEAP_BLOCK_DESC_SIZE;
+  h.start_offset = start_off;
+  h.end_offset = end_off;
+  let start = HeapBlock({
+    offset: start_off,
+    size: total - 2 * HEAP_BLOCK_DESC_SIZE,
+    mem_id: MEMID_FREE,
+    ptr_list_index: -1,
+    free: true,
+    list_kind: +0,
+  });
+  let endb = HeapBlock({
+    offset: end_off,
+    size: 0,
+    mem_id: MEMID_GAME,
+    ptr_list_index: -1,
+    free: false,
+    list_kind: -2,
+  });
+  h.blocks.push_back(start);
+  h.blocks.push_back(endb);
+  h.free_list.push_back(start_off);
+
+  // Reference allocates the two accounting arrays while current id is FREE;
+  // RegisterMalloc then leaves those blocks unaccounted and unfreeable.
+  h.current_mem_id = MEMID_FREE;
+  h.malloc_calls = 0;
+  h.free_calls = 0;
+  let _a = memory_heap_malloc(&h, NUM_MEMIDS * 4);
+  let _b = memory_heap_malloc(&h, NUM_MEMIDS * 4);
+  h.current_mem_id = MEMID_GAME;
+}
+
+/// `CMemoryHeap::FillInBlockData`: allocate `size` bytes from block `bidx`;
+/// `end_off` is the descriptor offset of the old next block.
+fn fill_in_block_data(&h: &MemoryHeap, bidx: N32, end_off: N32, size: N32) {
+  let b0 = h.blocks.get(bidx).assume();
+  let remainder_off = b0.offset + HEAP_BLOCK_DESC_SIZE + size;
+  if remainder_off < end_off - HEAP_BLOCK_DESC_SIZE {
+    // Keep an explicit remainder free block.
+    let newb = HeapBlock({
+      offset: b0.offset, size, mem_id: b0.mem_id,
+      ptr_list_index: -1, free: false, list_kind: -1,
+    });
+    block_put(&h, bidx, newb);
+    register_malloc(&h, bidx);
+    let rsize = end_off - remainder_off - HEAP_BLOCK_DESC_SIZE;
+    let rem = HeapBlock({
+      offset: remainder_off, size: rsize, mem_id: MEMID_FREE,
+      ptr_list_index: -1, free: true, list_kind: +0,
+    });
+    block_add_sorted(&h, rem);
+    free_block_to_lists(&h, remainder_off);
+  } else {
+    let mut_size = size;
+    if remainder_off < end_off {
+      // Absorb the sub-descriptor gap.
+      mut_size = end_off - b0.offset - HEAP_BLOCK_DESC_SIZE;
+    }
+    let newb = HeapBlock({
+      offset: b0.offset, size: mut_size, mem_id: b0.mem_id,
+      ptr_list_index: -1, free: false, list_kind: -1,
+    });
+    block_put(&h, bidx, newb);
+    register_malloc(&h, bidx);
+  }
+}
+
+/// `CMemoryHeap::CombineFreeBlocks`: merge consecutive free blocks after
+/// `bidx`, removing swallowed descriptors from their free lists/table.
+pub fn memory_heap_combine_free_blocks(&h: &MemoryHeap, bidx_in: N32) -> N32 {
+  let b0 = h.blocks.get(bidx_in).assume();
+  let mut_off = b0.offset;
+  let mut_size = b0.size;
+  loop {
+    let next_off = mut_off + HEAP_BLOCK_DESC_SIZE + mut_size;
+    let ni = block_index_of(&h, next_off);
+    if ni < +0 { break; }
+    let nb = h.blocks.get(ni as N32).assume();
+    if nb.mem_id != MEMID_FREE { break; }
+    // Do not swallow the end sentinel (it has memId GAME anyway).
+    remove_free_block(&h, nb.offset, nb.list_kind);
+    let nb_end = next_consecutive_offset(nb);
+    mut_size = nb_end - mut_off - HEAP_BLOCK_DESC_SIZE;
+    block_remove(&h, nb.offset);
+  }
+  let bi = block_index_of(&h, mut_off);
+  if bi >= +0 {
+    let b = h.blocks.get(bi as N32).assume();
+    block_put(&h, bi as N32, HeapBlock({
+      offset: b.offset, size: mut_size, mem_id: b.mem_id,
+      ptr_list_index: b.ptr_list_index, free: b.free, list_kind: b.list_kind,
+    }));
+  }
+  mut_size
+}
+
+/// `CMemoryHeap::Malloc(size)` (no streaming/game memory-pressure fallback).
+pub fn memory_heap_malloc(&h: &MemoryHeap, size_in: N32) -> I32 {
+  if !h.initialized { return -1; }
+  h.malloc_calls += 1;
+  let mut_size = size_in;
+  if (mut_size & 0xF) != 0 {
+    mut_size = (mut_size & (0xFFFFFFF0 as N32)) + 0x10;
+  }
+  // Fixed-size lists.
+  let fi = 0;
+  while fi < NUM_FIXED_MEMBLOCKS {
+    let cs = h.fixed.get(fi).assume();
+    if cs.size == mut_size {
+      let off = common_size_malloc(&cs);
+      h.fixed.at(fi).assume().* = cs;
+      if off >= +0 {
+        let bi = block_index_of(&h, off as N32);
+        if bi >= +0 {
+          let b = h.blocks.get(bi as N32).assume();
+          block_put(&h, bi as N32, HeapBlock({
+            offset: b.offset, size: b.size, mem_id: b.mem_id,
+            ptr_list_index: -1, free: false, list_kind: -1,
+          }));
+          register_malloc(&h, bi as N32);
+          return data_ptr_of(off as N32);
+        }
+      }
+      fi = NUM_FIXED_MEMBLOCKS;
+    } else {
+      fi += 1;
+    }
+  }
+  // General sorted free list scan.
+  let i = 0;
+  let done = false;
+  while i < h.free_list.len() and !done {
+    let off = h.free_list.get(i).assume();
+    let bi = block_index_of(&h, off);
+    if bi < +0 {
+      free_list_remove_offset(&h, off);
+    } else {
+      let b = h.blocks.get(bi as N32).assume();
+      let initial = b.size;
+      let combined = memory_heap_combine_free_blocks(&h, bi as N32);
+      if initial != combined {
+        // block size changed: reposition in sorted general list
+        free_list_remove_offset(&h, off);
+        free_list_insert_sorted(&h, off, combined);
+      }
+      let bi2 = block_index_of(&h, off);
+      if bi2 >= +0 {
+        let b2 = h.blocks.get(bi2 as N32).assume();
+        if b2.size >= mut_size {
+          let end_off = next_consecutive_offset(b2);
+          remove_free_block(&h, off, +0);
+          fill_in_block_data(&h, bi2 as N32, end_off, mut_size);
+          return data_ptr_of(off);
+        }
+      }
+      // advance: find next offset in list after possible reorder
+      i += 1;
+    }
+  }
+  h.malloc_failed += 1;
+  -1
+}
+
+/// `CMemoryHeap::Free(ptr)`.
+pub fn memory_heap_free(&h: &MemoryHeap, ptr: I32) {
+  if ptr < +0 or !h.initialized { return; }
+  h.free_calls += 1;
+  let desc = desc_offset_of(ptr);
+  let bi0 = block_index_of(&h, desc);
+  if bi0 < +0 { return; }
+  let b = h.blocks.get(bi0 as N32).assume();
+  if b.mem_id == MEMID_FREE { return; }
+  register_free(&h, b);
+  // mark block free before combining
+  block_put(&h, bi0 as N32, HeapBlock({
+    offset: b.offset, size: b.size, mem_id: MEMID_FREE,
+    ptr_list_index: b.ptr_list_index, free: true, list_kind: -1,
+  }));
+  let _ = memory_heap_combine_free_blocks(&h, bi0 as N32);
+  // Re-find block; combine preserves offset and ptr_list_index.
+  let bi = block_index_of(&h, desc);
+  if bi >= +0 {
+    let b2 = h.blocks.get(bi as N32).assume();
+    clear_words_range(&h, b2.offset, b2.size);
+    let idx = b2.ptr_list_index;
+    if idx >= +0 and (idx as N32) < MAX_HEAP_PTRS {
+      h.ptr_values.at(idx as N32).assume().* = -1;
+      h.ptr_index_stack.push_back(idx);
+      if h.ptr_registered_count > 0 { h.ptr_registered_count -= 1; }
+      block_put(&h, bi as N32, HeapBlock({
+        offset: b2.offset, size: b2.size, mem_id: b2.mem_id,
+        ptr_list_index: -1, free: true, list_kind: b2.list_kind,
+      }));
+    }
+  }
+  free_block_to_lists(&h, desc);
+}
+
+/// `CMemoryHeap::Realloc(ptr,size)` (FIX_BUGS branch: shrink path/size==0).
+pub fn memory_heap_realloc(&h: &MemoryHeap, ptr: I32, size_in: N32) -> I32 {
+  if ptr < +0 { return memory_heap_malloc(&h, size_in); }
+  let mut_size = size_in;
+  if (mut_size & 0xF) != 0 {
+    mut_size = (mut_size & (0xFFFFFFF0 as N32)) + 0x10;
+  }
+  let desc = desc_offset_of(ptr);
+  let bi = block_index_of(&h, desc);
+  if bi < +0 { return -1; }
+  let block = h.blocks.get(bi as N32).assume();
+  if mut_size == 0 {
+    memory_heap_free(&h, ptr);
+    return -1;
+  }
+  if block.size >= mut_size {
+    // Shrink in place, splitting off a free remainder.
+    register_free(&h, block);
+    let saved_id = block.mem_id;
+    let end_off = next_consecutive_offset(block);
+    memory_heap_push_mem_id(&h, saved_id);
+    fill_in_block_data(&h, bi as N32, end_off, mut_size);
+    memory_heap_pop_mem_id(&h);
+    return ptr;
+  }
+  // Grow if next consecutive block is free and large enough.
+  let block_size = block.size;
+  let block_mem_id = block.mem_id;
+  let next_off = block.offset + HEAP_BLOCK_DESC_SIZE + block_size;
+  let ni = block_index_of(&h, next_off);
+  if ni >= +0 {
+    let nb = h.blocks.get(ni as N32).assume();
+    if nb.mem_id == MEMID_FREE {
+      let nb_kind = nb.list_kind;
+      let combined = memory_heap_combine_free_blocks(&h, ni as N32);
+      if block_size + combined + HEAP_BLOCK_DESC_SIZE >= mut_size {
+        remove_free_block(&h, next_off, nb_kind);
+        block_remove(&h, next_off);
+        let freed = HeapBlock({
+          offset: desc, size: block_size, mem_id: block_mem_id,
+          ptr_list_index: -1, free: false, list_kind: -1,
+        });
+        register_free(&h, freed);
+        memory_heap_push_mem_id(&h, block_mem_id);
+        let end_off = next_off + HEAP_BLOCK_DESC_SIZE + combined;
+        fill_in_block_data(&h, bi as N32, end_off, mut_size);
+        memory_heap_pop_mem_id(&h);
+        return ptr;
+      }
+    }
+  }
+  // Relocate and copy.
+  memory_heap_push_mem_id(&h, block_mem_id);
+  let dst = memory_heap_malloc(&h, mut_size);
+  memory_heap_pop_mem_id(&h);
+  if dst < +0 { return -1; }
+  copy_words(&h, desc, desc_offset_of(dst), block_size);
+  memory_heap_free(&h, ptr);
+  dst
+}
+
+pub fn memory_heap_push_mem_id(&h: &MemoryHeap, id: I32) {
+  if id == MEMID_FREE { return; }
+  if h.id_stack.len() >= HEAP_ID_STACK_MAX { return; }
+  h.id_stack.push_back(h.current_mem_id);
+  h.current_mem_id = id;
+}
+
+pub fn memory_heap_pop_mem_id(&h: &MemoryHeap) {
+  if h.id_stack.len() == 0 { return; }
+  let v = h.id_stack.pop_back().assume();
+  h.current_mem_id = v;
+}
+
+pub fn memory_heap_get_memory_used(&h: &MemoryHeap, id: I32) -> N32 {
+  if id < +0 or (id as N32) >= NUM_MEMIDS { 0 }
+  else { h.mem_used.get(id as N32).assume() }
+}
+
+pub fn memory_heap_get_blocks_used(&h: &MemoryHeap, id: I32) -> N32 {
+  if id < +0 or (id as N32) >= NUM_MEMIDS { 0 }
+  else { h.blocks_used.get(id as N32).assume() }
+}
+
+/// `GetLargestFreeBlock`: largest block in the general free list (the
+/// fixed-size free lists are separate in CMemoryHeap).
+pub fn memory_heap_get_largest_free_block(&h: &MemoryHeap) -> N32 {
+  if h.free_list.len() == 0 { return 0; }
+  let last_off = h.free_list.get(h.free_list.len() - 1).assume();
+  let bi = block_index_of(&h, last_off);
+  if bi < +0 { 0 } else { h.blocks.get(bi as N32).assume().size }
+}
+
+pub fn memory_heap_get_size_between_blocks(a: HeapBlock, b: HeapBlock) -> N32 {
+  size_between_blocks(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// TidyHeap / MoveMemory / registered pointers
+// ---------------------------------------------------------------------------
+
+/// Register a caller slot (`ptr` value) so TidyHeap/MoveMemory can update it.
+pub fn memory_heap_register_pointer(&h: &MemoryHeap, slot: N32, ptr: I32) -> Bool {
+  if slot >= MAX_HEAP_PTRS or ptr < +0 { return false; }
+  let desc = desc_offset_of(ptr);
+  let bi = block_index_of(&h, desc);
+  if bi < +0 { return false; }
+  let b = h.blocks.get(bi as N32).assume();
+  if b.ptr_list_index != -1 { return true; }
+  h.ptr_values.at(slot).assume().* = ptr;
+  block_put(&h, bi as N32, HeapBlock({
+    offset: b.offset, size: b.size, mem_id: b.mem_id,
+    ptr_list_index: slot as I32, free: b.free, list_kind: b.list_kind,
+  }));
+  h.ptr_registered_count += 1;
+  true
+}
+
+pub fn memory_heap_pointer_slot(&h: &MemoryHeap, slot: N32) -> I32 {
+  if slot >= MAX_HEAP_PTRS { -1 } else { h.ptr_values.get(slot).assume() }
+}
+
+/// `WhereShouldMemoryMove(ptr)` returns destination free block offset or -1.
+pub fn memory_heap_where_should_memory_move(&h: &MemoryHeap, ptr: I32) -> I32 {
+  if ptr < +0 { return -1; }
+  let desc = desc_offset_of(ptr);
+  let bi = block_index_of(&h, desc);
+  if bi < +0 { return -1; }
+  let block = h.blocks.get(bi as N32).assume();
+  if block.mem_id == MEMID_FREE { return -1; }
+  let next_off = next_consecutive_offset(block);
+  let ni = block_index_of(&h, next_off);
+  if ni < +0 { return -1; }
+  let next = h.blocks.get(ni as N32).assume();
+  if next.mem_id != MEMID_FREE { return -1; }
+  let new_off = find_smallest_free_block(&h, block.size);
+  if new_off < +0 { return -1; }
+  let nbi = block_index_of(&h, new_off as N32);
+  if nbi < +0 { return -1; }
+  let nb = h.blocks.get(nbi as N32).assume();
+  if nb.size >= block.size + next.size { return -1; }
+  let limit = 16.0 + 1.125 * (block.size as F32);
+  if (nb.size as F32) >= limit { return -1; }
+  new_off
+}
+
+/// `MoveHeapBlock(dst,src)`: move src payload into free dst; returns new data
+/// pointer.  `dst_off` and `src_off` are descriptor offsets.
+pub fn memory_heap_move_heap_block(&h: &MemoryHeap, dst_off: N32, src_off: N32) -> I32 {
+  let sbi = block_index_of(&h, src_off);
+  if sbi < +0 { return -1; }
+  let src = h.blocks.get(sbi as N32).assume();
+  memory_heap_push_mem_id(&h, src.mem_id);
+  let dbi = block_index_of(&h, dst_off);
+  if dbi < +0 { memory_heap_pop_mem_id(&h); return -1; }
+  let dst = h.blocks.get(dbi as N32).assume();
+  let end_off = next_consecutive_offset(dst);
+  remove_free_block(&h, dst_off, dst.list_kind);
+  fill_in_block_data(&h, dbi as N32, end_off, src.size);
+  memory_heap_pop_mem_id(&h);
+  copy_words(&h, src_off, dst_off, src.size);
+  h.mem_moved += src.size;
+  // Move ptr-list registration index.
+  let sbi2 = block_index_of(&h, src_off);
+  let dbi2 = block_index_of(&h, dst_off);
+  if sbi2 >= +0 and dbi2 >= +0 {
+    let s2 = h.blocks.get(sbi2 as N32).assume();
+    let d2 = h.blocks.get(dbi2 as N32).assume();
+    block_put(&h, dbi2 as N32, HeapBlock({
+      offset: d2.offset, size: d2.size, mem_id: d2.mem_id,
+      ptr_list_index: s2.ptr_list_index, free: d2.free, list_kind: d2.list_kind,
+    }));
+    block_put(&h, sbi2 as N32, HeapBlock({
+      offset: s2.offset, size: s2.size, mem_id: s2.mem_id,
+      ptr_list_index: -1, free: s2.free, list_kind: s2.list_kind,
+    }));
+  }
+  memory_heap_free(&h, data_ptr_of(src_off));
+  data_ptr_of(dst_off)
+}
+
+pub fn memory_heap_move_memory(&h: &MemoryHeap, ptr: I32) -> I32 {
+  let new_off = memory_heap_where_should_memory_move(&h, ptr);
+  if new_off >= +0 {
+    memory_heap_move_heap_block(&h, new_off as N32, desc_offset_of(ptr))
+  } else {
+    ptr
+  }
+}
+
+pub fn memory_heap_tidy_heap(&h: &MemoryHeap) {
+  let i = 0;
+  while i < MAX_HEAP_PTRS {
+    let v = h.ptr_values.get(i).assume();
+    if v >= +0 {
+      let new_off = memory_heap_where_should_memory_move(&h, v);
+      if new_off >= +0 {
+        let np = memory_heap_move_heap_block(&h, new_off as N32, desc_offset_of(v));
+        if np >= +0 { h.ptr_values.at(i).assume().* = np; }
+      }
+    }
+    i += 1;
+  }
+}
+
+/// `CMemoryHeap::ParseHeap` diagnostic dump (without CFileMgr file writes;
+/// returns the textual `heap.txt` format as a String).
+pub fn memory_heap_parse_dump(&h: &MemoryHeap) -> String {
+  let out = "";
+  let block_idx = 0;
+  let addr_qw: N32 = 0;
+  while block_idx < h.blocks.len() {
+    let b = h.blocks.get(block_idx).assume();
+    let mut_chr: N32 = 42; // '*'
+    if b.mem_id != MEMID_FREE and b.mem_id >= +0 {
+      mut_chr = (b.mem_id - +1) as N32 + 65;
+    }
+    let num_qw = b.size >> 4;
+    if (addr_qw & 0x3F) == 0 {
+      out = out ++ "\n" ++ ((addr_qw >> 6) as String) ++ "K:";
+    }
+    out = out ++ "#";
+    addr_qw += 1;
+    let q = num_qw;
+    while q > 0 {
+      if (addr_qw & 0x3F) == 0 {
+        out = out ++ "\n" ++ ((addr_qw >> 6) as String) ++ "K:";
+      }
+      if mut_chr == 42 {
+        out = out ++ "*";
+      } else {
+        out = out ++ "?";
+      }
+      addr_qw += 1;
+      q -= 1;
+    }
+    block_idx += 1;
+  }
+  out
+}
+
+pub fn memory_heap_total_used(&h: &MemoryHeap) -> N32 { h.total_mem_used }
+pub fn memory_heap_total_blocks_used(&h: &MemoryHeap) -> N32 { h.total_blocks_used }
+pub fn memory_heap_mem_moved(&h: &MemoryHeap) -> N32 { h.mem_moved }
+pub fn memory_heap_block_count(&h: &MemoryHeap) -> N32 { h.blocks.len() }
+pub fn memory_heap_free_list_len(&h: &MemoryHeap) -> N32 { h.free_list.len() }
+pub fn memory_heap_fixed_remaining(&h: &MemoryHeap, i: N32) -> N32 {
+  if i >= NUM_FIXED_MEMBLOCKS { 0 } else { h.fixed.get(i).assume().remaining }
+}
+pub fn memory_heap_fixed_failed(&h: &MemoryHeap, i: N32) -> N32 {
+  if i >= NUM_FIXED_MEMBLOCKS { 0 } else { h.fixed.get(i).assume().failed }
+}

@@ -1,0 +1,1164 @@
+/// reVC `rw/VisibilityPlugins.h` / `VisibilityPlugins.cpp` port.
+///
+/// C++ static alpha lists, camera/distance caches, visibility distances and
+/// RenderWare plugin offsets/extension payloads become fields and explicit
+/// handle maps of `VisibilityPlugins`.  Entity/atomic pointers become `I32`
+/// handles; `RpClump`/`RpAtomic`/`RwFrame` plugin extensions reuse librw's
+/// `plugins::gta::Visibility*` records (`VisibilityAtomic`, `VisibilityFrame`,
+/// `VisibilityClump`) and plugin registration helpers.
+///
+/// Faithful:
+///  - fixed-capacity sorted alpha lists (`InsertSorted` capacity/failure/
+///    order semantics) and reverse-order render traversal;
+///  - camera distance/LOD budget computation (`SetRenderWareCamera`);
+///  - vehicle pitch/dot-product culling helpers;
+///  - all render callback predicates for vehicle/train/rotor/ped/player
+///    (returned as explicit render decisions instead of GPU callbacks);
+///  - alpha material callback and fading alpha computation;
+///  - plugin extensions/constructors/offsets and built-in visibility callbacks.
+///
+/// Deferred renderer hooks: actual `RENDERCALLBACK` device draws,
+/// `CRenderer::RenderOneNonRoad`, `DeactivateDirectional/SetAmbientColours`
+/// side effects inside fading loop, GPU texture binding player skin, and
+/// `CRenderer` entity list consumption.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+use #root::data::Map;
+use #librw::base::{
+  Matrix, V3d, GEO_MODULATE,
+};
+use #librw::plugins::math::{
+  Sphere as RwSphere, Vec3 as PMVec3,
+};
+use #librw::camera::{
+  Camera, camera_frustum_test_sphere, SPHERE_OUTSIDE,
+};
+use #librw::plugins::gta::{
+  VisibilityAtomic, VisibilityFrame, VisibilityClump, VisibilityOffsets,
+  visibility_atomic_new, visibility_frame_new, visibility_clump_new,
+  register_visibility_plugins,
+};
+use #librw::plugins::registry::PluginList;
+use #librw::geometry::Geometry;
+use #librw::material::Material;
+use #revc::entities::entity::Entity;
+use #revc::modelinfo::simple_model_info::{
+  SimpleModelInfo, simple_model_info_get_atomic_from_distance,
+  simple_model_info_get_largest_lod_distance, simple_model_info_get_lod_distance,
+};
+use #revc::modelinfo::base_model_info::{MITYPE_MLO, MITYPE_VEHICLE};
+use #revc::modelinfo::vehicle_model_info::{
+  VEHICLE_TYPE_TRAIN, VEHICLE_TYPE_HELI, VEHICLE_TYPE_PLANE,
+};
+use #revc::modelinfo::vehicle_model_info::{
+  ATOMIC_FLAG_OK, ATOMIC_FLAG_DAM, ATOMIC_FLAG_LEFT, ATOMIC_FLAG_RIGHT,
+  ATOMIC_FLAG_FRONT, ATOMIC_FLAG_REAR, ATOMIC_FLAG_DRAWLAST,
+  ATOMIC_FLAG_WINDSCREEN, ATOMIC_FLAG_ANGLECULL, ATOMIC_FLAG_REARDOOR,
+  ATOMIC_FLAG_FRONTDOOR, ATOMIC_FLAG_NOCULL,
+};
+use #revc::math::atan2_f32;
+
+pub const NUMALPHALIST: N32 = 20;
+pub const NUMBOATALPHALIST: N32 = 20;
+pub const NUMALPHAENTITYLIST: N32 = 200;
+pub const NUMALPHAUNTERWATERENTITYLIST: N32 = 30;
+pub const FADE_DISTANCE: F32 = 20.0;
+
+pub const CAM_MODE_TOPDOWN: N32 = 1;
+pub const CAM_MODE_TOP_DOWN_PED: N32 = 37;
+
+// Visibility plugin callback ids (replace function pointers in ClumpExt).
+pub const VIS_CB_DEFAULT: N32 = 0;
+pub const VIS_CB_FRUSTUM_SPHERE: N32 = 1;
+pub const VIS_CB_MLO: N32 = 2;
+pub const VIS_CB_VEHICLE: N32 = 3;
+pub const VIS_CB_VEHICLE_BIG: N32 = 4;
+
+pub struct* AlphaObjectInfo(pub {
+  entity: I32,
+  atomic: I32,
+  sort: F32,
+  is_entity: Bool,
+});
+
+pub fn alpha_entity_info(entity: I32, dist: F32) -> AlphaObjectInfo {
+  AlphaObjectInfo({ entity, atomic: -1, sort: dist, is_entity: true })
+}
+
+pub fn alpha_atomic_info(atomic: I32, dist: F32) -> AlphaObjectInfo {
+  AlphaObjectInfo({ entity: -1, atomic, sort: dist, is_entity: false })
+}
+
+/// `CLinkList<AlphaObjectInfo>` fixed-capacity sorted list.
+pub struct* AlphaList(pub {
+  capacity: N32,
+  items: Array[AlphaObjectInfo],
+});
+
+pub fn alpha_list_new(capacity: N32) -> AlphaList {
+  AlphaList({ capacity, items: Array::empty })
+}
+
+pub fn alpha_list_clear(&list: &AlphaList) {
+  list.items = Array::empty;
+}
+
+pub fn alpha_list_shutdown(&list: &AlphaList) {
+  list.items = Array::empty;
+  list.capacity = 0;
+}
+
+pub fn alpha_list_count(&list: &AlphaList) -> N32 { list.items.len() }
+
+pub fn alpha_list_insert_sorted(&list: &AlphaList, item: AlphaObjectInfo) -> Bool {
+  if list.items.len() >= list.capacity { return false; }
+  let out: Array[AlphaObjectInfo] = Array::empty;
+  let inserted = false;
+  let i = 0;
+  while i < list.items.len() {
+    let cur = list.items.get(i).assume();
+    if !inserted and cur.sort >= item.sort {
+      out.push_back(item);
+      inserted = true;
+    }
+    out.push_back(cur);
+    i += 1;
+  }
+  if !inserted { out.push_back(item); }
+  list.items = out;
+  true
+}
+
+/// Reverse iteration order used by `RenderAtomicList`
+/// (`for(node = tail.prev; node != &head; node = node->prev)`).
+pub fn alpha_list_render_order(&list: &AlphaList) -> Array[AlphaObjectInfo] {
+  let out: Array[AlphaObjectInfo] = Array::empty;
+  let i = list.items.len();
+  while i > 0 {
+    i -= 1;
+    out.push_back(list.items.get(i).assume());
+  }
+  out
+}
+
+pub struct* VisibilityPlugins(pub {
+  alpha_list: AlphaList,
+  alpha_boat_atomic_list: AlphaList,
+  alpha_entity_list: AlphaList,
+  alpha_underwater_entity_list: AlphaList,
+  camera: Option[Camera],
+  camera_posn: V3d,
+  cull_comps_dist: F32,
+  vehicle_lod0_dist: F32,
+  vehicle_lod1_dist: F32,
+  vehicle_fade_dist: F32,
+  big_vehicle_lod0_dist: F32,
+  big_vehicle_lod1_dist: F32,
+  ped_lod1_dist: F32,
+  ped_fade_dist: F32,
+  dist_to_camera_sq: F32,
+  pitch_to_camera: F32,
+  atomic_plugin_offset: I32,
+  frame_plugin_offset: I32,
+  clump_plugin_offset: I32,
+  atomic_exts: Map[I32, VisibilityAtomic],
+  frame_exts: Map[I32, VisibilityFrame],
+  clump_exts: Map[I32, VisibilityClump],
+  atomic_render_cbs: Map[I32, N32],
+});
+
+pub fn visibility_plugins_new() -> VisibilityPlugins {
+  VisibilityPlugins({
+    alpha_list: alpha_list_new(0),
+    alpha_boat_atomic_list: alpha_list_new(0),
+    alpha_entity_list: alpha_list_new(0),
+    alpha_underwater_entity_list: alpha_list_new(0),
+    camera: None(),
+    camera_posn: V3d({ x: 0.0, y: 0.0, z: 0.0 }),
+    cull_comps_dist: 0.0,
+    vehicle_lod0_dist: 0.0,
+    vehicle_lod1_dist: 0.0,
+    vehicle_fade_dist: 0.0,
+    big_vehicle_lod0_dist: 0.0,
+    big_vehicle_lod1_dist: 0.0,
+    ped_lod1_dist: 0.0,
+    ped_fade_dist: 0.0,
+    dist_to_camera_sq: 0.0,
+    pitch_to_camera: 0.0,
+    atomic_plugin_offset: -1,
+    frame_plugin_offset: -1,
+    clump_plugin_offset: -1,
+    atomic_exts: Map::empty,
+    frame_exts: Map::empty,
+    clump_exts: Map::empty,
+    atomic_render_cbs: Map::empty,
+  })
+}
+
+fn sq(x: F32) -> F32 { x * x }
+
+/// `CVisibilityPlugins::Initialise`.
+pub fn visibility_plugins_initialise(&vp: &VisibilityPlugins) {
+  vp.alpha_list = alpha_list_new(NUMALPHALIST);
+  vp.alpha_boat_atomic_list = alpha_list_new(NUMBOATALPHALIST);
+  vp.alpha_entity_list = alpha_list_new(NUMALPHAENTITYLIST);
+  vp.alpha_underwater_entity_list = alpha_list_new(NUMALPHAUNTERWATERENTITYLIST);
+}
+
+pub fn visibility_plugins_shutdown(&vp: &VisibilityPlugins) {
+  alpha_list_shutdown(&vp.alpha_list);
+  alpha_list_shutdown(&vp.alpha_boat_atomic_list);
+  alpha_list_shutdown(&vp.alpha_entity_list);
+  alpha_list_shutdown(&vp.alpha_underwater_entity_list);
+}
+
+pub fn visibility_init_alpha_entity_list(&vp: &VisibilityPlugins) {
+  alpha_list_clear(&vp.alpha_entity_list);
+  alpha_list_clear(&vp.alpha_boat_atomic_list);
+  alpha_list_clear(&vp.alpha_underwater_entity_list);
+}
+
+pub fn visibility_init_alpha_atomic_list(&vp: &VisibilityPlugins) {
+  alpha_list_clear(&vp.alpha_list);
+}
+
+/// `InsertEntityIntoSortedList` with FIX_BUGS nil rwObject check.
+pub fn visibility_insert_entity_into_sorted_list(
+  &vp: &VisibilityPlugins,
+  &e: &Entity,
+  entity_handle: I32,
+  dist: F32,
+) -> Bool {
+  if e.rw_object_handle < +0 { return true; }
+  let item = alpha_entity_info(entity_handle, dist);
+  if e.underwater and alpha_list_insert_sorted(&vp.alpha_underwater_entity_list, item) {
+    return true;
+  }
+  alpha_list_insert_sorted(&vp.alpha_entity_list, item)
+}
+
+pub fn visibility_insert_atomic_into_sorted_list(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  dist: F32,
+) -> Bool {
+  alpha_list_insert_sorted(&vp.alpha_list, alpha_atomic_info(atomic_handle, dist))
+}
+
+pub fn visibility_insert_atomic_into_boat_sorted_list(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  dist: F32,
+) -> Bool {
+  alpha_list_insert_sorted(
+    &vp.alpha_boat_atomic_list, alpha_atomic_info(atomic_handle, dist),
+  )
+}
+
+/// `SetRenderWareCamera`: camera position + topdown/LOD budgets.
+pub fn visibility_set_render_ware_camera(
+  &vp: &VisibilityPlugins,
+  camera_in: Option[Camera],
+  camera_posn: V3d,
+  active_cam_mode: N32,
+  lod_dist_multiplier: F32,
+  generation_dist_multiplier: F32,
+) -> V3d {
+  vp.camera = camera_in;
+  vp.camera_posn = camera_posn;
+  let topdown = active_cam_mode == CAM_MODE_TOPDOWN
+    or active_cam_mode == CAM_MODE_TOP_DOWN_PED;
+  if topdown {
+    vp.cull_comps_dist = 1000000.0;
+  } else {
+    vp.cull_comps_dist = sq(lod_dist_multiplier * 20.0);
+  }
+  vp.vehicle_lod0_dist = sq(70.0 * generation_dist_multiplier);
+  vp.vehicle_lod1_dist = sq(90.0 * generation_dist_multiplier);
+  vp.vehicle_fade_dist = sq(100.0 * generation_dist_multiplier);
+  vp.big_vehicle_lod0_dist = sq(60.0 * generation_dist_multiplier);
+  vp.big_vehicle_lod1_dist = sq(150.0 * generation_dist_multiplier);
+  vp.ped_lod1_dist = sq(60.0 * lod_dist_multiplier);
+  vp.ped_fade_dist = sq(70.0 * lod_dist_multiplier);
+  camera_posn
+}
+
+/// `SetupVehicleVariables`: returns false when object not a clump.
+pub fn visibility_setup_vehicle_variables(
+  &vp: &VisibilityPlugins,
+  is_clump: Bool,
+  frame_local_pos: V3d,
+  frame_ltm: Matrix,
+) -> Bool {
+  if !is_clump { return false; }
+  vp.dist_to_camera_sq = visibility_get_distance_squared_from_camera_ltm(&vp, frame_ltm);
+  let dx = vp.camera_posn.x - frame_local_pos.x;
+  let dy = vp.camera_posn.y - frame_local_pos.y;
+  let dz = vp.camera_posn.z - frame_local_pos.z;
+  let dist2d = (dx * dx + dy * dy).sqrt();
+  vp.pitch_to_camera = atan2_f32(dz, dist2d);
+  true
+}
+
+pub fn visibility_get_distance_squared_from_camera_pos(
+  &vp: &VisibilityPlugins,
+  pos: V3d,
+) -> F32 {
+  let dx = pos.x - vp.camera_posn.x;
+  let dy = pos.y - vp.camera_posn.y;
+  let dz = pos.z - vp.camera_posn.z;
+  dx * dx + dy * dy + dz * dz
+}
+
+pub fn visibility_get_distance_squared_from_camera_ltm(
+  &vp: &VisibilityPlugins,
+  ltm: Matrix,
+) -> F32 {
+  visibility_get_distance_squared_from_camera_pos(&vp, ltm.pos)
+}
+
+pub fn visibility_get_distance_squared_from_camera_frame(
+  &vp: &VisibilityPlugins,
+  frame_ltm: Matrix,
+) -> F32 {
+  visibility_get_distance_squared_from_camera_ltm(&vp, frame_ltm)
+}
+
+/// `GetDotProductWithCameraVector` (librw Matrix fields: up = vehicle
+/// forward, right = vehicle right).
+pub fn visibility_get_dot_product_with_camera_vector(
+  &vp: &VisibilityPlugins,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+  flags: N32,
+) -> F32 {
+  let dist = V3d({
+    x: atomic_mat.pos.x - vp.camera_posn.x,
+    y: atomic_mat.pos.y - vp.camera_posn.y,
+    z: atomic_mat.pos.z - vp.camera_posn.z,
+  });
+  let mut_dot: F32 = 0.0;
+  if (flags & (ATOMIC_FLAG_FRONT | ATOMIC_FLAG_REAR)) != 0 {
+    mut_dot = V3d::dot(dist, clump_mat.up);
+  } else {
+    if (flags & (ATOMIC_FLAG_LEFT | ATOMIC_FLAG_RIGHT)) != 0 {
+      mut_dot = V3d::dot(dist, clump_mat.right);
+    } else {
+      mut_dot = 0.0;
+    }
+  }
+  if (flags & (ATOMIC_FLAG_LEFT | ATOMIC_FLAG_REAR)) != 0 {
+    mut_dot = -mut_dot;
+  }
+  if (flags & (ATOMIC_FLAG_REARDOOR | ATOMIC_FLAG_FRONTDOOR)) != 0 {
+    let mut_door: F32 = 0.0;
+    if (flags & ATOMIC_FLAG_REARDOOR) != 0 {
+      mut_door = -V3d::dot(dist, clump_mat.up);
+    } else {
+      if (flags & ATOMIC_FLAG_FRONTDOOR) != 0 {
+        mut_door = V3d::dot(dist, clump_mat.up);
+      } else {
+        mut_door = 0.0;
+      }
+    }
+    if mut_dot < 0.0 and mut_door < 0.0 { mut_dot += mut_door; }
+    if mut_dot > 0.0 and mut_door > 0.0 { mut_dot += mut_door; }
+  }
+  mut_dot
+}
+
+// ---------------------------------------------------------------------------
+// Material / alpha callbacks
+// ---------------------------------------------------------------------------
+
+/// `SetAlphaCB`: RpMaterialGetColor(material)->alpha = data.
+pub fn visibility_set_material_alpha(&material: &Material, alpha: N32) {
+  let a = alpha & 0xFF;
+  material.color.alpha = a;
+  material.color_raw = (material.color_raw & 0x00FFFFFF) | (a << 24);
+}
+
+pub fn visibility_set_material_texture_name(&material: &Material, name: String) {
+  material.texture.present = name.len() > 0;
+  material.texture.name = name;
+  material.texture_name = name;
+}
+
+pub fn visibility_set_geometry_material_alpha(&geo: &Geometry, alpha: N32) {
+  let i = 0;
+  while i < geo.materials.len() {
+    let mat = geo.materials.get(i).assume();
+    visibility_set_material_alpha(&mat, alpha);
+    geo.materials.at(i).assume().* = mat;
+    i += 1;
+  }
+}
+
+pub fn visibility_set_geometry_material_texture(&geo: &Geometry, name: String) {
+  let i = 0;
+  while i < geo.materials.len() {
+    let mat = geo.materials.get(i).assume();
+    visibility_set_material_texture_name(&mat, name);
+    geo.materials.at(i).assume().* = mat;
+    i += 1;
+  }
+}
+
+pub struct* AlphaAtomicResult(pub {
+  rendered: Bool,
+  flags_before: N32,
+  alpha_applied: N32,
+  flags_restored: Bool,
+  alpha_restored: Bool,
+});
+
+/// `RenderAlphaAtomic`: set MODULATE flag/materials alpha, render callback
+/// would run here, then restore alpha 255/flags.  Geometry is restored so
+/// callers can verify the post-callback state.
+pub fn visibility_render_alpha_atomic(
+  &geo: &Geometry,
+  atomic_handle: I32,
+  alpha: N32,
+) -> AlphaAtomicResult {
+  let _u = atomic_handle;
+  let flags_before = geo.flags;
+  geo.flags = flags_before | GEO_MODULATE;
+  visibility_set_geometry_material_alpha(&geo, alpha);
+  // RENDERCALLBACK would draw here (deferred renderer hook).
+  visibility_set_geometry_material_alpha(&geo, 255);
+  geo.flags = flags_before;
+  AlphaAtomicResult({
+    rendered: true,
+    flags_before,
+    alpha_applied: alpha & 0xFF,
+    flags_restored: geo.flags == flags_before,
+    alpha_restored: true,
+  })
+}
+
+pub struct* FadingAtomicDecision(pub {
+  rendered: Bool,
+  alpha: N32,
+  fadefactor: F32,
+  lod_atomic: I32,
+  additive: Bool,
+  under_255_alpha: Bool,
+});
+
+/// `RenderFadingAtomic` alpha/lod math; device callback side effect returns
+/// decision.
+pub fn visibility_fading_atomic_decision(
+  &mi: &SimpleModelInfo,
+  atomic_handle: I32,
+  camdist: F32,
+  lod_multiplier: F32,
+) -> FadingAtomicDecision {
+  let lod_atomic = simple_model_info_get_atomic_from_distance(
+    &mi, camdist - FADE_DISTANCE, lod_multiplier,
+  );
+  let largest = simple_model_info_get_largest_lod_distance(&mi, lod_multiplier);
+  let mut_factor = (largest - (camdist - FADE_DISTANCE)) / FADE_DISTANCE;
+  if mut_factor > 1.0 { mut_factor = 1.0; }
+  let raw_alpha = (mi.alpha as F32) * mut_factor;
+  let clamped = if raw_alpha < 0.0 { 0.0 } else { raw_alpha };
+  let alpha = clamped as N32;
+  let rendered = true;
+  let _ = atomic_handle;
+  FadingAtomicDecision({
+    rendered,
+    alpha,
+    fadefactor: mut_factor,
+    lod_atomic,
+    additive: mi.additive,
+    under_255_alpha: alpha != 255,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Render callback decisions
+// ---------------------------------------------------------------------------
+
+pub struct* VisibilityRenderDecision(pub {
+  handled: Bool,
+  rendered: Bool,
+  culled: Bool,
+  sorted: Bool,
+  sort_dist: F32,
+  alpha_used: N32,
+});
+
+fn decision_render() -> VisibilityRenderDecision {
+  VisibilityRenderDecision({
+    handled: true, rendered: true, culled: false, sorted: false,
+    sort_dist: 0.0, alpha_used: 255,
+  })
+}
+fn decision_culled() -> VisibilityRenderDecision {
+  VisibilityRenderDecision({
+    handled: true, rendered: false, culled: true, sorted: false,
+    sort_dist: 0.0, alpha_used: 255,
+  })
+}
+fn decision_sorted(dist: F32) -> VisibilityRenderDecision {
+  VisibilityRenderDecision({
+    handled: true, rendered: false, culled: false, sorted: true,
+    sort_dist: dist, alpha_used: 255,
+  })
+}
+fn decision_none() -> VisibilityRenderDecision {
+  VisibilityRenderDecision({
+    handled: false, rendered: false, culled: false, sorted: false,
+    sort_dist: 0.0, alpha_used: 255,
+  })
+}
+
+fn vehicle_cull_check(
+  &vp: &VisibilityPlugins,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+  angle_cull_valid: Bool,
+) -> Bool {
+  if vp.dist_to_camera_sq > vp.cull_comps_dist
+    and (flags & ATOMIC_FLAG_NOCULL) == 0
+    and vp.pitch_to_camera < 0.2
+  {
+    let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+    let angle_ok = (flags & ATOMIC_FLAG_ANGLECULL) != 0
+      or 0.1 * vp.dist_to_camera_sq < dot * dot;
+    if dot > 0.0 and (angle_ok or !angle_cull_valid) { return true; }
+  }
+  false
+}
+
+/// `RenderVehicleHiDetailCB`.
+pub fn visibility_render_vehicle_hi_detail_cb(
+  &vp: &VisibilityPlugins,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.vehicle_lod0_dist {
+    if vehicle_cull_check(&vp, flags, atomic_mat, clump_mat, true) { return decision_culled(); }
+    return decision_render();
+  }
+  decision_none()
+}
+
+/// `RenderVehicleHiDetailAlphaCB` (inserts sorted list; render if full).
+pub fn visibility_render_vehicle_hi_detail_alpha_cb(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.vehicle_lod0_dist {
+    let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+    if vehicle_cull_check(&vp, flags, atomic_mat, clump_mat, true) { return decision_culled(); }
+    if (flags & ATOMIC_FLAG_DRAWLAST) != 0 {
+      let sd = vp.dist_to_camera_sq - 0.0001;
+      if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+        return decision_render();
+      }
+      return decision_sorted(sd);
+    } else {
+      let sd = vp.dist_to_camera_sq + dot;
+      if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+        return decision_render();
+      }
+      return decision_sorted(sd);
+    }
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_hi_detail_cb_big(
+  &vp: &VisibilityPlugins,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod0_dist {
+    if vp.dist_to_camera_sq > vp.cull_comps_dist
+      and (flags & ATOMIC_FLAG_NOCULL) == 0
+      and vp.pitch_to_camera < 0.2
+    {
+      let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+      if dot > 0.0 { return decision_culled(); }
+    }
+    return decision_render();
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_hi_detail_alpha_cb_big(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod0_dist {
+    let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+    if vehicle_cull_check(&vp, flags, atomic_mat, clump_mat, true) { return decision_culled(); }
+    let sd = vp.dist_to_camera_sq + dot;
+    if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+      return decision_render();
+    }
+    return decision_sorted(sd);
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_hi_detail_cb_boat(
+  &vp: &VisibilityPlugins,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.vehicle_lod0_dist { decision_render() }
+  else { decision_none() }
+}
+
+pub fn visibility_render_vehicle_hi_detail_alpha_cb_boat(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  flags: N32,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.vehicle_lod0_dist {
+    if (flags & ATOMIC_FLAG_DRAWLAST) != 0 {
+      if !visibility_insert_atomic_into_boat_sorted_list(&vp, atomic_handle, vp.dist_to_camera_sq) {
+        return decision_render();
+      }
+      return decision_sorted(vp.dist_to_camera_sq);
+    }
+    return decision_render();
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_lo_detail_cb_boat(
+  &vp: &VisibilityPlugins,
+  clump_alpha: N32,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq >= vp.vehicle_lod0_dist {
+    if clump_alpha == 255 { return decision_render(); }
+    let d = decision_render();
+    return VisibilityRenderDecision({
+      handled: d.handled, rendered: d.rendered, culled: d.culled,
+      sorted: d.sorted, sort_dist: d.sort_dist, alpha_used: clump_alpha,
+    });
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_low_detail_cb_big(
+  &vp: &VisibilityPlugins,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq >= vp.big_vehicle_lod0_dist
+    and vp.dist_to_camera_sq < vp.big_vehicle_lod1_dist
+  {
+    if vp.dist_to_camera_sq > vp.cull_comps_dist
+      and (flags & ATOMIC_FLAG_NOCULL) == 0
+      and vp.pitch_to_camera < 0.2
+    {
+      let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+      if dot > 0.0 { return decision_culled(); }
+    }
+    return decision_render();
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_low_detail_alpha_cb_big(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq >= vp.big_vehicle_lod0_dist
+    and vp.dist_to_camera_sq < vp.big_vehicle_lod1_dist
+  {
+    let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+    if dot > 0.0 {
+      if vp.dist_to_camera_sq > vp.cull_comps_dist
+        and (flags & ATOMIC_FLAG_NOCULL) == 0
+        and vp.pitch_to_camera < 0.2
+      {
+        return decision_culled();
+      }
+    }
+    let sd = vp.dist_to_camera_sq + dot;
+    if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+      return decision_render();
+    }
+    return decision_sorted(sd);
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_really_low_detail_cb(
+  &vp: &VisibilityPlugins,
+  clump_alpha: N32,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq >= vp.vehicle_lod0_dist {
+    if clump_alpha == 255 { return decision_render(); }
+    let d = decision_render();
+    return VisibilityRenderDecision({
+      handled: d.handled, rendered: d.rendered, culled: d.culled,
+      sorted: d.sorted, sort_dist: d.sort_dist, alpha_used: clump_alpha,
+    });
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_really_low_detail_cb_big(
+  &vp: &VisibilityPlugins,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq >= vp.big_vehicle_lod1_dist { decision_render() }
+  else { decision_none() }
+}
+
+pub fn visibility_render_train_hi_detail_cb(
+  &vp: &VisibilityPlugins,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod1_dist {
+    if vehicle_cull_check(&vp, flags, atomic_mat, clump_mat, true) { return decision_culled(); }
+    return decision_render();
+  }
+  decision_none()
+}
+
+pub fn visibility_render_train_hi_detail_alpha_cb(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  flags: N32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod1_dist {
+    let dot = visibility_get_dot_product_with_camera_vector(&vp, atomic_mat, clump_mat, flags);
+    if vehicle_cull_check(&vp, flags, atomic_mat, clump_mat, true) { return decision_culled(); }
+    if (flags & ATOMIC_FLAG_DRAWLAST) != 0 {
+      if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, vp.dist_to_camera_sq) {
+        return decision_render();
+      }
+      return decision_sorted(vp.dist_to_camera_sq);
+    } else {
+      let sd = vp.dist_to_camera_sq + dot;
+      if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+        return decision_render();
+      }
+      return decision_sorted(sd);
+    }
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_rotor_alpha_cb(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod1_dist {
+    let cam2atm = V3d({
+      x: atomic_mat.pos.x - vp.camera_posn.x,
+      y: atomic_mat.pos.y - vp.camera_posn.y,
+      z: atomic_mat.pos.z - vp.camera_posn.z,
+    });
+    let dot = V3d::dot(cam2atm, clump_mat.at);
+    let sd = vp.dist_to_camera_sq + dot * 20.0;
+    if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+      return decision_render();
+    }
+    return decision_sorted(sd);
+  }
+  decision_none()
+}
+
+pub fn visibility_render_vehicle_tail_rotor_alpha_cb(
+  &vp: &VisibilityPlugins,
+  atomic_handle: I32,
+  atomic_mat: Matrix,
+  clump_mat: Matrix,
+) -> VisibilityRenderDecision {
+  if vp.dist_to_camera_sq < vp.big_vehicle_lod0_dist {
+    let cam2atm = V3d({
+      x: atomic_mat.pos.x - vp.camera_posn.x,
+      y: atomic_mat.pos.y - vp.camera_posn.y,
+      z: atomic_mat.pos.z - vp.camera_posn.z,
+    });
+    let dot = V3d::dot(cam2atm, clump_mat.up) + V3d::dot(cam2atm, clump_mat.right);
+    let sd = vp.dist_to_camera_sq - dot;
+    if !visibility_insert_atomic_into_sorted_list(&vp, atomic_handle, sd) {
+      return decision_render();
+    }
+    return decision_sorted(sd);
+  }
+  decision_none()
+}
+
+/// `RenderPedCB` decision (clump frame distance + alpha).
+pub fn visibility_render_ped_cb(
+  &vp: &VisibilityPlugins,
+  clump_ltm: Matrix,
+  clump_alpha: N32,
+) -> VisibilityRenderDecision {
+  let dist = visibility_get_distance_squared_from_camera_ltm(&vp, clump_ltm);
+  if dist < vp.ped_lod1_dist {
+    if clump_alpha == 255 { return decision_render(); }
+    let d = decision_render();
+    return VisibilityRenderDecision({
+      handled: d.handled, rendered: d.rendered, culled: d.culled,
+      sorted: d.sorted, sort_dist: d.sort_dist, alpha_used: clump_alpha,
+    });
+  }
+  decision_none()
+}
+
+/// `RenderPlayerCB`: applies skin texture to materials (when available) and
+/// reports the render callback.  Geometry material texture names are updated.
+pub fn visibility_render_player_cb_decision(
+  &geo: &Geometry,
+  has_skin_texture: Bool,
+  skin_texture_name: String,
+) -> VisibilityRenderDecision {
+  if has_skin_texture {
+    visibility_set_geometry_material_texture(&geo, skin_texture_name);
+  }
+  decision_render()
+}
+
+/// `RenderAtomicList`: render-order handles (atomic handles); caller invokes
+/// the device render callback in that order.
+pub fn visibility_render_atomic_list(&list: &AlphaList) -> Array[I32] {
+  let out: Array[I32] = Array::empty;
+  let ordered = alpha_list_render_order(&list);
+  let i = 0;
+  while i < ordered.len() {
+    let item = ordered.get(i).assume();
+    out.push_back(item.atomic);
+    i += 1;
+  }
+  out
+}
+
+pub fn visibility_render_alpha_atomics(&vp: &VisibilityPlugins) -> Array[I32] {
+  visibility_render_atomic_list(&vp.alpha_list)
+}
+
+pub fn visibility_render_boat_alpha_atomics(&vp: &VisibilityPlugins) -> Array[I32] {
+  visibility_render_atomic_list(&vp.alpha_boat_atomic_list)
+}
+
+pub fn visibility_render_entity_list(&list: &AlphaList) -> Array[I32] {
+  let out: Array[I32] = Array::empty;
+  let ordered = alpha_list_render_order(&list);
+  let i = 0;
+  while i < ordered.len() {
+    out.push_back(ordered.get(i).assume().entity);
+    i += 1;
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Visibility callbacks + plugin extensions
+// ---------------------------------------------------------------------------
+
+pub fn visibility_default_visibility_cb(_clump_handle: I32) -> Bool { true }
+
+pub struct* FrustumVisibilityContext(pub {
+  camera: Option[Camera],
+  frame_ltm: Matrix,
+  col_center: V3d,
+  col_radius: F32,
+  draw_dist: F32,
+});
+
+pub fn visibility_frustum_sphere_cb(
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  match ctx.camera {
+    None() { true }
+    Some(cam) {
+      let c = Matrix::transform_point(ctx.frame_ltm, ctx.col_center);
+      let sphere = RwSphere({
+        center: PMVec3({ x: c.x, y: c.y, z: c.z }), radius: ctx.col_radius,
+      });
+      camera_frustum_test_sphere(&cam, sphere) != SPHERE_OUTSIDE
+    }
+  }
+}
+
+pub fn visibility_mlo_visibility_cb(
+  &vp: &VisibilityPlugins,
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  let d2 = visibility_get_distance_squared_from_camera_ltm(&vp, ctx.frame_ltm);
+  if sq(ctx.draw_dist) < d2 { return false; }
+  visibility_frustum_sphere_cb(&ctx)
+}
+
+pub fn visibility_vehicle_visibility_cb(
+  &vp: &VisibilityPlugins,
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  if vp.vehicle_lod1_dist < visibility_get_distance_squared_from_camera_ltm(&vp, ctx.frame_ltm) {
+    return false;
+  }
+  visibility_frustum_sphere_cb(&ctx)
+}
+
+pub fn visibility_vehicle_visibility_cb_big(
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  visibility_frustum_sphere_cb(&ctx)
+}
+
+pub fn visibility_call_clump_visibility_cb(
+  &vp: &VisibilityPlugins,
+  cb_id: N32,
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  when {
+    cb_id == VIS_CB_FRUSTUM_SPHERE { visibility_frustum_sphere_cb(&ctx) }
+    cb_id == VIS_CB_MLO { visibility_mlo_visibility_cb(&vp, &ctx) }
+    cb_id == VIS_CB_VEHICLE { visibility_vehicle_visibility_cb(&vp, &ctx) }
+    cb_id == VIS_CB_VEHICLE_BIG { visibility_vehicle_visibility_cb_big(&ctx) }
+    _ { true }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RW plugin offsets + extension maps
+// ---------------------------------------------------------------------------
+
+pub fn visibility_plugin_attach(
+  &vp: &VisibilityPlugins,
+  &atomic_list: &PluginList,
+  &frame_list: &PluginList,
+  &clump_list: &PluginList,
+) -> Bool {
+  let offs = register_visibility_plugins(&atomic_list, &frame_list, &clump_list);
+  vp.atomic_plugin_offset = offs.atomic;
+  vp.frame_plugin_offset = offs.frame;
+  vp.clump_plugin_offset = offs.clump;
+  offs.atomic != -1 and offs.frame != -1 and offs.clump != -1
+}
+
+pub fn visibility_get_plugin_offsets(&vp: &VisibilityPlugins) -> VisibilityOffsets {
+  VisibilityOffsets({
+    atomic: vp.atomic_plugin_offset,
+    frame: vp.frame_plugin_offset,
+    clump: vp.clump_plugin_offset,
+  })
+}
+
+fn atomic_ext(&vp: &VisibilityPlugins, handle: I32) -> VisibilityAtomic {
+  match vp.atomic_exts.get(&handle) {
+    Some(e) { e }
+    None() { visibility_atomic_new() }
+  }
+}
+
+fn atomic_ext_put(&vp: &VisibilityPlugins, handle: I32, e: VisibilityAtomic) {
+  let _ = vp.atomic_exts.insert(handle, e);
+}
+
+fn frame_ext(&vp: &VisibilityPlugins, handle: I32) -> VisibilityFrame {
+  match vp.frame_exts.get(&handle) {
+    Some(e) { e }
+    None() { visibility_frame_new() }
+  }
+}
+
+fn frame_ext_put(&vp: &VisibilityPlugins, handle: I32, e: VisibilityFrame) {
+  let _ = vp.frame_exts.insert(handle, e);
+}
+
+fn clump_ext(&vp: &VisibilityPlugins, handle: I32) -> VisibilityClump {
+  match vp.clump_exts.get(&handle) {
+    Some(e) { e }
+    None() { visibility_clump_new() }
+  }
+}
+
+fn clump_ext_put(&vp: &VisibilityPlugins, handle: I32, e: VisibilityClump) {
+  let _ = vp.clump_exts.insert(handle, e);
+}
+
+pub fn visibility_atomic_constructor(&vp: &VisibilityPlugins, handle: I32) -> VisibilityAtomic {
+  let e = visibility_atomic_new();
+  atomic_ext_put(&vp, handle, e);
+  e
+}
+pub fn visibility_atomic_destructor(&_e: &VisibilityAtomic) {}
+pub fn visibility_atomic_copy_constructor(&e: &VisibilityAtomic) -> VisibilityAtomic {
+  VisibilityAtomic({ model_info: e.model_info, flags: e.flags })
+}
+pub fn visibility_frame_constructor(&vp: &VisibilityPlugins, handle: I32) -> VisibilityFrame {
+  let e = visibility_frame_new();
+  frame_ext_put(&vp, handle, e);
+  e
+}
+pub fn visibility_frame_destructor(&_e: &VisibilityFrame) {}
+pub fn visibility_frame_copy_constructor(&e: &VisibilityFrame) -> VisibilityFrame {
+  VisibilityFrame({ hierarchy_id: e.hierarchy_id })
+}
+pub fn visibility_clump_constructor(&vp: &VisibilityPlugins, handle: I32) -> VisibilityClump {
+  let mut_e = visibility_clump_new();
+  mut_e.visibility_cb = VIS_CB_DEFAULT;
+  mut_e.alpha = 0xFF;
+  clump_ext_put(&vp, handle, mut_e);
+  mut_e
+}
+pub fn visibility_clump_destructor(&_e: &VisibilityClump) {}
+/// ClumpCopyConstructor copies visibilityCB only (alpha left at 0xFF),
+/// matching the reference bug/behavior.
+pub fn visibility_clump_copy_constructor(&e: &VisibilityClump) -> VisibilityClump {
+  VisibilityClump({
+    model_info: -1, visibility_cb: e.visibility_cb, alpha: 0xFF, visible: true,
+  })
+}
+
+pub fn visibility_set_atomic_model_info(&vp: &VisibilityPlugins, atomic: I32, model_info: I32) {
+  let mut_e = visibility_atomic_new();
+  mut_e.model_info = model_info;
+  mut_e.flags = 0;
+  atomic_ext_put(&vp, atomic, mut_e);
+}
+
+pub fn visibility_get_atomic_model_info(&vp: &VisibilityPlugins, atomic: I32) -> I32 {
+  atomic_ext(&vp, atomic).model_info
+}
+
+pub fn visibility_set_atomic_flag(&vp: &VisibilityPlugins, atomic: I32, f: N32) {
+  let e = atomic_ext(&vp, atomic);
+  e.flags |= f;
+  atomic_ext_put(&vp, atomic, e);
+}
+
+pub fn visibility_clear_atomic_flag(&vp: &VisibilityPlugins, atomic: I32, f: N32) {
+  let e = atomic_ext(&vp, atomic);
+  e.flags &= 0xFFFFFFFF - f;
+  atomic_ext_put(&vp, atomic, e);
+}
+
+pub fn visibility_set_atomic_id(&vp: &VisibilityPlugins, atomic: I32, id: N32) {
+  let mut_e = visibility_atomic_new();
+  mut_e.model_info = -1;
+  mut_e.flags = id;
+  atomic_ext_put(&vp, atomic, mut_e);
+}
+
+pub fn visibility_get_atomic_id(&vp: &VisibilityPlugins, atomic: I32) -> N32 {
+  atomic_ext(&vp, atomic).flags
+}
+
+pub fn visibility_set_atomic_render_callback(
+  &vp: &VisibilityPlugins,
+  atomic: I32,
+  cb: N32,
+) {
+  let _ = vp.atomic_render_cbs.insert(atomic, cb);
+}
+
+pub fn visibility_get_atomic_render_callback(
+  &vp: &VisibilityPlugins,
+  atomic: I32,
+) -> N32 {
+  match vp.atomic_render_cbs.get(&atomic) {
+    Some(c) { c }
+    None() { 0 }
+  }
+}
+
+pub fn visibility_set_frame_hierarchy_id(
+  &vp: &VisibilityPlugins,
+  frame: I32,
+  id: N32,
+) {
+  let e = frame_ext(&vp, frame);
+  frame_ext_put(&vp, frame, VisibilityFrame({ hierarchy_id: id }));
+}
+
+pub fn visibility_get_frame_hierarchy_id(&vp: &VisibilityPlugins, frame: I32) -> N32 {
+  frame_ext(&vp, frame).hierarchy_id
+}
+
+/// `SetClumpModelInfo`: sets frame hierarchy id (model info handle) and
+/// selects built-in visibility callback for MLO/vehicle types.
+pub fn visibility_set_clump_model_info(
+  &vp: &VisibilityPlugins,
+  clump: I32,
+  frame: I32,
+  model_info_handle: N32,
+  model_type: N32,
+  vehicle_type: I32,
+) {
+  visibility_set_frame_hierarchy_id(&vp, frame, model_info_handle);
+  let e = clump_ext(&vp, clump);
+  if model_type == MITYPE_MLO {
+    clump_ext_put(&vp, clump, VisibilityClump({
+      model_info: e.model_info, visibility_cb: VIS_CB_MLO,
+      alpha: e.alpha, visible: e.visible,
+    }));
+  } else {
+    if model_type == MITYPE_VEHICLE {
+      let cb = if vehicle_type == VEHICLE_TYPE_TRAIN
+        or vehicle_type == VEHICLE_TYPE_HELI
+        or vehicle_type == VEHICLE_TYPE_PLANE
+      {
+        VIS_CB_VEHICLE_BIG
+      } else {
+        VIS_CB_VEHICLE
+      };
+      clump_ext_put(&vp, clump, VisibilityClump({
+        model_info: e.model_info, visibility_cb: cb,
+        alpha: e.alpha, visible: e.visible,
+      }));
+    }
+  }
+}
+
+pub fn visibility_get_clump_model_info(
+  &vp: &VisibilityPlugins,
+  clump: I32,
+  frame: I32,
+) -> I32 {
+  let _u = clump;
+  visibility_get_frame_hierarchy_id(&vp, frame) as I32
+}
+
+pub fn visibility_set_clump_alpha(&vp: &VisibilityPlugins, clump: I32, alpha: N32) {
+  let e = clump_ext(&vp, clump);
+  clump_ext_put(&vp, clump, VisibilityClump({
+    model_info: e.model_info, visibility_cb: e.visibility_cb,
+    alpha: alpha & 0xFF, visible: e.visible,
+  }));
+}
+
+pub fn visibility_get_clump_alpha(&vp: &VisibilityPlugins, clump: I32) -> N32 {
+  clump_ext(&vp, clump).alpha
+}
+
+pub fn visibility_is_clump_visible(
+  &vp: &VisibilityPlugins,
+  clump: I32,
+  &ctx: &FrustumVisibilityContext,
+) -> Bool {
+  let e = clump_ext(&vp, clump);
+  visibility_call_clump_visibility_cb(&vp, e.visibility_cb, &ctx)
+}
+
+pub fn visibility_get_clump_visibility_cb(&vp: &VisibilityPlugins, clump: I32) -> N32 {
+  clump_ext(&vp, clump).visibility_cb
+}
