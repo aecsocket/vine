@@ -1,25 +1,47 @@
-/// reVC `entities/Physical.h` / `Physical.cpp` foundation subset.
+/// reVC `entities/Physical.h` / `Physical.cpp` port.
 ///
-/// CPhysical inherits CEntity; Vine composes the explicit `Entity` record as
-/// `entity`.  Collision records use entity handles (I32, -1 nil) instead of
-/// CEntity* pointers; the rigid-body force/speed/friction/gravity helpers are
-/// ported exactly from Physical.cpp for the baseline AirResistance behavior.
+/// `CPhysical` composes `Entity`; collision records use entity handles (I32,
+/// -1 nil).  Entry info lists / moving list are explicit `SectorEntry` arrays
+/// and World handle lists instead of CEntryInfoNode/CPtrNode pointers.  All
+/// scalar force/speed/friction/gravity/air-resistance/spring and collision
+/// impulse math is ported faithfully; typed ped/object/vehicle subclass fields
+/// (`m_pCurrentPhysSurface`, object uproot/damage/alarm, glass/particle/audio
+/// subsystems) are supplied through explicit hook records where needed or
+/// documented deferred rather than faked.
 ///
 /// Pure library code: no host IO, no globals, no threads.
 use #root::data::Array;
 use #revc::math::{
-  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_length_sq,
-  mat4_translate, mat4_multiply3x3,
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_dot,
+  vec3_length_sq, vec3_length, mat4_translate, mat4_multiply3x3,
+  mat4_transform_point, mat4_reorthogonalise,
 };
 use #revc::entities::entity::{
-  Entity, entity_new, entity_set_type, entity_set_status,
-  ENTITY_TYPE_NOTHING, STATUS_ABANDONED, STATUS_GHOST, LEVEL_GENERIC,
+  Entity, BoundRect, bound_rect_new, entity_new, entity_set_type, entity_set_status,
+  entity_get_type, entity_get_status, entity_is_vehicle, entity_is_ped,
+  entity_is_object, entity_get_is_static, entity_set_is_static,
+  entity_position, entity_get_bound_centre, entity_get_bound_radius,
+  entity_get_is_touching, entity_has_pre_render_effects,
+  ENTITY_TYPE_NOTHING, ENTITY_TYPE_VEHICLE, ENTITY_TYPE_PED, ENTITY_TYPE_OBJECT,
+  STATUS_ABANDONED, STATUS_SIMPLE, STATUS_PHYSICS, STATUS_GHOST, STATUS_PLAYER,
+  LEVEL_GENERIC,
+};
+use #revc::core::world::{
+  World, SectorEntry, world_entity_list_id, world_sector_x, world_sector_y,
+  world_add_entity_list_at, world_remove_entity_list_at,
+  world_moving_list_add, world_moving_list_remove, world_moving_list_has,
+};
+use #revc::collision::col_point::ColPoint;
+use #revc::core::surface_table::{
+  SurfaceTable, surface_table_get_adhesive_limit, surface_table_get_adhesion_group,
+  ADHESIVE_HARD, SURFACE_GRASS, SURFACE_MUD_DRY, SURFACE_WOOD_SOLID,
 };
 
 // Physical.h / core/SurfaceTable.h / core/Game.h.
 pub const GRAVITY: F32 = 0.008;
 pub const PHYSICAL_MAX_COLLISIONRECORDS: N32 = 6;
 pub const SURFACE_DEFAULT: N32 = 0;
+pub const PHYSICAL_SHIFT_SPEED_DAMP: F32 = 0.707;
 
 pub struct* Physical(pub {
   entity: Entity,
@@ -62,6 +84,8 @@ pub struct* Physical(pub {
   just_check_collision: Bool,
   surface_touched: N32,        // SURFACE_DEFAULT
   zone_level: I32,             // LEVEL_GENERIC
+  entry_info_list: Array[SectorEntry],
+  in_moving_list: Bool,
 });
 
 /// CPhysical::CPhysical constructor defaults (FIX_BUGS path for
@@ -112,6 +136,8 @@ pub fn physical_new() -> Physical {
     just_check_collision: false,
     surface_touched: SURFACE_DEFAULT,
     zone_level: LEVEL_GENERIC,
+    entry_info_list: Array::empty,
+    in_moving_list: false,
   })
 }
 
@@ -133,7 +159,7 @@ pub fn physical_apply_move_speed(&p: &Physical, time_step: F32) {
   } else {
     let delta = vec3_scale(p.move_speed, time_step);
     let m = mat4_translate(&p.entity.placeable.matrix, delta);
-    replace_placeable_matrix(&p, m);
+    p.entity.placeable.matrix = m;
   }
 }
 
@@ -178,6 +204,30 @@ pub fn physical_apply_friction_turn_force(&p: &Physical, j: Vec3, pos: Vec3) {
   p.turn_friction = vec3_add(p.turn_friction, vec3_scale(turn_impulse, 1.0 / p.turn_mass));
 }
 
+/// CPhysical::GetMass(pos,dir) inline.
+pub fn physical_get_mass(&p: &Physical, pos: Vec3, dir: Vec3) -> F32 {
+  let c = vec3_cross(pos, dir);
+  1.0 / (vec3_length_sq(c) / p.turn_mass + 1.0 / p.mass)
+}
+
+/// CPhysical::GetMassTweak(pos,dir,t) inline.
+pub fn physical_get_mass_tweak(&p: &Physical, pos: Vec3, dir: Vec3, t: F32) -> F32 {
+  let c = vec3_cross(pos, dir);
+  1.0 / (vec3_length_sq(c) / (p.turn_mass * t) + 1.0 / (p.mass * t))
+}
+
+/// CPhysical::UnsetIsInSafePosition: reverse speeds, integrate, restore signs,
+/// clear safe flag.
+pub fn physical_unset_is_in_safe_position(&p: &Physical, time_step: F32) {
+  p.move_speed = vec3_scale(p.move_speed, -1.0);
+  p.turn_speed = vec3_scale(p.turn_speed, -1.0);
+  physical_apply_turn_speed(&p, time_step);
+  physical_apply_move_speed(&p, time_step);
+  p.move_speed = vec3_scale(p.move_speed, -1.0);
+  p.turn_speed = vec3_scale(p.turn_speed, -1.0);
+  p.entity.is_in_safe_position = false;
+}
+
 /// CPhysical::ApplyGravity: move_speed.z -= GRAVITY * time_step when affected.
 pub fn physical_apply_gravity(&p: &Physical, time_step: F32) {
   if !p.affected_by_gravity { return; }
@@ -201,6 +251,8 @@ fn pow_f32(base: F32, exp: F32) -> F32 {
 }
 
 fn abs_f32(x: F32) -> F32 { if x < 0.0 { -x } else { x } }
+fn min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
 
 /// CPhysical::ApplyAirResistance (Physical.cpp):
 ///  - air_resistance > 0.1: scale both speeds by air_resistance ** time_step.
@@ -222,6 +274,1292 @@ pub fn physical_apply_air_resistance(&p: &Physical, time_step: F32) {
   }
 }
 
-fn replace_placeable_matrix(&p: &Physical, m: Mat4) {
-  p.entity.placeable.matrix = m;
+// ---------------------------------------------------------------------------
+// World sector lists / moving list / collision records
+// ---------------------------------------------------------------------------
+
+fn clamp_lo(v: I32) -> I32 { if v < +0 { +0 } else { v } }
+fn clamp_hi(v: I32) -> I32 { if v > +79 { +79 } else { v } }
+
+/// CPhysical::GetBoundRect: center = GetBoundCentre(), radius = GetBoundRadius();
+/// returns square rect center +/- radius (distinct from CEntity bbox rect).
+pub fn physical_get_bound_rect(&p: &Physical, sphere_center: Vec3, radius: F32) -> BoundRect {
+  let center = entity_get_bound_centre(&p.entity, sphere_center);
+  let r = bound_rect_new();
+  r.left = center.x - radius;
+  r.right = center.x + radius;
+  r.top = center.y - radius;
+  r.bottom = center.y + radius;
+  r
+}
+
+fn physical_list_id_for_type(&p: &Physical, overlap: Bool) -> N32 {
+  let t = entity_get_type(&p.entity);
+  if t == ENTITY_TYPE_VEHICLE or t == ENTITY_TYPE_PED or t == ENTITY_TYPE_OBJECT {
+    world_entity_list_id(t, overlap)
+  } else {
+    0xFFFFFFFF
+  }
+}
+
+/// CPhysical::Add: sector range of Physical GetBoundRect; center sector uses
+/// primary list, others overlap; records entry_info_list.
+pub fn physical_add(
+  &p: &Physical,
+  &w: &World,
+  handle: I32,
+  sphere_center: Vec3,
+  sphere_radius: F32,
+) -> N32 {
+  let rect = physical_get_bound_rect(&p, sphere_center, sphere_radius);
+  let xstart = clamp_lo(world_sector_x(rect.left));
+  let xend = clamp_hi(world_sector_x(rect.right));
+  let xmid = world_sector_x((rect.left + rect.right) / 2.0);
+  let ystart = clamp_lo(world_sector_y(rect.top));
+  let yend = clamp_hi(world_sector_y(rect.bottom));
+  let ymid = world_sector_y((rect.top + rect.bottom) / 2.0);
+  let pos = entity_position(&p.entity);
+  let added = 0;
+  p.entry_info_list = Array::empty;
+  let t = entity_get_type(&p.entity);
+  let y = ystart;
+  while y <= yend {
+    let x = xstart;
+    while x <= xend {
+      let overlap = !(x == xmid and y == ymid);
+      let li = physical_list_id_for_type(&p, overlap);
+      if li != 0xFFFFFFFF {
+        if world_add_entity_list_at(&w, x, y, li, t, handle, pos.x, pos.y, pos.z) {
+          p.entry_info_list.push_back(SectorEntry({ gx: x, gy: y, list_id: li }));
+          added += 1;
+        }
+      }
+      x += +1;
+    }
+    y += +1;
+  }
+  added
+}
+
+/// CPhysical::Remove: delete every stored entry node.
+pub fn physical_remove(&p: &Physical, &w: &World, handle: I32) -> N32 {
+  let removed = 0;
+  let i = 0;
+  while i < p.entry_info_list.len() {
+    let e = p.entry_info_list.get(i).assume();
+    if world_remove_entity_list_at(&w, e.gx, e.gy, e.list_id, handle) {
+      removed += 1;
+    }
+    i += 1;
+  }
+  p.entry_info_list = Array::empty;
+  removed
+}
+
+/// CPhysical::RemoveAndAdd: remove+add current sector nodes under new bounds.
+pub fn physical_remove_and_add(
+  &p: &Physical,
+  &w: &World,
+  handle: I32,
+  sphere_center: Vec3,
+  sphere_radius: F32,
+) -> N32 {
+  let _ = physical_remove(&p, &w, handle);
+  physical_add(&p, &w, handle, sphere_center, sphere_radius)
+}
+
+/// CPhysical::AddToMovingList.
+pub fn physical_add_to_moving_list(&p: &Physical, &w: &World, handle: I32) -> Bool {
+  if p.entity.is_static_waiting_for_collision { return false; }
+  if world_moving_list_has(&w, handle) { return false; }
+  let ok = world_moving_list_add(&w, handle);
+  if ok { p.in_moving_list = true; }
+  ok
+}
+
+/// CPhysical::RemoveFromMovingList.
+pub fn physical_remove_from_moving_list(&p: &Physical, &w: &World, handle: I32) -> Bool {
+  let removed = world_moving_list_remove(&w, handle);
+  if removed { p.in_moving_list = false; }
+  removed
+}
+
+/// CPhysical::SetDamagedPieceRecord fields (entity RegisterReference hook on
+/// the target entity is performed by caller through core::references).
+pub fn physical_set_damaged_piece_record(
+  &p: &Physical,
+  piece: N32,
+  impulse: F32,
+  entity_handle: I32,
+  dir: Vec3,
+) {
+  p.damage_piece_type = piece as I32;
+  p.damage_impulse = impulse;
+  p.damage_entity = entity_handle;
+  p.damage_normal = dir;
+}
+
+/// CPhysical::AddCollisionRecord: updates both entities' bHasCollided, last
+/// time (explicit timer ms), and records up to 6 other handles when
+/// bUseCollisionRecords.  Vehicle alarm state side effect and Treadable hook
+/// are deferred subclass/external hooks.
+pub fn physical_add_collision_record(
+  &p: &Physical,
+  &other: &Entity,
+  other_handle: I32,
+  time_ms: N32,
+) -> Bool {
+  p.entity.has_collided = true;
+  other.has_collided = true;
+  p.last_time_collided = time_ms;
+  if p.entity.use_collision_records {
+    let i = 0;
+    while i < p.collision_records_count {
+      if p.collision_records.get(i).assume() == other_handle {
+        return false;
+      }
+      i += 1;
+    }
+    if p.collision_records_count < PHYSICAL_MAX_COLLISIONRECORDS {
+      p.collision_records.at(p.collision_records_count).assume().* = other_handle;
+      p.collision_records_count += 1;
+      return true;
+    }
+  }
+  false
+}
+
+/// CPhysical::AddCollisionRecord_Treadable: empty body in reference.
+pub fn physical_add_collision_record_treadable(&p: &Physical, &other: &Entity) -> Bool {
+  let _ = p;
+  let _ = other;
+  true
+}
+
+/// CPhysical::GetHasCollidedWith(ent).
+pub fn physical_get_has_collided_with(&p: &Physical, ent_handle: I32) -> Bool {
+  if p.entity.use_collision_records {
+    let i = 0;
+    while i < p.collision_records_count {
+      if p.collision_records.get(i).assume() == ent_handle { return true; }
+      i += 1;
+    }
+  }
+  false
+}
+
+/// CPhysical::RemoveRefsToEntity: compaction removes all occurrences.
+pub fn physical_remove_refs_to_entity(&p: &Physical, ent_handle: I32) {
+  let i: N32 = 0;
+  while i < p.collision_records_count {
+    if p.collision_records.get(i).assume() == ent_handle {
+      let j = i;
+      while j < p.collision_records_count - 1 {
+        let nxt = p.collision_records.get(j + 1).assume();
+        p.collision_records.at(j).assume().* = nxt;
+        j += 1;
+      }
+      p.collision_records_count -= 1;
+    } else {
+      i += 1;
+    }
+  }
+}
+
+/// CPhysical::PlacePhysicalRelativeToOtherPhysical (world Remove/Add and
+/// UpdateRwFrame external; pure transform/speed placement ported).
+pub fn physical_place_relative_to_other(
+  &other: &Physical,
+  &phys: &Physical,
+  local_pos: Vec3,
+  time_step: F32,
+) {
+  let world_pos = mat4_transform_point(&other.entity.placeable.matrix, local_pos);
+  let step = 0.9 * time_step;
+  let pos = vec3_add(vec3_scale(other.move_speed, step), world_pos);
+  phys.entity.placeable.matrix = other.entity.placeable.matrix;
+  let m = phys.entity.placeable.matrix;
+  phys.entity.placeable.matrix = Mat4({
+    right: m.right, forward: m.forward, up: m.up, pos,
+  });
+  phys.move_speed = other.move_speed;
+}
+
+// ---------------------------------------------------------------------------
+// Springs (Physical.cpp)
+// ---------------------------------------------------------------------------
+
+/// CPhysical::ApplySpringCollision(springConst, springDir, point, springRatio,
+/// bias).
+pub fn physical_apply_spring_collision(
+  &p: &Physical,
+  spring_const: F32,
+  spring_dir: Vec3,
+  point: Vec3,
+  spring_ratio: F32,
+  bias: F32,
+  time_step: F32,
+) -> Bool {
+  let compression = 1.0 - spring_ratio;
+  if compression > 0.0 {
+    let step = min_f32(time_step, 3.0);
+    let impulse = -GRAVITY * p.mass * step * spring_const * compression * bias * 2.0;
+    let f = vec3_scale(spring_dir, impulse);
+    physical_apply_move_force(&p, f);
+    physical_apply_turn_force(&p, f, point);
+  }
+  true
+}
+
+/// CPhysical::ApplySpringCollisionAlt: forceDir is flipped when aligned with
+/// springDir and multiplied 0.75 when is_heavy.  `force_dir` is updated in
+/// place like the C++ reference.
+pub fn physical_apply_spring_collision_alt(
+  &p: &Physical,
+  spring_const: F32,
+  spring_dir: Vec3,
+  point: Vec3,
+  spring_ratio: F32,
+  bias: F32,
+  &force_dir: &Vec3,
+  time_step: F32,
+) -> Bool {
+  let compression = 1.0 - spring_ratio;
+  if compression > 0.0 {
+    let mut_fd = vec3(force_dir.x, force_dir.y, force_dir.z);
+    if vec3_dot(spring_dir, mut_fd) > 0.0 {
+      mut_fd = vec3(-mut_fd.x, -mut_fd.y, -mut_fd.z);
+      force_dir.x = mut_fd.x;
+      force_dir.y = mut_fd.y;
+      force_dir.z = mut_fd.z;
+    }
+    let step = min_f32(time_step, 3.0);
+    let mut_impulse = GRAVITY * p.mass * step * spring_const * compression * bias * 2.0;
+    if p.is_heavy { mut_impulse = mut_impulse * 0.75; }
+    let f = vec3_scale(mut_fd, mut_impulse);
+    physical_apply_move_force(&p, f);
+    physical_apply_turn_force(&p, f, point);
+  }
+  true
+}
+
+/// CPhysical::ApplySpringDampening.
+pub fn physical_apply_spring_dampening(
+  &p: &Physical,
+  damping: F32,
+  spring_dir: Vec3,
+  point: Vec3,
+  speed: Vec3,
+  time_step: F32,
+) -> Bool {
+  let speed_a = vec3_dot(speed, spring_dir);
+  let speed_b = vec3_dot(physical_get_speed(&p, point), spring_dir);
+  if speed_b == 0.0 { return true; }
+  let step = min_f32(time_step, 3.0);
+  let mut_impulse = -damping * (speed_a + speed_b) / 2.0 * p.mass * step * 0.53;
+  if p.is_heavy { mut_impulse = mut_impulse * 2.0; }
+  let a_raw = p.turn_mass / ((vec3_length_sq(point) + 1.0) * 2.0 * p.mass);
+  let a = min_f32(a_raw, 1.0);
+  let b = abs_f32(mut_impulse / (speed_b * p.mass));
+  if a < b { mut_impulse = mut_impulse * (a / b); }
+  let f = vec3_scale(spring_dir, mut_impulse);
+  physical_apply_move_force(&p, f);
+  physical_apply_turn_force(&p, f, point);
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Collision / friction responses (Physical.cpp)
+// ---------------------------------------------------------------------------
+
+/// Hooks replacing subclass fields/globals read by ApplyCollision(CPhysical*B):
+///  - a_is_player/b_is_player: CPed::IsPlayer()
+///  - a_ped_follow_path: CPed::GetPedState()==PED_FOLLOW_PATH
+///  - a_ped_on_b_surface/b_ped_on_a_surface: m_pCurrentPhysSurface checks
+///  - a_object_uproot_limit/b_object_uproot_limit: CObject::m_fUprootLimit
+///  - a_is_bicycle? not used here except object/friction
+///  - no_more_collision_torque: CWorld::bNoMoreCollisionTorque
+/// Side effects (CGlass, particles, CStats, DMAudio, vehicle alarm) are
+/// deferred external hooks and do not change the ported force math.
+pub struct* PhysicalPairHooks(pub {
+  a_is_player: Bool,
+  b_is_player: Bool,
+  a_ped_follow_path: Bool,
+  a_ped_on_b_surface: Bool,
+  b_ped_on_a_surface: Bool,
+  a_object_uproot_limit: F32,
+  b_object_uproot_limit: F32,
+  no_more_collision_torque: Bool,
+});
+
+pub fn physical_pair_hooks_default() -> PhysicalPairHooks {
+  PhysicalPairHooks({
+    a_is_player: false,
+    b_is_player: false,
+    a_ped_follow_path: false,
+    a_ped_on_b_surface: false,
+    b_ped_on_a_surface: false,
+    a_object_uproot_limit: 0.0,
+    b_object_uproot_limit: 0.0,
+    no_more_collision_torque: false,
+  })
+}
+
+pub struct* CollisionImpulseResult(pub {
+  hit: Bool,
+  impulse_a: F32,
+  impulse_b: F32,
+});
+
+/// CPhysical::ApplyCollision(CColPoint&, float& impulse): single body against
+/// static/unmodelled surface.  Returns (hit, impulse).
+pub fn physical_apply_collision_point(
+  &p: &Physical,
+  &col: &ColPoint,
+  no_more_collision_torque: Bool,
+  time_step: F32,
+) -> (Bool, F32) {
+  let normal = col.normal;
+  if p.entity.ped_physics {
+    let speed = vec3_dot(p.move_speed, normal);
+    if speed < 0.0 {
+      let impulse = -speed * p.mass;
+      physical_apply_move_force(&p, vec3_scale(normal, impulse));
+      return (true, impulse);
+    }
+  } else {
+    let pointpos = vec3_sub(col.point, entity_position(&p.entity));
+    let speed = vec3_dot(physical_get_speed(&p, pointpos), normal);
+    if speed < 0.0 {
+      let mass = physical_get_mass(&p, pointpos, normal);
+      let impulse = -(p.elasticity + 1.0) * speed * mass;
+      let mut_f = vec3_scale(normal, impulse);
+      if entity_is_vehicle(&p.entity) {
+        mut_f.x = mut_f.x * 1.4;
+        mut_f.y = mut_f.y * 1.4;
+        if normal.z < 0.7 { mut_f.z = mut_f.z * 0.3; }
+      }
+      if !p.infinite_mass {
+        physical_apply_move_force(&p, mut_f);
+        if !entity_is_vehicle(&p.entity) or !no_more_collision_torque {
+          physical_apply_turn_force(&p, mut_f, pointpos);
+        }
+      }
+      return (true, impulse);
+    }
+  }
+  (false, 0.0)
+}
+
+/// CPhysical::ApplyCollision(CPhysical *B, CColPoint&, float& impulseA,
+/// float& impulseB): faithful two-body collision response with hook-provided
+/// subclass state.  Returns impulse pair record.
+pub fn physical_apply_collision_pair(
+  &a: &Physical,
+  &b: &Physical,
+  &col: &ColPoint,
+  &hooks: &PhysicalPairHooks,
+  time_step: F32,
+) -> CollisionImpulseResult {
+  let normal = col.normal;
+  let mut_impulse_a: F32 = -1.0;
+  let mut_impulse_b: F32 = -1.0;
+  let mut_e_a: F32 = 0.0;
+  let mut_e_b: F32 = 0.0;
+  let mut_foo = false;
+  let mut_ispedcontact_a = false;
+  let mut_ispedcontact_b = false;
+
+  let mut_mass_factor_a = 0.0;
+  if b.entity.ped_physics {
+    mut_mass_factor_a = 10.0;
+    if entity_is_ped(&b.entity) and hooks.b_ped_on_a_surface {
+      mut_ispedcontact_a = true;
+    }
+  } else {
+    mut_mass_factor_a = if a.is_heavy { 2.0 } else { 1.0 };
+  }
+
+  let mut_mass_factor_b = 0.0;
+  if a.entity.ped_physics {
+    if entity_is_ped(&a.entity) and hooks.a_is_player and entity_is_vehicle(&b.entity)
+      and (entity_get_status(&b.entity) == STATUS_ABANDONED
+        or entity_get_status(&b.entity) == STATUS_SIMPLE
+        or a.entity.has_hit_wall) {
+      let denom_base = max_f32(b.mass - 2000.0, 0.0) / 5000.0 + 1.0;
+      mut_mass_factor_b = 1.0 / denom_base;
+    } else {
+      mut_mass_factor_b = 10.0;
+    }
+    if entity_is_ped(&a.entity) and hooks.a_ped_on_b_surface {
+      mut_ispedcontact_b = true;
+    }
+  } else {
+    mut_mass_factor_b = if b.is_heavy { 2.0 } else { 1.0 };
+  }
+
+  if b.infinite_mass and !b.flag_a08 {
+    mut_ispedcontact_b = false;
+    mut_foo = true;
+  }
+
+  let mut_speed_a: F32 = 0.0;
+  let mut_speed_b: F32 = 0.0;
+
+  if entity_get_is_static(&b.entity) and !mut_foo {
+    if a.entity.ped_physics {
+      mut_speed_a = vec3_dot(a.move_speed, normal);
+      if mut_speed_a < 0.0 {
+        if entity_is_object(&b.entity) {
+          mut_impulse_a = -mut_speed_a * a.mass;
+          mut_impulse_b = mut_impulse_a;
+          if mut_impulse_a > hooks.b_object_uproot_limit {
+            if !b.infinite_mass {
+              // C++: B->SetIsStatic(false) + glass/stats/particle hooks.
+              entity_set_is_static(&b.entity, false);
+            }
+          } else {
+            if !a.infinite_mass {
+              let f = vec3_scale(normal, (1.0 + a.elasticity) * mut_impulse_a);
+              physical_apply_move_force(&a, f);
+            }
+            return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+          }
+        } else {
+          if !b.infinite_mass {
+            entity_set_is_static(&b.entity, false);
+          }
+        }
+        if b.infinite_mass {
+          mut_impulse_a = -mut_speed_a * a.mass;
+          mut_impulse_b = 0.0;
+          if !a.infinite_mass {
+            let f = vec3_scale(normal, (1.0 + a.elasticity) * mut_impulse_a);
+            physical_apply_move_force(&a, f);
+          }
+          return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+        }
+      }
+    } else {
+      let pointpos_a = vec3_sub(col.point, entity_position(&a.entity));
+      mut_speed_a = vec3_dot(physical_get_speed(&a, pointpos_a), normal);
+      if mut_speed_a < 0.0 {
+        if entity_is_object(&b.entity) {
+          mut_e_a = if a.entity.has_hit_wall { -1.0 } else { -(1.0 + a.elasticity) };
+          mut_impulse_a = mut_e_a * mut_speed_a * physical_get_mass(&a, pointpos_a, normal);
+          mut_impulse_b = mut_impulse_a;
+          // C++ ObjectDamage/glass/particle side effects deferred.
+          if (mut_impulse_a > hooks.b_object_uproot_limit or a.entity.is_stuck)
+            and !b.infinite_mass {
+            entity_set_is_static(&b.entity, false);
+            if !a.infinite_mass {
+              let mut_f = vec3_scale(normal, mut_impulse_a);
+              if entity_is_vehicle(&a.entity) and normal.z < 0.7 {
+                mut_f.z = mut_f.z * 0.3;
+              }
+              physical_apply_move_force(&a, mut_f);
+              if !entity_is_vehicle(&a.entity) or !hooks.no_more_collision_torque {
+                physical_apply_turn_force(&a, mut_f, pointpos_a);
+              }
+            }
+            return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+          } else {
+            if !b.infinite_mass {
+              // B destroyed/static cleared side effect path in reference falls
+              // through to generic force response below.
+              entity_set_is_static(&b.entity, false);
+            }
+          }
+          if !a.infinite_mass {
+            let mut_f = vec3_scale(normal, mut_impulse_a);
+            if entity_is_vehicle(&a.entity) and normal.z < 0.7 {
+              mut_f.z = mut_f.z * 0.3;
+            }
+            physical_apply_move_force(&a, mut_f);
+            if !entity_is_vehicle(&a.entity) or !hooks.no_more_collision_torque {
+              physical_apply_turn_force(&a, mut_f, pointpos_a);
+            }
+          }
+          return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+        } else {
+          if !b.infinite_mass {
+            entity_set_is_static(&b.entity, false);
+          }
+        }
+        if b.infinite_mass {
+          mut_impulse_a = -mut_speed_a * a.mass;
+          mut_impulse_b = 0.0;
+          if !a.infinite_mass {
+            let f = vec3_scale(normal, (1.0 + a.elasticity) * mut_impulse_a);
+            physical_apply_move_force(&a, f);
+          }
+          return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+        }
+      }
+    }
+    if entity_get_is_static(&b.entity) {
+      return CollisionImpulseResult({ hit: false, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+    }
+    // C++: if(!B->bInfiniteMass && !B->bIsStaticWaitingForCollision)
+    // B->AddToMovingList(); world moving list hook deferred to caller.
+  }
+
+  // B is not static.
+  if a.entity.ped_physics and b.entity.ped_physics {
+    mut_speed_a = vec3_dot(a.move_speed, normal);
+    mut_speed_b = vec3_dot(b.move_speed, normal);
+    let mut_affect_b = false;
+    let ma = a.mass;
+    let mb = b.mass;
+    let mut_speed_sum = 0.0;
+    if hooks.a_ped_follow_path {
+      mut_affect_b = true;
+      mut_speed_sum = (2.0 * ma * mut_speed_a + mb * mut_speed_b) / (2.0 * ma + mb);
+    } else {
+      mut_speed_sum = max_f32(mut_speed_b, 0.0);
+    }
+    if mut_speed_a < mut_speed_sum {
+      if a.entity.has_hit_wall {
+        mut_e_a = mut_speed_sum;
+      } else {
+        mut_e_a = mut_speed_sum - (mut_speed_a - mut_speed_sum)
+          * (a.elasticity + b.elasticity) / 2.0;
+      }
+      mut_impulse_a = (mut_e_a - mut_speed_a) * ma;
+      if !a.infinite_mass {
+        physical_apply_move_force(&a, vec3_scale(normal, mut_impulse_a));
+      }
+      if mut_affect_b and mut_speed_b < mut_speed_sum {
+        if b.entity.has_hit_wall {
+          mut_e_b = mut_speed_sum;
+        } else {
+          mut_e_b = mut_speed_sum - (mut_speed_b - mut_speed_sum)
+            * (a.elasticity + b.elasticity) / 2.0;
+        }
+        mut_impulse_b = -(mut_e_b - mut_speed_b) * mb;
+        if !b.infinite_mass {
+          physical_apply_move_force(&b, vec3_scale(normal, -mut_impulse_b));
+        }
+      }
+      return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+    }
+    return CollisionImpulseResult({ hit: false, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+  }
+  if a.entity.ped_physics {
+    let pointpos_b = vec3_sub(col.point, entity_position(&b.entity));
+    mut_speed_a = vec3_dot(a.move_speed, normal);
+    mut_speed_b = vec3_dot(physical_get_speed(&b, pointpos_b), normal);
+    let ma = a.mass * mut_mass_factor_a;
+    let mb = physical_get_mass_tweak(&b, pointpos_b, normal, mut_mass_factor_b);
+    let mut_speed_sum = 0.0;
+    if mut_foo {
+      mut_speed_sum = mut_speed_b;
+    } else {
+      mut_speed_sum = (mb * mut_speed_b + ma * mut_speed_a) / (ma + mb);
+    }
+    if mut_speed_a < mut_speed_sum {
+      if a.entity.has_hit_wall {
+        mut_e_a = mut_speed_sum;
+      } else {
+        mut_e_a = mut_speed_sum - (mut_speed_a - mut_speed_sum)
+          * (a.elasticity + b.elasticity) / 2.0;
+      }
+      if b.entity.has_hit_wall {
+        mut_e_b = mut_speed_sum;
+      } else {
+        mut_e_b = mut_speed_sum - (mut_speed_b - mut_speed_sum)
+          * (a.elasticity + b.elasticity) / 2.0;
+      }
+      mut_impulse_a = (mut_e_a - mut_speed_a) * ma;
+      mut_impulse_b = -(mut_e_b - mut_speed_b) * mb;
+      let fa0 = vec3_scale(normal, mut_impulse_a / mut_mass_factor_a);
+      let fb0 = vec3_scale(normal, -mut_impulse_b / mut_mass_factor_b);
+      let mut_fa = fa0;
+      if !a.infinite_mass {
+        if mut_fa.z < 0.0 { mut_fa.z = 0.0; }
+        if mut_ispedcontact_b {
+          mut_fa.x = mut_fa.x * 2.0;
+          mut_fa.y = mut_fa.y * 2.0;
+        }
+        physical_apply_move_force(&a, mut_fa);
+      }
+      if !b.infinite_mass and !mut_ispedcontact_b {
+        physical_apply_move_force(&b, fb0);
+        physical_apply_turn_force(&b, fb0, pointpos_b);
+      }
+      return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+    }
+    return CollisionImpulseResult({ hit: false, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+  }
+  if b.entity.ped_physics {
+    let pointpos_a = vec3_sub(col.point, entity_position(&a.entity));
+    mut_speed_a = vec3_dot(physical_get_speed(&a, pointpos_a), normal);
+    mut_speed_b = vec3_dot(b.move_speed, normal);
+    let ma = physical_get_mass_tweak(&a, pointpos_a, normal, mut_mass_factor_a);
+    let mb = b.mass * mut_mass_factor_b;
+    let speed_sum = (mb * mut_speed_b + ma * mut_speed_a) / (ma + mb);
+    if mut_speed_a < speed_sum {
+      if a.entity.has_hit_wall {
+        mut_e_a = speed_sum;
+      } else {
+        mut_e_a = speed_sum - (mut_speed_a - speed_sum)
+          * (a.elasticity + b.elasticity) / 2.0;
+      }
+      if b.entity.has_hit_wall {
+        mut_e_b = speed_sum;
+      } else {
+        mut_e_b = speed_sum - (mut_speed_b - speed_sum)
+          * (a.elasticity + b.elasticity) / 2.0;
+      }
+      mut_impulse_a = (mut_e_a - mut_speed_a) * ma;
+      mut_impulse_b = -(mut_e_b - mut_speed_b) * mb;
+      let mut_fa = vec3_scale(normal, mut_impulse_a / mut_mass_factor_a);
+      let mut_fb = vec3_scale(normal, -mut_impulse_b / mut_mass_factor_b);
+      if !a.infinite_mass and !mut_ispedcontact_a {
+        if mut_fa.z < 0.0 { mut_fa.z = 0.0; }
+        physical_apply_move_force(&a, mut_fa);
+        physical_apply_turn_force(&a, mut_fa, pointpos_a);
+      }
+      if !b.infinite_mass {
+        if mut_fb.z < 0.0 {
+          mut_fb.z = 0.0;
+          if abs_f32(mut_speed_a) < 0.01 { mut_fb = vec3_scale(mut_fb, 0.5); }
+        }
+        if mut_ispedcontact_a {
+          mut_fb.x = mut_fb.x * 2.0;
+          mut_fb.y = mut_fb.y * 2.0;
+        }
+        physical_apply_move_force(&b, mut_fb);
+      }
+      return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+    }
+    return CollisionImpulseResult({ hit: false, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+  }
+  let mut_pointpos_a = vec3_sub(col.point, entity_position(&a.entity));
+  let mut_pointpos_b = vec3_sub(col.point, entity_position(&b.entity));
+  mut_speed_a = vec3_dot(physical_get_speed(&a, mut_pointpos_a), normal);
+  mut_speed_b = vec3_dot(physical_get_speed(&b, mut_pointpos_b), normal);
+  let ma = physical_get_mass_tweak(&a, mut_pointpos_a, normal, mut_mass_factor_a);
+  let mb = physical_get_mass_tweak(&b, mut_pointpos_b, normal, mut_mass_factor_b);
+  let speed_sum = (mb * mut_speed_b + ma * mut_speed_a) / (ma + mb);
+  if mut_speed_a < speed_sum {
+    if a.entity.has_hit_wall {
+      mut_e_a = speed_sum;
+    } else {
+      mut_e_a = speed_sum - (mut_speed_a - speed_sum)
+        * (a.elasticity + b.elasticity) / 2.0;
+    }
+    if b.entity.has_hit_wall {
+      mut_e_b = speed_sum;
+    } else {
+      mut_e_b = speed_sum - (mut_speed_b - speed_sum)
+        * (a.elasticity + b.elasticity) / 2.0;
+    }
+    mut_impulse_a = (mut_e_a - mut_speed_a) * ma;
+    mut_impulse_b = -(mut_e_b - mut_speed_b) * mb;
+    let mut_fa = vec3_scale(normal, mut_impulse_a / mut_mass_factor_a);
+    let mut_fb = vec3_scale(normal, -mut_impulse_b / mut_mass_factor_b);
+    if entity_is_vehicle(&a.entity) and !a.entity.has_hit_wall {
+      mut_fa.x = mut_fa.x * 1.4;
+      mut_fa.y = mut_fa.y * 1.4;
+      if normal.z < 0.7 { mut_fa.z = mut_fa.z * 0.3; }
+      if entity_get_status(&a.entity) == STATUS_PLAYER {
+        mut_pointpos_a = vec3_scale(mut_pointpos_a, 0.8);
+      }
+      if hooks.no_more_collision_torque {
+        physical_apply_friction_move_force(&a, vec3_scale(mut_fa, -0.3));
+        physical_apply_friction_turn_force(&a, vec3_scale(mut_fa, -0.3), mut_pointpos_a);
+      }
+    }
+    if entity_is_vehicle(&b.entity) and !b.entity.has_hit_wall {
+      mut_fb.x = mut_fb.x * 1.4;
+      mut_fb.y = mut_fb.y * 1.4;
+      if -normal.z < 0.7 { mut_fb.z = mut_fb.z * 0.3; }
+      if entity_get_status(&b.entity) == STATUS_PLAYER {
+        mut_pointpos_b = vec3_scale(mut_pointpos_b, 0.8);
+      }
+      if hooks.no_more_collision_torque {
+        physical_apply_friction_move_force(&b, vec3_scale(mut_fb, -0.3));
+        physical_apply_friction_turn_force(&b, vec3_scale(mut_fb, -0.3), mut_pointpos_b);
+      }
+    }
+    if !a.infinite_mass {
+      physical_apply_move_force(&a, mut_fa);
+      physical_apply_turn_force(&a, mut_fa, mut_pointpos_a);
+    }
+    if !b.infinite_mass {
+      if b.entity.is_in_safe_position {
+        physical_unset_is_in_safe_position(&b, time_step);
+      }
+      physical_apply_move_force(&b, mut_fb);
+      physical_apply_turn_force(&b, mut_fb, mut_pointpos_b);
+    }
+    return CollisionImpulseResult({ hit: true, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b });
+  }
+  CollisionImpulseResult({ hit: false, impulse_a: mut_impulse_a, impulse_b: mut_impulse_b })
+}
+
+pub struct* AltCollisionResult(pub {
+  hit: Bool,
+  impulse: F32,
+  move_speed: Vec3,
+  turn_speed: Vec3,
+});
+
+/// CPhysical::ApplyCollisionAlt(B, colpoint, impulse, moveSpeed, turnSpeed):
+/// returns accumulated move/turn speed deltas (caller averages numResponses).
+/// Subclass type flags (is_bike, is_boat, b_is_building, b_infinite_mass) are
+/// explicit; beachball counter/object hooks deferred side effects.
+pub fn physical_apply_collision_alt(
+  &p: &Physical,
+  &col: &ColPoint,
+  is_bike: Bool,
+  is_boat: Bool,
+  b_is_building: Bool,
+  b_infinite_mass: Bool,
+  time_step: F32,
+) -> AltCollisionResult {
+  let normal = col.normal;
+  let mut_impulse: F32 = -1.0;
+  let mut_move = vec3(0.0, 0.0, 0.0);
+  let mut_turn = vec3(0.0, 0.0, 0.0);
+  if p.entity.ped_physics {
+    let normal_speed = vec3_dot(p.move_speed, normal);
+    if normal_speed < 0.0 {
+      mut_impulse = -normal_speed * p.mass;
+      physical_apply_move_force(&p, vec3_scale(normal, mut_impulse));
+      return AltCollisionResult({ hit: true, impulse: mut_impulse, move_speed: mut_move, turn_speed: mut_turn });
+    }
+  } else {
+    let pointpos = vec3_sub(col.point, entity_position(&p.entity));
+    let speed = physical_get_speed(&p, pointpos);
+    let normal_speed = vec3_dot(speed, normal);
+    if normal_speed < 0.0 {
+      let mut_elasticity_type: I32 = +0;
+      let mass = physical_get_mass(&p, pointpos, normal);
+      let mut_min_speed = GRAVITY * time_step;
+      if entity_is_object(&p.entity) {
+        mut_elasticity_type = +1;
+      } else {
+        if entity_is_vehicle(&p.entity) and !p.is_in_water {
+          if is_bike and (entity_get_status(&p.entity) == STATUS_ABANDONED
+            or entity_get_status(&p.entity) == STATUS_SIMPLE) {
+            mut_min_speed = mut_min_speed * 1.3;
+            mut_elasticity_type = +3;
+          } else {
+            if is_boat {
+              mut_min_speed = mut_min_speed * 1.2;
+              mut_elasticity_type = +4;
+            } else {
+              if p.entity.placeable.matrix.up.z < -0.3 {
+                mut_min_speed = mut_min_speed * 1.1;
+                mut_elasticity_type = +2;
+              }
+            }
+          }
+        }
+      }
+      let slow_x = abs_f32(p.move_speed.x) < mut_min_speed;
+      let slow_y = abs_f32(p.move_speed.y) < mut_min_speed;
+      let slow_z = abs_f32(p.move_speed.z) < mut_min_speed * 2.0;
+      if mut_elasticity_type == +1 and !p.entity.has_contacted and slow_x and slow_y and slow_z {
+        mut_impulse = -0.98 * normal_speed * mass;
+      }
+      if mut_elasticity_type == +3 and slow_x and slow_y and slow_z {
+        mut_impulse = -0.8 * normal_speed * mass;
+      } else {
+        if mut_elasticity_type == +2 and slow_x and slow_y and slow_z {
+          mut_impulse = -0.92 * normal_speed * mass;
+        } else {
+          if mut_elasticity_type == +4 and slow_x and slow_y and slow_z {
+            mut_impulse = -0.8 * normal_speed * mass;
+          } else {
+            if entity_is_vehicle(&p.entity) and is_boat
+              and (col.surface_b == SURFACE_WOOD_SOLID or normal.z < 0.5) {
+              mut_impulse = -(2.0 * p.elasticity + 1.0) * normal_speed * mass;
+            } else {
+              mut_impulse = -(p.elasticity + 1.0) * normal_speed * mass;
+            }
+          }
+        }
+      }
+
+      let mut_v_impulse = vec3_scale(normal, mut_impulse);
+      if entity_is_vehicle(&p.entity) {
+        if !p.entity.has_hit_wall
+          or !(vec3_length_sq(p.move_speed) > 0.1
+            or !(b_is_building or b_infinite_mass)) {
+          mut_move = vec3_add(mut_move, vec3_scale(mut_v_impulse, 1.2 / p.mass));
+        } else {
+          mut_move = vec3_add(mut_move, vec3_scale(mut_v_impulse, 1.0 / p.mass));
+        }
+        mut_v_impulse = vec3_scale(mut_v_impulse, 0.8);
+      } else {
+        mut_move = vec3_add(mut_move, vec3_scale(mut_v_impulse, 1.0 / p.mass));
+      }
+      let com = mat4_multiply3x3(&p.entity.placeable.matrix, p.centre_of_mass);
+      let turnimpulse = vec3_cross(vec3_sub(pointpos, com), mut_v_impulse);
+      mut_turn = vec3_add(mut_turn, vec3_scale(turnimpulse, 1.0 / p.turn_mass));
+      return AltCollisionResult({ hit: true, impulse: mut_impulse, move_speed: mut_move, turn_speed: mut_turn });
+    }
+  }
+  AltCollisionResult({ hit: false, impulse: mut_impulse, move_speed: mut_move, turn_speed: mut_turn })
+}
+
+/// CPhysical::ApplyFriction(float adhesiveLimit, CColPoint& colpoint).
+pub fn physical_apply_friction_point(
+  &p: &Physical,
+  adhesive_limit: F32,
+  &col: &ColPoint,
+  time_step: F32,
+) -> Bool {
+  let normal = col.normal;
+  if p.entity.ped_physics {
+    let normal_speed = vec3_dot(p.move_speed, normal);
+    let v_other_speed = vec3_sub(p.move_speed, vec3_scale(normal, normal_speed));
+    let f_other_speed = vec3_length(v_other_speed);
+    if f_other_speed > 0.0 {
+      let friction_dir = vec3_normalize_local(v_other_speed);
+      let mut_f_impulse = -f_other_speed;
+      let impulse_limit = adhesive_limit * time_step / p.mass;
+      if mut_f_impulse < -impulse_limit { mut_f_impulse = -impulse_limit; }
+      let v_impulse = vec3_scale(friction_dir, mut_f_impulse);
+      // Reference: m_vecMoveFriction += CVector(vImpulse.x, vImpulse.y, 0.0f)
+      p.move_friction = vec3_add(p.move_friction, vec3(v_impulse.x, v_impulse.y, 0.0));
+      return true;
+    }
+  } else {
+    let pointpos = vec3_sub(col.point, entity_position(&p.entity));
+    let speed = physical_get_speed(&p, pointpos);
+    let normal_speed = vec3_dot(speed, normal);
+    let v_other_speed = vec3_sub(speed, vec3_scale(normal, normal_speed));
+    let f_other_speed = vec3_length(v_other_speed);
+    if f_other_speed > 0.0 {
+      let friction_dir = vec3_normalize_local(v_other_speed);
+      let mut_f_impulse = -f_other_speed * p.mass;
+      let impulse_limit = adhesive_limit * time_step * 1.5;
+      if mut_f_impulse < -impulse_limit { mut_f_impulse = -impulse_limit; }
+      let f = vec3_scale(friction_dir, mut_f_impulse);
+      physical_apply_friction_move_force(&p, f);
+      physical_apply_friction_turn_force(&p, f, pointpos);
+      // Spark particle side effect: reference tests fOtherSpeed > 0.1,
+      // surfaceB not grass/mud, adhesionGroup(surfaceA)==ADHESIVE_HARD.
+      // Deferred particle hook; adhesion math retained when particles land.
+      let _ = f_other_speed > 0.1
+        and col.surface_b != SURFACE_GRASS
+        and col.surface_b != SURFACE_MUD_DRY
+        and surface_table_get_adhesion_group(col.surface_a) == ADHESIVE_HARD;
+      return true;
+    }
+  }
+  false
+}
+
+fn vec3_normalize_local(v: Vec3) -> Vec3 {
+  // CVector::Normalise: if sq > 0 scale by recip sqrt else x=1.
+  let sq = vec3_length_sq(v);
+  if sq > 0.0 {
+    let inv = 1.0 / sq.sqrt();
+    vec3(v.x * inv, v.y * inv, v.z * inv)
+  } else {
+    vec3(1.0, v.y, v.z)
+  }
+}
+
+/// CPhysical::ApplyFriction(CPhysical *B, adhesiveLimit, CColPoint&).
+pub fn physical_apply_friction_pair(
+  &a: &Physical,
+  &b: &Physical,
+  adhesive_limit: F32,
+  &col: &ColPoint,
+  time_step: F32,
+) -> Bool {
+  let normal = col.normal;
+  if a.entity.ped_physics and b.entity.ped_physics {
+    let normal_a = vec3_dot(a.move_speed, normal);
+    let normal_b = vec3_dot(b.move_speed, normal);
+    let v_other_a = vec3_sub(a.move_speed, vec3_scale(normal, normal_a));
+    let v_other_b = vec3_sub(b.move_speed, vec3_scale(normal, normal_b));
+    let f_other_a = vec3_length(v_other_a);
+    let f_other_b = vec3_length(v_other_b);
+    let friction_dir = vec3_normalize_local(v_other_a);
+    let speed_sum = (b.mass * f_other_b + a.mass * f_other_a) / (b.mass + a.mass);
+    if f_other_a > speed_sum {
+      let mut_impulse_a = (speed_sum - f_other_a) * a.mass;
+      let mut_impulse_b = (speed_sum - f_other_b) * b.mass;
+      let impulse_limit = adhesive_limit * time_step;
+      if mut_impulse_a < -impulse_limit { mut_impulse_a = -impulse_limit; }
+      if mut_impulse_b > impulse_limit { mut_impulse_b = impulse_limit; }
+      physical_apply_friction_move_force(&a, vec3_scale(friction_dir, mut_impulse_a));
+      physical_apply_friction_move_force(&b, vec3_scale(friction_dir, mut_impulse_b));
+      return true;
+    }
+    return false;
+  }
+  if a.entity.ped_physics {
+    if entity_is_vehicle(&b.entity) { return false; }
+    let pointpos_b = vec3_sub(col.point, entity_position(&b.entity));
+    let speed_b = physical_get_speed(&b, pointpos_b);
+    let normal_a = vec3_dot(a.move_speed, normal);
+    let normal_b = vec3_dot(speed_b, normal);
+    let v_other_a = vec3_sub(a.move_speed, vec3_scale(normal, normal_a));
+    let v_other_b = vec3_sub(speed_b, vec3_scale(normal, normal_b));
+    let f_other_a = vec3_length(v_other_a);
+    let f_other_b = vec3_length(v_other_b);
+    let friction_dir = vec3_normalize_local(v_other_a);
+    let mass_b = physical_get_mass(&b, pointpos_b, friction_dir);
+    let speed_sum = (mass_b * f_other_b + a.mass * f_other_a) / (mass_b + a.mass);
+    if f_other_a > speed_sum {
+      let mut_impulse_a = (speed_sum - f_other_a) * a.mass;
+      let mut_impulse_b = (speed_sum - f_other_b) * mass_b;
+      let impulse_limit = adhesive_limit * time_step;
+      if mut_impulse_a < -impulse_limit { mut_impulse_a = -impulse_limit; }
+      if mut_impulse_b > impulse_limit { mut_impulse_b = impulse_limit; }
+      physical_apply_friction_move_force(&a, vec3_scale(friction_dir, mut_impulse_a));
+      physical_apply_friction_move_force(&b, vec3_scale(friction_dir, mut_impulse_b));
+      physical_apply_friction_turn_force(&b, vec3_scale(friction_dir, mut_impulse_b), pointpos_b);
+      return true;
+    }
+    return false;
+  }
+  if b.entity.ped_physics {
+    if entity_is_vehicle(&a.entity) { return false; }
+    let pointpos_a = vec3_sub(col.point, entity_position(&a.entity));
+    let speed_a = physical_get_speed(&a, pointpos_a);
+    let normal_a = vec3_dot(speed_a, normal);
+    let normal_b = vec3_dot(b.move_speed, normal);
+    let v_other_a = vec3_sub(speed_a, vec3_scale(normal, normal_a));
+    let v_other_b = vec3_sub(b.move_speed, vec3_scale(normal, normal_b));
+    let f_other_a = vec3_length(v_other_a);
+    let f_other_b = vec3_length(v_other_b);
+    let friction_dir = vec3_normalize_local(v_other_a);
+    let mass_a = physical_get_mass(&a, pointpos_a, friction_dir);
+    let speed_sum = (b.mass * f_other_b + mass_a * f_other_a) / (b.mass + mass_a);
+    if f_other_a > speed_sum {
+      let mut_impulse_a = (speed_sum - f_other_a) * mass_a;
+      let mut_impulse_b = (speed_sum - f_other_b) * b.mass;
+      let impulse_limit = adhesive_limit * time_step;
+      if mut_impulse_a < -impulse_limit { mut_impulse_a = -impulse_limit; }
+      if mut_impulse_b > impulse_limit { mut_impulse_b = impulse_limit; }
+      let fa = vec3_scale(friction_dir, mut_impulse_a);
+      physical_apply_friction_move_force(&a, fa);
+      physical_apply_friction_turn_force(&a, fa, pointpos_a);
+      physical_apply_friction_move_force(&b, vec3_scale(friction_dir, mut_impulse_b));
+      return true;
+    }
+    return false;
+  }
+  let pointpos_a = vec3_sub(col.point, entity_position(&a.entity));
+  let pointpos_b = vec3_sub(col.point, entity_position(&b.entity));
+  let speed_a = physical_get_speed(&a, pointpos_a);
+  let speed_b = physical_get_speed(&b, pointpos_b);
+  let normal_a = vec3_dot(speed_a, normal);
+  let normal_b = vec3_dot(speed_b, normal);
+  let v_other_a = vec3_sub(speed_a, vec3_scale(normal, normal_a));
+  let v_other_b = vec3_sub(speed_b, vec3_scale(normal, normal_b));
+  let f_other_a = vec3_length(v_other_a);
+  let f_other_b = vec3_length(v_other_b);
+  let friction_dir = vec3_normalize_local(v_other_a);
+  let mass_a = physical_get_mass(&a, pointpos_a, friction_dir);
+  let mass_b = physical_get_mass(&b, pointpos_b, friction_dir);
+  let speed_sum = (mass_b * f_other_b + mass_a * f_other_a) / (mass_b + mass_a);
+  if f_other_a > speed_sum {
+    let mut_impulse_a = (speed_sum - f_other_a) * mass_a;
+    let mut_impulse_b = (speed_sum - f_other_b) * mass_b;
+    let impulse_limit = adhesive_limit * time_step;
+    if mut_impulse_a < -impulse_limit { mut_impulse_a = -impulse_limit; }
+    if mut_impulse_b > impulse_limit { mut_impulse_b = impulse_limit; }
+    let fa = vec3_scale(friction_dir, mut_impulse_a);
+    let fb = vec3_scale(friction_dir, mut_impulse_b);
+    physical_apply_friction_move_force(&a, fa);
+    physical_apply_friction_turn_force(&a, fa, pointpos_a);
+    physical_apply_friction_move_force(&b, fb);
+    physical_apply_friction_turn_force(&b, fb, pointpos_b);
+    return true;
+  }
+  false
+}
+
+/// Contact-list collision pass matching ProcessCollisionSectorList's core
+/// per-contact processing (bHasContacted dispatch, impulses, friction,
+/// STATUS_SIMPLE->STATUS_PHYSICS).  Sector scanning/scan codes, audio damage
+/// reporting and vehicle physics-switch callbacks are deferred subsystems.
+pub fn physical_process_collision_contacts(
+  &a: &Physical,
+  &b: &Physical,
+  &contacts: &Array[ColPoint],
+  &table: &SurfaceTable,
+  &hooks: &PhysicalPairHooks,
+  time_step: F32,
+) -> Bool {
+  let num_collisions = contacts.len();
+  if num_collisions == 0 { return false; }
+  if a.entity.has_contacted and b.entity.has_contacted {
+    let i = 0;
+    while i < num_collisions {
+      let col = contacts.get(i).assume();
+      let res = physical_apply_collision_pair(&a, &b, &col, &hooks, time_step);
+      if res.hit {
+        if res.impulse_a > a.damage_impulse {
+          physical_set_damaged_piece_record(&a, col.piece_a, res.impulse_a, +0, col.normal);
+        }
+        if res.impulse_b > b.damage_impulse {
+          physical_set_damaged_piece_record(&b, col.piece_b, res.impulse_b, +0, col.normal);
+        }
+        let adhesion = surface_table_get_adhesive_limit(&table, col.surface_a, col.surface_b) / (num_collisions as F32);
+        if physical_apply_friction_pair(&a, &b, adhesion, &col, time_step) {
+          a.entity.has_contacted = true;
+          b.entity.has_contacted = true;
+        }
+      }
+      i += 1;
+    }
+  } else {
+    if a.entity.has_contacted {
+      let saved_mf = a.move_friction;
+    let saved_tf = a.turn_friction;
+    a.move_friction = vec3(0.0, 0.0, 0.0);
+    a.turn_friction = vec3(0.0, 0.0, 0.0);
+    a.entity.has_contacted = false;
+    let i = 0;
+    while i < num_collisions {
+      let col = contacts.get(i).assume();
+      let res = physical_apply_collision_pair(&a, &b, &col, &hooks, time_step);
+      if res.hit {
+        if res.impulse_a > a.damage_impulse {
+          physical_set_damaged_piece_record(&a, col.piece_a, res.impulse_a, +0, col.normal);
+        }
+        if res.impulse_b > b.damage_impulse {
+          physical_set_damaged_piece_record(&b, col.piece_b, res.impulse_b, +0, col.normal);
+        }
+        let adhesion = surface_table_get_adhesive_limit(&table, col.surface_a, col.surface_b) / (num_collisions as F32);
+        if physical_apply_friction_pair(&a, &b, adhesion, &col, time_step) {
+          a.entity.has_contacted = true;
+          b.entity.has_contacted = true;
+        }
+      }
+      i += 1;
+    }
+    if !a.entity.has_contacted {
+      a.entity.has_contacted = true;
+      a.move_friction = saved_mf;
+      a.turn_friction = saved_tf;
+    }
+    } else {
+      if b.entity.has_contacted {
+        let saved_mf = b.move_friction;
+    let saved_tf = b.turn_friction;
+    b.move_friction = vec3(0.0, 0.0, 0.0);
+    b.turn_friction = vec3(0.0, 0.0, 0.0);
+    b.entity.has_contacted = false;
+    let i = 0;
+    while i < num_collisions {
+      let col = contacts.get(i).assume();
+      let res = physical_apply_collision_pair(&a, &b, &col, &hooks, time_step);
+      if res.hit {
+        if res.impulse_a > a.damage_impulse {
+          physical_set_damaged_piece_record(&a, col.piece_a, res.impulse_a, +0, col.normal);
+        }
+        if res.impulse_b > b.damage_impulse {
+          physical_set_damaged_piece_record(&b, col.piece_b, res.impulse_b, +0, col.normal);
+        }
+        let adhesion = surface_table_get_adhesive_limit(&table, col.surface_a, col.surface_b) / (num_collisions as F32);
+        if physical_apply_friction_pair(&a, &b, adhesion, &col, time_step) {
+          a.entity.has_contacted = true;
+          b.entity.has_contacted = true;
+        }
+      }
+      i += 1;
+    }
+    if !b.entity.has_contacted {
+      b.entity.has_contacted = true;
+      b.move_friction = saved_mf;
+      b.turn_friction = saved_tf;
+    }
+  } else {
+    let i = 0;
+    while i < num_collisions {
+      let col = contacts.get(i).assume();
+      let res = physical_apply_collision_pair(&a, &b, &col, &hooks, time_step);
+      if res.hit {
+        if res.impulse_a > a.damage_impulse {
+          physical_set_damaged_piece_record(&a, col.piece_a, res.impulse_a, +0, col.normal);
+        }
+        if res.impulse_b > b.damage_impulse {
+          physical_set_damaged_piece_record(&b, col.piece_b, res.impulse_b, +0, col.normal);
+        }
+        let adhesion = surface_table_get_adhesive_limit(&table, col.surface_a, col.surface_b) / (num_collisions as F32);
+        if physical_apply_friction_pair(&a, &b, adhesion, &col, time_step) {
+          a.entity.has_contacted = true;
+          b.entity.has_contacted = true;
+        }
+      }
+      i += 1;
+    }
+  }
+    }
+  }
+  if entity_get_status(&b.entity) == STATUS_SIMPLE {
+    entity_set_status(&b.entity, STATUS_PHYSICS);
+  }
+  true
+}
+
+// ---------------------------------------------------------------------------
+// ProcessControl / ProcessShift / ProcessCollision
+// ---------------------------------------------------------------------------
+
+/// CPhysical::ProcessControl: resets per-frame contact flags, non-ped water
+/// clear, STATUS_SIMPLE early return, object/ped static-frame averaging and
+/// stuck detection, then ApplyGravity/Friction/AirResistance.
+pub fn physical_process_control(&p: &Physical, time_step: F32) {
+  if !entity_is_ped(&p.entity) {
+    p.is_in_water = false;
+  }
+  p.entity.has_contacted = false;
+  p.entity.is_in_safe_position = false;
+  p.entity.was_postponed = false;
+  p.entity.has_hit_wall = false;
+  if entity_get_status(&p.entity) == STATUS_SIMPLE { return; }
+  p.collision_records_count = 0;
+  p.entity.has_collided = false;
+  p.damage_piece_type = +0;
+  p.damage_impulse = 0.0;
+  p.damage_entity = -1;
+  if !p.entity.is_stuck {
+    if entity_is_object(&p.entity)
+      or (entity_is_ped(&p.entity) and !p.entity.ped_physics) {
+      p.move_speed_avg = vec3_scale(vec3_add(p.move_speed_avg, p.move_speed), 0.5);
+      p.turn_speed_avg = vec3_scale(vec3_add(p.turn_speed_avg, p.turn_speed), 0.5);
+      let step = time_step * 0.003;
+      if vec3_length_sq(p.move_speed_avg) < step * step
+        and vec3_length_sq(p.turn_speed_avg) < step * step {
+        p.static_frames += 1;
+        if p.static_frames > 10 {
+          p.static_frames = 10;
+          entity_set_is_static(&p.entity, true);
+          p.move_speed = vec3(0.0, 0.0, 0.0);
+          p.turn_speed = vec3(0.0, 0.0, 0.0);
+          p.move_friction = p.move_speed;
+          p.turn_friction = p.turn_speed;
+          return;
+        }
+      } else {
+        p.static_frames = 0;
+      }
+    }
+  }
+  physical_apply_gravity(&p, time_step);
+  physical_apply_friction(&p);
+  physical_apply_air_resistance(&p, time_step);
+}
+
+/// CPhysical::ProcessShift structural port.  Sector collision detection/shift
+/// computation (`ProcessShiftSectorList`) and post-shift collision scan
+/// (`ProcessCollisionSectorList`) are external subsystem hooks; callers pass
+/// their resolved `shift` and whether the post-shift scan detected collision.
+/// Returns true when the shift is committed, false when matrix was restored.
+pub fn physical_process_shift(
+  &p: &Physical,
+  time_step: F32,
+  shift: Vec3,
+  post_shift_collision: Bool,
+  second_shift: Bool,
+  wall_damp_condition: Bool,
+) -> Bool {
+  p.distance_travelled = 0.0;
+  if entity_get_status(&p.entity) == STATUS_SIMPLE {
+    p.entity.is_stuck = false;
+    p.entity.is_in_safe_position = true;
+    return true;
+  }
+  if p.entity.has_hit_wall and (wall_damp_condition or second_shift) {
+    let damp = pow_f32(PHYSICAL_SHIFT_SPEED_DAMP, time_step);
+    p.move_speed = vec3_scale(p.move_speed, damp);
+    p.turn_speed = vec3_scale(p.turn_speed, damp);
+  }
+  let saved = p.entity.placeable.matrix;
+  physical_apply_move_speed(&p, time_step);
+  physical_apply_turn_speed(&p, time_step);
+  mat4_reorthogonalise(&p.entity.placeable.matrix);
+  if vec3_length_sq(shift) > 0.0 {
+    p.entity.placeable.matrix = mat4_translate(&p.entity.placeable.matrix, shift);
+  }
+  if post_shift_collision {
+    p.entity.placeable.matrix = saved;
+    return false;
+  }
+  p.entity.is_stuck = false;
+  p.entity.is_in_safe_position = true;
+  let delta = vec3_sub(entity_position(&p.entity), saved.pos);
+  p.distance_travelled = vec3_length(delta);
+  true
+}
+
+/// CPhysical::ProcessCollision structural tail driven by explicit substep
+/// count and per-check collision flags (sector collision query deferred).
+/// `collision_flags[i]` for i in 0..substeps: substep checks use indices
+/// 0..substeps-2; final check uses index substeps-1.  Returns true if any
+/// collision check fired (matrix reverted as in reference), false otherwise.
+pub fn physical_process_collision(
+  &p: &Physical,
+  time_step: F32,
+  substeps: N32,
+  &collision_flags: &Array[Bool],
+) -> Bool {
+  p.distance_travelled = 0.0;
+  p.is_vehicle_being_shifted = false;
+  p.skip_line_col = false;
+  if !p.entity.uses_collision {
+    p.entity.is_stuck = false;
+    p.entity.is_in_safe_position = true;
+    return false;
+  }
+  if entity_get_status(&p.entity) == STATUS_SIMPLE {
+    p.entity.is_stuck = false;
+    p.entity.is_in_safe_position = true;
+    return false;
+  }
+  let saved_matrix = p.entity.placeable.matrix;
+  let saved_elasticity = p.elasticity;
+  let n = if substeps < 1 { 1 } else { substeps };
+  let step = time_step / (n as F32);
+  let i: N32 = 1;
+  while i < n {
+    physical_apply_move_speed(&p, (i as F32) * step);
+    physical_apply_turn_speed(&p, (i as F32) * step);
+    let collided = if i - 1 < collision_flags.len() {
+      collision_flags.get(i - 1).assume()
+    } else { false };
+    if collided {
+      p.entity.placeable.matrix = saved_matrix;
+      p.elasticity = saved_elasticity;
+      return true;
+    }
+    // Reference restores savedMatrix at end of each substep.
+    p.entity.placeable.matrix = saved_matrix;
+    i += 1;
+  }
+  physical_apply_move_speed(&p, time_step);
+  physical_apply_turn_speed(&p, time_step);
+  mat4_reorthogonalise(&p.entity.placeable.matrix);
+  p.is_vehicle_being_shifted = false;
+  p.skip_line_col = false;
+  let final_idx = n - 1;
+  let final_collided = if final_idx < collision_flags.len() {
+    collision_flags.get(final_idx).assume()
+  } else { false };
+  if final_collided {
+    p.entity.placeable.matrix = saved_matrix;
+    p.elasticity = saved_elasticity;
+    return true;
+  }
+  p.hit_by_train = false;
+  let delta = vec3_sub(entity_position(&p.entity), saved_matrix.pos);
+  p.distance_travelled = vec3_length(delta);
+  p.skip_line_col = false;
+  p.entity.is_stuck = false;
+  p.entity.is_in_safe_position = true;
+  p.elasticity = saved_elasticity;
+  false
 }

@@ -8,8 +8,26 @@
 ///
 /// Pure library code: no host IO, no globals, no threads.
 use #revc::math::{
-  Vec3, Placeable, placeable_new, placeable_position, placeable_set_pos,
+  Vec3, Placeable, Mat4, placeable_new, placeable_position, placeable_set_pos,
   placeable_set_heading, placeable_forward,
+  vec3, vec3_sub, vec3_length_sq, mat4_transform_point,
+};
+use #revc::core::world::{
+  World, SectorEntry, world_entity_list_id, world_sector_x, world_sector_y,
+  world_add_entity_list_at, world_remove_entity_list_at,
+};
+use #revc::core::references::{
+  ReferenceStore, references_register, references_clean_up_old,
+  references_resolve, references_prune,
+};
+use #revc::modelinfo::model_info::{
+  ModelInfoStore, model_info_add_ref, model_info_remove_ref, model_info_is_glass,
+};
+// modelinfo base type constants are re-exported by base_model_info for callers;
+// Entity does not need them directly.
+use #revc::modelinfo::model_indices::{
+  ModelIndices, model_indices_is_tree, model_index_get,
+  MI_GRENADE, MI_MOLOTOV, MI_MISSILE,
 };
 
 // eEntityType (Entity.h), exact enum order (3-bit field in C++).
@@ -187,10 +205,340 @@ pub fn entity_get_model_index(&e: &Entity) -> I32 { e.model_index }
 
 /// CEntity::SetModelIndexNoCreate field update (`m_modelIndex = id`).
 /// `bHasPreRenderEffects` depends on model indices, deferred until
-/// ModelIndices/ModelInfo integration; leaves the flag untouched here.
+/// ModelIndices/ModelInfo integration; use
+/// `entity_set_model_index_no_create_full` for the full field update.
 pub fn entity_set_model_index_no_create(&e: &Entity, id: N32) {
   e.model_index = id as I32;
 }
+
+// ---------------------------------------------------------------------------
+// Bounds (CEntity::GetBoundRect/GetBoundCentre/GetBoundRadius/GetIsTouching)
+// ---------------------------------------------------------------------------
+
+/// CRect (math/Rect.h): left=x min, right=x max, top=y min, bottom=y max.
+pub struct* BoundRect(pub {
+  left: F32,
+  bottom: F32,
+  right: F32,
+  top: F32,
+});
+
+pub fn bound_rect_new() -> BoundRect {
+  BoundRect({ left: 1000000.0, top: 1000000.0, right: -1000000.0, bottom: -1000000.0 })
+}
+
+fn bound_rect_contain_point(&r: &BoundRect, p: Vec3) {
+  if p.x < r.left { r.left = p.x; }
+  if p.x > r.right { r.right = p.x; }
+  if p.y < r.top { r.top = p.y; }
+  if p.y > r.bottom { r.bottom = p.y; }
+}
+
+/// CEntity::GetBoundRect(): transform 4 bounding-box corners through the
+/// placeable matrix and contain them in a rect (exact corner choice).
+pub fn entity_get_bound_rect(&e: &Entity, col_min: Vec3, col_max: Vec3) -> BoundRect {
+  let rect = bound_rect_new();
+  bound_rect_contain_point(&rect, mat4_transform_point(&e.placeable.matrix, col_min));
+  bound_rect_contain_point(&rect, mat4_transform_point(&e.placeable.matrix, col_max));
+  let v1 = vec3(col_max.x, col_min.y, col_min.z);
+  bound_rect_contain_point(&rect, mat4_transform_point(&e.placeable.matrix, v1));
+  let v2 = vec3(col_min.x, col_max.y, col_max.z);
+  bound_rect_contain_point(&rect, mat4_transform_point(&e.placeable.matrix, v2));
+  rect
+}
+
+/// CEntity::GetBoundCentre(): matrix * col bounding sphere centre.
+pub fn entity_get_bound_centre(&e: &Entity, sphere_center: Vec3) -> Vec3 {
+  mat4_transform_point(&e.placeable.matrix, sphere_center)
+}
+
+/// CEntity::GetBoundRadius(): col bounding sphere radius (unchanged by matrix).
+pub fn entity_get_bound_radius(radius: F32) -> F32 { radius }
+
+/// CEntity::GetDistanceFromCentreOfMassToBaseOfModel(): -box.min.z.
+pub fn entity_get_distance_from_centre_of_mass_to_base_of_model(col_min_z: F32) -> F32 {
+  -col_min_z
+}
+
+/// CEntity::GetIsTouching(center,radius): `sq(boundRadius+radius) >
+/// |boundCenter-center|^2`.
+pub fn entity_get_is_touching(
+  &e: &Entity,
+  center: Vec3,
+  radius: F32,
+  sphere_center: Vec3,
+  sphere_radius: F32,
+) -> Bool {
+  let bc = entity_get_bound_centre(&e, sphere_center);
+  let total = sphere_radius + radius;
+  total * total > vec3_length_sq(vec3_sub(bc, center))
+}
+
+/// CEntity::GetIsOnScreen / IsVisible need camera frustum state; callers pass
+/// the camera query result explicitly.  `IsVisible = m_rwObject && bIsVisible
+/// && GetIsOnScreen`; `IsVisibleComplex` likewise.
+pub fn entity_get_is_visible(&e: &Entity, is_on_screen: Bool) -> Bool {
+  e.rw_object_handle >= +0 and e.is_visible and is_on_screen
+}
+pub fn entity_get_is_visible_complex(&e: &Entity, is_on_screen_complex: Bool) -> Bool {
+  e.rw_object_handle >= +0 and e.is_visible and is_on_screen_complex
+}
+
+/// CEntity::HasPreRenderEffects: tree ids, collectable/money/carmine/nautical
+/// mine/briefcase/weapon pickups, glass models, object pickup flag, and lights
+/// with pre-render effects.  Runtime MODELINDICES variables come from `mi`.
+pub fn entity_has_pre_render_effects(
+  &e: &Entity,
+  &mi: &ModelIndices,
+  is_glass: Bool,
+  object_is_pickup: Bool,
+) -> Bool {
+  let id = e.model_index;
+  if model_indices_is_tree(&mi, id) { return true; }
+  if id == model_index_get(&mi, "MI_COLLECTABLE1")
+    or id == model_index_get(&mi, "MI_MONEY")
+    or id == model_index_get(&mi, "MI_CARMINE")
+    or id == model_index_get(&mi, "MI_NAUTICALMINE")
+    or id == model_index_get(&mi, "MI_BRIEFCASE")
+    or id == MI_GRENADE or id == MI_MOLOTOV or id == MI_MISSILE
+    or id == model_index_get(&mi, "MI_BEACHBALL")
+    or is_glass
+    or (entity_is_object(&e) and object_is_pickup) {
+    return true;
+  }
+  false
+}
+
+/// Full CEntity::SetModelIndexNoCreate: model index + HasPreRenderEffects.
+pub fn entity_set_model_index_no_create_full(
+  &e: &Entity,
+  id: N32,
+  &store: &ModelInfoStore,
+  &mi: &ModelIndices,
+  object_is_pickup: Bool,
+) {
+  e.model_index = id as I32;
+  e.has_pre_render_effects = entity_has_pre_render_effects(
+    &e, &mi, model_info_is_glass(&store, id), object_is_pickup);
+}
+
+/// CEntity::SetupBigBuilding subset (zones level passed explicitly).
+pub fn entity_setup_big_building(
+  &e: &Entity,
+  lod_distance_0: F32,
+  ignore_draw_dist: Bool,
+  level_from_zones: I32,
+) {
+  e.is_big_building = true;
+  e.streaming_dont_delete = true;
+  e.uses_collision = false;
+  e.level = level_from_zones;
+  if lod_distance_0 <= 2000.0 {
+    e.stream_big_building = true;
+  }
+  if lod_distance_0 > 2500.0 or ignore_draw_dist {
+    e.level = LEVEL_GENERIC;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// World sector Add/Remove (CEntity::Add/Remove)
+// ---------------------------------------------------------------------------
+
+fn clamp_sector_lo(v: I32) -> I32 { if v < +0 { +0 } else { v } }
+fn clamp_sector_hi(v: I32) -> I32 { if v > +79 { +79 } else { v } }
+
+/// CEntity::Add: range sectors over GetBoundRect; center-of-bounds sector gets
+/// primary list, all others *_OVERLAP list.  Returns number of list entries.
+pub fn entity_add_to_world(
+  &e: &Entity,
+  &w: &World,
+  handle: I32,
+  col_min: Vec3,
+  col_max: Vec3,
+) -> N32 {
+  let rect = entity_get_bound_rect(&e, col_min, col_max);
+  let xstart = clamp_sector_lo(world_sector_x(rect.left));
+  let xend = clamp_sector_hi(world_sector_x(rect.right));
+  let xmid = world_sector_x((rect.left + rect.right) / 2.0);
+  let ystart = clamp_sector_lo(world_sector_y(rect.top));
+  let yend = clamp_sector_hi(world_sector_y(rect.bottom));
+  let ymid = world_sector_y((rect.top + rect.bottom) / 2.0);
+  let pos = entity_position(&e);
+  let added = 0;
+  let y = ystart;
+  while y <= yend {
+    let x = xstart;
+    while x <= xend {
+      let is_center = x == xmid and y == ymid;
+      let li = world_entity_list_id(e.entity_type, !is_center);
+      if li != 0xFFFFFFFF {
+        if world_add_entity_list_at(&w, x, y, li, e.entity_type, handle, pos.x, pos.y, pos.z) {
+          added += 1;
+        }
+      }
+      x += +1;
+    }
+    y += +1;
+  }
+  added
+}
+
+/// CEntity::Remove: same bounds/list selection as Add, removing by handle.
+pub fn entity_remove_from_world(
+  &e: &Entity,
+  &w: &World,
+  handle: I32,
+  col_min: Vec3,
+  col_max: Vec3,
+) -> N32 {
+  let rect = entity_get_bound_rect(&e, col_min, col_max);
+  let xstart = clamp_sector_lo(world_sector_x(rect.left));
+  let xend = clamp_sector_hi(world_sector_x(rect.right));
+  let xmid = world_sector_x((rect.left + rect.right) / 2.0);
+  let ystart = clamp_sector_lo(world_sector_y(rect.top));
+  let yend = clamp_sector_hi(world_sector_y(rect.bottom));
+  let ymid = world_sector_y((rect.top + rect.bottom) / 2.0);
+  let removed = 0;
+  let y = ystart;
+  while y <= yend {
+    let x = xstart;
+    while x <= xend {
+      let is_center = x == xmid and y == ymid;
+      let li = world_entity_list_id(e.entity_type, !is_center);
+      if li != 0xFFFFFFFF {
+        if world_remove_entity_list_at(&w, x, y, li, handle) {
+          removed += 1;
+        }
+      }
+      x += +1;
+    }
+    y += +1;
+  }
+  removed
+}
+
+// ---------------------------------------------------------------------------
+// Explicit render-object handle bridge (CEntity::CreateRwObject/Delete/etc)
+// ---------------------------------------------------------------------------
+
+pub fn entity_get_rw_object_handle(&e: &Entity) -> I32 { e.rw_object_handle }
+
+/// CEntity::CreateRwObject/data bridge: the caller creates the librw object
+/// (RpAtomic/RpClump scene handle) and passes it; on a non-nil handle this
+/// stores the handle and increments the model's BaseModelInfo ref count.
+pub fn entity_create_rw_object_with_handle(
+  &e: &Entity,
+  &store: &ModelInfoStore,
+  rw_handle: I32,
+) -> Bool {
+  if rw_handle < +0 { return false; }
+  e.rw_object_handle = rw_handle;
+  if e.model_index >= +0 {
+    let _ = model_info_add_ref(&store, e.model_index as N32);
+  }
+  true
+}
+
+/// CEntity::SetModelIndex: set model, pre-render flag, create RW object.
+pub fn entity_set_model_index(
+  &e: &Entity,
+  &store: &ModelInfoStore,
+  &mi: &ModelIndices,
+  id: N32,
+  rw_handle: I32,
+  object_is_pickup: Bool,
+) {
+  entity_set_model_index_no_create_full(&e, id, &store, &mi, object_is_pickup);
+  let _ = entity_create_rw_object_with_handle(&e, &store, rw_handle);
+}
+
+/// CEntity::DeleteRwObject: terrain detach + destroy (external librw) and
+/// model RemoveRef.  Clears handle when it was non-nil.
+pub fn entity_delete_rw_object(&e: &Entity, &store: &ModelInfoStore) -> Bool {
+  if e.rw_object_handle < +0 { return false; }
+  e.rw_object_handle = -1;
+  if e.model_index >= +0 {
+    let _ = model_info_remove_ref(&store, e.model_index as N32);
+  }
+  true
+}
+
+/// CEntity::AttachToRwObject: stores handle and AddRef (external RW attach).
+pub fn entity_attach_to_rw_object(
+  &e: &Entity,
+  &store: &ModelInfoStore,
+  rw_handle: I32,
+) -> Bool {
+  if rw_handle < +0 { return false; }
+  e.rw_object_handle = rw_handle;
+  if e.model_index >= +0 {
+    let _ = model_info_add_ref(&store, e.model_index as N32);
+  }
+  true
+}
+
+/// CEntity::DetachFromRwObject: RemoveRef when non-nil then clear handle.
+pub fn entity_detach_from_rw_object(&e: &Entity, &store: &ModelInfoStore) -> Bool {
+  if e.rw_object_handle >= +0 and e.model_index >= +0 {
+    let _ = model_info_remove_ref(&store, e.model_index as N32);
+  }
+  let had = e.rw_object_handle >= +0;
+  e.rw_object_handle = -1;
+  had
+}
+
+// ---------------------------------------------------------------------------
+// References (CEntity::RegisterReference/CleanUpOldReference/Resolve/Prune)
+// ---------------------------------------------------------------------------
+
+/// CEntity::RegisterReference(pent): buildings never register references.
+pub fn entity_register_reference(
+  &e: &Entity,
+  &refs: &ReferenceStore,
+  var_id: I32,
+) -> Bool {
+  if entity_is_building(&e) { return false; }
+  let first = e.first_reference_handle;
+  let ok = references_register(&refs, &first, var_id);
+  e.first_reference_handle = first;
+  ok
+}
+
+pub fn entity_clean_up_old_reference(
+  &e: &Entity,
+  &refs: &ReferenceStore,
+  var_id: I32,
+) -> Bool {
+  let first = e.first_reference_handle;
+  let ok = references_clean_up_old(&refs, &first, var_id);
+  e.first_reference_handle = first;
+  ok
+}
+
+pub fn entity_resolve_references(
+  &e: &Entity,
+  &refs: &ReferenceStore,
+  owner_handle: I32,
+) -> N32 {
+  let first = e.first_reference_handle;
+  let n = references_resolve(&refs, &first, owner_handle);
+  e.first_reference_handle = first;
+  n
+}
+
+pub fn entity_prune_references(
+  &e: &Entity,
+  &refs: &ReferenceStore,
+  owner_handle: I32,
+) -> N32 {
+  let first = e.first_reference_handle;
+  let n = references_prune(&refs, &first, owner_handle);
+  e.first_reference_handle = first;
+  n
+}
+
+pub fn entity_first_reference(&e: &Entity) -> I32 { e.first_reference_handle }
 
 /// Composition helpers for CEntity's inherited CPlaceable.
 pub fn entity_position(&e: &Entity) -> Vec3 { placeable_position(&e.placeable) }

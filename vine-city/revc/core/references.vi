@@ -1,0 +1,227 @@
+/// reVC `core/References.h` / `References.cpp` faithful explicit-handle port.
+///
+/// `CReferences::aRefs[NUMREFERENCES=800]` + `pEmptyList` become owned
+/// `ReferenceStore` slot storage with an explicit free-list head.  The
+/// `CEntity**` target pointer cannot exist in Vine; each reference points to an
+/// explicit variable id in `ReferenceStore.vars` whose value is an entity
+/// handle (or -1 nil).  Resolve sets matching vars to -1 exactly as
+/// `*pentity = nil`; Prune releases references whose variable no longer equals
+/// the owning entity handle.  Entity owner handles are supplied explicitly by
+/// callers since CEntity has no implicit address identity.
+///
+/// `RemoveReferencesToPlayer` / `PruneAllReferencesInWorld` depend on player
+/// vehicle/ped and entity pools; their per-entity primitives are ported and the
+/// world/pool traversal remains a documented subsystem hook.
+///
+/// Pure library code: no host IO, no globals, no threads.
+use #root::data::Array;
+
+pub const NUMREFERENCES: N32 = 800;
+
+pub struct* ReferenceSlot(pub {
+  next: I32,        // CReference::next slot index (-1 nil)
+  pentity: I32,     // target variable id (-1 nil replacing CEntity**)
+});
+
+pub struct* ReferenceStore(pub {
+  a_refs: Array[ReferenceSlot],
+  free_head: I32,   // CReferences::pEmptyList
+  vars: Array[I32],
+});
+
+/// CReferences::Init: pEmptyList = &aRefs[0]; each aRefs[i].pentity = nil,
+/// next = &aRefs[i+1], last next = nil.
+pub fn references_new() -> ReferenceStore {
+  let slots: Array[ReferenceSlot] = Array::empty;
+  let i = 0;
+  while i < NUMREFERENCES {
+    let nxt: I32 = if i + 1 < NUMREFERENCES { (i + 1) as I32 } else { -1 };
+    slots.push_back(ReferenceSlot({ next: nxt, pentity: -1 }));
+    i += 1;
+  }
+  ReferenceStore({
+    a_refs: slots,
+    free_head: +0,
+    vars: Array::empty,
+  })
+}
+
+/// CReferences::Init reset.
+pub fn references_init(&s: &ReferenceStore) {
+  let i = 0;
+  while i < NUMREFERENCES {
+    let nxt: I32 = if i + 1 < NUMREFERENCES { (i + 1) as I32 } else { -1 };
+    s.a_refs.at(i).assume().* = ReferenceSlot({ next: nxt, pentity: -1 });
+    i += 1;
+  }
+  s.free_head = +0;
+  s.vars = Array::empty;
+}
+
+/// Allocate an explicit `CEntity*` variable slot initialized to `value`.
+pub fn references_var_new(&s: &ReferenceStore, value: I32) -> I32 {
+  let id = s.vars.len() as I32;
+  s.vars.push_back(value);
+  id
+}
+
+pub fn references_var_get(&s: &ReferenceStore, var_id: I32) -> I32 {
+  if var_id < +0 or (var_id as N32) >= s.vars.len() { return -1; }
+  s.vars.get(var_id as N32).assume()
+}
+
+pub fn references_var_set(&s: &ReferenceStore, var_id: I32, value: I32) {
+  if var_id < +0 or (var_id as N32) >= s.vars.len() { return; }
+  s.vars.at(var_id as N32).assume().* = value;
+}
+
+pub fn references_free_count(&s: &ReferenceStore) -> N32 {
+  let count = 0;
+  let cur = s.free_head;
+  while cur >= +0 and (cur as N32) < s.a_refs.len() {
+    count += 1;
+    cur = s.a_refs.get(cur as N32).assume().next;
+  }
+  count
+}
+
+pub fn references_active_count(&s: &ReferenceStore) -> N32 {
+  NUMREFERENCES - references_free_count(&s)
+}
+
+/// Pop one CReference from pEmptyList; returns slot index or -1 exhausted.
+pub fn references_alloc(&s: &ReferenceStore) -> I32 {
+  let idx = s.free_head;
+  if idx < +0 { return -1; }
+  let slot = s.a_refs.get(idx as N32).assume();
+  s.free_head = slot.next;
+  s.a_refs.at(idx as N32).assume().* = ReferenceSlot({ next: -1, pentity: -1 });
+  idx
+}
+
+/// Push a slot onto pEmptyList.
+pub fn references_free_slot(&s: &ReferenceStore, idx: I32) {
+  if idx < +0 or (idx as N32) >= s.a_refs.len() { return; }
+  s.a_refs.at(idx as N32).assume().* = ReferenceSlot({ next: s.free_head, pentity: -1 });
+  s.free_head = idx;
+}
+
+/// CEntity::RegisterReference body (caller already rejected building entities):
+/// check duplicate var in the entity's list, then allocate and prepend.
+pub fn references_register(&s: &ReferenceStore, &first: &I32, var_id: I32) -> Bool {
+  let cur = first;
+  while cur >= +0 {
+    let slot = s.a_refs.get(cur as N32).assume();
+    if slot.pentity == var_id { return false; }
+    cur = slot.next;
+  }
+  let ref_idx = references_alloc(&s);
+  if ref_idx < +0 { return false; }
+  s.a_refs.at(ref_idx as N32).assume().* = ReferenceSlot({
+    next: first,
+    pentity: var_id,
+  });
+  first = ref_idx;
+  true
+}
+
+/// CEntity::CleanUpOldReference(pent): unlink matching var from the list and
+/// return its reference slot to pEmptyList.
+pub fn references_clean_up_old(
+  &s: &ReferenceStore,
+  &first: &I32,
+  var_id: I32,
+) -> Bool {
+  let prev: I32 = -1;
+  let cur = first;
+  let done = false;
+  while cur >= +0 and !done {
+    let slot = s.a_refs.get(cur as N32).assume();
+    if slot.pentity == var_id {
+      if prev < +0 {
+        first = slot.next;
+      } else {
+        let prev_slot = s.a_refs.get(prev as N32).assume();
+        s.a_refs.at(prev as N32).assume().* = ReferenceSlot({
+          next: slot.next,
+          pentity: prev_slot.pentity,
+        });
+      }
+      references_free_slot(&s, cur);
+      done = true;
+    } else {
+      prev = cur;
+      cur = slot.next;
+    }
+  }
+  done
+}
+
+/// CEntity::ResolveReferences: clear all referenced variables equal to
+/// `owner_handle` (to -1 nil), then return the whole reference list to
+/// pEmptyList.  Returns number of variables cleared.
+pub fn references_resolve(
+  &s: &ReferenceStore,
+  &first: &I32,
+  owner_handle: I32,
+) -> N32 {
+  let cur = first;
+  let cleared = 0;
+  while cur >= +0 {
+    let slot = s.a_refs.get(cur as N32).assume();
+    let next = slot.next;
+    if slot.pentity >= +0 {
+      if references_var_get(&s, slot.pentity) == owner_handle {
+        references_var_set(&s, slot.pentity, -1);
+        cleared += 1;
+      }
+    }
+    references_free_slot(&s, cur);
+    cur = next;
+  }
+  first = -1;
+  cleared
+}
+
+/// CEntity::PruneReferences: free references whose variable no longer points to
+/// `owner_handle`, preserving surviving order.  Returns freed count.
+pub fn references_prune(
+  &s: &ReferenceStore,
+  &first: &I32,
+  owner_handle: I32,
+) -> N32 {
+  let cur = first;
+  let new_first: I32 = -1;
+  let prev_kept: I32 = -1;
+  let removed = 0;
+  while cur >= +0 {
+    let slot = s.a_refs.get(cur as N32).assume();
+    let next = slot.next;
+    let keep = slot.pentity >= +0 and references_var_get(&s, slot.pentity) == owner_handle;
+    if keep {
+      if new_first < +0 {
+        new_first = cur;
+      } else {
+        let prev_slot = s.a_refs.get(prev_kept as N32).assume();
+        s.a_refs.at(prev_kept as N32).assume().* = ReferenceSlot({
+          next: cur,
+          pentity: prev_slot.pentity,
+        });
+      }
+      prev_kept = cur;
+    } else {
+      references_free_slot(&s, cur);
+      removed += 1;
+    }
+    cur = next;
+  }
+  if prev_kept >= +0 {
+    let ps = s.a_refs.get(prev_kept as N32).assume();
+    s.a_refs.at(prev_kept as N32).assume().* = ReferenceSlot({
+      next: -1,
+      pentity: ps.pentity,
+    });
+  }
+  first = new_first;
+  removed
+}
