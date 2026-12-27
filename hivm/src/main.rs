@@ -141,6 +141,7 @@ fn run_headless(
   let args: &'static [String] = Box::leak(vec![].into_boxed_slice());
   let recorder = bench::BenchRecorder::new();
   let buffers = BufferRuntime::new();
+  let progress = loading::LoadingProgress::new();
   let mut heap = Heap::new();
   let mut ivm = IVM::new();
   let mut host = Host::new(&mut ivm);
@@ -152,6 +153,7 @@ fn run_headless(
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
     caps::extrinsics(),
+    loading::extrinsics(progress),
     hivm::native_render::extrinsics(&buffers),
   );
   #[cfg(not(feature = "native-render"))]
@@ -162,6 +164,7 @@ fn run_headless(
     bench::extrinsics(recorder.clone(), &buffers),
     buffers.extrinsics(),
     caps::extrinsics(),
+    loading::extrinsics(progress),
   );
   let runner = Runner::new(&mut heap, &mut host, extrinsics, table, nets);
   let normalize_start = Instant::now();
@@ -203,6 +206,8 @@ fn main() -> Result<()> {
 
   let input_feed = caps::InputFeed::new();
   let worker_feed = input_feed.clone();
+  let progress = loading::LoadingProgress::new();
+  let worker_progress = progress.clone();
   let scale = match cli.scale {
     2 => Scale::X2,
     4 => Scale::X4,
@@ -240,6 +245,7 @@ fn main() -> Result<()> {
       display::extrinsics(config, &buffers),
       buffers.extrinsics(),
       caps::extrinsics_with_feed(worker_feed),
+      loading::extrinsics(worker_progress),
       hivm::native_render::extrinsics(&buffers),
     );
     #[cfg(not(feature = "native-render"))]
@@ -249,6 +255,7 @@ fn main() -> Result<()> {
       display::extrinsics(config, &buffers),
       buffers.extrinsics(),
       caps::extrinsics_with_feed(worker_feed),
+      loading::extrinsics(worker_progress),
     );
     let runner = Runner::new(&mut heap, &mut host, extrinsics, &mut table, &nets);
     let (_stats, flags) = runner.normalize(false, workers, StdHooks);
@@ -261,7 +268,7 @@ fn main() -> Result<()> {
   let mut loading = if cli.no_loading_screen {
     None
   } else {
-    Some(loading::LoadingScreen::new(width, height, cli.loading_message.clone()))
+    Some(loading::LoadingScreen::with_progress(width, height, cli.loading_message.clone(), progress))
   };
   let mut display_state = display::WindowUpdate::new(loading.is_some());
   while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {

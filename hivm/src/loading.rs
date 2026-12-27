@@ -7,7 +7,13 @@
 //! automatically retired as soon as `display::WindowUpdate` sees the first
 //! `WindowCommand::Present`.
 
-use std::time::{Duration, Instant};
+use std::{
+  sync::{Arc, Mutex},
+  time::{Duration, Instant},
+};
+
+use ivm::host::{Host, ext::ExtFn};
+use vine_util::register::Register;
 
 const BG_TOP: (u32, u32, u32) = (10, 14, 22);
 const BG_BOTTOM: (u32, u32, u32) = (18, 26, 42);
@@ -28,6 +34,151 @@ pub const DEFAULT_MESSAGE: &str = "Loading city, assets and first frame...";
 const TITLE: &str = "VINE CITY";
 const SUBTITLE: &str = "REVC HIVM";
 const HINT: &str = "WASD MOVE  MOUSE LOOK  F ENTER CAR  ESC QUIT";
+
+/// Number of startup progress stages (stage codes 0..=6).
+pub const STAGE_COUNT: usize = 7;
+pub const STAGE_STARTUP: u32 = 0;
+pub const STAGE_CITY_FILES: u32 = 1;
+pub const STAGE_BUILD_CITY: u32 = 2;
+pub const STAGE_ASSETS: u32 = 3;
+pub const STAGE_STREAMING: u32 = 4;
+pub const STAGE_FIRST_FRAME: u32 = 5;
+pub const STAGE_READY: u32 = 6;
+
+/// Stage weights in permille of total startup progress (sum = 1000).
+///
+/// City file parsing (300), initial streaming (200) and the first native frame
+/// upload (150) dominate, matching the observed startup cost profile; the
+/// remaining stages cover manifest read, placement/sector build, asset loads
+/// and the final ready transition.
+const STAGE_WEIGHTS_PERMILLE: [u32; STAGE_COUNT] = [50, 300, 100, 150, 200, 150, 50];
+const STAGE_LABELS: [&str; STAGE_COUNT] = [
+  "STARTUP",
+  "CITY FILES",
+  "BUILDING CITY",
+  "LOADING ASSETS",
+  "STREAMING CITY",
+  "UPLOADING FRAME",
+  "READY",
+];
+
+fn stage_label(stage: u32) -> &'static str {
+  STAGE_LABELS[stage.min(STAGE_COUNT as u32 - 1) as usize]
+}
+
+/// Cumulative start (permille) and weight (permille) of a clamped stage.
+fn stage_band(stage: u32) -> (u32, u32) {
+  let stage = stage.min(STAGE_COUNT as u32 - 1) as usize;
+  let start: u32 = STAGE_WEIGHTS_PERMILLE[..stage].iter().sum();
+  (start, STAGE_WEIGHTS_PERMILLE[stage])
+}
+
+/// Map `(stage, current, total)` to an overall progress value in permille.
+///
+/// Counts are clamped (`current <= total`, `total == 0` contributes zero
+/// within the stage) and the stage is clamped to `0..STAGE_COUNT-1`.
+pub fn stage_progress_permille(stage: u32, current: u32, total: u32) -> u32 {
+  let (base, weight) = stage_band(stage);
+  let fraction =
+    if total == 0 { 0 } else { (current.min(total) as u64 * 1000 / total as u64) as u32 };
+  let added = (weight as u64 * fraction as u64 / 1000) as u32;
+  (base + added).min(1000)
+}
+
+/// Snapshot of the latest progress report plus the monotonic high-water
+/// overall permille used to draw the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProgressSnapshot {
+  pub active: bool,
+  pub stage: u32,
+  pub current: u32,
+  pub total: u32,
+  pub overall_permille: u32,
+}
+
+impl ProgressSnapshot {
+  pub fn stage_label(&self) -> &'static str {
+    stage_label(self.stage)
+  }
+
+  pub fn percent(&self) -> u32 {
+    self.overall_permille.min(1000) / 10
+  }
+
+  /// Full-width phase/status line, e.g.
+  /// `CITY FILES 18/71 LOADED - 53 LEFT  12%`.
+  pub fn status_text(&self) -> String {
+    let label = self.stage_label();
+    let current = self.current;
+    let total = self.total;
+    let percent = self.percent();
+    if total > 1 {
+      let left = total.saturating_sub(current);
+      format!("{label} {current}/{total} LOADED - {left} LEFT  {percent}%")
+    } else {
+      format!("{label} {current}/{total}  {percent}%")
+    }
+  }
+}
+
+/// Shared host-side startup progress report written by the IVM worker and
+/// read by the window loading screen.
+#[derive(Debug, Clone, Default)]
+pub struct LoadingProgress {
+  inner: Arc<Mutex<ProgressState>>,
+}
+
+#[derive(Debug, Default)]
+struct ProgressState {
+  active: bool,
+  stage: u32,
+  current: u32,
+  total: u32,
+  overall_permille: u32,
+}
+
+impl LoadingProgress {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Record a coarse progress report. Safe to call from any thread; the
+  /// overall fraction is monotonic (never regresses) and counts/stage are
+  /// clamped to valid ranges.
+  pub fn report(&self, stage: u32, current: u32, total: u32) {
+    let stage = stage.min(STAGE_COUNT as u32 - 1);
+    let (current, total) = if total == 0 { (0, 0) } else { (current.min(total), total) };
+    let permille = stage_progress_permille(stage, current, total);
+    let mut state = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.active = true;
+    state.stage = stage;
+    state.current = current;
+    state.total = total;
+    state.overall_permille = state.overall_permille.max(permille);
+  }
+
+  pub fn snapshot(&self) -> ProgressSnapshot {
+    let state = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    ProgressSnapshot {
+      active: state.active,
+      stage: state.stage,
+      current: state.current,
+      total: state.total,
+      overall_permille: state.overall_permille,
+    }
+  }
+}
+
+/// Register the generic `hivm:loading:progress(dep, stage, current, total)`
+/// host extrinsic. Pure integer status only; `dep` is an ordering token
+/// (ignored for the UI) and the returned `dep + 1` lets callers chain reports
+/// through IVM data dependencies. Works in headless runs as no-op state.
+pub fn extrinsics<'ivm>(progress: LoadingProgress) -> impl Register<Host<'ivm>> {
+  ExtFn("hivm:loading:progress", move |(dep, stage, current, total): (u32, u32, u32, u32)| -> u32 {
+    progress.report(stage, current, total);
+    dep.wrapping_add(1)
+  })
+}
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
   (r << 16) | (g << 8) | b
@@ -216,6 +367,7 @@ fn draw_progress_bar(
   bar_h: usize,
   border: usize,
   elapsed_ms: u64,
+  progress: Option<u32>,
 ) {
   if bar_w == 0 || bar_h == 0 {
     return;
@@ -238,13 +390,35 @@ fn draw_progress_bar(
   }
   let inner_w = bar_w - border * 2;
   let inner_h = bar_h - border * 2;
+  // Border pixels are at the bar origin; interior begins inside the border.
+  let inner_x = x + border as i32;
+  let inner_y = y + border as i32;
+  if let Some(permille) = progress {
+    let permille = permille.min(1000);
+    let filled_w = (inner_w as u64 * permille as u64 / 1000) as usize;
+    let marker_w = (inner_h / 3).max(1);
+    for dy in 0..inner_h {
+      let py = inner_y + dy as i32;
+      if py < 0 || py >= height as i32 {
+        continue;
+      }
+      for dx in 0..filled_w {
+        let px = inner_x + dx as i32;
+        if px < 0 || px >= width as i32 {
+          continue;
+        }
+        let color = if dx + marker_w >= filled_w { BAR_HIGHLIGHT } else { BAR_FILL };
+        buffer[py as usize * width + px as usize] = color;
+      }
+    }
+    return;
+  }
+  // Fallback indeterminate ping-pong highlight while no progress report has
+  // arrived (other scripts/probes without progress reporting still animate).
   let seg_w = (inner_w / 4).max(8.min(inner_w)).min(inner_w);
   let offset = bar_offset(elapsed_ms, inner_w, seg_w);
   let highlight_w = (seg_w / 3).max(1).min(seg_w);
   let highlight_offset = (seg_w - highlight_w) / 2;
-  // Border pixels are at the bar origin; interior begins inside the border.
-  let inner_x = x + border as i32;
-  let inner_y = y + border as i32;
   for dy in 0..inner_h {
     let py = inner_y + dy as i32;
     if py < 0 || py >= height as i32 {
@@ -265,6 +439,25 @@ fn draw_progress_bar(
   }
 }
 
+/// Pick a phase/status line that fits `max_width` pixels at font scale 1.
+fn phase_text_for_width(snapshot: &ProgressSnapshot, max_width: usize) -> String {
+  let full = snapshot.status_text();
+  if text_width(&full, 1) <= max_width {
+    return full;
+  }
+  let compact = format!(
+    "{} {}/{}  {}%",
+    snapshot.stage_label(),
+    snapshot.current,
+    snapshot.total,
+    snapshot.percent()
+  );
+  if text_width(&compact, 1) <= max_width {
+    return compact;
+  }
+  format!("{}  {}%", snapshot.stage_label(), snapshot.percent())
+}
+
 /// Host-drawn loading screen buffer and animation state.
 ///
 /// Call [`LoadingScreen::frame`] every window-loop iteration: it redraws the
@@ -274,6 +467,7 @@ pub struct LoadingScreen {
   width: usize,
   height: usize,
   message: String,
+  progress: LoadingProgress,
   start: Instant,
   last_tick: Option<u64>,
   buffer: Vec<u32>,
@@ -285,18 +479,42 @@ impl LoadingScreen {
   pub const ANIMATION_INTERVAL_MS: u64 = 66;
 
   pub fn new(width: usize, height: usize, message: impl Into<String>) -> Self {
-    Self::with_start(width, height, message, Instant::now())
+    Self::with_progress_and_start(width, height, message, LoadingProgress::new(), Instant::now())
+  }
+
+  pub fn with_progress(
+    width: usize,
+    height: usize,
+    message: impl Into<String>,
+    progress: LoadingProgress,
+  ) -> Self {
+    Self::with_progress_and_start(width, height, message, progress, Instant::now())
   }
 
   fn with_start(width: usize, height: usize, message: impl Into<String>, start: Instant) -> Self {
+    Self::with_progress_and_start(width, height, message, LoadingProgress::new(), start)
+  }
+
+  fn with_progress_and_start(
+    width: usize,
+    height: usize,
+    message: impl Into<String>,
+    progress: LoadingProgress,
+    start: Instant,
+  ) -> Self {
     Self {
       width,
       height,
       message: message.into(),
+      progress,
       start,
       last_tick: None,
       buffer: vec![0; width.saturating_mul(height)],
     }
+  }
+
+  pub fn progress(&self) -> LoadingProgress {
+    self.progress.clone()
   }
 
   pub fn width(&self) -> usize {
@@ -352,7 +570,7 @@ impl LoadingScreen {
     let title_scale =
       fit_scale(TITLE, width * 4 / 5, 3 * base).min(((height as u32 * 14 / 100) / 7).max(1));
     let title_h = 7 * title_scale as i32;
-    let title_y = (height as i32 * 22 / 100).max(2);
+    let title_y = (height as i32 * 18 / 100).max(2);
     draw_centered(
       buffer,
       width,
@@ -366,7 +584,8 @@ impl LoadingScreen {
 
     let subtitle_scale =
       fit_scale(SUBTITLE, width * 4 / 5, 2 * base).min(((height as u32 * 8 / 100) / 7).max(1));
-    let subtitle_y = title_y + title_h + (height as i32 * 3 / 100).max(1);
+    let subtitle_h = 7 * subtitle_scale as i32;
+    let subtitle_y = title_y + title_h + (height as i32 * 2 / 100).max(1);
     draw_centered(
       buffer,
       width,
@@ -393,7 +612,9 @@ impl LoadingScreen {
     let gap = 2 * status_scale;
     let combined_w = spinner_w + gap + text_width(&status, status_scale) as u32;
     let status_x = (width as i32 - combined_w as i32) / 2;
-    let status_y = height as i32 * 50 / 100;
+    let status_h = 7 * status_scale as i32;
+    let status_y =
+      (subtitle_y + subtitle_h + (height as i32 * 3 / 100).max(1)).max(height as i32 * 38 / 100);
     draw_text(
       buffer,
       width,
@@ -418,20 +639,44 @@ impl LoadingScreen {
     let bar_w = (width * 7 / 10).min(480 * base as usize).min(width.saturating_sub(4)).max(1);
     let bar_h = (8 * base as usize).min((height / 12).max(4)).max(4);
     let bar_x = ((width as i32 - bar_w as i32) / 2).max(0);
-    let status_h = 7 * status_scale as i32;
-    let bar_y = status_y + status_h + (height as i32 * 7 / 100).max(4);
+    let bar_y = status_y + status_h + (height as i32 * 4 / 100).max(3);
     let border = (base as usize).min(bar_h / 2).max(1);
-    draw_progress_bar(buffer, width, height, bar_x, bar_y, bar_w, bar_h, border, elapsed_ms);
+    let snapshot = self.progress.snapshot();
+    let bar_progress = snapshot.active.then_some(snapshot.overall_permille);
+    draw_progress_bar(
+      buffer,
+      width,
+      height,
+      bar_x,
+      bar_y,
+      bar_w,
+      bar_h,
+      border,
+      elapsed_ms,
+      bar_progress,
+    );
+
+    let phase_sample = "CITY FILES 71/71 LOADED - 0 LEFT  100%";
+    let phase_max_w = width * 9 / 10;
+    let phase_text = snapshot.active.then(|| phase_text_for_width(&snapshot, phase_max_w));
+    let phase_preferred = base.min(((height as u32 * 6 / 100) / 7).max(1));
+    let phase_scale =
+      fit_scale(phase_text.as_deref().unwrap_or(phase_sample), phase_max_w, phase_preferred);
+    let phase_h = 7 * phase_scale as i32;
+    let phase_y = bar_y + bar_h as i32 + (height as i32 * 3 / 100).max(3);
+    if let Some(text) = phase_text.as_deref() {
+      draw_centered(buffer, width, height, phase_y, text, phase_scale, STATUS_COLOR, None);
+    }
 
     let detail_scale =
       fit_scale(&self.message, width * 9 / 10, base).min(((height as u32 * 5 / 100) / 7).max(1));
-    let detail_y = bar_y + bar_h as i32 + (height as i32 * 6 / 100).max(4);
+    let detail_y = phase_y + phase_h + (height as i32 * 2 / 100).max(2);
     draw_centered(buffer, width, height, detail_y, &self.message, detail_scale, DETAIL_COLOR, None);
 
     let hint_scale =
       fit_scale(HINT, width * 9 / 10, base).min(((height as u32 * 5 / 100) / 7).max(1));
     let hint_h = 7 * hint_scale as i32;
-    let hint_y = height as i32 - (height as i32 * 7 / 100).max(6) - hint_h;
+    let hint_y = height as i32 - (height as i32 * 5 / 100).max(4) - hint_h;
     draw_centered(buffer, width, height, hint_y, HINT, hint_scale, HINT_COLOR, None);
 
     buffer
@@ -452,6 +697,42 @@ mod tests {
         r + g + b > threshold
       })
       .count()
+  }
+
+  /// Locate the progress bar region by its border color.
+  fn bar_region(frame: &[u32], width: usize) -> (usize, usize, usize, usize) {
+    let mut min_x = width;
+    let mut max_x = 0;
+    let mut min_y = frame.len() / width;
+    let mut max_y = 0;
+    for (i, &p) in frame.iter().enumerate() {
+      if p == BAR_BORDER {
+        let x = i % width;
+        let y = i / width;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+      }
+    }
+    assert!(min_y <= max_y, "bar border not found");
+    (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+  }
+
+  fn bar_colors(frame: &[u32], width: usize) -> (usize, usize) {
+    let (x, y, w, h) = bar_region(frame, width);
+    let mut fill = 0;
+    let mut highlight = 0;
+    for py in y..y + h {
+      for px in x..x + w {
+        match frame[py * width + px] {
+          BAR_FILL => fill += 1,
+          BAR_HIGHLIGHT => highlight += 1,
+          _ => {}
+        }
+      }
+    }
+    (fill, highlight)
   }
 
   #[test]
@@ -483,15 +764,20 @@ mod tests {
     assert_ne!(f0, f200);
     assert_ne!(f0, f1000);
     assert_ne!(f200, f1000);
-    // Progress bar region changes as the highlight moves.
-    let bar_rows = 105..150usize;
-    let bar0: Vec<u32> = f0[bar_rows.start * 320..bar_rows.end * 320].to_vec();
-    let bar600: Vec<u32> = screen.render_at(Duration::from_millis(600)).to_vec()
-      [bar_rows.start * 320..bar_rows.end * 320]
-      .to_vec();
-    assert_ne!(bar0, bar600);
-    assert!(f0.iter().any(|&p| p == BAR_FILL));
-    assert!(f0.iter().any(|&p| p == BAR_HIGHLIGHT));
+    // Fallback indeterminate bar region changes as the highlight ping-pongs.
+    let f600 = screen.render_at(Duration::from_millis(600)).to_vec();
+    let (x, y, w, h) = bar_region(&f0, 320);
+    let slice = |frame: &[u32]| -> Vec<u32> {
+      let mut out = Vec::new();
+      for py in y..y + h {
+        out.extend_from_slice(&frame[py * 320 + x..py * 320 + x + w]);
+      }
+      out
+    };
+    assert_ne!(slice(&f0), slice(&f600));
+    let (fill, highlight) = bar_colors(&f0, 320);
+    assert!(fill > 0, "indeterminate bar has fill pixels");
+    assert!(highlight > 0, "indeterminate bar has highlight pixels");
   }
 
   #[test]
@@ -528,5 +814,171 @@ mod tests {
         assert_ne!(glyph(ch), [0u8; 7], "missing glyph for {ch:?}");
       }
     }
+  }
+
+  #[test]
+  fn stage_weights_cover_startup_and_reach_100_percent() {
+    let total_weight: u32 = STAGE_WEIGHTS_PERMILLE.iter().sum();
+    assert_eq!(total_weight, 1000);
+    assert_eq!(stage_progress_permille(STAGE_STARTUP, 0, 1), 0);
+    assert_eq!(stage_progress_permille(STAGE_STARTUP, 1, 1), 50);
+    assert_eq!(stage_progress_permille(STAGE_CITY_FILES, 0, 71), 50);
+    assert_eq!(stage_progress_permille(STAGE_CITY_FILES, 71, 71), 350);
+    assert_eq!(stage_progress_permille(STAGE_BUILD_CITY, 1, 2), 400);
+    assert_eq!(stage_progress_permille(STAGE_BUILD_CITY, 2, 2), 450);
+    assert_eq!(stage_progress_permille(STAGE_ASSETS, 10, 10), 600);
+    assert_eq!(stage_progress_permille(STAGE_STREAMING, 0, 1), 600);
+    assert_eq!(stage_progress_permille(STAGE_STREAMING, 1, 1), 800);
+    assert_eq!(stage_progress_permille(STAGE_FIRST_FRAME, 0, 1), 800);
+    assert_eq!(stage_progress_permille(STAGE_FIRST_FRAME, 1, 1), 950);
+    assert_eq!(stage_progress_permille(STAGE_READY, 1, 1), 1000);
+    // City file counting advances within its weighted band.
+    let p18 = stage_progress_permille(STAGE_CITY_FILES, 18, 71);
+    let p36 = stage_progress_permille(STAGE_CITY_FILES, 36, 71);
+    assert!(p18 > 50 && p18 < p36 && p36 < 350, "p18={p18} p36={p36}");
+  }
+
+  #[test]
+  fn progress_is_monotonic_and_clamps_inputs() {
+    let progress = LoadingProgress::new();
+    let shared = progress.clone();
+    assert!(!progress.snapshot().active);
+    shared.report(STAGE_CITY_FILES, 18, 71);
+    let first = progress.snapshot();
+    assert!(first.active);
+    assert_eq!(first.stage, STAGE_CITY_FILES);
+    assert_eq!(first.current, 18);
+    assert_eq!(first.total, 71);
+    assert_eq!(first.overall_permille, stage_progress_permille(STAGE_CITY_FILES, 18, 71));
+    // A lower/overlapping report must not move the overall bar backwards.
+    progress.report(STAGE_STARTUP, 1, 1);
+    let regressed = progress.snapshot();
+    assert_eq!(regressed.overall_permille, first.overall_permille);
+    // current > total clamps to total; reduced count cannot exceed total.
+    progress.report(STAGE_CITY_FILES, 999, 71);
+    let clamped = progress.snapshot();
+    assert_eq!(clamped.current, 71);
+    assert_eq!(clamped.total, 71);
+    assert_eq!(clamped.overall_permille, 350);
+    // total == 0 is safe (no division by zero) and shows 0/0 counts.
+    progress.report(STAGE_CITY_FILES, 3, 0);
+    let zero = progress.snapshot();
+    assert_eq!(zero.total, 0);
+    assert_eq!(zero.current, 0);
+    assert_eq!(zero.overall_permille, 350);
+    // Out-of-range stage clamps to READY; counts > total clamp; 100% sticks.
+    progress.report(999, 5, 2);
+    let ready = progress.snapshot();
+    assert_eq!(ready.stage, STAGE_READY);
+    assert_eq!(ready.current, 2);
+    assert_eq!(ready.total, 2);
+    assert_eq!(ready.overall_permille, 1000);
+    progress.report(STAGE_CITY_FILES, 1, 71);
+    assert_eq!(progress.snapshot().overall_permille, 1000);
+  }
+
+  #[test]
+  fn status_text_formats_phase_counts_and_percent() {
+    let mut progress = LoadingProgress::new();
+    progress.report(STAGE_CITY_FILES, 18, 71);
+    let snap = progress.snapshot();
+    assert_eq!(snap.stage_label(), "CITY FILES");
+    assert_eq!(snap.status_text(), "CITY FILES 18/71 LOADED - 53 LEFT  12%");
+    assert_eq!(phase_text_for_width(&snap, 288), snap.status_text());
+    assert_eq!(phase_text_for_width(&snap, 144), "CITY FILES 18/71  12%");
+    assert_eq!(phase_text_for_width(&snap, 80), "CITY FILES  12%");
+
+    let mut ready = LoadingProgress::new();
+    ready.report(STAGE_READY, 1, 1);
+    assert_eq!(ready.snapshot().status_text(), "READY 1/1  100%");
+
+    let mut streaming = LoadingProgress::new();
+    streaming.report(STAGE_STREAMING, 0, 1);
+    assert_eq!(streaming.snapshot().status_text(), "STREAMING CITY 0/1  60%");
+
+    let mut assets = LoadingProgress::new();
+    assets.report(STAGE_ASSETS, 5, 12);
+    let assets_snap = assets.snapshot();
+    assert_eq!(
+      assets_snap.status_text(),
+      format!("LOADING ASSETS 5/12 LOADED - 7 LEFT  {}%", assets_snap.percent())
+    );
+    assert_eq!(assets_snap.percent(), 51);
+    // Every label character used by the phase line has a glyph.
+    for stage in 0..STAGE_COUNT as u32 {
+      let mut p = LoadingProgress::new();
+      p.report(stage, 1, 2);
+      for ch in p.snapshot().status_text().chars() {
+        if ch != ' ' {
+          assert_ne!(glyph(ch), [0u8; 7], "missing glyph for {ch:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn determinate_bar_fill_matches_permille() {
+    let (w, h) = (120, 20);
+    let (x, y, bar_w, bar_h, border) = (10, 5, 100, 10, 1);
+    let inner_w = bar_w - border * 2;
+    let inner_h = bar_h - border * 2;
+    let render = |permille: Option<u32>| {
+      let mut buffer = vec![0u32; w * h];
+      draw_progress_bar(&mut buffer, w, h, x, y, bar_w, bar_h, border, 0, permille);
+      buffer
+    };
+    let count = |buf: &[u32], color: u32| buf.iter().filter(|&&p| p == color).count();
+    let b0 = render(Some(0));
+    assert_eq!(count(&b0, BAR_FILL) + count(&b0, BAR_HIGHLIGHT), 0);
+    let b500 = render(Some(500));
+    let filled = inner_w * inner_h / 2;
+    assert_eq!(count(&b500, BAR_FILL) + count(&b500, BAR_HIGHLIGHT), filled);
+    assert!(count(&b500, BAR_FILL) > 0);
+    assert!(count(&b500, BAR_HIGHLIGHT) > 0);
+    // Leading edge column is filled; next column is still background.
+    let inner_x = (x as usize) + border;
+    let inner_y = (y as usize) + border;
+    let edge = inner_x + inner_w / 2 - 1;
+    assert_eq!(b500[inner_y * w + edge], BAR_HIGHLIGHT);
+    assert_eq!(b500[inner_y * w + edge + 1], BAR_BACKGROUND);
+    let b1000 = render(Some(1000));
+    assert_eq!(count(&b1000, BAR_FILL) + count(&b1000, BAR_HIGHLIGHT), inner_w * inner_h);
+    assert_eq!(count(&b1000, BAR_HIGHLIGHT), inner_h * (inner_h / 3).max(1).min(inner_w));
+    // Values beyond 1000 clamp to full, not overflow.
+    let b_over = render(Some(2500));
+    assert_eq!(b_over, b1000);
+  }
+
+  #[test]
+  fn screen_renders_determinate_progress_and_fallback() {
+    let progress = LoadingProgress::new();
+    let mut screen = LoadingScreen::with_progress(320, 180, DEFAULT_MESSAGE, progress.clone());
+    // No report yet: indeterminate fallback, no phase line.
+    let fallback = screen.render_at(Duration::ZERO).to_vec();
+    let (fb_fill, fb_highlight) = bar_colors(&fallback, 320);
+    assert!(fb_fill > 0 && fb_highlight > 0);
+    // Active report at 0%, 50%, 100%: bar fills proportionally and monotonically.
+    progress.report(STAGE_STARTUP, 0, 1);
+    let f0 = screen.render_at(Duration::from_millis(100)).to_vec();
+    let (f0_fill, f0_highlight) = bar_colors(&f0, 320);
+    assert_eq!(f0_fill + f0_highlight, 0);
+    progress.report(STAGE_STREAMING, 1, 2);
+    let f50 = screen.render_at(Duration::from_millis(200)).to_vec();
+    let (f50_fill, f50_highlight) = bar_colors(&f50, 320);
+    assert!(f50_fill > 0 && f50_highlight > 0);
+    progress.report(STAGE_READY, 1, 1);
+    let f100 = screen.render_at(Duration::from_millis(300)).to_vec();
+    let (f100_fill, f100_highlight) = bar_colors(&f100, 320);
+    assert!(f50_fill + f50_highlight < f100_fill + f100_highlight);
+    // Full bar = inner width * inner height: bar_w=224, bar_h=8, border=1.
+    assert_eq!(f100_fill + f100_highlight, (224 - 2) * (8 - 2));
+    // The active phase line adds status-colored glyph pixels vs fallback.
+    let status_pixels = |frame: &[u32]| frame.iter().filter(|&&p| p == STATUS_COLOR).count();
+    assert!(status_pixels(&f100) > status_pixels(&fallback));
+    // Determinate rendering does not animate the bar by itself.
+    let f100_later = screen.render_at(Duration::from_millis(900)).to_vec();
+    // Spinner/dots change, but bar region should stay at full fill.
+    let (later_fill, later_highlight) = bar_colors(&f100_later, 320);
+    assert_eq!(later_fill + later_highlight, (224 - 2) * (8 - 2));
   }
 }
