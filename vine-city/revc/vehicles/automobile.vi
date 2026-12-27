@@ -32,7 +32,8 @@ use #revc::core::pad::{
 };
 use #revc::collision::{ColPoint, col_point_new};
 use #revc::collision::{
-  CollisionDB, CollisionWorld, collision_world_ground_z, collision_world_line,
+  CollisionDB, CollisionWorld, collision_world_line,
+  collision_world_process_vertical_line,
 };
 use #revc::vehicles::handling_mgr::{
   HandlingData, GRAVITY, DEG_TO_RAD, PI_F32,
@@ -40,7 +41,7 @@ use #revc::vehicles::handling_mgr::{
   HANDLING_REV_BONNET, HANDLING_HANGING_BOOT, HANDLING_TAILGATE_BOOT,
   HANDLING_NO_DOORS, HANDLING_NOSWING_BOOT, HANDLING_NONPLAYER_STABILISER,
   HANDLING_REARWHEEL_1ST, HANDLING_HANDBRAKE_TYRE, HANDLING_GOOD_INSAND,
-  HANDLING_HAS_NO_ROOF,
+  HANDLING_HAS_NO_ROOF, HANDLING_NEUTRALHANDLING,
 };
 use #revc::vehicles::vehicle::{
   Vehicle, SLICE_STEER_RESPONSE, vehicle_new_full,
@@ -64,6 +65,7 @@ use #revc::vehicles::vehicle::{
   WHEEL_STATE_FIXED,
   CARBOMB_NONE, vehicle_process_wheel, vehicle_process_wheel_rotation,
   vehicle_get_speed, vehicle_apply_move_force, vehicle_apply_turn_force,
+  vehicle_apply_air_resistance,
   vehicle_process_delayed_explosion, vehicle_blow_up_base,
   vehicle_inflict_damage, VehicleDamageContext, VehicleDamageResult,
   vehicle_can_doors_be_damaged, vehicle_is_upside_down,
@@ -151,6 +153,7 @@ struct* WheelSample(pub {
   point: Vec3,
   penetration: F32,
   ground_z: F32,
+  surface: N32,
 });
 
 struct* WheelResponse(pub {
@@ -171,6 +174,7 @@ fn wheel_sample_none() -> WheelSample {
     point: vec3(0.0, 0.0, 0.0),
     penetration: 0.0,
     ground_z: 0.0,
+    surface: SURFACE_DEFAULT,
   })
 }
 
@@ -194,8 +198,8 @@ fn wheel_line_length(&h: &HandlingData, radius: F32) -> F32 {
 }
 
 /// Surface adhesive limit vs a tyre (SURFACE_WHEELBASE = ADHESIVE_RUBBER)
-/// from SurfaceTable.cpp / surface.dat.  Collision ground_z currently exposes
-/// no surface, so wheels use SURFACE_DEFAULT (road -> 4.5).
+/// from SurfaceTable.cpp / surface.dat.  Wheels now take the surface from the
+/// strict vertical collision query (SURFACE_DEFAULT fallback).
 pub fn surface_adhesion_limit(surface: N32) -> F32 {
   let group: N32 = 2; // ADHESIVE_ROAD
   if surface == 2 or surface == 3 or surface == 25 or surface == 26 or surface == 30 {
@@ -243,14 +247,19 @@ fn sample_wheel(
   let p0_off = mat4_transform_vector(&m, vec3(wx, wy, upper));
   let p0 = vec3_add(v.pos, p0_off);
 
-  let from_z = p0.z + WHEEL_GROUND_LOOKAHEAD;
-  let max_drop = line_len + 2.0;
+  // Reference wheel collision is a suspension-line line-cast from p0 down
+  // toward p1; strict CWorld::FindGroundZFor3DCoord semantics (exact start z,
+  // no +0.05 tolerance, real surface for surface adhesion).
   let found = false;
   let gz: F32 = 0.0;
-  match collision_world_ground_z(&db, &w, center.x, center.y, from_z, max_drop) {
-    Some(g) {
+  let mut_surface: N32 = SURFACE_DEFAULT;
+  match collision_world_process_vertical_line(
+    &db, &w, center.x, center.y, p0.z, -1000.0, false,
+  ) {
+    Some(hit) {
       found = true;
-      gz = g;
+      gz = hit.point.z;
+      mut_surface = hit.surface;
     }
     None() { }
   }
@@ -278,6 +287,7 @@ fn sample_wheel(
     point,
     penetration: if pen > 0.0 { pen } else { 0.0 },
     ground_z: gz,
+    surface: mut_surface,
   })
 }
 
@@ -360,71 +370,151 @@ fn torque_impulse_for_point(
   vec3_cross(r, impulse)
 }
 
-/// Compute one wheel's suspension spring impulse using the body state at
-/// the start of the spring phase.
-fn suspension_spring_impulse(
-  &v: &Vehicle,
-  &h: &HandlingData,
-  &s: &WheelSample,
-  normal: Vec3,
-  bias: F32,
-  time_step: F32,
-) -> WheelResponse {
-  let lin = vec3(0.0, 0.0, 0.0);
-  let ang = vec3(0.0, 0.0, 0.0);
-  if s.contact and s.compression > 0.0 {
-    let spring_const = h.suspension_force_level;
-    let sc = if spring_const > 0.01 { spring_const } else { 1.0 };
-    let imp_mag = GRAVITY * h.mass * time_step * sc * s.compression * bias * 2.0;
-    let impulse = vec3_scale(normal, imp_mag);
-    lin = impulse;
-    let pt = s.point;
-    ang = torque_impulse_for_point(&v, &h, impulse, pt);
-  }
-  WheelResponse({ linear: lin, angular: ang, skid: false })
+/// CPhysical::ApplySpringCollisionAlt impulse magnitude (Physical.cpp:485).
+/// `is_heavy` follows the CPhysical flag (never set by VC vehicle scripts in
+/// the ported subset, exposed for exact formula testing).
+pub fn automobile_spring_impulse(
+  &h: &HandlingData, compression: F32, bias: F32,
+  time_step: F32, is_heavy: Bool,
+) -> F32 {
+  if compression <= 0.0 { return 0.0; }
+  let step = if time_step > 3.0 { 3.0 } else { time_step };
+  let mut_impulse = GRAVITY * h.mass * step * h.suspension_force_level
+    * compression * bias * 2.0;
+  if is_heavy { mut_impulse = mut_impulse * 0.75; }
+  mut_impulse
 }
 
-/// Compute one wheel's suspension damping impulse from the post-spring body
-/// velocity/angular velocity snapshot (matches reVC order: spring first, then
-/// dampers with contact speeds recomputed after springs).
-fn suspension_damp_impulse(
-  &v: &Vehicle,
-  &h: &HandlingData,
-  &s: &WheelSample,
-  normal: Vec3,
-  time_step: F32,
-) -> WheelResponse {
-  let lin = vec3(0.0, 0.0, 0.0);
-  let ang = vec3(0.0, 0.0, 0.0);
-  if s.contact and s.ratio < 0.99999 {
-    let pt = s.point;
-    let rel = vec3_sub(pt, v.pos);
-    let contact_speed = vec3_add(
-      v.velocity, vec3_cross(v.angular_velocity, rel),
-    );
-    let vn = vec3_dot(contact_speed, normal);
-    let damping = h.suspension_damping_level;
-    let dmag_raw = -damping * vn * h.mass * time_step * 0.53;
-    let mut_dmag = dmag_raw;
-    let speed_b = -vn;
-    if abs_f32(speed_b) > 0.000001 and abs_f32(mut_dmag) > 0.0 {
-      let point_len_sq = vec3_length_sq(rel);
-      let turn_mass_safe = if h.turn_mass > 0.0001 { h.turn_mass } else { 0.0001 };
-      let mass_safe = if h.mass > 0.0001 { h.mass } else { 0.0001 };
-      let aa = turn_mass_safe / ((point_len_sq + 1.0) * 2.0 * mass_safe);
-      let a = if aa > 1.0 { 1.0 } else { aa };
-      let b = abs_f32(mut_dmag / (speed_b * mass_safe));
-      if a < b and b > 0.0 {
-        mut_dmag = mut_dmag * (a / b);
-      }
-    }
-    if mut_dmag != 0.0 {
-      let damp_imp = vec3_scale(normal, mut_dmag);
-      lin = damp_imp;
-      ang = torque_impulse_for_point(&v, &h, damp_imp, pt);
-    }
+/// CPhysical::ApplySpringDampening impulse magnitude (Physical.cpp:503).
+/// speed_a/speed_b are the pre-dampening and current point speeds projected
+/// onto the spring direction; `point_len_sq` is |contactPoint - pos|^2 used
+/// by the reference mass clamp.
+pub fn automobile_spring_dampening_impulse(
+  &h: &HandlingData, speed_a: F32, speed_b: F32,
+  point_len_sq: F32, time_step: F32, is_heavy: Bool,
+) -> F32 {
+  if speed_b == 0.0 { return 0.0; }
+  let step = if time_step > 3.0 { 3.0 } else { time_step };
+  let mass_safe = if h.mass > 0.0001 { h.mass } else { 0.0001 };
+  let tm_safe = if h.turn_mass > 0.0001 { h.turn_mass } else { 0.0001 };
+  let mut_impulse = -h.suspension_damping_level * (speed_a + speed_b) * 0.5
+    * h.mass * step * 0.53;
+  if is_heavy { mut_impulse = mut_impulse * 2.0; }
+  let a_raw = tm_safe / ((point_len_sq + 1.0) * 2.0 * mass_safe);
+  let a = if a_raw > 1.0 { 1.0 } else { a_raw };
+  let b = abs_f32(mut_impulse / (speed_b * mass_safe));
+  if a < b and b > 0.0 {
+    mut_impulse = mut_impulse * (a / b);
   }
-  WheelResponse({ linear: lin, angular: ang, skid: false })
+  mut_impulse
+}
+
+/// CAutomobile::ProcessControl FIX_BUGS handbrake rear brake value:
+/// `20000.0f * GetTimeStepFix()` where `GetTimeStepFix() = ts / (50/30)`.
+pub fn automobile_handbrake_rear_brake(time_step: F32) -> F32 {
+  HANDBRAKE_DECEL * time_step / (50.0 / 30.0)
+}
+
+/// Brake/traction bias factors (Automobile.cpp:850-856):
+/// neutral handling (non-player vehicles with HANDLING_NEUTRALHANDLING) uses
+/// 1.0/1.0; otherwise brake rear is `2 - fBrakeBias` (reference quirk) and
+/// traction rear is `2 - 2*fTractionBias`.
+pub fn automobile_traction_factors(
+  &h: &HandlingData, neutral_handling: Bool,
+) -> (F32, F32, F32, F32) {
+  if neutral_handling {
+    return (1.0, 1.0, 1.0, 1.0);
+  }
+  let brake_front = 2.0 * h.brake_bias;
+  let brake_rear = 2.0 - h.brake_bias;
+  let traction_front = 2.0 * h.traction_bias;
+  let traction_rear = 2.0 - traction_front;
+  (brake_front, brake_rear, traction_front, traction_rear)
+}
+
+/// Per-wheel CSurfaceTable::GetAdhesiveLimit(wheel) * traction * bias,
+/// including WHEEL_STATUS_BURST wheelDamageEffect scaling.
+pub fn automobile_wheel_adhesion(
+  surface: N32, traction: F32, bias: F32,
+  is_burst: Bool, wheel_damage_effect: F32,
+) -> F32 {
+  let mut_a = surface_adhesion_limit(surface) * traction;
+  if is_burst { mut_a = mut_a * wheel_damage_effect; }
+  mut_a * bias
+}
+
+/// Explicit CPhysical/Ped wheel-damage/traction inputs replacing hidden
+/// statics/globals in CAutomobile::ProcessControl.
+pub struct* VehiclePhysicsContext(pub {
+  traction_scale: F32,
+  wheel_damage_effect: F32,
+  wheel_burst_mask: N32,
+  wheel_missing_mask: N32,
+  tire_temperature: F32,
+  doing_burnout: Bool,
+});
+
+/// Default context for legacy `vehicle_update_physics_inputs` callers: unity
+/// traction, no burst/missing wheels, cold tires.
+pub fn vehicle_physics_context_default() -> VehiclePhysicsContext {
+  VehiclePhysicsContext({
+    traction_scale: 1.0,
+    wheel_damage_effect: 1.0,
+    wheel_burst_mask: 0,
+    wheel_missing_mask: 0,
+    tire_temperature: 1.0,
+    doing_burnout: false,
+  })
+}
+
+fn apply_move_and_turn_impulse(
+  &v: &Vehicle, &h: &HandlingData, impulse: Vec3, point_rel: Vec3,
+) {
+  if h.inv_mass > 0.0 {
+    v.velocity = vec3_add(v.velocity, vec3_scale(impulse, h.inv_mass));
+  }
+  if h.turn_mass > 0.0001 {
+    let ang = torque_impulse_for_point(&v, &h, impulse, vec3_add(v.pos, point_rel));
+    v.angular_velocity = vec3_add(
+      v.angular_velocity, vec3_scale(ang, 1.0 / h.turn_mass),
+    );
+  }
+}
+
+/// CPhysical::ApplySpringCollisionAlt applied from the spring direction and
+/// wheel contact normal (forceDir flips if it points same side as springDir).
+fn apply_spring_collision_alt(
+  &v: &Vehicle, &h: &HandlingData,
+  spring_dir: Vec3, point_rel: Vec3, ratio: F32, bias: F32,
+  force_dir: Vec3, time_step: F32,
+) {
+  let compression = 1.0 - ratio;
+  if compression <= 0.0 { return; }
+  let mut_fd = force_dir;
+  if vec3_dot(spring_dir, mut_fd) > 0.0 { mut_fd = vec3_scale(mut_fd, -1.0); }
+  let imp = automobile_spring_impulse(&h, compression, bias, time_step, false);
+  if imp != 0.0 {
+    apply_move_and_turn_impulse(&v, &h, vec3_scale(mut_fd, imp), point_rel);
+  }
+}
+
+/// CPhysical::ApplySpringDampening using the saved pre-dampening contact
+/// speed and the current (post previous-damper) body speed at the point.
+fn apply_spring_dampening(
+  &v: &Vehicle, &h: &HandlingData,
+  spring_dir: Vec3, point_rel: Vec3, speed_a: Vec3, time_step: F32,
+) {
+  let speed_b_vec = contact_speed_at_rel(&v, point_rel);
+  let speed_a_proj = vec3_dot(speed_a, spring_dir);
+  let speed_b_proj = vec3_dot(speed_b_vec, spring_dir);
+  if speed_b_proj == 0.0 { return; }
+  let point_len_sq = vec3_length_sq(point_rel);
+  let imp = automobile_spring_dampening_impulse(
+    &h, speed_a_proj, speed_b_proj, point_len_sq, time_step, false,
+  );
+  if imp != 0.0 {
+    apply_move_and_turn_impulse(&v, &h, vec3_scale(spring_dir, imp), point_rel);
+  }
 }
 
 fn get_mass_effective(&h: &HandlingData, r_rel_origin: Vec3, dir: Vec3) -> F32 {
@@ -489,7 +579,10 @@ fn process_wheel(
       mut_fwd = -contact_fwd / wow;
       if !braking and gas_pedal < 0.01 {
         let mass_safe = if h.mass > 0.1 { h.mass } else { 0.1 };
-        mut_brake = WHEEL_FRICTION / mass_safe * time_step;
+        let mut_slow: F32 = WHEEL_FRICTION / mass_safe;
+        if h.mass < 500.0 { mut_slow = 0.2 * WHEEL_FRICTION / mass_safe; }
+        else { if v.model_id == 38 { mut_slow = 0.2 * WHEEL_FRICTION / mass_safe; } }
+        mut_brake = mut_slow * time_step / (50.0 / 30.0);
       }
       if mut_brake > mut_adh {
         if abs_f32(contact_fwd) > 0.005 {
@@ -543,6 +636,10 @@ fn process_wheel(
 
 fn contact_speed_at(&v: &Vehicle, point: Vec3) -> Vec3 {
   let rel = vec3_sub(point, v.pos);
+  vec3_add(v.velocity, vec3_cross(v.angular_velocity, rel))
+}
+
+fn contact_speed_at_rel(&v: &Vehicle, rel: Vec3) -> Vec3 {
   vec3_add(v.velocity, vec3_cross(v.angular_velocity, rel))
 }
 
@@ -908,30 +1005,35 @@ pub fn vehicle_physics_step_processed(
   &w: &CollisionWorld,
   time_step: F32,
 ) {
+  let ctx = vehicle_physics_context_default();
+  vehicle_physics_step_processed_ctx(&v, &h, &db, &w, time_step, &ctx);
+}
+
+/// Reference-ordered CAutomobile/CPhysical rigid-body step.  Order:
+/// CPhysical::ProcessControl gravity+air resistance, wheel line casts,
+/// sequential ApplySpringCollisionAlt per wheel (CARWHEEL FL/RL/FR/RR),
+/// contact speeds, sequential ApplySpringDampening, transmission drive
+/// acceleration from post-damper forward speed, traction bias/surface/
+/// handbrake/burnout CVehicle::ProcessWheel, then swept wall/ground response.
+pub fn vehicle_physics_step_processed_ctx(
+  &v: &Vehicle,
+  &h: &HandlingData,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+  time_step: F32,
+  &ctx: &VehiclePhysicsContext,
+) {
   v.handling_id = h.identifier;
   if time_step <= 0.000001 {
     return;
   }
   let gas_pedal = v.gas_pedal;
   let brake_pedal = v.brake_pedal;
-  let fwd_vec0 = v.matrix.forward;
-  let fwd_speed0 = vec3_dot(v.velocity, fwd_vec0);
 
-  // Transmission / drive acceleration (real handling.cfg converted units).
-  let (drive_accel, new_gear) = transmission_calculate_drive_acceleration(
-    &h.transmission, gas_pedal, v.gear, time_step, fwd_speed0, false,
-  );
-  v.gear = new_gear;
-
-  // Gravity + air resistance (CPhysical::ApplyGravity/ApplyAirResistance).
+  // CPhysical::ProcessControl: ApplyGravity, ApplyFriction (friction accum
+  // is empty in this single-body model), ApplyAirResistance.
   v.velocity = vec3(v.velocity.x, v.velocity.y, v.velocity.z - GRAVITY * time_step);
-  let mass_safe = if h.mass > 0.1 { h.mass } else { 0.1 };
-  let air_res = h.dimension.x * h.dimension.z / mass_safe;
-  let vsq = vec3_length_sq(v.velocity);
-  let air_factor = 1.0 / (1.0 + air_res * 0.5 * vsq * time_step);
-  v.velocity = vec3_scale(v.velocity, air_factor);
-  let ang_damp = clamp_f32(1.0 - 0.01 * time_step, 0.0, 1.0);
-  v.angular_velocity = vec3_scale(v.angular_velocity, ang_damp);
+  vehicle_apply_air_resistance(&v, time_step);
 
   // Wheel geometry / suspension stats.
   let radius = wheel_radius_for_handling(&h);
@@ -945,20 +1047,43 @@ pub fn vehicle_physics_step_processed(
   let s_rl = sample_wheel(&v, &h, &db, &w, -track, -axle, line_len, radius_frac);
   let s_rr = sample_wheel(&v, &h, &db, &w, track, -axle, line_len, radius_frac);
 
-  let mut_count: N32 = 0;
-  if s_fl.contact { mut_count += 1; }
-  if s_fr.contact { mut_count += 1; }
-  if s_rl.contact { mut_count += 1; }
-  if s_rr.contact { mut_count += 1; }
+  // Damage states are indexed in CARWHEEL order: FL(0), RL(1), FR(2), RR(3).
+  let miss_fl = (ctx.wheel_missing_mask & 1) != 0;
+  let miss_rl = (ctx.wheel_missing_mask & 2) != 0;
+  let miss_fr = (ctx.wheel_missing_mask & 4) != 0;
+  let miss_rr = (ctx.wheel_missing_mask & 8) != 0;
+  let burst_fl = (ctx.wheel_burst_mask & 1) != 0;
+  let burst_rl = (ctx.wheel_burst_mask & 2) != 0;
+  let burst_fr = (ctx.wheel_burst_mask & 4) != 0;
+  let burst_rr = (ctx.wheel_burst_mask & 8) != 0;
 
-  v.wheel_fl_contact = s_fl.contact;
-  v.wheel_fr_contact = s_fr.contact;
-  v.wheel_rl_contact = s_rl.contact;
-  v.wheel_rr_contact = s_rr.contact;
-  v.wheel_fl_compression = if s_fl.contact { s_fl.compression } else { 0.0 };
-  v.wheel_fr_compression = if s_fr.contact { s_fr.compression } else { 0.0 };
-  v.wheel_rl_compression = if s_rl.contact { s_rl.compression } else { 0.0 };
-  v.wheel_rr_compression = if s_rr.contact { s_rr.compression } else { 0.0 };
+  let c_fl = s_fl.contact and !miss_fl;
+  let c_fr = s_fr.contact and !miss_fr;
+  let c_rl = s_rl.contact and !miss_rl;
+  let c_rr = s_rr.contact and !miss_rr;
+  let r_fl = if miss_fl { 1.0 } else { s_fl.ratio };
+  let r_fr = if miss_fr { 1.0 } else { s_fr.ratio };
+  let r_rl = if miss_rl { 1.0 } else { s_rl.ratio };
+  let r_rr = if miss_rr { 1.0 } else { s_rr.ratio };
+  let comp_fl = if c_fl { 1.0 - r_fl } else { 0.0 };
+  let comp_fr = if c_fr { 1.0 - r_fr } else { 0.0 };
+  let comp_rl = if c_rl { 1.0 - r_rl } else { 0.0 };
+  let comp_rr = if c_rr { 1.0 - r_rr } else { 0.0 };
+
+  let mut_count: N32 = 0;
+  if c_fl { mut_count += 1; }
+  if c_fr { mut_count += 1; }
+  if c_rl { mut_count += 1; }
+  if c_rr { mut_count += 1; }
+
+  v.wheel_fl_contact = c_fl;
+  v.wheel_fr_contact = c_fr;
+  v.wheel_rl_contact = c_rl;
+  v.wheel_rr_contact = c_rr;
+  v.wheel_fl_compression = comp_fl;
+  v.wheel_fr_compression = comp_fr;
+  v.wheel_rl_compression = comp_rl;
+  v.wheel_rr_compression = comp_rr;
   v.wheel_contact_count = mut_count;
   v.on_ground = mut_count > 0;
 
@@ -967,60 +1092,108 @@ pub fn vehicle_physics_step_processed(
   let p_rl = s_rl.point;
   let p_rr = s_rr.point;
   let normal = ground_normal_from_contacts(
-    s_fl.contact, p_fl, s_fr.contact, p_fr,
-    s_rl.contact, p_rl, s_rr.contact, p_rr, mut_count,
+    c_fl, p_fl, c_fr, p_fr, c_rl, p_rl, c_rr, p_rr, mut_count,
   );
+  let rel_fl = vec3_sub(p_fl, v.pos);
+  let rel_fr = vec3_sub(p_fr, v.pos);
+  let rel_rl = vec3_sub(p_rl, v.pos);
+  let rel_rr = vec3_sub(p_rr, v.pos);
+  let down_dir = vec3_normalize(vec3_scale(v.matrix.up, -1.0));
+  let sd_fl = if r_fl < 1.0 and normal.z > 0.35 { vec3_scale(normal, -1.0) } else { down_dir };
+  let sd_fr = if r_fr < 1.0 and normal.z > 0.35 { vec3_scale(normal, -1.0) } else { down_dir };
+  let sd_rl = if r_rl < 1.0 and normal.z > 0.35 { vec3_scale(normal, -1.0) } else { down_dir };
+  let sd_rr = if r_rr < 1.0 and normal.z > 0.35 { vec3_scale(normal, -1.0) } else { down_dir };
 
-  // Suspension springs + dampers (ApplySpringCollisionAlt/Dampening).
-  // Accumulate all four wheel impulses on the same snapshot, then apply once.
+  // Springs: reference order CARWHEEL FL, RL, FR, RR, applied sequentially.
   let bias_front = h.suspension_bias;
   let bias_rear = 1.0 - bias_front;
-  if mut_count > 0 {
-    let su_fl = suspension_spring_impulse(&v, &h, &s_fl, normal, bias_front, time_step);
-    let su_fr = suspension_spring_impulse(&v, &h, &s_fr, normal, bias_front, time_step);
-    let su_rl = suspension_spring_impulse(&v, &h, &s_rl, normal, bias_rear, time_step);
-    let su_rr = suspension_spring_impulse(&v, &h, &s_rr, normal, bias_rear, time_step);
-    let su_lin = vec3_add(
-      vec3_add(su_fl.linear, su_fr.linear),
-      vec3_add(su_rl.linear, su_rr.linear),
-    );
-    let su_ang = vec3_add(
-      vec3_add(su_fl.angular, su_fr.angular),
-      vec3_add(su_rl.angular, su_rr.angular),
-    );
-    if h.inv_mass > 0.0 {
-      v.velocity = vec3_add(v.velocity, vec3_scale(su_lin, h.inv_mass));
-    }
-    let tm_su = if h.turn_mass > 0.0001 { h.turn_mass } else { 0.0001 };
-    v.angular_velocity = vec3_add(v.angular_velocity, vec3_scale(su_ang, 1.0 / tm_su));
-
-    let sd_fl = suspension_damp_impulse(&v, &h, &s_fl, normal, time_step);
-    let sd_fr = suspension_damp_impulse(&v, &h, &s_fr, normal, time_step);
-    let sd_rl = suspension_damp_impulse(&v, &h, &s_rl, normal, time_step);
-    let sd_rr = suspension_damp_impulse(&v, &h, &s_rr, normal, time_step);
-    let sd_lin = vec3_add(
-      vec3_add(sd_fl.linear, sd_fr.linear),
-      vec3_add(sd_rl.linear, sd_rr.linear),
-    );
-    let sd_ang = vec3_add(
-      vec3_add(sd_fl.angular, sd_fr.angular),
-      vec3_add(sd_rl.angular, sd_rr.angular),
-    );
-    if h.inv_mass > 0.0 {
-      v.velocity = vec3_add(v.velocity, vec3_scale(sd_lin, h.inv_mass));
-    }
-    v.angular_velocity = vec3_add(v.angular_velocity, vec3_scale(sd_ang, 1.0 / tm_su));
+  if r_fl < 1.0 {
+    apply_spring_collision_alt(&v, &h, sd_fl, rel_fl, r_fl, bias_front, normal, time_step);
+  }
+  if r_rl < 1.0 {
+    apply_spring_collision_alt(&v, &h, sd_rl, rel_rl, r_rl, bias_rear, normal, time_step);
+  }
+  if r_fr < 1.0 {
+    apply_spring_collision_alt(&v, &h, sd_fr, rel_fr, r_fr, bias_front, normal, time_step);
+  }
+  if r_rr < 1.0 {
+    apply_spring_collision_alt(&v, &h, sd_rr, rel_rr, r_rr, bias_rear, normal, time_step);
   }
 
-  // Wheel traction (CVehicle::ProcessWheel).  Compute all wheel responses on
-  // the same snapshot, then apply the summed impulse once (symmetric/stable).
+  // Contact speeds snapshotted after springs, then dampers run sequentially.
+  let cs_fl_pre = contact_speed_at(&v, p_fl);
+  let cs_fr_pre = contact_speed_at(&v, p_fr);
+  let cs_rl_pre = contact_speed_at(&v, p_rl);
+  let cs_rr_pre = contact_speed_at(&v, p_rr);
+  if r_fl < 0.99999 { apply_spring_dampening(&v, &h, sd_fl, rel_fl, cs_fl_pre, time_step); }
+  if r_rl < 0.99999 { apply_spring_dampening(&v, &h, sd_rl, rel_rl, cs_rl_pre, time_step); }
+  if r_fr < 0.99999 { apply_spring_dampening(&v, &h, sd_fr, rel_fr, cs_fr_pre, time_step); }
+  if r_rr < 0.99999 { apply_spring_dampening(&v, &h, sd_rr, rel_rr, cs_rr_pre, time_step); }
+
+  // Contact speeds again after dampers for ProcessWheel's contactSpeed arg.
+  let cs_fl = contact_speed_at(&v, p_fl);
+  let cs_fr = contact_speed_at(&v, p_fr);
+  let cs_rl = contact_speed_at(&v, p_rl);
+  let cs_rr = contact_speed_at(&v, p_rr);
+
+  // Transmission drive acceleration uses post-damper forward speed and is
+  // divided by m_fForceMultiplier (Automobile.cpp:836-838).
+  let fm = if v.force_multiplier > 0.001 { v.force_multiplier } else { 1.0 };
+  let fwd_speed_signed = vec3_dot(v.velocity, v.matrix.forward);
+  let (drive_accel_raw, new_gear) = transmission_calculate_drive_acceleration(
+    &h.transmission, gas_pedal, v.gear, time_step, fwd_speed_signed, false,
+  );
+  let drive_accel = drive_accel_raw / fm;
+  v.gear = new_gear;
+
+  let neutral_handling = v.status != STATUS_PLAYER
+    and v.status != STATUS_PLAYER_REMOTE
+    and (h.flags & HANDLING_NEUTRALHANDLING) != 0;
+  let (brake_bias_front, brake_bias_rear, traction_bias_front, traction_bias_rear) =
+    automobile_traction_factors(&h, neutral_handling);
+  let mut_traction = if v.status == STATUS_PHYSICS {
+    0.004 * ctx.traction_scale
+  } else { 0.004 };
+  let traction = mut_traction * h.traction_multiplier / 4.0 / fm;
+
+  let drive_type = h.transmission.n_drive_type;
+  let has_front = drive_type != 82; // HasFrontWheelDrive: nDriveType != 'R'
+  let has_rear = drive_type != 70;  // HasRearWheelDrive: nDriveType != 'F'
+
+  let brake_base = brake_pedal * h.brake_deceleration * time_step;
+  let brake_front = brake_base * brake_bias_front;
+  let mut_rear_brake_base = brake_base;
+  let mut_rear_traction = traction;
+  if v.handbrake_on {
+    mut_rear_brake_base = automobile_handbrake_rear_brake(time_step);
+  } else {
+    if ctx.doing_burnout and has_rear {
+      mut_rear_brake_base = 0.0;
+      mut_rear_traction = 0.0;
+    } else {
+      if ctx.tire_temperature > 1.0 {
+        mut_rear_traction = mut_rear_traction * ctx.tire_temperature;
+      }
+    }
+  }
+  let brake_rear = mut_rear_brake_base * brake_bias_rear;
+
+  let ad_fl = automobile_wheel_adhesion(
+    s_fl.surface, traction, traction_bias_front, burst_fl, ctx.wheel_damage_effect);
+  let ad_fr = automobile_wheel_adhesion(
+    s_fr.surface, traction, traction_bias_front, burst_fr, ctx.wheel_damage_effect);
+  let ad_rl = automobile_wheel_adhesion(
+    s_rl.surface, mut_rear_traction, traction_bias_rear, burst_rl, ctx.wheel_damage_effect);
+  let ad_rr = automobile_wheel_adhesion(
+    s_rr.surface, mut_rear_traction, traction_bias_rear, burst_rr, ctx.wheel_damage_effect);
+
   let mut_skid_fl = false;
   let mut_skid_fr = false;
   let mut_skid_rl = false;
   let mut_skid_rr = false;
   if mut_count > 0 {
-    let tr_lin = vec3(0.0, 0.0, 0.0);
-    let tr_ang = vec3(0.0, 0.0, 0.0);
+    let mut_tr_lin = vec3(0.0, 0.0, 0.0);
+    let mut_tr_ang = vec3(0.0, 0.0, 0.0);
     let fwd_world = v.matrix.forward;
     let proj_raw = vec3_sub(
       fwd_world, vec3_scale(normal, vec3_dot(fwd_world, normal)),
@@ -1043,81 +1216,64 @@ pub fn vehicle_physics_step_processed(
     let wf_front = vec3_sub(vec3_scale(wf, cs), vec3_scale(wr, sn));
     let wr_front = vec3_add(vec3_scale(wf, sn), vec3_scale(wr, cs));
 
-    let drive_type = h.transmission.n_drive_type;
-    let has_front = drive_type == 70 or drive_type == 52; // 'F' or '4'
-    let has_rear = drive_type == 82 or drive_type == 52; // 'R' or '4'
-    let brake_base = v.brake_pedal * h.brake_deceleration * time_step;
-    let brake_front = brake_base * (2.0 * h.brake_bias);
-    let mut_brake_rear = brake_base * (2.0 - h.brake_bias);
-    if v.handbrake_on {
-      mut_brake_rear = HANDBRAKE_DECEL * time_step;
-    }
-    let traction = 0.004 * h.traction_multiplier / 4.0;
-    let adhesion = surface_adhesion_limit(0) * traction;
-
-    // Precompute all v/h reads into locals before borrowing &v/&h in calls
-    // (Vine net linearity: reading a field in the same call expression that
-    // borrows the struct creates a cyclic net at runtime).
     let gas_for_wheel = v.gas_pedal;
     let prev_skid_fl = v.wheel_fl_skid;
     let prev_skid_fr = v.wheel_fr_skid;
     let prev_skid_rl = v.wheel_rl_skid;
     let prev_skid_rr = v.wheel_rr_skid;
-    let cp_fl = s_fl.point;
-    if s_fl.contact {
-      let cs_fl = contact_speed_at(&v, cp_fl);
-      let thrust = if has_front { drive_accel } else { 0.0 };
+    let thrust_front = if has_front { drive_accel } else { 0.0 };
+    let thrust_rear = if has_rear { drive_accel } else { 0.0 };
+
+    if c_fl {
       let r = process_wheel(
-        &v, &h, wf_front, wr_front, cs_fl, cp_fl, mut_count,
-        thrust, brake_front, adhesion, gas_for_wheel, prev_skid_fl, time_step,
+        &v, &h, wf_front, wr_front, cs_fl, p_fl, mut_count,
+        thrust_front, brake_front, ad_fl, gas_for_wheel, prev_skid_fl, time_step,
       );
-      tr_lin = vec3_add(tr_lin, r.linear);
-      tr_ang = vec3_add(tr_ang, r.angular);
+      mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
+      mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_fl = r.skid;
     }
-    let cp_fr = s_fr.point;
-    if s_fr.contact {
-      let cs_fr = contact_speed_at(&v, cp_fr);
-      let thrust = if has_front { drive_accel } else { 0.0 };
+    if c_fr {
       let r = process_wheel(
-        &v, &h, wf_front, wr_front, cs_fr, cp_fr, mut_count,
-        thrust, brake_front, adhesion, gas_for_wheel, prev_skid_fr, time_step,
+        &v, &h, wf_front, wr_front, cs_fr, p_fr, mut_count,
+        thrust_front, brake_front, ad_fr, gas_for_wheel, prev_skid_fr, time_step,
       );
-      tr_lin = vec3_add(tr_lin, r.linear);
-      tr_ang = vec3_add(tr_ang, r.angular);
+      mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
+      mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_fr = r.skid;
     }
-    let cp_rl = s_rl.point;
-    if s_rl.contact {
-      let cs_rl = contact_speed_at(&v, cp_rl);
-      let thrust = if has_rear { drive_accel } else { 0.0 };
-      let br = mut_brake_rear;
+    if c_rl {
       let r = process_wheel(
-        &v, &h, wf, wr, cs_rl, cp_rl, mut_count,
-        thrust, br, adhesion, gas_for_wheel, prev_skid_rl, time_step,
+        &v, &h, wf, wr, cs_rl, p_rl, mut_count,
+        thrust_rear, brake_rear, ad_rl, gas_for_wheel, prev_skid_rl, time_step,
       );
-      tr_lin = vec3_add(tr_lin, r.linear);
-      tr_ang = vec3_add(tr_ang, r.angular);
+      mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
+      mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_rl = r.skid;
     }
-    let cp_rr = s_rr.point;
-    if s_rr.contact {
-      let cs_rr = contact_speed_at(&v, cp_rr);
-      let thrust = if has_rear { drive_accel } else { 0.0 };
-      let br = mut_brake_rear;
+    if c_rr {
       let r = process_wheel(
-        &v, &h, wf, wr, cs_rr, cp_rr, mut_count,
-        thrust, br, adhesion, gas_for_wheel, prev_skid_rr, time_step,
+        &v, &h, wf, wr, cs_rr, p_rr, mut_count,
+        thrust_rear, brake_rear, ad_rr, gas_for_wheel, prev_skid_rr, time_step,
       );
-      tr_lin = vec3_add(tr_lin, r.linear);
-      tr_ang = vec3_add(tr_ang, r.angular);
+      mut_tr_lin = vec3_add(mut_tr_lin, r.linear);
+      mut_tr_ang = vec3_add(mut_tr_ang, r.angular);
       mut_skid_rr = r.skid;
     }
     if h.inv_mass > 0.0 {
-      v.velocity = vec3_add(v.velocity, vec3_scale(tr_lin, h.inv_mass));
+      v.velocity = vec3_add(v.velocity, vec3_scale(mut_tr_lin, h.inv_mass));
     }
     let tm_tr = if h.turn_mass > 0.0001 { h.turn_mass } else { 0.0001 };
-    v.angular_velocity = vec3_add(v.angular_velocity, vec3_scale(tr_ang, 1.0 / tm_tr));
+    v.angular_velocity = vec3_add(v.angular_velocity, vec3_scale(mut_tr_ang, 1.0 / tm_tr));
+
+    // Doing-burnout rear turn impulse (Automobile.cpp:1080).
+    if ctx.doing_burnout and has_rear and (c_rl or c_rr) {
+      let force = vec3_scale(
+        v.matrix.right, -0.001 * h.turn_mass * v.steer_angle,
+      );
+      let torque = torque_impulse_for_point(&v, &h, force, vec3_add(v.pos, rel_rl));
+      v.angular_velocity = vec3_add(v.angular_velocity, vec3_scale(torque, 1.0 / tm_tr));
+    }
   }
   v.wheel_fl_skid = mut_skid_fl;
   v.wheel_fr_skid = mut_skid_fr;
@@ -2236,17 +2392,18 @@ pub fn automobile_update_wheel_col_points(
       }),
     );
     let from_z = center.z + 1.0 + a.suspension_spring_length.get(i).assume();
-    let max_drop = a.suspension_line_length.get(i).assume() + 2.0;
-    match collision_world_ground_z(&db, &w, center.x, center.y, from_z, max_drop) {
-      Some(gz) {
+    match collision_world_process_vertical_line(
+      &db, &w, center.x, center.y, from_z, -1000.0, false,
+    ) {
+      Some(hit) {
         let pt = a.wheel_col_points.get(i).assume();
-        pt.point = vec3(center.x, center.y, gz);
+        pt.point = vec3(center.x, center.y, hit.point.z);
         pt.normal = vec3(0.0, 0.0, 1.0);
         pt.surface_a = SURFACE_WHEELBASE;
         pt.piece_a = pieces.get(i).assume();
-        pt.surface_b = SURFACE_DEFAULT;
+        pt.surface_b = hit.surface;
         pt.piece_b = 0;
-        let raw_depth = (center.z - gz);
+        let raw_depth = (center.z - hit.point.z);
         pt.depth = if raw_depth > 0.0 { raw_depth } else { 0.0 };
         a.wheel_col_points.at(i).assume().* = pt;
       }
@@ -2254,6 +2411,7 @@ pub fn automobile_update_wheel_col_points(
         let pt = a.wheel_col_points.get(i).assume();
         pt.depth = 0.0;
         pt.normal = vec3(0.0, 0.0, 1.0);
+        pt.surface_b = SURFACE_DEFAULT;
         a.wheel_col_points.at(i).assume().* = pt;
       }
     }
@@ -2430,7 +2588,31 @@ pub fn automobile_process_control(
   }
   a.vehicle.handbrake = if a.vehicle.handbrake_on { 1.0 } else { 0.0 };
   let _ = mut_driving_in_sand;
-  vehicle_physics_step_processed(&a.vehicle, &h, &db, &w, time_step);
+  let mut_burst_mask: N32 = 0;
+  let mut_missing_mask: N32 = 0;
+  let wi_ctx: N32 = 0;
+  while wi_ctx < 4 {
+    let ws = damage_manager_get_wheel_status(&a.damage, wi_ctx);
+    if ws == WHEEL_STATUS_BURST {
+      mut_burst_mask = mut_burst_mask | (1 << wi_ctx);
+    } else {
+      if ws == WHEEL_STATUS_MISSING {
+        mut_missing_mask = mut_missing_mask | (1 << wi_ctx);
+      }
+    }
+    wi_ctx += 1;
+  }
+  let phys_ctx = VehiclePhysicsContext({
+    traction_scale: a.traction,
+    wheel_damage_effect: a.damage.wheel_damage_effect,
+    wheel_burst_mask: mut_burst_mask,
+    wheel_missing_mask: mut_missing_mask,
+    tire_temperature: a.tire_temperature,
+    doing_burnout: a.doing_burnout != +0,
+  });
+  vehicle_physics_step_processed_ctx(
+    &a.vehicle, &h, &db, &w, time_step, &phys_ctx,
+  );
 
   // Wheel timers and spring ratio bookkeeping.
   let wheel_a = 0;
@@ -2535,7 +2717,23 @@ pub fn automobile_process_control(
     a.fire_blow_up_timer = 0.0;
   }
   let _ = vehicle_process_delayed_explosion(&a.vehicle, time_step);
-  if a.doing_burnout != +0 { a.tire_temperature = auto_clamp(a.tire_temperature + 0.001, 1.0, 3.0); }
+  // Tire temperature (Automobile.cpp:1073-1076,1185-1190).
+  let fwd_sp_tmp = auto_abs(vec3_dot(a.vehicle.velocity, a.vehicle.matrix.forward));
+  if a.vehicle.handbrake_on and fwd_sp_tmp > 0.1
+    and (h.flags & HANDLING_HANDBRAKE_TYRE) != 0 {
+    let nt_hand = a.tire_temperature + 0.005 * time_step;
+    a.tire_temperature = if nt_hand > 2.0 { 2.0 } else { nt_hand };
+  }
+  if a.doing_burnout != +0 and drive_type != 70
+    and (a.wheel_state.get(1).assume() == WHEEL_STATE_SPINNING
+      or a.wheel_state.get(3).assume() == WHEEL_STATE_SPINNING) {
+    let nt_burn = a.tire_temperature + 0.001 * time_step;
+    a.tire_temperature = if nt_burn > 3.0 { 3.0 } else { nt_burn };
+  } else {
+    if a.tire_temperature > 1.0 {
+      a.tire_temperature = (a.tire_temperature - 1.0) * auto_pow(0.995, time_step) + 1.0;
+    }
+  }
   a.vehicle.vehicle_col_processed = false;
   a.vehicle.audio_changing_gear = false;
   let _ = progress_100;
