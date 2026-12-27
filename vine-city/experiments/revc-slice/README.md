@@ -57,6 +57,12 @@ no shared mutable globals/threads. Experiments load assets through the kernel
 - `tests_streaming.vi`: full-city manifest/IDE/IPL/COL load, sector load/unload
   hysteresis, bounded refcount/LRU cache eviction/compaction, collision
   instance streaming, deterministic repeated focus trajectories.
+- `tests_runtime_integration.vi`: Playable runtime C-1 integration checks for
+  `experiments/revc-play/runtime_bridge.vi`: ported AnimManager/clump pose
+  updates on real `ped.ifp`, CameraRig/CamTrack follow-ped/mouse/aim/vehicle
+  mode processors with world avoidance, and ported
+  `CAutomobile::ProcessControl` state/determinism (`--lib
+  runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi`).
 - `slice.vi` + `run.py`/`verify.py`: V0 static/kinematic Littleha drive slice.
 - `video.vi` + `run_video.py`: V0 Infernus driving video capture
   (`out/infernus_drive.{mp4,gif}`, contact sheet; low-res 240×135 source).
@@ -126,12 +132,26 @@ Notes in the main workspace `slop/REVC_VERTICAL_SLICE.md`,
   no wheel spin visuals/buoyancy/detailed damage; legacy kinematic slice API
   retained for V0 compatibility.
 - Player/weapons: subset of on-foot actions (walk/run/sprint/crouch/jump/aim/
-  shoot/melee/reload/switch/enter/exit); the skinned player uses static real
-  `ped.ifp` poses (`IDLE_stance` / `IDLE_armed`) with a feet-to-ground lift,
-  not a full locomotion animation/blend graph; no ragdoll/swimming/special
-  fire modes. The loose `models/generic.txd` is registered as a pinned cache
+  shoot/melee/reload/switch/enter/exit). `freeroam.vi` and `play.vi` now drive
+  the skinned player from the ported `revc::animation` AnimManager/
+  AnimBlendClumpData association/blend/frame-update runtime
+  (`runtime_bridge.vi`) using real `ped.ifp` clips selected from armed/action/
+  movement state; no static frame-0 IFP pose remains in those loops. Weapon-
+  specific fire/reload blocks are not in the loose ped.ifp asset so armed
+  fire keeps the armed locomotion pose. No ragdoll/swimming/special fire
+  modes. The loose `models/generic.txd` is registered as a pinned cache
   override so generic world pavement textures resolve (the legacy
   `Generic.txd` copies inside `gta3.img` lack `pavebsand256`).
+- Camera: `play.vi`/`freeroam.vi` use `PlayerCameraRuntime` (ported reVC
+  CameraRig/CamTrack mode processors for follow-ped/mouse, aim zoom state and
+  vehicle cam-on-a-string, with explicit input and collision-world avoid
+  contexts). The legacy `free_camera_*` API remains in `revc::core::cam` for
+  compatibility/tests; `slice.vi` keeps its fixed `chase_camera` as the frozen
+  V0 render oracle (no player/animation layer).
+- Vehicles: `play.vi`/`freeroam.vi` own `Automobile` and step
+  `automobile_process_control` (which still uses the free-roam deterministic
+  collision/rigid-body core inside `automobile.vi`); `slice.vi` keeps
+  `vehicle_update_slice_pad` as its frozen V0 compatibility path.
 - HUD: real glyphs/disc/arrow/north/blip assets but radar uses fallback
   disc/grid instead of real `gta3.img` radar map tiles; no full Radar.cpp tile
   streaming.

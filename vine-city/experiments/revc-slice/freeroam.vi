@@ -1,6 +1,7 @@
 /// Free-roam vertical-slice experiment: real Littleha world + collision,
-/// on-foot player/shooting, Infernus vehicle physics/contact, free-roam camera
-/// and HUD rendered through #librw. Audio is out of scope for this pass.
+/// on-foot player/shooting, Infernus vehicle physics/contact, ported reVC
+/// animation and camera runtimes (see runtime_bridge.vi), and HUD rendered
+/// through #librw. Audio is out of scope for this pass.
 use #root::data::Array;
 use #root::IO::File;
 use #hivm::buffer::Buffer;
@@ -8,7 +9,6 @@ use #hivm::caps::Asset;
 use #kernel;
 use #provider::asset_source;
 use #librw::gta::{img, ide, ipl, dat, world};
-use #librw::animation::ifp;
 use #librw::gta::img::{ByteSource, ImgIndex};
 use #librw::gta::ide::IdeDB;
 use #librw::gta::text::ascii_lower;
@@ -16,6 +16,13 @@ use #librw::scene;
 use #librw::render;
 use #librw::render::backend::{RenderBackend, emit_begin_camera, emit_clear, emit_draw_geometry_instance, emit_draw_atomic};
 use #revc;
+use #runtime_bridge::{
+  PlayerAnimRuntime, PlayerCameraRuntime,
+  player_anim_runtime_new, player_anim_runtime_update, player_anim_runtime_apply,
+  player_camera_new, player_camera_set_mode, player_camera_update_foot,
+  player_camera_update_vehicle, player_camera_eye, player_camera_target,
+  player_camera_render,
+};
 use #revc::collision::{
   CollisionDB, CollisionWorld, collision_db_new, collision_db_add_col_file,
   collision_db_find, collision_db_count, collision_world_new,
@@ -291,8 +298,8 @@ fn free_roam_frame[B; RenderBackend[B]](
   &player_scene: &scene::Scene,
   &car_scene: &scene::Scene,
   &pl: &#revc::peds::player_ped::PlayerPed,
-  &car: &#revc::vehicles::vehicle::Vehicle,
-  &cam: &#revc::core::camera::FreeCamera,
+  &car: &#revc::vehicles::automobile::Automobile,
+  &cam: &PlayerCameraRuntime,
   &clk: &#revc::core::clock::Clock,
   &hud_assets: &#revc::renderer::hud::HudAssets,
   &opts: &scene::RenderOptions,
@@ -304,22 +311,11 @@ fn free_roam_frame[B; RenderBackend[B]](
 ) -> (N32, N32, N32) {
   let hs = make_hud_state(&pl, &clk, radar_heading, 0, aiming);
   let pl_xf = pl_matrix(pl.pos, pl.heading);
-  let car_xf = mats_from_revc(&#revc::vehicles::vehicle::vehicle_matrix(&car));
-  let cam_r = free_cam_render(&cam);
+  let car_xf = mats_from_revc(&#revc::vehicles::vehicle::vehicle_matrix(&car.vehicle));
+  let cam_r = player_camera_render(&cam, W, H);
   render_world_dynamic_to_ppm(
     &dev, &cache, &iworld, &player_scene, &car_scene, pl_xf, car_xf,
     &cam_r, &opts, &hud_assets, &hs, show_player, show_car, out_path,
-  )
-}
-
-fn free_cam_render(cam: &#revc::core::camera::FreeCamera) -> render::Camera {
-  let eye = #revc::core::camera::free_camera_eye(cam);
-  let target = #revc::core::camera::free_camera_target(cam);
-  let focal = #revc::core::camera::free_camera_focal(cam);
-  scene::camera_look_at_focal(
-    render::V3::new(eye.x, eye.y, eye.z),
-    render::V3::new(target.x, target.y, target.z),
-    render::V3::new(0.0, 0.0, 1.0), focal, 0.5, 1000.0, W, H,
   )
 }
 
@@ -485,10 +481,10 @@ fn timeline_entry(
   stream_placements: N32,
   stream_col_active: N32,
   stream_cache_models: N32,
-  &cam: &#revc::core::camera::FreeCamera,
+  &cam: &PlayerCameraRuntime,
 ) -> String {
-  let eye = #revc::core::camera::free_camera_eye(&cam);
-  let target = #revc::core::camera::free_camera_target(&cam);
+  let eye = player_camera_eye(&cam);
+  let target = player_camera_target(&cam);
   "\{\"tick\":" ++ (tick as String)
     ++ ",\"time_ms\":" ++ (time_ms as String)
     ++ ",\"clock_seconds\":" ++ (clock_seconds as String)
@@ -621,15 +617,11 @@ pub fn main(&io: &IO) {
   let ifp_len = asset_len(&ifp_asset);
   let ifp_buf = img::source_read_all(&ifp_asset, 0, ifp_len).assume();
   ifp_asset.release();
-  let ifp_idle = ifp::ifp_find_animation(&ifp_buf, ifp_len, "IDLE_stance").assume();
-  let ifp_armed = ifp::ifp_find_animation(&ifp_buf, ifp_len, "IDLE_armed").assume();
+  let anim_rt = player_anim_runtime_new(
+    &player_scene.rigs.get(0).assume(), &ifp_buf, ifp_len,
+  );
   ifp_buf.free().or_use(());
-  if player_scene.rigs.len() > 0 {
-    let rig = player_scene.rigs.get(0).assume();
-    let pose = #librw::scene::rig_pose_from_ifp(&rig, &ifp_idle, 0.0);
-    let _ = #librw::scene::scene_set_rig_animation(&player_scene, 0, pose);
-  }
-  io.println("player_ifp idle_seqs={ifp_idle.sequences.len()} armed_seqs={ifp_armed.sequences.len()}");
+  io.println("player_anim_runtime loaded={anim_rt.loaded} frames={anim_rt.clump.frames.len()} animations={anim_rt.mgr.animations.len()} groups={anim_rt.mgr.assoc_groups.len()}");
 
   let (body_dff_e, body_dff) = img::img_extract_named(&img_asset, &idx, "Infernus.DFF").assume();
   let (body_txd_e, body_txd) = img::img_extract_named(&img_asset, &idx, "infernus.txd").assume();
@@ -704,12 +696,12 @@ pub fn main(&io: &IO) {
     &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_COLT45, +68, &weapon_db,
   );
   pl.armor = 50.0;
-  let car = #revc::vehicles::vehicle::vehicle_new(
-    hi, #revc::math::vec3(-1080.0, -540.0, cg + 0.6), 0.0,
+  let car = #revc::vehicles::automobile::automobile_new(
+    &hd_inf, 0, #revc::math::vec3(-1080.0, -540.0, cg + 0.6), 0.0, 0,
   );
-  #revc::vehicles::automobile::vehicle_exit(&car);
-  let cam = #revc::core::camera::free_camera_new();
-  #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_AIM);
+  #revc::vehicles::automobile::vehicle_exit(&car.vehicle);
+  let cam = player_camera_new(false);
+  player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_AIM);
 
   let opts = scene::default_render_options(W, H, scene::clear_rgba_from_rgb24(0x9FC5E8));
   let dev = #backend_select::new_backend(W, H);
@@ -748,27 +740,27 @@ pub fn main(&io: &IO) {
 
     if tick == 56 {
       let _ = #revc::peds::player_ped::player_enter_vehicle(&pl, +0);
-      #revc::vehicles::automobile::vehicle_enter(&car);
-      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_VEHICLE);
+      #revc::vehicles::automobile::vehicle_enter(&car.vehicle);
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_VEHICLE);
       entered = true;
       enter_tick = tick;
     }
     if tick == 26 {
-      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
     }
     if tick == 211 {
-      let ch = car.heading;
+      let ch = car.vehicle.heading;
       let rx = #revc::math::cos_f32(ch);
       let ry = #revc::math::sin_f32(ch);
-      let ex = car.pos.x - rx * 2.2;
-      let ey = car.pos.y - ry * 2.2;
-      let eg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, ex, ey, car.pos.z + 2.0, 30.0) {
+      let ex = car.vehicle.pos.x - rx * 2.2;
+      let ey = car.vehicle.pos.y - ry * 2.2;
+      let eg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, ex, ey, car.vehicle.pos.z + 2.0, 30.0) {
         Some(z) { z }
-        None() { car.pos.z }
+        None() { car.vehicle.pos.z }
       };
       let _ = #revc::peds::player_ped::player_exit_vehicle(&pl, #revc::math::vec3(ex, ey, eg), ch);
-      #revc::vehicles::automobile::vehicle_exit(&car);
-      #revc::core::camera::free_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+      #revc::vehicles::automobile::vehicle_exit(&car.vehicle);
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
       exited = true;
       exit_tick = tick;
     }
@@ -797,14 +789,19 @@ pub fn main(&io: &IO) {
       );
     }
 
-    // Vehicle physics every tick (gravity/settle before entry; controls after).
-    #revc::vehicles::automobile::vehicle_update_physics(&car, &hd_inf, &pad_state, &city.col_db, &cw, ts);
+    // Ported CAutomobile::ProcessControl path every tick (gravity/settle
+    // before entry; player pedal control after entry).
+    #revc::vehicles::automobile::automobile_process_control(
+      &car, &hd_inf, &pad_state, &city.col_db, &cw, ts,
+      pl.in_vehicle, true, false,
+    );
 
     // Stream full-city sectors around the active entity (player or vehicle).
     if entered and !exited {
       #revc::core::streaming::streaming_update(
         &streamer, &img_asset, &idx, &city.ide, &city.pdb.placements,
-        &city.grid, &city.col_db, &cw, car.pos.x, car.pos.y, car.pos.z,
+        &city.grid, &city.col_db, &cw,
+        car.vehicle.pos.x, car.vehicle.pos.y, car.vehicle.pos.z,
       );
     } else {
       #revc::core::streaming::streaming_update(
@@ -813,24 +810,37 @@ pub fn main(&io: &IO) {
       );
     }
 
-    // Camera.
+    // Ported CameraRig/CamTrack mode processors with explicit input/avoid.
+    let now_ms = #revc::core::timer::timer_get_time_ms(&timer);
+    let aspect = (W as F32) / (H as F32);
     if entered and !exited {
-      #revc::core::cam::free_camera_set_vehicle_input(
-        &cam, car.pos, car.heading, #revc::vehicles::automobile::vehicle_forward_speed(&car),
-        &pad_state, &city.col_db, &cw, dt_s,
+      let cm = #revc::vehicles::vehicle::vehicle_matrix(&car.vehicle);
+      player_camera_update_vehicle(
+        &cam, car.vehicle.pos, car.vehicle.heading,
+        #revc::vehicles::automobile::vehicle_forward_speed(&car.vehicle),
+        &pad_state, 0.0, 0.0, dt_s, now_ms, aspect,
+        hd_inf.dimension.x, hd_inf.dimension.y, hd_inf.dimension.z,
+        cm.forward, cm.right, cm.up, &city.col_db, &cw,
       );
     } else {
-      #revc::core::cam::free_camera_set_on_foot_input(
-        &cam, pl.pos, pl.heading, &pad_state, &city.col_db, &cw, dt_s,
+      player_camera_update_foot(
+        &cam, pl.pos, pl.heading, pl.aiming, pl.move_speed > 0.005,
+        &pad_state, 0.0, 0.0, dt_s, now_ms, aspect, &city.col_db, &cw,
       );
+    }
+
+    // Ported AnimManager/clump animation state each tick (player on foot).
+    if !pl.in_vehicle {
+      player_anim_runtime_update(&anim_rt, &pl, dt_s);
+      player_anim_runtime_apply(&anim_rt, &player_scene, 0);
     }
 
     state_hash = fnv_u32(state_hash, tick);
     if entered and !exited {
-      state_hash = hash_f32_scaled(state_hash, car.pos.x, 1000.0, 1000000.0);
-      state_hash = hash_f32_scaled(state_hash, car.pos.y, 1000.0, 1000000.0);
-      state_hash = hash_f32_scaled(state_hash, car.heading, 10000.0, 100000000.0);
-      state_hash = hash_f32_scaled(state_hash, car.speed, 10000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.vehicle.pos.x, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.vehicle.pos.y, 1000.0, 1000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.vehicle.heading, 10000.0, 100000000.0);
+      state_hash = hash_f32_scaled(state_hash, car.vehicle.speed, 10000.0, 1000000.0);
     } else {
       state_hash = hash_f32_scaled(state_hash, pl.pos.x, 1000.0, 1000000.0);
       state_hash = hash_f32_scaled(state_hash, pl.pos.y, 1000.0, 1000000.0);
@@ -839,7 +849,7 @@ pub fn main(&io: &IO) {
     }
 
     if tick % 20 == 0 {
-      io.println("tick={tick} pos=({pl.pos.x},{pl.pos.y},{pl.pos.z}) car=({car.pos.x},{car.pos.y},{car.pos.z}) in_vehicle={pl.in_vehicle} stream_sectors={#revc::core::streaming::streaming_active_sector_count(&streamer)} loaded={streamer.stats.sectors_loaded} unloaded={streamer.stats.sectors_unloaded} col_active={#revc::collision::collision_world_instance_count(&cw)} cache_models={streamer.cache.models.len()} cache_txds={streamer.cache.txds.len()}");
+      io.println("tick={tick} pos=({pl.pos.x},{pl.pos.y},{pl.pos.z}) car=({car.vehicle.pos.x},{car.vehicle.pos.y},{car.vehicle.pos.z}) in_vehicle={pl.in_vehicle} stream_sectors={#revc::core::streaming::streaming_active_sector_count(&streamer)} loaded={streamer.stats.sectors_loaded} unloaded={streamer.stats.sectors_unloaded} col_active={#revc::collision::collision_world_instance_count(&cw)} cache_models={streamer.cache.models.len()} cache_txds={streamer.cache.txds.len()}");
     }
 
     if tick == 18 or tick == 48 or tick == 120 or tick == 215 {
@@ -856,17 +866,8 @@ pub fn main(&io: &IO) {
       let file_abs = OUT ++ file_name;
       let show_p = !pl.in_vehicle;
       let show_c = true;
-      let radar_h = if pl.in_vehicle { car.heading } else { pl.heading };
+      let radar_h = if pl.in_vehicle { car.vehicle.heading } else { pl.heading };
       let target_aiming = pl.aiming;
-      if player_scene.rigs.len() > 0 {
-        let rig_now = player_scene.rigs.get(0).assume();
-        let pose_now = if target_aiming {
-          #librw::scene::rig_pose_from_ifp(&rig_now, &ifp_armed, 0.0)
-        } else {
-          #librw::scene::rig_pose_from_ifp(&rig_now, &ifp_idle, 0.0)
-        };
-        let _ = #librw::scene::scene_set_rig_animation(&player_scene, 0, pose_now);
-      }
       let xy = free_roam_frame(
         &dev,
         #revc::core::streaming::streaming_cache(&streamer),
@@ -877,10 +878,10 @@ pub fn main(&io: &IO) {
       last_pixels = xy.0;
       last_tris = xy.1;
       last_vis = xy.2;
-      let pos3 = if pl.in_vehicle { render_v3(car.pos) } else { render_v3(pl.pos) };
-      let hd = if pl.in_vehicle { car.heading } else { pl.heading };
-      let spd = if pl.in_vehicle { #revc::vehicles::automobile::vehicle_forward_speed(&car) } else { pl.move_speed };
-      let gr = if pl.in_vehicle { car.gear } else { 0 };
+      let pos3 = if pl.in_vehicle { render_v3(car.vehicle.pos) } else { render_v3(pl.pos) };
+      let hd = if pl.in_vehicle { car.vehicle.heading } else { pl.heading };
+      let spd = if pl.in_vehicle { #revc::vehicles::automobile::vehicle_forward_speed(&car.vehicle) } else { pl.move_speed };
+      let gr = if pl.in_vehicle { car.vehicle.gear } else { 0 };
       timeline.push_back(timeline_entry(
         tick, #revc::core::timer::timer_get_time_ms(&timer),
         #revc::core::clock::clock_get_seconds(&clk), pos3, hd, spd, gr,
@@ -984,14 +985,21 @@ pub fn main(&io: &IO) {
     ++ ",\"exited_vehicle\":" ++ (if exited { "true" } else { "false" })
     ++ ",\"enter_tick\":" ++ (enter_tick as String)
     ++ ",\"exit_tick\":" ++ (exit_tick as String)
-    ++ ",\"vehicle_final_pos\":" ++ f3r(car.pos)
-    ++ ",\"vehicle_final_heading\":" ++ (car.heading as String)
-    ++ ",\"vehicle_final_speed\":" ++ (#revc::vehicles::automobile::vehicle_forward_speed(&car) as String)
-    ++ ",\"vehicle_final_gear\":" ++ (car.gear as String)
-    ++ ",\"vehicle_on_ground\":" ++ (if car.on_ground { "true" } else { "false" })
-    ++ ",\"vehicle_contacts\":" ++ (car.wheel_contact_count as String)
-    ++ ",\"vehicle_health\":" ++ (car.health as String)
-    ++ ",\"vehicle_occupied\":" ++ (if car.occupied { "true" } else { "false" })
+    ++ ",\"vehicle_final_pos\":" ++ f3r(car.vehicle.pos)
+    ++ ",\"vehicle_final_heading\":" ++ (car.vehicle.heading as String)
+    ++ ",\"vehicle_final_speed\":" ++ (#revc::vehicles::automobile::vehicle_forward_speed(&car.vehicle) as String)
+    ++ ",\"vehicle_final_gear\":" ++ (car.vehicle.gear as String)
+    ++ ",\"vehicle_on_ground\":" ++ (if car.vehicle.on_ground { "true" } else { "false" })
+    ++ ",\"vehicle_contacts\":" ++ (car.vehicle.wheel_contact_count as String)
+    ++ ",\"vehicle_health\":" ++ (car.vehicle.health as String)
+    ++ ",\"vehicle_occupied\":" ++ (if car.vehicle.occupied { "true" } else { "false" })
+    ++ ",\"runtime_anim_loaded\":" ++ (if anim_rt.loaded { "true" } else { "false" })
+    ++ ",\"runtime_anim_updates\":" ++ (anim_rt.updates as String)
+    ++ ",\"runtime_anim_switches\":" ++ (anim_rt.switches as String)
+    ++ ",\"runtime_anim_base_group\":" ++ (anim_rt.base_group as String)
+    ++ ",\"runtime_anim_base_id\":" ++ (anim_rt.base_anim as String)
+    ++ ",\"runtime_camera_frames\":" ++ (cam.frames as String)
+    ++ ",\"runtime_camera_avoid_hits\":" ++ (cam.avoid_hits as String)
     ++ ",\"clock_seconds\":" ++ (#revc::core::clock::clock_get_seconds(&clk) as String)
     ++ ",\"state_hash\":" ++ (state_hash as String)
     ++ ",\"timeline\":" ++ timeline_json
@@ -1001,7 +1009,8 @@ pub fn main(&io: &IO) {
   file.write_string(&io, json).assume();
   file.close(&io);
   io.println("freeroam_state final_player=({pl.pos.x},{pl.pos.y},{pl.pos.z}) in_vehicle={pl.in_vehicle} health={pl.health} armor={pl.armor} shots={shots_fired}/{shots_hit} ammo={pl.weapon.clip_ammo}/{pl.weapon.reserve_ammo}");
-  io.println("freeroam_state car=({car.pos.x},{car.pos.y},{car.pos.z}) speed={#revc::vehicles::automobile::vehicle_forward_speed(&car)} gear={car.gear} contacts={car.wheel_contact_count} occupied={car.occupied} hash={state_hash}");
+  io.println("freeroam_state car=({car.vehicle.pos.x},{car.vehicle.pos.y},{car.vehicle.pos.z}) speed={#revc::vehicles::automobile::vehicle_forward_speed(&car.vehicle)} gear={car.vehicle.gear} contacts={car.vehicle.wheel_contact_count} occupied={car.vehicle.occupied} hash={state_hash}");
+  io.println("freeroam_runtime anim_loaded={anim_rt.loaded} anim_updates={anim_rt.updates} anim_switches={anim_rt.switches} anim_group={anim_rt.base_group} anim_id={anim_rt.base_anim} camera_frames={cam.frames} camera_mode_switches={cam.mode_switches} camera_avoid_hits={cam.avoid_hits}");
   io.println("freeroam_state streaming sectors_active={s.sectors_active} loaded={s.sectors_loaded} unloaded={s.sectors_unloaded} models={s.models_loaded}/{s.models_reused}/{s.models_evicted} txds={s.txds_loaded}/{s.txds_reused}/{s.txds_evicted} col_added={s.collision_instances_added} col_removed={s.collision_instances_removed} col_active={s.collision_instances_active} cache_models={s.cache_models} cache_txds={s.cache_txds} overflows={s.budget_overflows} warnings={s.warnings_count}");
   let _ = dev.backend_destroy();
   io.println("ALL_REVC_FREEROAM ok=true");

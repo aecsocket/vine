@@ -173,6 +173,10 @@ cargo test --release -p hivm --lib
   `littleha` legacy) shared by `play.vi` and tests.
 - `play_input.vi` — pure input decoder and reVC `Pad`/`PedInput` builders
   over `#hivm::caps::{Keyboard, Mouse}` rings.
+- `runtime_bridge.vi` — C-1 integration adapter: ported AnimManager/
+  AnimBlendClumpData animation runtime -> librw HAnimRig pose bridge, and
+  ported CameraRig/CamTrack mode processors with explicit input/world-avoid
+  contexts for `play.vi` and `revc-slice/freeroam.vi`.
 - `tests_play_input.vi` — deterministic input mapping checks.
 - `run_play.py` — launcher wrapper (windowed or headless smoke).
 - Host plumbing lives in `hivm/src/input.rs` (window event pump),

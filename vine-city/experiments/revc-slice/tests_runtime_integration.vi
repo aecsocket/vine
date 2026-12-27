@@ -1,0 +1,515 @@
+/// Runtime integration checks for audit C-1:
+///  - `PlayerAnimRuntime` drives the ported reVC AnimManager/AnimBlendClumpData
+///    association + frame-update path from real ped.ifp and applies changing
+///    skinned poses to the librw rig (no frame-0-only static pose).
+///  - `PlayerCameraRuntime` drives the ported CamTrack/CameraRig mode
+///    processors (follow-ped/mouse, aim, vehicle cam-on-a-string) with
+///    explicit inputs and collision-world geometry avoidance.
+///  - Ported `Automobile::ProcessControl` advances vehicle state through the
+///    same API used by `play.vi` / `freeroam.vi`.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_runtime_integration.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib vine-city/kernel \
+///     --lib provider=vine-city/experiments/librw-world/asset_source.vi \
+///     --lib runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::{img, ide, world};
+use #librw::gta::img::ByteSource;
+use #librw::scene;
+use #librw::render;
+use #revc::math::{
+  Vec3, vec3, vec3_add, vec3_sub, vec3_length, HALF_PI,
+};
+use #revc::core::pad::{
+  Pad, pad_new, pad_set_mode, controller_state_new, pad_advance_input,
+};
+use #revc::core::camera::{
+  MODE_FOLLOWPED, MODE_CAM_ON_A_STRING, CAM_ZOOM_1, CAM_MODE_ON_FOOT,
+  CAM_MODE_AIM, CAM_MODE_VEHICLE, DEFAULT_FOV,
+};
+use #revc::collision::{
+  CollisionDB, CollisionWorld,
+  collision_db_new, collision_world_new, collision_world_add_box,
+};
+use #revc::weapons::weapon_info::{
+  WeaponDB, weapon_db_parse, WEAPONTYPE_UNARMED, WEAPONTYPE_COLT45,
+};
+use #revc::weapons::weapon::weapon_state_equip;
+use #revc::peds::ped::{
+  PedInput, ped_input_default, PED_ACTION_WALK, PED_ACTION_CROUCH,
+  PED_ACTION_AIM, PEDMOVE_WALK, PEDMOVE_SPRINT, PED_ACTION_SPRINT,
+};
+use #revc::peds::player_ped::{
+  PlayerPed, player_new, player_update_on_foot,
+};
+use #revc::animation::animation_id::{
+  ANIM_STD_WALK, ANIM_STD_RUNFAST, ANIM_STD_IDLE, ANIM_STD_DUCK_LOW,
+  ANIM_STD_PUNCH, ANIM_STD_FALL, ANIM_STD_JUMP_LAUNCH,
+};
+use #revc::animation::anim_manager::{ASSOCGRP_STD, ASSOCGRP_PLAYER, ASSOCGRP_PLAYER2ARMED};
+use #revc::animation::anim_blend_association::ASSOC_PARTIAL;
+use #revc::vehicles::handling_mgr::{
+  handling_db_parse, handling_db_find_name, handling_db_get,
+};
+use #revc::vehicles::automobile::{
+  Automobile, automobile_new, automobile_process_control, vehicle_enter,
+  vehicle_forward_speed, vehicle_exit,
+};
+use #runtime_bridge::{
+  PlayerAnimRuntime, PlayerCameraRuntime,
+  player_anim_runtime_new, player_anim_runtime_update, player_anim_runtime_apply,
+  player_anim_runtime_base_time, player_anim_runtime_association_count,
+  player_anim_select,
+  player_camera_new, player_camera_set_mode, player_camera_mode,
+  player_camera_track_mode, player_camera_update_foot, player_camera_update_vehicle,
+  player_camera_eye, player_camera_forward, player_camera_view_heading,
+  player_camera_fov, player_camera_focal,
+};
+
+const DT_S: F32 = 0.03;
+const TICK_TS: F32 = 1.5;
+
+fn alen(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+fn read_asset(&io: &IO, path: String) -> (Buffer, N32) {
+  let a = kernel::open_asset(&io, path);
+  let l = alen(&a);
+  let b = img::source_read_all(&a, 0, l).assume();
+  a.release();
+  (b, l)
+}
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("RUNTIME {name} ok=true"); true }
+  else { io.println("RUNTIME {name} ok=false"); false }
+}
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+fn finite(x: F32) -> Bool {
+  x == x and x < 1000000.0 and x > -1000000.0
+}
+fn vec_finite(v: Vec3) -> Bool {
+  finite(v.x) and finite(v.y) and finite(v.z)
+}
+fn vec_dist(a: Vec3, b: Vec3) -> F32 {
+  vec3_length(vec3_sub(a, b))
+}
+
+fn skinned_bounds(&sc: &scene::Scene) -> (F32, F32, F32, F32, F32) {
+  let g = sc.geometries.get(0).assume();
+  let at = sc.atomics.get(0).assume();
+  let nb = at.skin.bones.len();
+  let minx = 99999.0; let miny = 99999.0; let minz = 99999.0;
+  let maxx = -99999.0; let maxy = -99999.0; let maxz = -99999.0;
+  let vi = 0;
+  while vi < g.vertices.len() {
+    let v = g.vertices.get(vi).assume();
+    let sp = render::V3::zero();
+    let k = 0;
+    while k < 4 {
+      let w8 = (v.skin_weights >> (k * 8)) & 0xFF;
+      if w8 != 0 {
+        let bi = (v.skin_indices >> (k * 8)) & 0xFF;
+        if bi < nb {
+          let w = (w8 as F32) / 255.0;
+          let bp = render::M4::mul_vec3(at.skin.bones.get(bi).assume(), v.pos);
+          sp = render::V3::new(sp.x + bp.x * w, sp.y + bp.y * w, sp.z + bp.z * w);
+        }
+      }
+      k += 1;
+    }
+    if sp.x < minx { minx = sp.x; } if sp.x > maxx { maxx = sp.x; }
+    if sp.y < miny { miny = sp.y; } if sp.y > maxy { maxy = sp.y; }
+    if sp.z < minz { minz = sp.z; } if sp.z > maxz { maxz = sp.z; }
+    vi += 1;
+  }
+  (maxx - minx, maxy - miny, maxz - minz, minz, maxz)
+}
+
+fn flat_world() -> (CollisionDB, CollisionWorld) {
+  let cdb = collision_db_new();
+  let cw = collision_world_new();
+  collision_world_add_box(&cw, vec3(-200.0, -200.0, -2.0), vec3(200.0, 200.0, 0.0), 0);
+  (cdb, cw)
+}
+
+fn settle(
+  &p: &PlayerPed,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  &wdb: &WeaponDB,
+) {
+  let idle = ped_input_default();
+  let i = 0;
+  while i < 4 {
+    player_update_on_foot(&p, &idle, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    i += 1;
+  }
+}
+
+fn anim_tests(
+  &io: &IO,
+  &ps: &scene::Scene,
+  &ifp_buf: &Buffer,
+  ifp_len: N32,
+  &wdb: &WeaponDB,
+) -> Bool {
+  let ok = true;
+  let (cdb, cw) = flat_world();
+  let pl = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  settle(&pl, &cdb, &cw, &wdb);
+  let _ = weapon_state_equip(&pl.weapon, WEAPONTYPE_COLT45, +68, &wdb);
+
+  let anim_rt = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  ok = check(&io, "anim.manager_loaded",
+    anim_rt.loaded and anim_rt.clump.frames.len() == 24
+    and anim_rt.mgr.animations.len() == 234
+    and anim_rt.mgr.assoc_groups.len() == 61) and ok;
+
+  // Initial armed idle selection through real PlayerPed state.
+  player_anim_runtime_update(&anim_rt, &pl, 0.0);
+  player_anim_runtime_apply(&anim_rt, &ps, 0);
+  let (g0, a0, o0) = player_anim_select(&pl);
+  let b0 = skinned_bounds(&ps);
+  let t0 = player_anim_runtime_base_time(&anim_rt);
+  let fy0 = anim_rt.clump.frames.get(0).assume().out_rot.y;
+  ok = check(&io, "anim.armed_idle_selected",
+    g0 == ASSOCGRP_PLAYER2ARMED and a0 == ANIM_STD_IDLE and o0 == -1
+    and anim_rt.base_group == (ASSOCGRP_PLAYER2ARMED as I32)
+    and anim_rt.base_anim == (ANIM_STD_IDLE as I32)
+    and anim_rt.clump.associations.get(anim_rt.base_handle as N32).assume().slot_alive) and ok;
+
+  // Advance phase each tick; pose actually changes.
+  let i = 0;
+  let pose_changed = false;
+  let mut_min_y = 0.0;
+  while i < 18 {
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    player_anim_runtime_apply(&anim_rt, &ps, 0);
+    let bi = skinned_bounds(&ps);
+    let fy = anim_rt.clump.frames.get(0).assume().out_rot.y;
+    let dy = bi.0 - b0.0;
+    let ady = if dy < 0.0 { -dy } else { dy };
+    if ady > 0.003 or (fy - fy0) * (fy - fy0) > 0.00001 { pose_changed = true; mut_min_y = ady; }
+    i += 1;
+  }
+  let t1 = player_anim_runtime_base_time(&anim_rt);
+  let fy1 = anim_rt.clump.frames.get(0).assume().out_rot.y;
+  ok = check(&io, "anim.idle_phase_advances",
+    anim_rt.updates == 19 and t1 > 0.5 and t1 > t0 + 0.5
+    and finite(fy1) and anim_rt.clump.frames.get(0).assume().out_rot.w != 0.0) and ok;
+
+  // Walk: real PlayerPed input selects armed walk clip/group.
+  let walk_in = ped_input_default();
+  walk_in.move_y = 1.0;
+  let wi = 0;
+  while wi < 8 {
+    player_update_on_foot(&pl, &walk_in, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    wi += 1;
+  }
+  let (gw, aw, _) = player_anim_select(&pl);
+  player_anim_runtime_apply(&anim_rt, &ps, 0);
+  let bw = skinned_bounds(&ps);
+  let w_pose_delta = vec_dist(
+    vec3(bw.0, bw.1, bw.2), vec3(b0.0, b0.1, b0.2),
+  );
+  ok = check(&io, "anim.walk_selected_and_animates",
+    pl.action == PED_ACTION_WALK and pl.move_state == PEDMOVE_WALK
+    and gw == ASSOCGRP_PLAYER2ARMED and aw == ANIM_STD_WALK
+    and anim_rt.base_anim == (ANIM_STD_WALK as I32)
+    and w_pose_delta > 0.02
+    and player_anim_runtime_base_time(&anim_rt) > 0.0) and ok;
+
+  // Sprint -> runfast (armed group maps clip 2 to run_armed).
+  let sprint_in = ped_input_default();
+  sprint_in.move_y = 1.0;
+  sprint_in.run = true;
+  sprint_in.sprint = true;
+  let si = 0;
+  while si < 10 {
+    player_update_on_foot(&pl, &sprint_in, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    si += 1;
+  }
+  let (gs, as_, _) = player_anim_select(&pl);
+  ok = check(&io, "anim.sprint_selected",
+    pl.action == PED_ACTION_SPRINT and pl.move_state == PEDMOVE_SPRINT
+    and gs == ASSOCGRP_PLAYER2ARMED and as_ == ANIM_STD_RUNFAST
+    and anim_rt.base_anim == (ANIM_STD_RUNFAST as I32)) and ok;
+
+  // Aim: armed idle/walk pose, aiming state drives camera aim zoom too.
+  let aim_in = ped_input_default();
+  aim_in.aim = true;
+  let ai = 0;
+  while ai < 8 {
+    player_update_on_foot(&pl, &aim_in, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    ai += 1;
+  }
+  let (ga, aa, _) = player_anim_select(&pl);
+  ok = check(&io, "anim.aim_state",
+    pl.aiming and pl.action == PED_ACTION_AIM
+    and ga == ASSOCGRP_PLAYER2ARMED and aa == ANIM_STD_IDLE) and ok;
+
+  // Crouch partial overlay from the standard association group.
+  let crouch_in = ped_input_default();
+  crouch_in.crouch = true;
+  let ci = 0;
+  while ci < 4 {
+    player_update_on_foot(&pl, &crouch_in, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    ci += 1;
+  }
+  let (_, _, oc) = player_anim_select(&pl);
+  let partial_count = 0;
+  let li = anim_rt.clump.link.next;
+  while li >= +0 {
+    let &a = anim_rt.clump.associations.at(li as N32).assume();
+    if a.slot_alive and (a.flags & ASSOC_PARTIAL) != 0 { partial_count += 1; }
+    li = a.link.next;
+  }
+  ok = check(&io, "anim.crouch_partial_overlay",
+    pl.action == PED_ACTION_CROUCH and oc == (ANIM_STD_DUCK_LOW as I32)
+    and anim_rt.overlay_anim == (ANIM_STD_DUCK_LOW as I32)
+    and anim_rt.overlay_handle >= +0 and partial_count >= 1) and ok;
+
+  // Release crouch -> partial removed; unarmed switches to player group.
+  let idle = ped_input_default();
+  let ri = 0;
+  while ri < 4 {
+    player_update_on_foot(&pl, &idle, 0.0, &cdb, &cw, &wdb, TICK_TS);
+    player_anim_runtime_update(&anim_rt, &pl, DT_S);
+    ri += 1;
+  }
+  let _ = weapon_state_equip(&pl.weapon, WEAPONTYPE_UNARMED, +0, &wdb);
+  player_anim_runtime_update(&anim_rt, &pl, DT_S);
+  let (gu, au, _) = player_anim_select(&pl);
+  ok = check(&io, "anim.partial_removed_unarmed_group",
+    anim_rt.overlay_anim == -1
+    and gu == ASSOCGRP_PLAYER and au == ANIM_STD_IDLE
+    and anim_rt.base_group == (ASSOCGRP_PLAYER as I32)) and ok;
+
+  // Unarmed melee/punch overlay through real fire input.
+  let fire_in = ped_input_default();
+  fire_in.fire = true;
+  let _ev = player_update_on_foot(&pl, &fire_in, 0.0, &cdb, &cw, &wdb, TICK_TS);
+  player_anim_runtime_update(&anim_rt, &pl, DT_S);
+  let (_, _, of) = player_anim_select(&pl);
+  ok = check(&io, "anim.melee_overlay",
+    (pl.action == #revc::peds::ped::PED_ACTION_MELEE
+      or pl.action == #revc::peds::ped::PED_ACTION_FIRE)
+    and of == (ANIM_STD_PUNCH as I32)
+    and anim_rt.overlay_anim == (ANIM_STD_PUNCH as I32)) and ok;
+
+  // Jump/fall selection checks via explicit action states (same selection
+  // function used by the update loop).
+  pl.action = #revc::peds::ped::PED_ACTION_JUMP;
+  let (_, _, oj) = player_anim_select(&pl);
+  pl.action = #revc::peds::ped::PED_ACTION_FALL;
+  let (_, _, ofall) = player_anim_select(&pl);
+  ok = check(&io, "anim.jump_fall_overlay_select",
+    oj == (ANIM_STD_JUMP_LAUNCH as I32) and ofall == (ANIM_STD_FALL as I32)) and ok;
+
+  ok
+}
+
+fn camera_tests(&io: &IO) -> Bool {
+  let ok = true;
+  let (cdb, cw) = flat_world();
+  let pad = pad_new();
+  pad_set_mode(&pad, +0);
+  pad_advance_input(&pad, controller_state_new());
+
+  let cam = player_camera_new(true);
+  player_camera_update_foot(
+    &cam, vec3(0.0, 0.0, 0.0), 0.0, false, false, &pad,
+    0.0, 0.0, DT_S, 0, 16.0 / 9.0, &cdb, &cw,
+  );
+  let e0 = player_camera_eye(&cam);
+  let f0 = player_camera_forward(&cam);
+  let h0 = player_camera_view_heading(&cam);
+  ok = check(&io, "camera.foot_followped_initial",
+    player_camera_mode(&cam) == CAM_MODE_ON_FOOT
+    and player_camera_track_mode(&cam) == MODE_FOLLOWPED
+    and cam.frames == 1 and vec_finite(e0) and vec_finite(f0)
+    and approx(h0, 0.0, 0.05)
+    and e0.y < -1.0
+    and approx(player_camera_fov(&cam), DEFAULT_FOV, 0.001)
+    and approx(player_camera_focal(&cam), 1.0 / 0.7002075, 0.02)) and ok;
+
+  // Mouse input advances ported Process_FollowPedWithMouse orbit.
+  let beta0 = cam.rig.cams.get(cam.rig.active_cam).assume().beta;
+  let i = 0;
+  while i < 5 {
+    player_camera_update_foot(
+      &cam, vec3(0.0, 0.0, 0.0), 0.0, false, false, &pad,
+      3.0, 0.0, DT_S, i * 33, 16.0 / 9.0, &cdb, &cw,
+    );
+    i += 1;
+  }
+  let beta1 = cam.rig.cams.get(cam.rig.active_cam).assume().beta;
+  let h1 = player_camera_view_heading(&cam);
+  let e1 = player_camera_eye(&cam);
+  ok = check(&io, "camera.mouse_updates_track",
+    cam.frames == 6 and beta1 != beta0 and h1 != h0
+    and vec_dist(e0, e1) > 0.01 and vec_finite(e1)) and ok;
+
+  // Aim mode keeps FOLLOWPED track but selects ped zoom 1 (aim FOV pose).
+  player_camera_set_mode(&cam, CAM_MODE_AIM);
+  let sw = cam.mode_switches;
+  player_camera_update_foot(
+    &cam, vec3(0.0, 0.0, 0.0), 0.0, true, false, &pad,
+    0.0, 0.0, DT_S, 200, 16.0 / 9.0, &cdb, &cw,
+  );
+  ok = check(&io, "camera.aim_mode_processing",
+    player_camera_mode(&cam) == CAM_MODE_AIM
+    and player_camera_track_mode(&cam) == MODE_FOLLOWPED
+    and cam.rig.ped_zoom_indicator == CAM_ZOOM_1
+    and sw >= 1 and cam.frames == 7 and vec_finite(player_camera_eye(&cam))) and ok;
+
+  // World-avoidance context: a wall between target and eye clamps the eye.
+  let cam_av = player_camera_new(true);
+  collision_world_add_box(&cw, vec3(-2.0, -2.5, 0.0), vec3(2.0, -0.4, 4.0), 1);
+  player_camera_update_foot(
+    &cam_av, vec3(0.0, 0.0, 0.0), 0.0, false, false, &pad,
+    0.0, 0.0, DT_S, 0, 16.0 / 9.0, &cdb, &cw,
+  );
+  let eav = player_camera_eye(&cam_av);
+  ok = check(&io, "camera.world_avoid_context",
+    cam_av.avoid_hits >= 1 and eav.y > -1.0 and eav.y < 0.0
+    and vec_finite(eav)) and ok;
+
+  // Vehicle mode: ported Process_Cam_On_A_String advances behind car.
+  let cam_v = player_camera_new(false);
+  player_camera_set_mode(&cam_v, CAM_MODE_VEHICLE);
+  player_camera_update_vehicle(
+    &cam_v, vec3(10.0, 20.0, 0.0), 0.0, 0.5, &pad,
+    0.0, 0.0, DT_S, 0, 16.0 / 9.0, 1.0, 2.0, 1.0,
+    vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0),
+    &cdb, &cw,
+  );
+  let ev0 = player_camera_eye(&cam_v);
+  let bv0 = cam_v.rig.cams.get(cam_v.rig.active_cam).assume().beta;
+  let j = 0;
+  while j < 8 {
+    player_camera_update_vehicle(
+      &cam_v, vec3(10.0, 20.0 + (j as F32) * 0.2, 0.0), 0.0, 0.5, &pad,
+      0.0, 0.0, DT_S, (j + 1) * 33, 16.0 / 9.0, 1.0, 2.0, 1.0,
+      vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0),
+      &cdb, &cw,
+    );
+    j += 1;
+  }
+  let ev1 = player_camera_eye(&cam_v);
+  ok = check(&io, "camera.vehicle_mode_processing",
+    player_camera_mode(&cam_v) == CAM_MODE_VEHICLE
+    and player_camera_track_mode(&cam_v) == MODE_CAM_ON_A_STRING
+    and cam_v.frames == 9 and vec_finite(ev0) and vec_finite(ev1)
+    and ev0.y < 20.0 and ev1.y < 20.0 + 1.6
+    and bv0 != 0.0 and cam_v.mode_switches >= 1) and ok;
+
+  ok
+}
+
+fn vehicle_tests(&io: &IO, &handling_buf: &Buffer, handling_len: N32) -> Bool {
+  let ok = true;
+  let (cdb, cw) = flat_world();
+  let hdb = handling_db_parse(&handling_buf, handling_len);
+  let hi = handling_db_find_name(&hdb, "INFERNUS");
+  let hd = handling_db_get(&hdb, hi as N32).assume();
+  let pad = pad_new();
+  pad_set_mode(&pad, +0);
+  let cs = controller_state_new();
+  cs.cross = +255;
+  pad_advance_input(&pad, cs);
+
+  let car = automobile_new(&hd, 0, vec3(0.0, 0.0, 0.6), 0.0, 0);
+  vehicle_enter(&car.vehicle);
+  let i = 0;
+  while i < 60 {
+    automobile_process_control(
+      &car, &hd, &pad, &cdb, &cw, TICK_TS, true, true, false,
+    );
+    i += 1;
+  }
+  let sp = vehicle_forward_speed(&car.vehicle);
+  ok = check(&io, "vehicle.automobile_process_control",
+    car.vehicle.pos.y > 1.0 and sp > 0.01 and car.vehicle.gear >= 1
+    and car.wheels_on_ground >= 2 and car.vehicle.wheel_contact_count >= 2
+    and finite(car.vehicle.pos.x) and finite(car.vehicle.pos.z)) and ok;
+
+  // Deterministic repeat of the same pad script produces identical state.
+  let car2 = automobile_new(&hd, 0, vec3(0.0, 0.0, 0.6), 0.0, 0);
+  vehicle_enter(&car2.vehicle);
+  let k = 0;
+  while k < 60 {
+    automobile_process_control(
+      &car2, &hd, &pad, &cdb, &cw, TICK_TS, true, true, false,
+    );
+    k += 1;
+  }
+  ok = check(&io, "vehicle.deterministic_repeat",
+    approx(car2.vehicle.pos.x, car.vehicle.pos.x, 0.0001)
+    and approx(car2.vehicle.pos.y, car.vehicle.pos.y, 0.0001)
+    and approx(car2.vehicle.pos.z, car.vehicle.pos.z, 0.0001)
+    and approx(car2.vehicle.heading, car.vehicle.heading, 0.0001)
+    and approx(vehicle_forward_speed(&car2.vehicle), sp, 0.0001)) and ok;
+
+  // Non-player-controlled parked branch runs cleanly.
+  vehicle_exit(&car.vehicle);
+  let idle_pad = pad_new();
+  pad_set_mode(&idle_pad, +0);
+  pad_advance_input(&idle_pad, controller_state_new());
+  let n = 0;
+  while n < 10 {
+    automobile_process_control(
+      &car, &hd, &idle_pad, &cdb, &cw, TICK_TS, false, true, false,
+    );
+    n += 1;
+  }
+  ok = check(&io, "vehicle.parked_branch_finite",
+    finite(car.vehicle.pos.y) and finite(car.vehicle.velocity.z)
+    and !car.vehicle.occupied) and ok;
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = true;
+  // Load real player asset + IFP + weapon/handling data.
+  let img_asset = kernel::open_asset(&io, "models/gta3.img");
+  let dir_asset = kernel::open_asset(&io, "models/gta3.dir");
+  let img_len = alen(&img_asset);
+  let idx = img::load_img_index(&dir_asset, img_len).assume();
+  dir_asset.release();
+  let (pe, pd) = img::img_extract_named(&img_asset, &idx, "player.dff").assume();
+  let (te, td) = img::img_extract_named(&img_asset, &idx, "player.txd").assume();
+  let ts = scene::load_txd_textures(&td, te.size_bytes, "player.txd");
+  let cfg = scene::default_scene_config(320, 180);
+  cfg.attach_wheels = false;
+  cfg.hide_damaged = false;
+  let ps = scene::load_clump_scene(&pd, pe.size_bytes, &ts, &cfg);
+  let (ifp_buf, ifp_len) = read_asset(&io, "anim/ped.ifp");
+  let (weapon_buf, weapon_len) = read_asset(&io, "data/weapon.dat");
+  let wdb = weapon_db_parse(&weapon_buf, weapon_len);
+  let (handling_buf, handling_len) = read_asset(&io, "data/handling.cfg");
+
+  if !anim_tests(&io, &ps, &ifp_buf, ifp_len, &wdb) { ok = false; }
+  if !camera_tests(&io) { ok = false; }
+  if !vehicle_tests(&io, &handling_buf, handling_len) { ok = false; }
+
+  pd.free().or_use(()); td.free().or_use(());
+  ifp_buf.free().or_use(());
+  weapon_buf.free().or_use(());
+  handling_buf.free().or_use(());
+  img_asset.release();
+  io.println("ALL_REVC_RUNTIME_INTEGRATION ok={ok}");
+}
