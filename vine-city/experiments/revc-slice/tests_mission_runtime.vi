@@ -1,0 +1,648 @@
+/// Mission/game-flow runtime tests.
+///
+/// Covers:
+///  - real shipped main.scm deterministic startup (initial mission terminates,
+///    intro mission script + background scripts launch, no IP desync),
+///  - synthetic mission thread creation via LOAD_AND_LAUNCH_MISSION_INTERNAL,
+///    WAIT timers, objectives/text/help/audio hooks, pass + cleanup + terminate,
+///    command trace integrity/no IP desync,
+///  - FAIL_CURRENT_MISSION + M_FAIL retry arm, retry prompt/accept/relaunch,
+///  - death-arrest unwind/cleanup, wasted fade/restart flow, retry reject.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::control::mission_runtime::{
+  MissionRuntime, MissionTextHook, MissionHelpHook, MissionAudioHook, MissionObjectiveHook,
+  mission_runtime_new, mission_runtime_load_main, mission_runtime_start,
+  mission_runtime_tick, mission_runtime_enable_trace, mission_runtime_retry_accept,
+  mission_runtime_retry_reject, mission_runtime_event_count, mission_runtime_mission_name_at,
+  MISSION_FLOW_RUNNING, MISSION_FLOW_PASSED, MISSION_FLOW_FAILED,
+  MISSION_FAIL_REASON_COMMAND, MISSION_FAIL_REASON_DEATH,
+  MISSION_EVENT_MISSION_STARTED, MISSION_EVENT_MISSION_TERMINATED,
+  MISSION_EVENT_MISSION_PASSED, MISSION_EVENT_MISSION_FAILED,
+  MISSION_EVENT_MISSION_GIVEN, MISSION_EVENT_MISSION_CLEANUP,
+  MISSION_EVENT_THREAD_WAIT, MISSION_EVENT_THREAD_RESUMED,
+  MISSION_EVENT_RETRY_PROMPT, MISSION_EVENT_RETRY_ACCEPTED,
+  MISSION_EVENT_RETRY_REJECTED, MISSION_EVENT_RETRY_COMPLETE,
+  MISSION_EVENT_RESTART_STARTED, MISSION_EVENT_RESTART_FADE,
+  MISSION_EVENT_RESTART_COMPLETED,
+  MISSION_TEXT_KIND_PRINT, MISSION_RENDER_KIND_MARKER,
+};
+use #revc::control::script_types::script_engine_new;
+use #revc::control::script_runtime::{
+  ScriptRuntime, script_runtime_new, script_runtime_player, script_runtime_ped,
+  script_runtime_set_ped, script_runtime_set_player, script_runtime_clear_command_trace,
+};
+use #revc::control::control_defs::{
+  WBSTATE_PLAYING, WBSTATE_WASTED, PED_DEAD, OBJECTIVE_GOTO_AREA_ON_FOOT,
+};
+use #revc::control::restart::restart_add_hospital_point;
+use #revc::math::vec3;
+use #revc::control::script;
+
+const G0: N32 = 128;
+const G1: N32 = 132;
+const G2: N32 = 136;
+const G_FLAG: N32 = 140;
+const G_CNT: N32 = 144;
+const G_RET: N32 = 148;
+
+const HDR_VAR_SPACE: N32 = 2048;
+const HDR_OBJECT_SPAN: N32 = 2064;
+const HDR_META: N32 = 2072;
+
+fn b_u8(&b: &List[N32], v: N32) { b.push_back(v & 0xFF); }
+fn b_u16(&b: &List[N32], v: N32) {
+  b.push_back(v & 0xFF);
+  b.push_back((v >> 8) & 0xFF);
+}
+fn b_u32(&b: &List[N32], v: N32) {
+  b.push_back(v & 0xFF);
+  b.push_back((v >> 8) & 0xFF);
+  b.push_back((v >> 16) & 0xFF);
+  b.push_back((v >> 24) & 0xFF);
+}
+fn b_cmd(&b: &List[N32], cmd: N32) { b_u16(&b, cmd & 0x7FFF); }
+fn b_arg_i8(&b: &List[N32], v: N32) {
+  b_u8(&b, script::ARGUMENT_INT8);
+  b_u8(&b, v);
+}
+fn b_arg_i16(&b: &List[N32], v: N32) {
+  b_u8(&b, script::ARGUMENT_INT16);
+  b_u16(&b, v);
+}
+fn b_arg_int(&b: &List[N32], v: N32) {
+  b_u8(&b, script::ARGUMENT_INT32);
+  b_u32(&b, v);
+}
+fn b_arg_float(&b: &List[N32], v: F32) {
+  b_u8(&b, script::ARGUMENT_FLOAT);
+  b_u32(&b, v.to_bits());
+}
+fn b_arg_global(&b: &List[N32], off: N32) {
+  b_u8(&b, script::ARGUMENT_GLOBALVAR);
+  b_u16(&b, off);
+}
+fn b_label8(&b: &List[N32], s: String) {
+  let i = 0;
+  for c in s {
+    if i < 8 {
+      b_u8(&b, (c as N32) & 0xFF);
+      i += 1;
+    }
+  }
+  while i < 8 {
+    b_u8(&b, 0);
+    i += 1;
+  }
+}
+fn patch_u32(&b: &List[N32], pos: N32, v: N32) {
+  b.at(pos).assume().* = v & 0xFF;
+  b.at(pos + 1).assume().* = (v >> 8) & 0xFF;
+  b.at(pos + 2).assume().* = (v >> 16) & 0xFF;
+  b.at(pos + 3).assume().* = (v >> 24) & 0xFF;
+}
+fn pad_to(&b: &List[N32], target: N32) {
+  while b.len() < target { b_u8(&b, 0); }
+}
+fn append_bytes(&b: &List[N32], &src: &List[N32]) {
+  for v in src {
+    b_u8(&b, v & 0xFF);
+  }
+}
+fn bytes_to_buf(bytes: List[N32]) -> Buffer {
+  let n = bytes.len();
+  let buf = Buffer::alloc((n + 3) / 4).assume();
+  let idx = 0;
+  let wi = 0;
+  let word = 0;
+  for v in bytes {
+    word = word | ((v & 0xFF) << (idx * 8));
+    idx += 1;
+    if idx == 4 {
+      buf.store_u32(wi, word).or_use(());
+      wi += 1;
+      word = 0;
+      idx = 0;
+    }
+  }
+  if idx > 0 {
+    buf.store_u32(wi, word).or_use(());
+  }
+  buf
+}
+
+// Synthetic SCM layout faithful to reVC ReadMultiScript:
+//  0x0000 GOTO -> var_space (0x0800)
+//  var_space GOTO -> object_span (0x0810), used_count at var_space+8
+//  object_span GOTO -> main code, meta at object_span+8
+//  meta: main_size, largest_mission_size, mission_count, exclusive_count,
+//        mission offsets (absolute file offsets)
+fn build_scm(main_code: List[N32], m0: List[N32], m1: List[N32]) -> List[N32] {
+  let nmiss: N32 = 2;
+  let code_start = HDR_META + 12 + nmiss * 4;
+  let b: List[N32] = [];
+  b_cmd(&b, script::COMMAND_GOTO);
+  b_arg_int(&b, HDR_VAR_SPACE);
+  pad_to(&b, HDR_VAR_SPACE);
+  b_cmd(&b, script::COMMAND_GOTO);
+  b_arg_int(&b, HDR_OBJECT_SPAN);
+  pad_to(&b, HDR_OBJECT_SPAN);
+  b_cmd(&b, script::COMMAND_GOTO);
+  b_arg_int(&b, code_start);
+  pad_to(&b, HDR_META);
+  // At HDR_META (object_span+8).
+  b_u32(&b, 0); // main_size patched later
+  b_u32(&b, 0); // largest patched later
+  b_u16(&b, 2);
+  b_u16(&b, 0); // exclusive_count
+  b_u32(&b, 0); // off0 patched later
+  b_u32(&b, 0); // off1 patched later
+  while b.len() < code_start { b_u8(&b, 0); }
+  append_bytes(&b, &main_code);
+  while (b.len() % 4) != 0 { b_u8(&b, 0); }
+  let off0 = b.len();
+  append_bytes(&b, &m0);
+  while (b.len() % 4) != 0 { b_u8(&b, 0); }
+  let off1 = b.len();
+  append_bytes(&b, &m1);
+  let m0len = b.len() - off1;
+  let m0size = off1 - off0;
+  let largest = if m0size > m0len { m0size } else { m0len };
+  patch_u32(&b, HDR_META, off0);
+  patch_u32(&b, HDR_META + 4, largest);
+  patch_u32(&b, HDR_META + 12, off0);
+  patch_u32(&b, HDR_META + 16, off1);
+  b
+}
+
+fn load_scm_bytes(&mr: &MissionRuntime, &e: &script::ScriptEngine, &rt: &ScriptRuntime, bytes: List[N32]) -> Bool {
+  let n = bytes.len();
+  let buf = bytes_to_buf(bytes);
+  let ok = mission_runtime_load_main(&mr, &e, &rt, &buf, n);
+  buf.free().or_use(());
+  ok
+}
+
+// Emit helpers.
+fn emit_set_var_int(&b: &List[N32], off: N32, v: N32) {
+  b_cmd(&b, script::COMMAND_SET_VAR_INT);
+  b_arg_global(&b, off);
+  b_arg_int(&b, v);
+}
+fn emit_add_var_int(&b: &List[N32], off: N32, v: N32) {
+  b_cmd(&b, script::COMMAND_ADD_VAL_TO_INT_VAR);
+  b_arg_global(&b, off);
+  b_arg_int(&b, v);
+}
+fn emit_wait(&b: &List[N32], ms: N32) {
+  b_cmd(&b, script::COMMAND_WAIT);
+  b_arg_int(&b, ms);
+}
+fn emit_terminate(&b: &List[N32]) {
+  b_cmd(&b, script::COMMAND_TERMINATE_THIS_SCRIPT);
+}
+fn emit_script_name(&b: &List[N32], s: String) {
+  b_cmd(&b, script::COMMAND_SCRIPT_NAME);
+  b_label8(&b, s);
+}
+fn emit_launch_internal(&b: &List[N32], index: N32) {
+  b_cmd(&b, script::COMMAND_LOAD_AND_LAUNCH_MISSION_INTERNAL);
+  b_arg_i8(&b, index);
+}
+fn emit_declare_flag(&b: &List[N32], off: N32) {
+  b_cmd(&b, script::COMMAND_DECLARE_MISSION_FLAG);
+  b_u8(&b, script::ARGUMENT_GLOBALVAR);
+  b_u16(&b, off);
+}
+fn emit_register_given(&b: &List[N32]) {
+  b_cmd(&b, script::COMMAND_REGISTER_MISSION_GIVEN);
+}
+fn emit_register_passed(&b: &List[N32], key: String) {
+  b_cmd(&b, script::COMMAND_REGISTER_MISSION_PASSED);
+  b_label8(&b, key);
+}
+fn emit_display_text(&b: &List[N32], key: String) {
+  b_cmd(&b, script::COMMAND_DISPLAY_TEXT);
+  b_arg_int(&b, 0);
+  b_arg_int(&b, 0);
+  b_label8(&b, key);
+}
+fn emit_print_help(&b: &List[N32], key: String) {
+  b_cmd(&b, script::COMMAND_PRINT_HELP);
+  b_label8(&b, key);
+}
+fn emit_one_off_sound(&b: &List[N32], id: N32) {
+  b_cmd(&b, script::COMMAND_ADD_ONE_OFF_SOUND);
+  b_arg_float(&b, 1.0);
+  b_arg_float(&b, 2.0);
+  b_arg_float(&b, 3.0);
+  b_arg_i8(&b, id);
+}
+fn emit_objective(&b: &List[N32], ped: N32, x: F32, y: F32) {
+  b_cmd(&b, script::COMMAND_SET_CHAR_OBJ_GOTO_COORD_ON_FOOT);
+  b_arg_i8(&b, ped);
+  b_arg_float(&b, x);
+  b_arg_float(&b, y);
+}
+fn emit_fail_current(&b: &List[N32]) {
+  b_cmd(&b, script::COMMAND_FAIL_CURRENT_MISSION);
+}
+fn emit_print_big(&b: &List[N32], key: String, duration: N32, style: N32) {
+  b_cmd(&b, script::COMMAND_PRINT_BIG);
+  b_label8(&b, key);
+  b_arg_int(&b, duration);
+  b_arg_int(&b, style);
+}
+fn emit_mission_finished(&b: &List[N32]) {
+  b_cmd(&b, script::COMMAND_MISSION_HAS_FINISHED);
+}
+fn emit_gosub_local(&b: &List[N32], target_local: N32) {
+  b_cmd(&b, script::COMMAND_GOSUB);
+  b_arg_int(&b, 0 - target_local);
+}
+fn emit_dummy_mission() -> List[N32] {
+  let m: List[N32] = [];
+  emit_script_name(&m, "dummy1");
+  emit_terminate(&m);
+  m
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("MRT {name} ok=true"); true }
+  else { io.println("MRT {name} ok=false"); false }
+}
+
+fn has_trace_command(&rt: &ScriptRuntime, command: N32, slot: I32) -> Bool {
+  let found = false;
+  let i: N32 = 0;
+  while i < rt.command_trace.len() {
+    let t = rt.command_trace.get(i).assume();
+    if t.command == command and t.slot == slot { found = true; }
+    i += 1;
+  }
+  found
+}
+
+fn has_text_key(&mr: &MissionRuntime, key: String, kind: N32) -> Bool {
+  let found = false;
+  let i: N32 = 0;
+  while i < mr.text_hooks.len() {
+    let t = mr.text_hooks.get(i).assume();
+    if t.key == key and t.kind == kind { found = true; }
+    i += 1;
+  }
+  found
+}
+
+fn has_help_key(&mr: &MissionRuntime, key: String, active: Bool) -> Bool {
+  let found = false;
+  let i: N32 = 0;
+  while i < mr.help_hooks.len() {
+    let h = mr.help_hooks.get(i).assume();
+    if h.key == key and h.active == active { found = true; }
+    i += 1;
+  }
+  found
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: real shipped main.scm deterministic startup
+// ---------------------------------------------------------------------------
+
+fn test_real_main_startup(&io: &IO) -> Bool {
+  let mr = mission_runtime_new();
+  let e = script_engine_new();
+  let rt = script_runtime_new();
+  match Buffer::from_file("vine-city/references/gtavc/data/main.scm") {
+    Err(code) {
+      io.println("MRT real_main load_file err={code}");
+      false
+    }
+    Ok(scm) {
+      let len = scm.byte_len();
+      let loaded = mission_runtime_load_main(&mr, &e, &rt, &scm, len);
+      scm.free().or_use(());
+      let started = mission_runtime_start(&mr, &e, &rt);
+      mission_runtime_tick(&mr, &e, &rt, 0, 16.0);
+      let tick0_ok = mr.main_started
+        and mr.mission_state == MISSION_FLOW_RUNNING
+        and mr.mission_slot >= +0
+        and e.commands_executed == 353
+        and mr.unsupported_count == 0;
+      let name0 = mission_runtime_mission_name_at(&mr, 0);
+      let name1 = mission_runtime_mission_name_at(&mr, 1);
+      let name2 = mission_runtime_mission_name_at(&mr, 2);
+      let names_ok = name0 == "initial" and name1 == "intro" and name2 == "hotel";
+      mission_runtime_tick(&mr, &e, &rt, 16, 16.0);
+      let tick1_ok = mr.unsupported_count == 0
+        and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_TERMINATED) >= 1
+        and mr.mission_state != MISSION_FLOW_RUNNING;
+      mission_runtime_tick(&mr, &e, &rt, 32, 16.0);
+      let tick2_ok = mr.unsupported_count == 0
+        and mr.mission_state == MISSION_FLOW_RUNNING
+        and mr.mission_index == 1 as I32
+        and mr.mission_slot >= +0
+        and e.active.len() >= 40
+        and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_STARTED) >= 2
+        and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_TERMINATED) >= 1;
+      let ok = loaded and started and tick0_ok and tick1_ok and tick2_ok and names_ok
+        and mr.main_scm_words.len() > 0;
+      io.println("MRT real_main_startup ok={ok.show()} loaded={loaded.show()} started={started.show()} bytes={len} tick0={tick0_ok.show()} tick1={tick1_ok.show()} tick2={tick2_ok.show()} names={names_ok.show()} active={e.active.len()} mission_slot={mr.mission_slot} mission_index={mr.mission_index} events={mr.events.len()} threads={mr.thread_events.len()} unsupported={mr.unsupported_count}");
+      ok
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: synthetic mission thread, waits/timers, hooks, pass/cleanup/trace
+// ---------------------------------------------------------------------------
+
+fn test_mission_pass_and_hooks(&io: &IO) -> Bool {
+  let main: List[N32] = [];
+  emit_launch_internal(&main, 0);
+  emit_wait(&main, 100000);
+
+  let m0: List[N32] = [];
+  emit_script_name(&m0, "pass1");
+  emit_set_var_int(&m0, G0, 0);
+  emit_register_given(&m0);
+  emit_add_var_int(&m0, G0, 1);
+  emit_wait(&m0, 100);
+  emit_add_var_int(&m0, G0, 1);
+  emit_display_text(&m0, "TEXTPASS");
+  emit_print_help(&m0, "HELPPASS");
+  emit_one_off_sound(&m0, 7);
+  emit_objective(&m0, 0, 470.0, -112.0);
+  emit_wait(&m0, 50);
+  emit_register_passed(&m0, "MISSPASS");
+  emit_mission_finished(&m0);
+  emit_wait(&m0, 0);
+  emit_terminate(&m0);
+  let m1 = emit_dummy_mission();
+
+  let mr = mission_runtime_new();
+  let e = script_engine_new();
+  let rt = script_runtime_new();
+  let loaded = load_scm_bytes(&mr, &e, &rt, build_scm(main, m0, m1));
+  let started = mission_runtime_start(&mr, &e, &rt);
+  mission_runtime_enable_trace(&mr, &rt, 128);
+
+  mission_runtime_tick(&mr, &e, &rt, 0, 16.0);
+  let slot0 = mr.mission_slot;
+  let tick0_ok = loaded and started and mr.mission_state == MISSION_FLOW_RUNNING
+    and slot0 >= +0 and mr.mission_index == 0 as I32
+    and rt.command_trace.len() == e.commands_executed
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_STARTED) == 1;
+
+  mission_runtime_tick(&mr, &e, &rt, 16, 16.0);
+  let g0_1 = script::script_get_var_i32(&e, G0) as N32;
+  let tick1_ok = mr.mission_name == "pass1"
+    and g0_1 == 1
+    and mr.mission_given_count == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_GIVEN) == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_THREAD_WAIT) >= 2
+    and rt.command_trace.len() == e.commands_executed
+    and has_trace_command(&rt, script::COMMAND_SCRIPT_NAME, slot0)
+    and has_trace_command(&rt, script::COMMAND_REGISTER_MISSION_GIVEN, slot0);
+
+  mission_runtime_tick(&mr, &e, &rt, 112, 16.0);
+  let g0_2 = script::script_get_var_i32(&e, G0) as N32;
+  let tick2_ok = g0_2 == 1 and e.commands_executed == 0 and mr.text_hooks.len() == 0;
+
+  mission_runtime_tick(&mr, &e, &rt, 116, 16.0);
+  let g0_3 = script::script_get_var_i32(&e, G0) as N32;
+  let last_audio = if mr.audio_hooks.len() > 0 { mr.audio_hooks.get(mr.audio_hooks.len() - 1).assume() } else { MissionAudioHook({ time_ms: 0, kind: 0, sound_id: 0, pos: vec3(0.0, 0.0, 0.0), front_end: false, is_loop: false, text: "" }) };
+  let last_obj = if mr.objective_hooks.len() > 0 { mr.objective_hooks.get(mr.objective_hooks.len() - 1).assume() } else { MissionObjectiveHook({ time_ms: 0, ped_handle: -1, old_objective: 0, objective: 0, actor_handle: -1, vehicle_handle: -1, pos: vec3(0.0, 0.0, 0.0), radius: 0.0, completed: false }) };
+  let tick3_ok = g0_3 == 2
+    and has_text_key(&mr, "TEXTPASS", MISSION_TEXT_KIND_PRINT)
+    and has_help_key(&mr, "HELPPASS", true)
+    and mr.audio_hooks.len() >= 1 and last_audio.sound_id == 7
+    and mr.objective_hooks.len() >= 1 and last_obj.objective == OBJECTIVE_GOTO_AREA_ON_FOOT
+    and rt.command_trace.len() == e.commands_executed;
+
+  mission_runtime_tick(&mr, &e, &rt, 166, 16.0);
+  let trace_ok = rt.command_trace.len() == e.commands_executed
+    and has_trace_command(&rt, script::COMMAND_REGISTER_MISSION_PASSED, slot0)
+    and has_trace_command(&rt, script::COMMAND_MISSION_HAS_FINISHED, slot0);
+  let tick4_ok = mr.mission_state == MISSION_FLOW_PASSED
+    and mr.mission_slot >= +0
+    and mr.mission_pass_count == 1
+    and mr.mission_cleanup_count == 1
+    and mr.mission_last_passed_name == "MISSPASS"
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_PASSED) == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_CLEANUP) == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_THREAD_RESUMED) >= 1
+    and trace_ok
+    and mr.unsupported_count == 0 and mr.last_unsupported_command == -1;
+
+  mission_runtime_tick(&mr, &e, &rt, 182, 16.0);
+  let trace5_ok = rt.command_trace.len() == e.commands_executed
+    and has_trace_command(&rt, script::COMMAND_TERMINATE_THIS_SCRIPT, slot0);
+  let tick5_ok = mr.mission_state == MISSION_FLOW_PASSED
+    and mr.mission_slot == -1
+    and mr.mission_pass_count == 1
+    and mr.mission_cleanup_count == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_TERMINATED) >= 1
+    and trace5_ok
+    and mr.unsupported_count == 0 and mr.last_unsupported_command == -1;
+
+  let ok = tick0_ok and tick1_ok and tick2_ok and tick3_ok and tick4_ok and tick5_ok;
+  io.println("MRT mission_pass_and_hooks ok={ok.show()} t0={tick0_ok.show()} t1={tick1_ok.show()} t2={tick2_ok.show()} t3={tick3_ok.show()} t4={tick4_ok.show()} t5={tick5_ok.show()} g0={g0_3} slot={slot0} text={mr.text_hooks.len()} help={mr.help_hooks.len()} audio={mr.audio_hooks.len()} obj={mr.objective_hooks.len()} pass={mr.mission_pass_count} cleanup={mr.mission_cleanup_count} unsupported={mr.unsupported_count}");
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: FAIL_CURRENT_MISSION + M_FAIL + retry accept/relaunch
+// ---------------------------------------------------------------------------
+
+fn test_fail_retry_accept(&io: &IO) -> Bool {
+  let main: List[N32] = [];
+  emit_set_var_int(&main, G_CNT, 0);
+  emit_launch_internal(&main, 0);
+  emit_wait(&main, 100000);
+
+  let m0: List[N32] = [];
+  emit_script_name(&m0, "lawyer1");
+  emit_declare_flag(&m0, G_FLAG);
+  emit_set_var_int(&m0, G_FLAG, 1);
+  emit_register_given(&m0);
+  emit_add_var_int(&m0, G_CNT, 1);
+  emit_wait(&m0, 100);
+  emit_fail_current(&m0);
+  emit_print_big(&m0, "M_FAIL", 2000, 1);
+  emit_terminate(&m0);
+  let m1 = emit_dummy_mission();
+
+  let mr = mission_runtime_new();
+  let e = script_engine_new();
+  let rt = script_runtime_new();
+  let loaded = load_scm_bytes(&mr, &e, &rt, build_scm(main, m0, m1));
+  let started = mission_runtime_start(&mr, &e, &rt);
+  mission_runtime_enable_trace(&mr, &rt, 128);
+
+  mission_runtime_tick(&mr, &e, &rt, 0, 16.0);
+  mission_runtime_tick(&mr, &e, &rt, 16, 16.0);
+  let first_slot = mr.mission_slot;
+  let cnt1 = script::script_get_var_i32(&e, G_CNT) as N32;
+  let pre_ok = loaded and started and cnt1 == 1 and mr.mission_given_count == 1
+    and first_slot >= +0 and mr.mission_name == "lawyer1";
+
+  mission_runtime_tick(&mr, &e, &rt, 116, 16.0);
+  let fail_tick_ok = cnt1 == 1
+    and mr.mission_state == MISSION_FLOW_FAILED
+    and mr.mission_fail_count == 1
+    and mr.mission_failed_reason == MISSION_FAIL_REASON_COMMAND
+    and mr.mission_slot == -1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_FAILED) == 1
+    and rt.mission_retry_stage == script::MISSION_RETRY_STAGE_START_PROCESSING
+    and rt.mission_retry_script_index == +0
+    and mr.unsupported_count == 0;
+
+  mission_runtime_tick(&mr, &e, &rt, 132, 16.0);
+  let stage1_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_DELAY
+    and mr.retry_wait_until_ms == 132 + 2500;
+  mission_runtime_tick(&mr, &e, &rt, 2700, 16.0);
+  let stage2_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_MENU;
+  mission_runtime_tick(&mr, &e, &rt, 2716, 16.0);
+  let prompt_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_USER
+    and mr.retry_prompt_pending
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RETRY_PROMPT) == 1;
+  let accepted = mission_runtime_retry_accept(&mr, &e, &rt);
+  let accept_ok = accepted
+    and rt.mission_retry_stage == script::MISSION_RETRY_STAGE_START_RESTARTING
+    and mr.retry_relaunch_pending
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RETRY_ACCEPTED) == 1;
+  mission_runtime_tick(&mr, &e, &rt, 2732, 16.0);
+  let restart_wait_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART
+    and mr.retry_wait_until_ms == 2732 + 500;
+  mission_runtime_tick(&mr, &e, &rt, 3300, 16.0);
+  let relaunched_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_NORMAL
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RETRY_COMPLETE) == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_STARTED) == 2
+    and mr.mission_state == MISSION_FLOW_RUNNING
+    and mr.mission_slot >= +0
+    and script::script_get_var_i32(&e, G_CNT) as N32 == 1;
+  mission_runtime_tick(&mr, &e, &rt, 3316, 16.0);
+  let cnt2 = script::script_get_var_i32(&e, G_CNT) as N32;
+  let second_run_ok = cnt2 == 2
+    and mr.mission_given_count == 2
+    and mr.mission_name == "lawyer1"
+    and mr.unsupported_count == 0;
+  let ok = pre_ok and fail_tick_ok and stage1_ok and stage2_ok and prompt_ok
+    and accept_ok and restart_wait_ok and relaunched_ok and second_run_ok;
+  io.println("MRT fail_retry_accept ok={ok.show()} pre={pre_ok.show()} fail={fail_tick_ok.show()} stage1={stage1_ok.show()} stage2={stage2_ok.show()} prompt={prompt_ok.show()} accept={accept_ok.show()} relaunch={relaunched_ok.show()} second={second_run_ok.show()} cnt={cnt2} fails={mr.mission_fail_count} starts={mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_STARTED)} stage={rt.mission_retry_stage} unsupported={mr.unsupported_count}");
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: death-arrest unwind + wasted fade/restart + retry reject
+// ---------------------------------------------------------------------------
+
+fn test_deatharrest_restart_reject(&io: &IO) -> Bool {
+  let main: List[N32] = [];
+  emit_launch_internal(&main, 0);
+  emit_wait(&main, 100000);
+
+  let sub_target: N32 = 128;
+  let m0: List[N32] = [];
+  emit_script_name(&m0, "lawyer2");
+  emit_declare_flag(&m0, G_FLAG);
+  emit_set_var_int(&m0, G_FLAG, 1);
+  emit_register_given(&m0);
+  emit_gosub_local(&m0, sub_target);
+  emit_set_var_int(&m0, G_RET, 1);
+  emit_terminate(&m0);
+  pad_to(&m0, sub_target);
+  emit_wait(&m0, 100000);
+  b_cmd(&m0, script::COMMAND_RETURN);
+  let m1 = emit_dummy_mission();
+
+  let mr = mission_runtime_new();
+  let e = script_engine_new();
+  let rt = script_runtime_new();
+  let loaded = load_scm_bytes(&mr, &e, &rt, build_scm(main, m0, m1));
+  let started = mission_runtime_start(&mr, &e, &rt);
+  restart_add_hospital_point(&rt.restarts, vec3(100.0, 200.0, 10.0), 0.5);
+  mission_runtime_enable_trace(&mr, &rt, 128);
+
+  mission_runtime_tick(&mr, &e, &rt, 0, 16.0);
+  let slot0 = mr.mission_slot;
+  mission_runtime_tick(&mr, &e, &rt, 16, 16.0);
+  let s_before = e.scripts.get(slot0 as N32).assume();
+  let on_mission_before = script::script_get_var_i32(&e, G_FLAG) as N32;
+  let pre_ok = loaded and started and slot0 >= +0 and s_before.active
+    and s_before.stack_pointer == 1
+    and rt.on_mission_flag_offset == G_FLAG
+    and on_mission_before == 1
+    and mr.mission_name == "lawyer2"
+    and script::script_get_var_i32(&e, G_RET) as N32 == 0;
+
+  // Kill the player while the mission is inside a GOSUB wait loop.
+  let pl = script_runtime_player(&rt, 0);
+  let mut_ped = script_runtime_ped(&rt, pl.ped_handle);
+  mut_ped.health = 0.0;
+  mut_ped.ped_state = PED_DEAD;
+  script_runtime_set_ped(&rt, pl.ped_handle, &mut_ped);
+
+  mission_runtime_tick(&mr, &e, &rt, 32, 16.0);
+  let pl_after_death = script_runtime_player(&rt, 0);
+  let death_tick_ok = rt.deatharrest_count == 1
+    and mr.mission_deatharrest_seen == 1
+    and script::script_get_var_i32(&e, G_FLAG) as N32 == 0
+    and script::script_get_var_i32(&e, G_RET) as N32 == 1
+    and mr.mission_state == MISSION_FLOW_FAILED
+    and mr.mission_fail_count == 1
+    and mr.mission_failed_reason == MISSION_FAIL_REASON_DEATH
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_FAILED) == 1
+    and rt.mission_retry_stage == script::MISSION_RETRY_STAGE_START_PROCESSING
+    and pl_after_death.wb_state == WBSTATE_WASTED
+    and mr.restart_active
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RESTART_STARTED) == 1
+    and mr.unsupported_count == 0;
+
+  mission_runtime_tick(&mr, &e, &rt, 2100, 16.0);
+  let fade_ok = mr.restart_fade_started
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RESTART_FADE) == 1
+    and rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_DELAY
+    and mr.retry_wait_until_ms == 2100 + 2500;
+  mission_runtime_tick(&mr, &e, &rt, 4130, 16.0);
+  let pl_restarted = script_runtime_player(&rt, 0);
+  let ped_restarted = script_runtime_ped(&rt, pl_restarted.ped_handle);
+  let restart_ok = !mr.restart_active
+    and mr.restart_count == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RESTART_COMPLETED) == 1
+    and pl_restarted.wb_state == WBSTATE_PLAYING
+    and ped_restarted.health > 0.0
+    and ped_restarted.pos.x == 100.0
+    and ped_restarted.pos.y == 200.0
+    and ped_restarted.pos.z == 11.0
+    and ped_restarted.heading == 0.5;
+
+  mission_runtime_tick(&mr, &e, &rt, 4700, 16.0);
+  let menu_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_MENU;
+  mission_runtime_tick(&mr, &e, &rt, 4716, 16.0);
+  let prompt_ok = rt.mission_retry_stage == script::MISSION_RETRY_STAGE_WAIT_FOR_USER
+    and mr.retry_prompt_pending
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RETRY_PROMPT) == 1;
+  let rejected = mission_runtime_retry_reject(&mr, &e, &rt);
+  let reject_ok = rejected
+    and rt.mission_retry_stage == script::MISSION_RETRY_STAGE_NORMAL
+    and !mr.retry_prompt_pending
+    and !mr.retry_relaunch_pending
+    and mission_runtime_event_count(&mr, MISSION_EVENT_RETRY_REJECTED) == 1
+    and mission_runtime_event_count(&mr, MISSION_EVENT_MISSION_STARTED) == 1
+    and mr.mission_slot == -1;
+
+  let ok = pre_ok and death_tick_ok and fade_ok and restart_ok and menu_ok and prompt_ok and reject_ok;
+  io.println("MRT deatharrest_restart_reject ok={ok.show()} pre={pre_ok.show()} death={death_tick_ok.show()} fade={fade_ok.show()} restart={restart_ok.show()} menu={menu_ok.show()} prompt={prompt_ok.show()} reject={reject_ok.show()} deatharrest={rt.deatharrest_count} restarts={mr.restart_count} stack={s_before.stack_pointer} health={ped_restarted.health} pos=({ped_restarted.pos.x},{ped_restarted.pos.y},{ped_restarted.pos.z}) stage={rt.mission_retry_stage} unsupported={mr.unsupported_count}");
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok1 = test_real_main_startup(&io);
+  let ok2 = test_mission_pass_and_hooks(&io);
+  let ok3 = test_fail_retry_accept(&io);
+  let ok4 = test_deatharrest_restart_reject(&io);
+  let ok = ok1 and ok2 and ok3 and ok4;
+  io.println("ALL_MISSION_RUNTIME_TESTS ok={ok.show()}");
+}

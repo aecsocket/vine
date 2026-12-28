@@ -22,9 +22,10 @@ use #revc::control::script_runtime::{
   script_runtime_find_ground_z_for_coord, script_runtime_ped_can_see_ped,
   script_runtime_mission_cleanup_process, script_runtime_mission_cleanup_remove,
   script_runtime_cleanup_this_ped, script_runtime_cleanup_this_vehicle,
-  script_runtime_cleanup_this_object,
+  script_runtime_cleanup_this_object, script_runtime_trace_command,
+  script_runtime_mission_retry_arm,
 };
-use #revc::control::script5::{script5_process_locate_actor, script5_process_locate_target};
+use #revc::control::script5::{script5_process_locate_actor, script5_process_locate_target, script5_do_deatharrest_check};
 use #revc::core::zones::{
   ZONE_DEFAULT, zones_find_zone_by_label_and_return_index,
   zones_get_navigation_zone, point_lies_within_zone };
@@ -1430,6 +1431,14 @@ pub use #revc::control::script_types::{
   ORS_1,
   ORS_8,
   MAX_COMMANDS_PER_SCRIPT_TICK,
+  MISSION_RETRY_STAGE_NORMAL,
+  MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE,
+  MISSION_RETRY_STAGE_START_PROCESSING,
+  MISSION_RETRY_STAGE_WAIT_FOR_DELAY,
+  MISSION_RETRY_STAGE_WAIT_FOR_MENU,
+  MISSION_RETRY_STAGE_WAIT_FOR_USER,
+  MISSION_RETRY_STAGE_START_RESTARTING,
+  MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART,
   COMMAND_NOP,
   COMMAND_WAIT,
   COMMAND_GOTO,
@@ -1542,6 +1551,7 @@ pub use #revc::control::script_types::{
   reset_engine_scripts,
   script_engine_new,
   script_load_main,
+  script_load_mission_words,
   script_start,
   script_start_test,
   script_engine_active_count,
@@ -1587,6 +1597,7 @@ fn process_one_command(&e: &ScriptEngine, &s: &RunningScript, slot: I32, timer_m
   s.not_flag = (raw & 0x8000) != 0;
   let command = raw & 0x7FFF;
   e.commands_executed += 1;
+  script_runtime_trace_command(&rt, slot, start_ip, command, timer_ms);
 
   when {
     command == COMMAND_NOP {
@@ -1866,6 +1877,13 @@ fn process_one_command(&e: &ScriptEngine, &s: &RunningScript, slot: I32, timer_m
       return 0;
     }
     command == COMMAND_TERMINATE_THIS_SCRIPT {
+      if s.mission_flag {
+        rt.mission_script_active = false;
+        rt.mission_script_started = false;
+        if rt.mission_retry_stage == MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE {
+          rt.mission_retry_stage = MISSION_RETRY_STAGE_START_PROCESSING;
+        }
+      }
       remove_active_slot(&e, slot);
       e.idle.push_back(slot);
       s.active = false;
@@ -2175,12 +2193,27 @@ fn process_core_100_299(
       let p = collect_parameters(&e, &s, 4);
       let pi = param(&p, 0);
       if pi < rt.players.len() {
+        let mut_pos = vec3(sfp(&p, 1), sfp(&p, 2), sfp(&p, 3));
+        if mut_pos.z <= MAP_Z_LOW_LIMIT {
+          mut_pos.z = script_runtime_find_ground_z_for_coord(&rt, mut_pos.x, mut_pos.y);
+        }
         let mut_pl = script_runtime_player(&rt, pi);
         mut_pl.active = true;
-        mut_pl.spawn_x = sfp(&p, 1); mut_pl.spawn_y = sfp(&p, 2);
-        mut_pl.spawn_z = sfp(&p, 3);
+        mut_pl.spawn_x = mut_pos.x; mut_pl.spawn_y = mut_pos.y;
+        mut_pl.spawn_z = mut_pos.z;
         script_runtime_set_player(&rt, pi, mut_pl);
-        swi(&e, &s, mut_pl.ped_handle);
+        let ped_h = mut_pl.ped_handle;
+        if script_runtime_ped_slot(&rt, ped_h) >= +0 {
+          let mut_ped = script_runtime_ped(&rt, ped_h);
+          mut_ped.active = true;
+          mut_ped.is_player = true;
+          mut_ped.created_by = 2; // MISSION_CHAR
+          mut_ped.pos = mut_pos;
+          mut_ped.visible = true;
+          mut_ped.health = mut_pl.max_health as F32;
+          script_runtime_set_ped(&rt, ped_h, &mut_ped);
+        }
+        swi(&e, &s, pi as I32);
       }
     }
     command == COMMAND_GET_PLAYER_COORDINATES or command == COMMAND_GET_CHAR_COORDINATES
@@ -2396,6 +2429,9 @@ fn process_core_100_299(
     command == COMMAND_PRINT_BIG or command == COMMAND_PRINT or command == COMMAND_PRINT_NOW
       or command == COMMAND_PRINT_SOON {
       let key = read_text_label_from_script(&e, &s);
+      if command == COMMAND_PRINT_BIG and key == "M_FAIL" {
+        script_runtime_mission_retry_arm(&rt, s.name);
+      }
       let p = collect_parameters(&e, &s, 2);
       let kind = if command == COMMAND_PRINT_BIG { 1 }
         else { if command == COMMAND_PRINT_NOW { 2 } else { 0 } };
@@ -2742,10 +2778,9 @@ fn process_core_100_299(
       if new_slot >= +0 {
         let mut_ns = e.scripts.get(new_slot as N32).assume();
         mut_ns.mission_script = true;
-        mut_ns.mission_flag = true;
+        mut_ns.mission_flag = false;
         e.scripts.at(new_slot as N32).assume().* = mut_ns;
       }
-      rt.mission_script_started = true;
     }
     command == COMMAND_MISSION_HAS_FINISHED {
       if s.mission_script {
@@ -2866,6 +2901,14 @@ pub fn script_engine_process_with_runtime(
         let l17: I32 = s.locals.get(NUM_LOCAL_VARS + 1).assume() as I32;
         let n17 = (l17 as F32 + time_step_ms) as I32;
         s.locals.at(NUM_LOCAL_VARS + 1).assume().* = n17 as N32;
+
+        if s.mission_script {
+          let _ = script5_do_deatharrest_check(&rt, &e, &s);
+        }
+        if s.mission_flag and rt.fail_current_mission == 1 and s.stack_pointer == 1 {
+          s.stack_pointer = 0;
+          s.ip = s.stack.get(0).assume();
+        }
 
         if timer_ms >= s.wake_time {
           let steps = 0;

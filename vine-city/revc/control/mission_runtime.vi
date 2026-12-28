@@ -1,0 +1,1670 @@
+/// Game-flow / mission runtime on top of the ported reVC script VM.
+///
+/// Owns explicit main.scm bytes/header, main and mission thread lifecycle,
+/// CTheScripts::FailCurrentMission / MISSION_REPLAY retry/restart flow, and
+/// explicit world/player/vehicle/ped/object/audio/UI/render hook capture.
+/// No globals, no host IO, no threads; every subsystem boundary is an owned
+/// record or an explicit call parameter (`ScriptEngine` + `ScriptRuntime`).
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3, vec3_sub, PI};
+use #revc::control::script_types::{
+  ScriptHeader, ScriptEngine, RunningScript, script_read_header, script_load_main,
+  script_load_mission_words, script_start, script_read_info_from_engine,
+  SIZE_MAIN_SCRIPT, MAX_NUM_SCRIPTS, KEY_LENGTH_IN_SCRIPT,
+  MISSION_RETRY_STAGE_NORMAL, MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE,
+  MISSION_RETRY_STAGE_START_PROCESSING, MISSION_RETRY_STAGE_WAIT_FOR_DELAY,
+  MISSION_RETRY_STAGE_WAIT_FOR_MENU, MISSION_RETRY_STAGE_WAIT_FOR_USER,
+  MISSION_RETRY_STAGE_START_RESTARTING, MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART,
+};
+use #revc::control::script::script_engine_process_with_runtime;
+use #revc::control::script_runtime::{
+  ScriptRuntime, ScriptCommandTrace, script_runtime_player, script_runtime_set_player,
+  script_runtime_ped, script_runtime_set_ped, script_runtime_vehicle, script_runtime_set_vehicle,
+  script_runtime_object, script_runtime_find_ground_z_for_coord,
+  script_runtime_mission_retry_begin_restarting, script_runtime_mission_retry_reject,
+  script_runtime_mission_cleanup_process, script_runtime_set_command_trace,
+  script_runtime_clear_command_trace, script_runtime_ped_slot, script_runtime_vehicle_slot,
+  script_runtime_object_slot, script_runtime_special_char_state,
+  script_runtime_complete_special_char_load, script_runtime_complete_special_model_load,
+  MODEL_STREAM_LOADING, SCRIPT_MAX_PEDS, SCRIPT_MAX_VEHICLES, SCRIPT_MAX_OBJECTS,
+  SCRIPT_MAX_BLIPS, SCRIPT_NUM_PLAYERS,
+};
+use #revc::control::control_defs::{
+  WBSTATE_PLAYING, WBSTATE_WASTED, WBSTATE_BUSTED, OBJECTIVE_NONE, PED_DEAD,
+};
+use #revc::control::restart::{
+  restart_initialise, restart_find_closest_hospital, restart_find_closest_police,
+};
+use #revc::control::game_logic::game_logic_init_at_start_of_game;
+use #revc::core::camera::{
+  camera_rig_fade, camera_rig_set_fade_colour, CAMERA_FADE_IN, CAMERA_FADE_OUT,
+};
+
+// ---------------------------------------------------------------------------
+// Mission flow/state constants
+// ---------------------------------------------------------------------------
+
+pub const MISSION_FLOW_IDLE: N32 = 0;
+pub const MISSION_FLOW_RUNNING: N32 = 1;
+pub const MISSION_FLOW_PASSED: N32 = 2;
+pub const MISSION_FLOW_FAILED: N32 = 3;
+pub const MISSION_FLOW_TERMINATED: N32 = 4;
+
+pub const MISSION_FAIL_REASON_NONE: N32 = 0;
+pub const MISSION_FAIL_REASON_COMMAND: N32 = 1;
+pub const MISSION_FAIL_REASON_DEATH: N32 = 2;
+pub const MISSION_FAIL_REASON_ARREST: N32 = 3;
+
+pub const RESTART_REASON_DEATH: N32 = 1;
+pub const RESTART_REASON_ARREST: N32 = 2;
+
+pub const MISSION_EVENT_MISSION_STARTED: N32 = 1;
+pub const MISSION_EVENT_MISSION_TERMINATED: N32 = 2;
+pub const MISSION_EVENT_MISSION_PASSED: N32 = 3;
+pub const MISSION_EVENT_MISSION_FAILED: N32 = 4;
+pub const MISSION_EVENT_MISSION_GIVEN: N32 = 5;
+pub const MISSION_EVENT_MISSION_CLEANUP: N32 = 6;
+pub const MISSION_EVENT_THREAD_STARTED: N32 = 7;
+pub const MISSION_EVENT_THREAD_TERMINATED: N32 = 8;
+pub const MISSION_EVENT_THREAD_WAIT: N32 = 9;
+pub const MISSION_EVENT_THREAD_RESUMED: N32 = 10;
+pub const MISSION_EVENT_RETRY_STAGE: N32 = 11;
+pub const MISSION_EVENT_RETRY_PROMPT: N32 = 12;
+pub const MISSION_EVENT_RESTART_STARTED: N32 = 13;
+pub const MISSION_EVENT_RESTART_FADE: N32 = 14;
+pub const MISSION_EVENT_RESTART_COMPLETED: N32 = 15;
+pub const MISSION_EVENT_UNSUPPORTED: N32 = 16;
+pub const MISSION_EVENT_RETRY_ACCEPTED: N32 = 17;
+pub const MISSION_EVENT_RETRY_REJECTED: N32 = 18;
+pub const MISSION_EVENT_RETRY_COMPLETE: N32 = 19;
+pub const MISSION_EVENT_LAUNCH_REQUEST: N32 = 20;
+pub const MISSION_EVENT_TICK_SKIPPED: N32 = 21;
+
+pub const MISSION_THREAD_EVENT_STARTED: N32 = 1;
+pub const MISSION_THREAD_EVENT_TERMINATED: N32 = 2;
+pub const MISSION_THREAD_EVENT_WAIT: N32 = 3;
+pub const MISSION_THREAD_EVENT_RESUMED: N32 = 4;
+
+pub const MISSION_TEXT_KIND_PRINT: N32 = 0;
+pub const MISSION_TEXT_KIND_PRINT_BIG: N32 = 1;
+pub const MISSION_TEXT_KIND_PRINT_NOW: N32 = 2;
+pub const MISSION_TEXT_KIND_HELP: N32 = 3;
+
+pub const MISSION_RENDER_KIND_PARTICLE: N32 = 1;
+pub const MISSION_RENDER_KIND_CORONA: N32 = 2;
+pub const MISSION_RENDER_KIND_MARKER: N32 = 3;
+pub const MISSION_RENDER_KIND_GUN_FLASH: N32 = 4;
+pub const MISSION_RENDER_KIND_DUST: N32 = 5;
+pub const MISSION_RENDER_KIND_EXPLOSION: N32 = 6;
+pub const MISSION_RENDER_KIND_EXPLOSION_NO_SOUND: N32 = 7;
+pub const MISSION_RENDER_KIND_ROPE: N32 = 8;
+
+pub const MISSION_HUD_KIND_BLIP_ADDED: N32 = 1;
+pub const MISSION_HUD_KIND_BLIP_REMOVED: N32 = 2;
+pub const MISSION_HUD_KIND_RADAR: N32 = 3;
+pub const MISSION_HUD_KIND_WIDESCREEN: N32 = 4;
+pub const MISSION_HUD_KIND_SAVE_MENU: N32 = 5;
+pub const MISSION_HUD_KIND_MENU: N32 = 6;
+
+pub const MISSION_WORLD_KIND_PED_SPAWN: N32 = 1;
+pub const MISSION_WORLD_KIND_PED_REMOVE: N32 = 2;
+pub const MISSION_WORLD_KIND_VEHICLE_SPAWN: N32 = 3;
+pub const MISSION_WORLD_KIND_VEHICLE_REMOVE: N32 = 4;
+pub const MISSION_WORLD_KIND_OBJECT_SPAWN: N32 = 5;
+pub const MISSION_WORLD_KIND_OBJECT_REMOVE: N32 = 6;
+
+// ---------------------------------------------------------------------------
+// Hook record types
+// ---------------------------------------------------------------------------
+
+pub struct* MissionEvent(pub {
+  kind: N32,
+  time_ms: N32,
+  slot: I32,
+  value: N32,
+  value2: N32,
+  text: String,
+});
+
+pub struct* MissionThreadEvent(pub {
+  kind: N32,
+  time_ms: N32,
+  slot: I32,
+  ip: N32,
+  wake_time: N32,
+  mission_script: Bool,
+  mission_flag: Bool,
+  name: String,
+});
+
+pub struct* MissionObjectiveHook(pub {
+  time_ms: N32,
+  ped_handle: I32,
+  old_objective: N32,
+  objective: N32,
+  actor_handle: I32,
+  vehicle_handle: I32,
+  pos: Vec3,
+  radius: F32,
+  completed: Bool,
+});
+
+pub struct* MissionTextHook(pub {
+  time_ms: N32,
+  kind: N32,
+  key: String,
+  style: N32,
+  value: I32,
+  money_text: String,
+});
+
+pub struct* MissionHelpHook(pub {
+  time_ms: N32,
+  active: Bool,
+  key: String,
+  duration_ms: I32,
+});
+
+pub struct* MissionAudioHook(pub {
+  time_ms: N32,
+  kind: N32,
+  sound_id: N32,
+  pos: Vec3,
+  front_end: Bool,
+  is_loop: Bool,
+  text: String,
+});
+
+pub struct* MissionRenderHook(pub {
+  time_ms: N32,
+  kind: N32,
+  pos: Vec3,
+  radius: F32,
+  value: N32,
+});
+
+pub struct* MissionFadeHook(pub {
+  time_ms: N32,
+  active: Bool,
+  direction: N32,
+  red: N32,
+  green: N32,
+  blue: N32,
+  fade_time: F32,
+});
+
+pub struct* MissionCameraHook(pub {
+  time_ms: N32,
+  control: N32,
+  active_cam: N32,
+  mode: N32,
+  target_entity: I32,
+  fixed_source: Vec3,
+});
+
+pub struct* MissionHudHook(pub {
+  time_ms: N32,
+  kind: N32,
+  handle: I32,
+  pos: Vec3,
+  value: N32,
+  text: String,
+});
+
+pub struct* MissionWorldHook(pub {
+  time_ms: N32,
+  kind: N32,
+  pool: N32,
+  handle: I32,
+  model_index: N32,
+  pos: Vec3,
+  created_by: N32,
+});
+
+pub struct* MissionPlayerHook(pub {
+  time_ms: N32,
+  money: I32,
+  wanted_level: N32,
+  control_enabled: Bool,
+  wb_state: N32,
+  health: F32,
+  pos: Vec3,
+  heading: F32,
+});
+
+pub struct* MissionRuntime(pub {
+  loaded: Bool,
+  header: ScriptHeader,
+  main_scm_words: Array[N32],
+  scm_len: N32,
+  main_started: Bool,
+  main_slot: I32,
+  time_ms: N32,
+  frame: N32,
+  mission_state: N32,
+  mission_index: I32,
+  mission_slot: I32,
+  mission_name: String,
+  mission_start_ms: N32,
+  mission_finish_ms: N32,
+  mission_pass_count: N32,
+  mission_given_count: N32,
+  mission_fail_count: N32,
+  mission_cleanup_count: N32,
+  mission_last_passed_name: String,
+  mission_failed_reason: N32,
+  mission_deatharrest_seen: N32,
+  fail_active: Bool,
+  cleanup_seen_flag: Bool,
+  retry_prompt_pending: Bool,
+  retry_relaunch_pending: Bool,
+  retry_wait_until_ms: N32,
+  retry_health_reset: Bool,
+  wait_for_mission_activate_until_ms: N32,
+  wait_for_save_until_ms: N32,
+  restart_active: Bool,
+  restart_reason: N32,
+  restart_start_ms: N32,
+  restart_fade_started: Bool,
+  restart_count: N32,
+  last_restart_pos: Vec3,
+  last_restart_heading: F32,
+  auto_complete_streaming: Bool,
+  unsupported_count: N32,
+  last_unsupported_command: I32,
+  events: Array[MissionEvent],
+  thread_events: Array[MissionThreadEvent],
+  objective_hooks: Array[MissionObjectiveHook],
+  text_hooks: Array[MissionTextHook],
+  help_hooks: Array[MissionHelpHook],
+  audio_hooks: Array[MissionAudioHook],
+  render_hooks: Array[MissionRenderHook],
+  fade_hooks: Array[MissionFadeHook],
+  camera_hooks: Array[MissionCameraHook],
+  hud_hooks: Array[MissionHudHook],
+  world_hooks: Array[MissionWorldHook],
+  player_hooks: Array[MissionPlayerHook],
+  // Previous-state snapshots used for explicit change hooks.
+  prev_slot_active: Array[Bool],
+  prev_slot_waiting: Array[Bool],
+  prev_text_count: N32,
+  prev_audio_count: N32,
+  prev_particle_count: N32,
+  prev_corona_count: N32,
+  prev_marker_count: N32,
+  prev_gun_flash_count: N32,
+  prev_dust_count: N32,
+  prev_explosion_count: N32,
+  prev_explosion_ns_count: N32,
+  prev_rope_count: N32,
+  prev_help_active: Bool,
+  prev_help_text: String,
+  prev_help_time: I32,
+  prev_fade_active: Bool,
+  prev_fade_direction: N32,
+  prev_fade_red: N32,
+  prev_fade_green: N32,
+  prev_fade_blue: N32,
+  prev_fade_time: F32,
+  prev_cam_fading: Bool,
+  prev_cam_fade_time_started: N32,
+  prev_cam_control: N32,
+  prev_cam_active: N32,
+  prev_cam_mode: N32,
+  prev_cam_target: I32,
+  prev_cam_fixed_source: Vec3,
+  prev_radar_visible: Bool,
+  prev_wide_screen: Bool,
+  prev_save_menu: Bool,
+  prev_menu_active: Bool,
+  prev_blip_active: Array[Bool],
+  prev_ped_active: Array[Bool],
+  prev_vehicle_active: Array[Bool],
+  prev_object_active: Array[Bool],
+  prev_ped_objective: Array[N32],
+  prev_ped_objective_completed: Array[Bool],
+  prev_mission_text_key: String,
+  prev_mission_audio_key: String,
+  prev_radio_announcement: I32,
+  prev_player_valid: Bool,
+  prev_player_money: I32,
+  prev_player_wanted: N32,
+  prev_player_control: Bool,
+  prev_player_wb: N32,
+  prev_player_health: F32,
+  prev_player_pos: Vec3,
+  prev_player_heading: F32,
+});
+
+
+
+// ---------------------------------------------------------------------------
+// Construction / lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn mission_runtime_new() -> MissionRuntime {
+  let prev_slot_active: Array[Bool] = Array::new(MAX_NUM_SCRIPTS, false);
+  let prev_slot_waiting: Array[Bool] = Array::new(MAX_NUM_SCRIPTS, false);
+  let prev_blip_active: Array[Bool] = Array::new(SCRIPT_MAX_BLIPS, false);
+  let prev_ped_active: Array[Bool] = Array::new(SCRIPT_MAX_PEDS, false);
+  let prev_vehicle_active: Array[Bool] = Array::new(SCRIPT_MAX_VEHICLES, false);
+  let prev_object_active: Array[Bool] = Array::new(SCRIPT_MAX_OBJECTS, false);
+  let prev_ped_objective: Array[N32] = Array::new(SCRIPT_MAX_PEDS, OBJECTIVE_NONE);
+  let prev_ped_obj_done: Array[Bool] = Array::new(SCRIPT_MAX_PEDS, false);
+  MissionRuntime({
+    loaded: false,
+    header: ScriptHeader({
+      var_space_size: 0, used_object_count: 0,
+      used_objects: Array::empty, main_script_size: 0,
+      largest_mission_script_size: 0, mission_count: 0,
+      exclusive_count: 0, mission_offsets: Array::empty,
+    }),
+    main_scm_words: Array::empty,
+    scm_len: 0,
+    main_started: false,
+    main_slot: -1,
+    time_ms: 0,
+    frame: 0,
+    mission_state: MISSION_FLOW_IDLE,
+    mission_index: -1,
+    mission_slot: -1,
+    mission_name: "",
+    mission_start_ms: 0,
+    mission_finish_ms: 0,
+    mission_pass_count: 0,
+    mission_given_count: 0,
+    mission_fail_count: 0,
+    mission_cleanup_count: 0,
+    mission_last_passed_name: "",
+    mission_failed_reason: MISSION_FAIL_REASON_NONE,
+    mission_deatharrest_seen: 0,
+    fail_active: false,
+    cleanup_seen_flag: false,
+    retry_prompt_pending: false,
+    retry_relaunch_pending: false,
+    retry_wait_until_ms: 0,
+    retry_health_reset: false,
+    wait_for_mission_activate_until_ms: 0,
+    wait_for_save_until_ms: 0,
+    restart_active: false,
+    restart_reason: 0,
+    restart_start_ms: 0,
+    restart_fade_started: false,
+    restart_count: 0,
+    last_restart_pos: vec3(0.0, 0.0, 0.0),
+    last_restart_heading: 0.0,
+    auto_complete_streaming: false,
+    unsupported_count: 0,
+    last_unsupported_command: -1,
+    events: Array::empty,
+    thread_events: Array::empty,
+    objective_hooks: Array::empty,
+    text_hooks: Array::empty,
+    help_hooks: Array::empty,
+    audio_hooks: Array::empty,
+    render_hooks: Array::empty,
+    fade_hooks: Array::empty,
+    camera_hooks: Array::empty,
+    hud_hooks: Array::empty,
+    world_hooks: Array::empty,
+    player_hooks: Array::empty,
+    prev_slot_active,
+    prev_slot_waiting,
+    prev_text_count: 0,
+    prev_audio_count: 0,
+    prev_particle_count: 0,
+    prev_corona_count: 0,
+    prev_marker_count: 0,
+    prev_gun_flash_count: 0,
+    prev_dust_count: 0,
+    prev_explosion_count: 0,
+    prev_explosion_ns_count: 0,
+    prev_rope_count: 0,
+    prev_help_active: false,
+    prev_help_text: "",
+    prev_help_time: +0,
+    prev_fade_active: false,
+    prev_fade_direction: 0,
+    prev_fade_red: 0,
+    prev_fade_green: 0,
+    prev_fade_blue: 0,
+    prev_fade_time: 0.0,
+    prev_cam_fading: false,
+    prev_cam_fade_time_started: 0,
+    prev_cam_control: 0,
+    prev_cam_active: 0,
+    prev_cam_mode: 0,
+    prev_cam_target: -1,
+    prev_cam_fixed_source: vec3(0.0, 0.0, 0.0),
+    prev_radar_visible: true,
+    prev_wide_screen: false,
+    prev_save_menu: false,
+    prev_menu_active: false,
+    prev_blip_active,
+    prev_ped_active,
+    prev_vehicle_active,
+    prev_object_active,
+    prev_ped_objective,
+    prev_ped_objective_completed: prev_ped_obj_done,
+    prev_mission_text_key: "",
+    prev_mission_audio_key: "",
+    prev_radio_announcement: -1,
+    prev_player_valid: false,
+    prev_player_money: +0,
+    prev_player_wanted: 0,
+    prev_player_control: true,
+    prev_player_wb: WBSTATE_PLAYING,
+    prev_player_health: 0.0,
+    prev_player_pos: vec3(0.0, 0.0, 0.0),
+    prev_player_heading: 0.0,
+  })
+}
+
+fn mr_emit(
+  &mr: &MissionRuntime, kind: N32, slot: I32, value: N32, value2: N32,
+  text: String, time_ms: N32,
+) {
+  mr.events.push_back(MissionEvent({
+    kind, time_ms, slot, value, value2, text,
+  }));
+}
+
+fn mr_reset_prev_arrays(&mr: &MissionRuntime) {
+  let i: N32 = 0;
+  while i < mr.prev_slot_active.len() { mr.prev_slot_active.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_slot_waiting.len() { mr.prev_slot_waiting.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_blip_active.len() { mr.prev_blip_active.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_ped_active.len() { mr.prev_ped_active.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_vehicle_active.len() { mr.prev_vehicle_active.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_object_active.len() { mr.prev_object_active.at(i).assume().* = false; i += 1; }
+  i = 0;
+  while i < mr.prev_ped_objective.len() {
+    mr.prev_ped_objective.at(i).assume().* = OBJECTIVE_NONE;
+    mr.prev_ped_objective_completed.at(i).assume().* = false;
+    i += 1;
+  }
+  mr.prev_text_count = 0;
+  mr.prev_audio_count = 0;
+  mr.prev_particle_count = 0;
+  mr.prev_corona_count = 0;
+  mr.prev_marker_count = 0;
+  mr.prev_gun_flash_count = 0;
+  mr.prev_dust_count = 0;
+  mr.prev_explosion_count = 0;
+  mr.prev_explosion_ns_count = 0;
+  mr.prev_rope_count = 0;
+  mr.prev_help_active = false;
+  mr.prev_help_text = "";
+  mr.prev_help_time = +0;
+  mr.prev_fade_active = false;
+  mr.prev_fade_direction = 0;
+  mr.prev_fade_red = 0; mr.prev_fade_green = 0; mr.prev_fade_blue = 0;
+  mr.prev_fade_time = 0.0;
+  mr.prev_cam_fading = false;
+  mr.prev_cam_fade_time_started = 0;
+  mr.prev_radar_visible = true;
+  mr.prev_wide_screen = false;
+  mr.prev_save_menu = false;
+  mr.prev_menu_active = false;
+  mr.prev_mission_text_key = "";
+  mr.prev_mission_audio_key = "";
+  mr.prev_radio_announcement = -1;
+  mr.prev_player_valid = false;
+}
+
+/// Load real main.scm through `script_load_main`, parse header, retain an owned
+/// copy for mission slices. Also mirrors exclusive mission count into runtime.
+pub fn mission_runtime_load_main(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime,
+  &scm: &Buffer, scm_len: N32,
+) -> Bool {
+  if scm_len < 12 { return false; }
+  if scm.byte_len() < scm_len { return false; }
+  if !script_load_main(&e, &scm, scm_len) { return false; }
+  mr.header = script_read_header(&scm, scm_len);
+  mr.scm_len = scm_len;
+  mr.main_scm_words = Array::empty;
+  let words = (scm_len + 3) / 4;
+  let wi: N32 = 0;
+  while wi < words {
+    mr.main_scm_words.push_back(scm.load_u32(wi).or_use(0));
+    wi += 1;
+  }
+  rt.number_of_exclusive_mission_scripts = mr.header.exclusive_count;
+  mr.loaded = true;
+  mr_reset_prev_arrays(&mr);
+  true
+}
+
+/// CTheScripts::Init + CGame::Initialise game-flow start: start main script at
+/// IP 0, reset mission/restart/game-logic flags and hook snapshots.
+pub fn mission_runtime_start(&mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime) -> Bool {
+  if !mr.loaded { return false; }
+  rt.on_mission_flag_offset = 0;
+  rt.fail_current_mission = 0;
+  rt.mission_retry_stage = MISSION_RETRY_STAGE_NORMAL;
+  rt.mission_retry_script_index = -1;
+  rt.mission_script_active = false;
+  rt.mission_script_index = -1;
+  rt.mission_script_started = false;
+  rt.mission_finished_processed = false;
+  rt.deatharrest_count = 0;
+  rt.launch_mission_requested = false;
+  rt.launch_mission_internal = false;
+  rt.launch_mission_exclusive = false;
+  rt.launch_mission_index = 0;
+  rt.number_of_exclusive_mission_scripts = mr.header.exclusive_count;
+  rt.stats.mission_given = 0;
+  rt.stats.mission_passed = 0;
+  rt.stats.last_mission_passed_name = "";
+  rt.stats.last_mission_passed_time = 0;
+  rt.mission_skip_level = +0;
+  rt.fail_current_mission = 0;
+  game_logic_init_at_start_of_game(&rt.game_logic);
+  restart_initialise(&rt.restarts);
+  mr.main_started = false;
+  mr.main_slot = -1;
+  mr.time_ms = 0;
+  mr.frame = 0;
+  mr.mission_state = MISSION_FLOW_IDLE;
+  mr.mission_index = -1;
+  mr.mission_slot = -1;
+  mr.mission_name = "";
+  mr.mission_start_ms = 0;
+  mr.mission_finish_ms = 0;
+  mr.mission_pass_count = 0;
+  mr.mission_given_count = 0;
+  mr.mission_fail_count = 0;
+  mr.mission_cleanup_count = 0;
+  mr.mission_last_passed_name = "";
+  mr.mission_failed_reason = MISSION_FAIL_REASON_NONE;
+  mr.mission_deatharrest_seen = 0;
+  mr.fail_active = false;
+  mr.cleanup_seen_flag = false;
+  mr.retry_prompt_pending = false;
+  mr.retry_relaunch_pending = false;
+  mr.restart_active = false;
+  mr.restart_reason = 0;
+  mr.restart_start_ms = 0;
+  mr.restart_fade_started = false;
+  mr.restart_count = 0;
+  mr.events = Array::empty;
+  mr.thread_events = Array::empty;
+  mr.objective_hooks = Array::empty;
+  mr.text_hooks = Array::empty;
+  mr.help_hooks = Array::empty;
+  mr.audio_hooks = Array::empty;
+  mr.render_hooks = Array::empty;
+  mr.fade_hooks = Array::empty;
+  mr.camera_hooks = Array::empty;
+  mr.hud_hooks = Array::empty;
+  mr.world_hooks = Array::empty;
+  mr.player_hooks = Array::empty;
+  mr_reset_prev_arrays(&mr);
+  let slot = script_start(&e, 0);
+  if slot < +0 { return false; }
+  mr.main_started = true;
+  mr.main_slot = slot;
+  true
+}
+
+pub fn mission_runtime_enable_trace(&mr: &MissionRuntime, &rt: &ScriptRuntime, limit: N32) {
+  script_runtime_set_command_trace(&rt, true, limit);
+}
+
+pub fn mission_runtime_set_auto_complete_streaming(&mr: &MissionRuntime, enabled: Bool) {
+  mr.auto_complete_streaming = enabled;
+}
+
+pub fn mission_runtime_complete_pending_streaming(&mr: &MissionRuntime, &rt: &ScriptRuntime) {
+  let i: N32 = 0;
+  while i < rt.special_char_states.len() {
+    if script_runtime_special_char_state(&rt, i) == MODEL_STREAM_LOADING {
+      let _ = script_runtime_complete_special_char_load(&rt, i);
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < rt.special_model_states.len() {
+    if rt.special_model_states.get(i).assume() == MODEL_STREAM_LOADING {
+      let _ = script_runtime_complete_special_model_load(&rt, i);
+    }
+    i += 1;
+  }
+  i = 0;
+  while i < rt.model_stream_state.len() {
+    if rt.model_stream_state.get(i).assume() == MODEL_STREAM_LOADING {
+      rt.model_stream_state.at(i).assume().* = 2; // MODEL_STREAM_LOADED
+    }
+    i += 1;
+  }
+}
+
+fn mr_load_mission_slice(&mr: &MissionRuntime, &e: &ScriptEngine, file_offset: N32) -> Bool {
+  if file_offset < 0 or file_offset >= mr.scm_len { return false; }
+  let avail = mr.scm_len - file_offset;
+  let n = if avail > 35000 { 35000 } else { avail };
+  let dst0 = 225512 / 4;
+  let dst_words = 35000 / 4;
+  let wi0: N32 = 0;
+  while wi0 < dst_words {
+    e.space.store_u32(dst0 + wi0, 0).or_use(());
+    wi0 += 1;
+  }
+  let src_word0 = file_offset / 4;
+  let src_shift = (file_offset % 4) * 8;
+  let nwords = (n + 3) / 4;
+  let w: N32 = 0;
+  while w < nwords {
+    let sw0 = if src_word0 + w < mr.main_scm_words.len() {
+      mr.main_scm_words.get(src_word0 + w).assume()
+    } else { 0 };
+    let sw1 = if src_word0 + w + 1 < mr.main_scm_words.len() {
+      mr.main_scm_words.get(src_word0 + w + 1).assume()
+    } else { 0 };
+    let word = if src_shift == 0 {
+      sw0
+    } else {
+      (sw0 >> src_shift) | (sw1 << (32 - src_shift))
+    };
+    e.space.store_u32(dst0 + w, word).or_use(());
+    w += 1;
+  }
+  true
+}
+
+/// Copy `main.scm` mission slice into the VM mission space and start a new
+/// mission script thread (reVC LOAD_AND_LAUNCH_MISSION_INTERNAL).
+pub fn mission_runtime_launch_mission(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime,
+  index: N32, timer_ms: N32,
+) -> Bool {
+  if index >= mr.header.mission_offsets.len() { return false; }
+  if rt.number_of_exclusive_mission_scripts > 0 and index <= 65533 { return false; }
+  let offset = mr.header.mission_offsets.get(index).assume();
+  if !mr_load_mission_slice(&mr, &e, offset) { return false; }
+  let slot = script_start(&e, SIZE_MAIN_SCRIPT);
+  if slot < +0 { return false; }
+  let mut_s = e.scripts.get(slot as N32).assume();
+  mut_s.mission_script = true;
+  mut_s.mission_flag = true;
+  e.scripts.at(slot as N32).assume().* = mut_s;
+  rt.launch_mission_requested = false;
+  rt.launch_mission_internal = false;
+  rt.launch_mission_exclusive = false;
+  rt.mission_script_active = true;
+  rt.mission_script_index = index as I32;
+  rt.mission_script_started = true;
+  rt.mission_retry_script_index = index as I32;
+  rt.fail_current_mission = 0;
+  rt.mission_finished_processed = false;
+  mr.fail_active = false;
+  mr.cleanup_seen_flag = false;
+  // CGameLogic::ClearShortCut on launch: reset shortcut state/handle.
+  rt.game_logic.shortcut_state = 0;
+  rt.game_logic.shortcut_taxi_handle = -1;
+  mr.mission_state = MISSION_FLOW_RUNNING;
+  mr.mission_index = index as I32;
+  mr.mission_slot = slot;
+  mr.mission_name = "";
+  mr.mission_start_ms = timer_ms;
+  mr.mission_finish_ms = 0;
+  mr.mission_failed_reason = MISSION_FAIL_REASON_NONE;
+  mr.retry_prompt_pending = false;
+  mr.retry_relaunch_pending = false;
+  mr_emit(&mr, MISSION_EVENT_MISSION_STARTED, slot, index, 0, "", timer_ms);
+  mr.thread_events.push_back(MissionThreadEvent({
+    kind: MISSION_THREAD_EVENT_STARTED, time_ms: timer_ms, slot,
+    ip: SIZE_MAIN_SCRIPT, wake_time: 0, mission_script: true, mission_flag: true,
+    name: "",
+  }));
+  true
+}
+
+/// Queue a mission launch through the normal command/runtime request path.
+pub fn mission_runtime_request_mission(&mr: &MissionRuntime, &rt: &ScriptRuntime, index: N32) {
+  rt.launch_mission_requested = true;
+  rt.launch_mission_internal = true;
+  rt.launch_mission_exclusive = false;
+  rt.launch_mission_index = index;
+  rt.mission_retry_script_index = index as I32;
+}
+
+pub fn mission_runtime_relaunch_retry(&mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32) -> Bool {
+  let retry_idx = rt.mission_retry_script_index;
+  if retry_idx < +0 { return false; }
+  mission_runtime_launch_mission(&mr, &e, &rt, retry_idx as N32, timer_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Player wasted/busted + restart flow (CGameLogic WB state machine subset)
+// ---------------------------------------------------------------------------
+
+fn mr_begin_wasted_busted(
+  &mr: &MissionRuntime, &rt: &ScriptRuntime, wb_state: N32, timer_ms: N32,
+) {
+  let mut_pl = script_runtime_player(&rt, 0);
+  mut_pl.wb_state = wb_state;
+  script_runtime_set_player(&rt, 0, mut_pl);
+  mr.restart_active = true;
+  mr.restart_reason = if wb_state == WBSTATE_WASTED { RESTART_REASON_DEATH } else { RESTART_REASON_ARREST };
+  mr.restart_start_ms = timer_ms;
+  mr.restart_fade_started = false;
+  mr_emit(&mr, MISSION_EVENT_RESTART_STARTED, -1, wb_state, mr.restart_reason, "", timer_ms);
+}
+
+pub fn mission_runtime_notify_player_wasted(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let pl = script_runtime_player(&rt, 0);
+  if pl.wb_state != WBSTATE_WASTED {
+    mr_begin_wasted_busted(&mr, &rt, WBSTATE_WASTED, timer_ms);
+  }
+}
+
+pub fn mission_runtime_notify_player_busted(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let pl = script_runtime_player(&rt, 0);
+  if pl.wb_state != WBSTATE_BUSTED {
+    mr_begin_wasted_busted(&mr, &rt, WBSTATE_BUSTED, timer_ms);
+  }
+}
+
+fn mr_complete_restart(
+  &mr: &MissionRuntime, &rt: &ScriptRuntime, wb_state: N32, timer_ms: N32,
+) {
+  let pl = script_runtime_player(&rt, 0);
+  let ped_h = pl.ped_handle;
+  let ped = script_runtime_ped(&rt, ped_h);
+  let pos = ped.pos;
+  let res = if wb_state == WBSTATE_WASTED {
+    restart_find_closest_hospital(&rt.restarts, &rt.restart_levels, pos, pos)
+  } else {
+    restart_find_closest_police(&rt.restarts, &rt.restart_levels, pos, pos)
+  };
+  let spawn_pos = vec3(res.position.x, res.position.y, res.position.z + 1.0);
+  let mut_ped = ped;
+  mut_ped.pos = spawn_pos;
+  mut_ped.heading = res.heading;
+  mut_ped.health = pl.max_health as F32;
+  mut_ped.armour = 0.0;
+  mut_ped.visible = true;
+  mut_ped.aim_flag = false;
+  mut_ped.is_shooting = false;
+  if mut_ped.in_vehicle and script_runtime_vehicle_slot(&rt, mut_ped.vehicle_handle) >= +0 {
+    let vh = mut_ped.vehicle_handle;
+    let mut_v = script_runtime_vehicle(&rt, vh);
+    if mut_v.driver_handle == ped_h { mut_v.driver_handle = -1; }
+    let pi: N32 = 0;
+    while pi < mut_v.passenger_handles.len() {
+      if mut_v.passenger_handles.get(pi).assume() == ped_h {
+        mut_v.passenger_handles.at(pi).assume().* = -1;
+      }
+      pi += 1;
+    }
+    script_runtime_set_vehicle(&rt, vh, &mut_v);
+  }
+  mut_ped.in_vehicle = false;
+  mut_ped.vehicle_handle = -1;
+  mut_ped.ped_state = 1; // PED_IDLE
+  script_runtime_set_ped(&rt, ped_h, &mut_ped);
+  let mut_pl = pl;
+  mut_pl.wb_state = WBSTATE_PLAYING;
+  mut_pl.wanted_level = 0;
+  mut_pl.ignored_by_cops = false;
+  script_runtime_set_player(&rt, 0, mut_pl);
+  mr.restart_active = false;
+  mr.restart_count += 1;
+  mr.last_restart_pos = res.position;
+  mr.last_restart_heading = res.heading;
+  // Camera/screen restart fades (reference CGameLogic::Update + CRestart).
+  let (fr, fg, fb, do_fade_in) = if wb_state == WBSTATE_WASTED {
+    (200, 200, 200, rt.restarts.fade_in_after_next_death)
+  } else {
+    (0, 0, 0, rt.restarts.fade_in_after_next_arrest)
+  };
+  mr_emit(&mr, MISSION_EVENT_RESTART_COMPLETED, -1, wb_state,
+    if res.used_override { 1 } else { 0 }, "", timer_ms);
+  let _ = (fr, fg, fb, do_fade_in);
+  let _ = res.used_path_fallback;
+}
+
+fn mr_update_restart(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let pl = script_runtime_player(&rt, 0);
+  let ped = script_runtime_ped(&rt, pl.ped_handle);
+  if pl.wb_state == WBSTATE_PLAYING {
+    if ped.health <= 0.0 or ped.ped_state == PED_DEAD {
+      mr_begin_wasted_busted(&mr, &rt, WBSTATE_WASTED, timer_ms);
+      return;
+    }
+  }
+  let cur = script_runtime_player(&rt, 0);
+  if cur.wb_state != WBSTATE_WASTED and cur.wb_state != WBSTATE_BUSTED {
+    return;
+  }
+  if !mr.restart_active {
+    mr_begin_wasted_busted(&mr, &rt, cur.wb_state, timer_ms);
+  }
+  let elapsed = timer_ms - mr.restart_start_ms;
+  if elapsed > 2048 and !mr.restart_fade_started {
+    let is_dead = cur.wb_state == WBSTATE_WASTED;
+    let r = if is_dead { 200 } else { 0 };
+    let g = if is_dead { 200 } else { 0 };
+    let b = if is_dead { 200 } else { 0 };
+    camera_rig_set_fade_colour(&rt.camera, r, g, b);
+    camera_rig_fade(&rt.camera, 2.0, CAMERA_FADE_OUT, timer_ms);
+    rt.frontend.fade_r = r; rt.frontend.fade_g = g; rt.frontend.fade_b = b;
+    rt.frontend.fade_active = true;
+    rt.frontend.fade_direction = CAMERA_FADE_OUT;
+    rt.frontend.fade_time = 2.0;
+    mr.restart_fade_started = true;
+    mr_emit(&mr, MISSION_EVENT_RESTART_FADE, -1, CAMERA_FADE_OUT, 0, "", timer_ms);
+  }
+  if elapsed >= 4096 {
+    mr_complete_restart(&mr, &rt, cur.wb_state, timer_ms);
+    let is_dead = cur.wb_state == WBSTATE_WASTED;
+    let r = if is_dead { 200 } else { 0 };
+    let g = if is_dead { 200 } else { 0 };
+    let b = if is_dead { 200 } else { 0 };
+    let fade_in = if is_dead { rt.restarts.fade_in_after_next_death } else { rt.restarts.fade_in_after_next_arrest };
+    camera_rig_set_fade_colour(&rt.camera, r, g, b);
+    if fade_in {
+      camera_rig_fade(&rt.camera, 4.0, CAMERA_FADE_IN, timer_ms);
+      rt.frontend.fade_active = true;
+      rt.frontend.fade_direction = CAMERA_FADE_IN;
+      rt.frontend.fade_time = 4.0;
+    } else {
+      rt.frontend.fade_active = false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Retry flow (MISSION_REPLAY reference state machine)
+// ---------------------------------------------------------------------------
+
+fn mr_set_retry_stage(&mr: &MissionRuntime, &rt: &ScriptRuntime, stage: N32, timer_ms: N32) {
+  rt.mission_retry_stage = stage;
+  mr_emit(&mr, MISSION_EVENT_RETRY_STAGE, -1, stage, 0, "", timer_ms);
+}
+
+/// Process AllowMissionReplay stage machine before scripts run this tick.
+/// Returns true when reference CTheScripts::Process would return early.
+fn mr_update_retry(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) -> Bool {
+  let stage = rt.mission_retry_stage;
+  let mut_skip = false;
+  when {
+    stage == MISSION_RETRY_STAGE_START_PROCESSING {
+      mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_WAIT_FOR_DELAY, timer_ms);
+      mr.retry_wait_until_ms = timer_ms + 2500;
+    }
+    stage == MISSION_RETRY_STAGE_WAIT_FOR_DELAY {
+      if mr.retry_wait_until_ms < timer_ms {
+        mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_WAIT_FOR_MENU, timer_ms);
+      }
+    }
+    stage == MISSION_RETRY_STAGE_WAIT_FOR_MENU {
+      mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_WAIT_FOR_USER, timer_ms);
+      mr.retry_prompt_pending = true;
+      mr_emit(&mr, MISSION_EVENT_RETRY_PROMPT, -1, 0, 0, "", timer_ms);
+    }
+    stage == MISSION_RETRY_STAGE_START_RESTARTING {
+      mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART, timer_ms);
+      mr.retry_health_reset = false;
+      mr.retry_wait_until_ms = timer_ms + 500;
+    }
+    stage == MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART {
+      if !mr.retry_health_reset {
+        mr.retry_health_reset = true;
+        mr_reset_player_health(&rt);
+      }
+      if mr.retry_wait_until_ms < timer_ms {
+        mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_NORMAL, timer_ms);
+        mr_emit(&mr, MISSION_EVENT_RETRY_COMPLETE, -1, 0, 0, "", timer_ms);
+        if mr.retry_relaunch_pending {
+          mr.retry_relaunch_pending = false;
+          mr_relaunch_retry_mission(&mr, &e, &rt, timer_ms);
+        }
+        mut_skip = true;
+      }
+    }
+    _ { }
+  }
+  if !mut_skip {
+    if mr.wait_for_mission_activate_until_ms != 0 {
+      if mr.wait_for_mission_activate_until_ms > timer_ms {
+        mut_skip = true;
+      } else {
+        mr.wait_for_mission_activate_until_ms = 0;
+        mr.wait_for_save_until_ms = timer_ms + 3000;
+      }
+    }
+    if mr.wait_for_save_until_ms != 0 and mr.wait_for_save_until_ms > timer_ms {
+      mr.wait_for_save_until_ms = 0;
+    }
+  }
+  mut_skip
+}
+
+fn mr_reset_player_health(&rt: &ScriptRuntime) {
+  let pl = script_runtime_player(&rt, 0);
+  if script_runtime_ped_slot(&rt, pl.ped_handle) >= +0 {
+    let mut_ped = script_runtime_ped(&rt, pl.ped_handle);
+    mut_ped.health = pl.max_health as F32;
+    script_runtime_set_ped(&rt, pl.ped_handle, &mut_ped);
+  }
+}
+
+fn mr_relaunch_retry_mission(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let retry_idx = rt.mission_retry_script_index;
+  if retry_idx >= +0 {
+    let _ = mission_runtime_launch_mission(&mr, &e, &rt, retry_idx as N32, timer_ms);
+  }
+}
+
+/// Frontend accept: RetryMission(MISSION_RETRY_TYPE_BEGIN_RESTARTING).
+/// Script-side cleanup is invoked immediately (reference) and the retried
+/// mission script index is relaunched when the restart timer completes.
+pub fn mission_runtime_retry_accept(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime,
+) -> Bool {
+  if rt.mission_retry_stage != MISSION_RETRY_STAGE_WAIT_FOR_USER { return false; }
+  mr.retry_prompt_pending = false;
+  script_runtime_mission_retry_begin_restarting(&rt);
+  script_runtime_mission_cleanup_process(&rt);
+  mr.retry_relaunch_pending = true;
+  mr_emit(&mr, MISSION_EVENT_RETRY_ACCEPTED, -1, rt.mission_retry_script_index as N32, 0, "", mr.time_ms);
+  true
+}
+
+/// Frontend reject: AllowMissionReplay = NORMAL; no relaunch.
+pub fn mission_runtime_retry_reject(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime,
+) -> Bool {
+  if rt.mission_retry_stage != MISSION_RETRY_STAGE_WAIT_FOR_USER { return false; }
+  mr.retry_prompt_pending = false;
+  mr.retry_relaunch_pending = false;
+  script_runtime_mission_retry_reject(&rt);
+  mr_emit(&mr, MISSION_EVENT_RETRY_REJECTED, -1, 0, 0, "", mr.time_ms);
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Thread + hook capture
+// ---------------------------------------------------------------------------
+
+fn mr_capture_threads(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let i: N32 = 0;
+  while i < MAX_NUM_SCRIPTS {
+    let s = e.scripts.get(i).assume();
+    let active = s.active;
+    let was = if i < mr.prev_slot_active.len() { mr.prev_slot_active.get(i).assume() } else { false };
+    if active {
+      let waiting = timer_ms < s.wake_time;
+      if !was {
+        mr.thread_events.push_back(MissionThreadEvent({
+          kind: MISSION_THREAD_EVENT_STARTED, time_ms: timer_ms, slot: i as I32,
+          ip: s.ip, wake_time: s.wake_time, mission_script: s.mission_script,
+          mission_flag: s.mission_flag, name: s.name,
+        }));
+        mr_emit(&mr, MISSION_EVENT_THREAD_STARTED, i as I32, s.ip as N32,
+          if s.mission_script { 1 } else { 0 }, s.name, timer_ms);
+      }
+      let prev_wait = if i < mr.prev_slot_waiting.len() {
+        mr.prev_slot_waiting.get(i).assume()
+      } else { false };
+      if waiting and !prev_wait {
+        mr.thread_events.push_back(MissionThreadEvent({
+          kind: MISSION_THREAD_EVENT_WAIT, time_ms: timer_ms, slot: i as I32,
+          ip: s.ip, wake_time: s.wake_time, mission_script: s.mission_script,
+          mission_flag: s.mission_flag, name: s.name,
+        }));
+        mr_emit(&mr, MISSION_EVENT_THREAD_WAIT, i as I32, s.wake_time - timer_ms,
+          s.wake_time, s.name, timer_ms);
+      } else {
+        if !waiting and prev_wait {
+          mr.thread_events.push_back(MissionThreadEvent({
+            kind: MISSION_THREAD_EVENT_RESUMED, time_ms: timer_ms, slot: i as I32,
+            ip: s.ip, wake_time: s.wake_time, mission_script: s.mission_script,
+            mission_flag: s.mission_flag, name: s.name,
+          }));
+          mr_emit(&mr, MISSION_EVENT_THREAD_RESUMED, i as I32, s.ip as N32,
+            s.wake_time, s.name, timer_ms);
+        }
+      }
+      if i < mr.prev_slot_waiting.len() {
+        mr.prev_slot_waiting.at(i).assume().* = waiting;
+      }
+    } else {
+      if was {
+        mr.thread_events.push_back(MissionThreadEvent({
+          kind: MISSION_THREAD_EVENT_TERMINATED, time_ms: timer_ms, slot: i as I32,
+          ip: s.ip, wake_time: s.wake_time, mission_script: s.mission_script,
+          mission_flag: s.mission_flag, name: s.name,
+        }));
+        mr_emit(&mr, MISSION_EVENT_THREAD_TERMINATED, i as I32, s.ip as N32,
+          if s.mission_script { 1 } else { 0 }, s.name, timer_ms);
+      }
+      if i < mr.prev_slot_waiting.len() {
+        mr.prev_slot_waiting.at(i).assume().* = false;
+      }
+    }
+    if i < mr.prev_slot_active.len() {
+      mr.prev_slot_active.at(i).assume().* = active;
+    }
+    i += 1;
+  }
+  let _ = rt;
+}
+
+fn mr_capture_objectives(
+  &mr: &MissionRuntime, &rt: &ScriptRuntime, timer_ms: N32,
+) {
+  let i: N32 = 0;
+  while i < rt.peds.len() {
+    let ped = rt.peds.get(i).assume();
+    let old_obj = if i < mr.prev_ped_objective.len() { mr.prev_ped_objective.get(i).assume() } else { OBJECTIVE_NONE };
+    let old_done = if i < mr.prev_ped_objective_completed.len() {
+      mr.prev_ped_objective_completed.get(i).assume()
+    } else { false };
+    if ped.active {
+      if ped.objective != old_obj or ped.objective_completed != old_done
+        or (ped.objective != OBJECTIVE_NONE and (!old_done or old_obj == OBJECTIVE_NONE)) {
+        if ped.objective != OBJECTIVE_NONE or old_obj != OBJECTIVE_NONE {
+          mr.objective_hooks.push_back(MissionObjectiveHook({
+            time_ms: timer_ms, ped_handle: i as I32, old_objective: old_obj,
+            objective: ped.objective, actor_handle: ped.objective_actor_handle,
+            vehicle_handle: ped.objective_vehicle_handle, pos: ped.objective_pos,
+            radius: ped.objective_radius, completed: ped.objective_completed,
+          }));
+        }
+      }
+    }
+    if i < mr.prev_ped_objective.len() {
+      mr.prev_ped_objective.at(i).assume().* = if ped.active { ped.objective } else { OBJECTIVE_NONE };
+      mr.prev_ped_objective_completed.at(i).assume().* = if ped.active { ped.objective_completed } else { false };
+    }
+    i += 1;
+  }
+}
+
+fn mr_capture_world(&mr: &MissionRuntime, &rt: &ScriptRuntime, timer_ms: N32) {
+  // Peds.
+  let i: N32 = 0;
+  while i < rt.peds.len() {
+    let p = rt.peds.get(i).assume();
+    let was = if i < mr.prev_ped_active.len() { mr.prev_ped_active.get(i).assume() } else { false };
+    if p.active != was {
+      mr.world_hooks.push_back(MissionWorldHook({
+        time_ms: timer_ms,
+        kind: if p.active { MISSION_WORLD_KIND_PED_SPAWN } else { MISSION_WORLD_KIND_PED_REMOVE },
+        pool: 0, handle: i as I32, model_index: p.model_index, pos: p.pos,
+        created_by: p.created_by,
+      }));
+      if i < mr.prev_ped_active.len() {
+        mr.prev_ped_active.at(i).assume().* = p.active;
+      }
+    }
+    i += 1;
+  }
+  // Vehicles.
+  i = 0;
+  while i < rt.vehicles.len() {
+    let v = rt.vehicles.get(i).assume();
+    let was = if i < mr.prev_vehicle_active.len() { mr.prev_vehicle_active.get(i).assume() } else { false };
+    if v.active != was {
+      mr.world_hooks.push_back(MissionWorldHook({
+        time_ms: timer_ms,
+        kind: if v.active { MISSION_WORLD_KIND_VEHICLE_SPAWN } else { MISSION_WORLD_KIND_VEHICLE_REMOVE },
+        pool: 1, handle: i as I32, model_index: v.model_index, pos: v.pos,
+        created_by: v.created_by,
+      }));
+      if i < mr.prev_vehicle_active.len() {
+        mr.prev_vehicle_active.at(i).assume().* = v.active;
+      }
+    }
+    i += 1;
+  }
+  // Objects.
+  i = 0;
+  while i < rt.objects.len() {
+    let o = rt.objects.get(i).assume();
+    let was = if i < mr.prev_object_active.len() { mr.prev_object_active.get(i).assume() } else { false };
+    if o.active != was {
+      mr.world_hooks.push_back(MissionWorldHook({
+        time_ms: timer_ms,
+        kind: if o.active { MISSION_WORLD_KIND_OBJECT_SPAWN } else { MISSION_WORLD_KIND_OBJECT_REMOVE },
+        pool: 2, handle: i as I32, model_index: o.model_index, pos: o.pos,
+        created_by: o.created_by,
+      }));
+      if i < mr.prev_object_active.len() {
+        mr.prev_object_active.at(i).assume().* = o.active;
+      }
+    }
+    i += 1;
+  }
+}
+
+fn mr_capture_player(&mr: &MissionRuntime, &rt: &ScriptRuntime, timer_ms: N32) {
+  let pi: N32 = 0;
+  while pi < SCRIPT_NUM_PLAYERS {
+    let pl = script_runtime_player(&rt, pi);
+    let ped = script_runtime_ped(&rt, pl.ped_handle);
+    if pi == 0 {
+      let changed = !mr.prev_player_valid
+        or pl.money != mr.prev_player_money
+        or pl.wanted_level != mr.prev_player_wanted
+        or pl.control_enabled != mr.prev_player_control
+        or pl.wb_state != mr.prev_player_wb
+        or ped.health != mr.prev_player_health
+        or ped.pos.x != mr.prev_player_pos.x
+        or ped.pos.y != mr.prev_player_pos.y
+        or ped.pos.z != mr.prev_player_pos.z
+        or ped.heading != mr.prev_player_heading;
+      if changed {
+        mr.player_hooks.push_back(MissionPlayerHook({
+          time_ms: timer_ms, money: pl.money, wanted_level: pl.wanted_level,
+          control_enabled: pl.control_enabled, wb_state: pl.wb_state,
+          health: ped.health, pos: ped.pos, heading: ped.heading,
+        }));
+        mr.prev_player_valid = true;
+        mr.prev_player_money = pl.money;
+        mr.prev_player_wanted = pl.wanted_level;
+        mr.prev_player_control = pl.control_enabled;
+        mr.prev_player_wb = pl.wb_state;
+        mr.prev_player_health = ped.health;
+        mr.prev_player_pos = ped.pos;
+        mr.prev_player_heading = ped.heading;
+      }
+    }
+    pi += 1;
+  }
+}
+
+fn mr_capture_text_audio_render(&mr: &MissionRuntime, &rt: &ScriptRuntime, timer_ms: N32) {
+  // Text commands / help (ScriptRuntime.text_commands queue).
+  if rt.text_commands.len() < mr.prev_text_count { mr.prev_text_count = rt.text_commands.len(); }
+  let ti = mr.prev_text_count;
+  while ti < rt.text_commands.len() {
+    let t = rt.text_commands.get(ti).assume();
+    mr.text_hooks.push_back(MissionTextHook({
+      time_ms: timer_ms, kind: t.kind, key: t.key, style: t.style,
+      value: t.time_ms, money_text: t.money_text,
+    }));
+    ti += 1;
+  }
+  mr.prev_text_count = rt.text_commands.len();
+  // Mission text key (LOAD_MISSION_TEXT).
+  if rt.mission_text_key != mr.prev_mission_text_key {
+    mr.prev_mission_text_key = rt.mission_text_key;
+    mr.text_hooks.push_back(MissionTextHook({
+      time_ms: timer_ms, kind: 5, key: rt.mission_text_key, style: 0,
+      value: +0, money_text: "",
+    }));
+  }
+  // Help state changes.
+  if rt.frontend.help_active != mr.prev_help_active
+    or rt.frontend.help_text != mr.prev_help_text
+    or rt.frontend.help_time_ms != mr.prev_help_time {
+    mr.prev_help_active = rt.frontend.help_active;
+    mr.prev_help_text = rt.frontend.help_text;
+    mr.prev_help_time = rt.frontend.help_time_ms;
+    mr.help_hooks.push_back(MissionHelpHook({
+      time_ms: timer_ms, active: rt.frontend.help_active,
+      key: rt.frontend.help_text, duration_ms: rt.frontend.help_time_ms,
+    }));
+  }
+  // Positional audio events queue.
+  if rt.audio_events.len() < mr.prev_audio_count { mr.prev_audio_count = rt.audio_events.len(); }
+  let ai = mr.prev_audio_count;
+  while ai < rt.audio_events.len() {
+    let a = rt.audio_events.get(ai).assume();
+    mr.audio_hooks.push_back(MissionAudioHook({
+      time_ms: timer_ms, kind: 1, sound_id: a.sound_id, pos: a.pos,
+      front_end: a.front_end, is_loop: a.is_loop, text: "",
+    }));
+    ai += 1;
+  }
+  mr.prev_audio_count = rt.audio_events.len();
+  if rt.mission_audio_text_key != mr.prev_mission_audio_key {
+    mr.prev_mission_audio_key = rt.mission_audio_text_key;
+    mr.audio_hooks.push_back(MissionAudioHook({
+      time_ms: timer_ms, kind: 2, sound_id: 0,
+      pos: vec3(0.0, 0.0, 0.0), front_end: false, is_loop: false,
+      text: rt.mission_audio_text_key,
+    }));
+  }
+  if rt.radio_announcement != mr.prev_radio_announcement {
+    mr.prev_radio_announcement = rt.radio_announcement;
+    mr.audio_hooks.push_back(MissionAudioHook({
+      time_ms: timer_ms, kind: 3, sound_id: rt.radio_announcement as N32,
+      pos: vec3(0.0, 0.0, 0.0), front_end: true, is_loop: false, text: "",
+    }));
+  }
+  // Render events (reader consumers pull these from ScriptRuntime; hook log
+  // makes them explicit for mission flow / harness captures).
+  if rt.particle_events.len() < mr.prev_particle_count { mr.prev_particle_count = rt.particle_events.len(); }
+  let pi = mr.prev_particle_count;
+  while pi < rt.particle_events.len() {
+    let e = rt.particle_events.get(pi).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_PARTICLE, pos: e.pos,
+      radius: e.size, value: e.particle_type,
+    }));
+    pi += 1;
+  }
+  mr.prev_particle_count = rt.particle_events.len();
+  if rt.corona_events.len() < mr.prev_corona_count { mr.prev_corona_count = rt.corona_events.len(); }
+  let ci = mr.prev_corona_count;
+  while ci < rt.corona_events.len() {
+    let e = rt.corona_events.get(ci).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_CORONA, pos: e.pos,
+      radius: e.radius, value: e.light_type,
+    }));
+    ci += 1;
+  }
+  mr.prev_corona_count = rt.corona_events.len();
+  if rt.marker_events.len() < mr.prev_marker_count { mr.prev_marker_count = rt.marker_events.len(); }
+  let mi = mr.prev_marker_count;
+  while mi < rt.marker_events.len() {
+    let e = rt.marker_events.get(mi).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_MARKER, pos: e.pos,
+      radius: e.radius, value: e.marker_type,
+    }));
+    mi += 1;
+  }
+  mr.prev_marker_count = rt.marker_events.len();
+  if rt.gun_flash_events.len() < mr.prev_gun_flash_count { mr.prev_gun_flash_count = rt.gun_flash_events.len(); }
+  let gi = mr.prev_gun_flash_count;
+  while gi < rt.gun_flash_events.len() {
+    let e = rt.gun_flash_events.get(gi).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_GUN_FLASH, pos: e.pos,
+      radius: 0.0, value: 0,
+    }));
+    gi += 1;
+  }
+  mr.prev_gun_flash_count = rt.gun_flash_events.len();
+  if rt.dust_events.len() < mr.prev_dust_count { mr.prev_dust_count = rt.dust_events.len(); }
+  let di = mr.prev_dust_count;
+  while di < rt.dust_events.len() {
+    let e = rt.dust_events.get(di).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_DUST, pos: e.pos,
+      radius: e.radius, value: e.count,
+    }));
+    di += 1;
+  }
+  mr.prev_dust_count = rt.dust_events.len();
+  if rt.explosions.len() < mr.prev_explosion_count { mr.prev_explosion_count = rt.explosions.len(); }
+  let ei = mr.prev_explosion_count;
+  while ei < rt.explosions.len() {
+    let e = rt.explosions.get(ei).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_EXPLOSION, pos: e.pos,
+      radius: e.radius, value: e.explosion_type,
+    }));
+    ei += 1;
+  }
+  mr.prev_explosion_count = rt.explosions.len();
+  if rt.explosion_no_sound.len() < mr.prev_explosion_ns_count { mr.prev_explosion_ns_count = rt.explosion_no_sound.len(); }
+  let eni = mr.prev_explosion_ns_count;
+  while eni < rt.explosion_no_sound.len() {
+    let e = rt.explosion_no_sound.get(eni).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_EXPLOSION_NO_SOUND, pos: e.pos,
+      radius: e.radius, value: e.explosion_type,
+    }));
+    eni += 1;
+  }
+  mr.prev_explosion_ns_count = rt.explosion_no_sound.len();
+  if rt.rope_events.len() < mr.prev_rope_count { mr.prev_rope_count = rt.rope_events.len(); }
+  let ri = mr.prev_rope_count;
+  while ri < rt.rope_events.len() {
+    let p = rt.rope_events.get(ri).assume();
+    mr.render_hooks.push_back(MissionRenderHook({
+      time_ms: timer_ms, kind: MISSION_RENDER_KIND_ROPE, pos: p,
+      radius: 0.0, value: 0,
+    }));
+    ri += 1;
+  }
+  mr.prev_rope_count = rt.rope_events.len();
+}
+
+fn mr_capture_fade_camera_hud(&mr: &MissionRuntime, &rt: &ScriptRuntime, timer_ms: N32) {
+  // Fade command state changes.
+  let f = rt.frontend;
+  let cam_fading = rt.camera.fading;
+  let cam_fade_started = rt.camera.fade_time_started;
+  if f.fade_active != mr.prev_fade_active
+    or f.fade_direction != mr.prev_fade_direction
+    or f.fade_r != mr.prev_fade_red or f.fade_g != mr.prev_fade_green
+    or f.fade_b != mr.prev_fade_blue or f.fade_time != mr.prev_fade_time
+    or cam_fading != mr.prev_cam_fading
+    or cam_fade_started != mr.prev_cam_fade_time_started {
+    mr.prev_fade_active = f.fade_active;
+    mr.prev_fade_direction = f.fade_direction;
+    mr.prev_fade_red = f.fade_r; mr.prev_fade_green = f.fade_g; mr.prev_fade_blue = f.fade_b;
+    mr.prev_fade_time = f.fade_time;
+    mr.prev_cam_fading = cam_fading;
+    mr.prev_cam_fade_time_started = cam_fade_started;
+    mr.fade_hooks.push_back(MissionFadeHook({
+      time_ms: timer_ms, active: f.fade_active or cam_fading,
+      direction: f.fade_direction, red: f.fade_r, green: f.fade_g, blue: f.fade_b,
+      fade_time: f.fade_time,
+    }));
+  }
+  // Camera control/mode changes.
+  let cam_mode = rt.camera.cams.get(0).assume().mode;
+  if rt.camera.who_is_in_control_of_the_camera != mr.prev_cam_control
+    or rt.camera.active_cam != mr.prev_cam_active
+    or cam_mode != mr.prev_cam_mode
+    or rt.camera.target_entity != mr.prev_cam_target
+    or rt.camera.fixed_mode_source.x != mr.prev_cam_fixed_source.x
+    or rt.camera.fixed_mode_source.y != mr.prev_cam_fixed_source.y
+    or rt.camera.fixed_mode_source.z != mr.prev_cam_fixed_source.z {
+    mr.prev_cam_control = rt.camera.who_is_in_control_of_the_camera;
+    mr.prev_cam_active = rt.camera.active_cam;
+    mr.prev_cam_mode = cam_mode;
+    mr.prev_cam_target = rt.camera.target_entity;
+    mr.prev_cam_fixed_source = rt.camera.fixed_mode_source;
+    mr.camera_hooks.push_back(MissionCameraHook({
+      time_ms: timer_ms, control: rt.camera.who_is_in_control_of_the_camera,
+      active_cam: rt.camera.active_cam, mode: cam_mode,
+      target_entity: rt.camera.target_entity, fixed_source: rt.camera.fixed_mode_source,
+    }));
+  }
+  // HUD/radar/blip/menu changes.
+  if rt.frontend.radar_visible != mr.prev_radar_visible {
+    mr.prev_radar_visible = rt.frontend.radar_visible;
+    mr.hud_hooks.push_back(MissionHudHook({
+      time_ms: timer_ms, kind: MISSION_HUD_KIND_RADAR, handle: -1,
+      pos: vec3(0.0, 0.0, 0.0),
+      value: if rt.frontend.radar_visible { 1 } else { 0 }, text: "",
+    }));
+  }
+  if rt.frontend.wide_screen != mr.prev_wide_screen {
+    mr.prev_wide_screen = rt.frontend.wide_screen;
+    mr.hud_hooks.push_back(MissionHudHook({
+      time_ms: timer_ms, kind: MISSION_HUD_KIND_WIDESCREEN, handle: -1,
+      pos: vec3(0.0, 0.0, 0.0),
+      value: if rt.frontend.wide_screen { 1 } else { 0 }, text: "",
+    }));
+  }
+  if rt.frontend.activate_save_menu != mr.prev_save_menu {
+    mr.prev_save_menu = rt.frontend.activate_save_menu;
+    mr.hud_hooks.push_back(MissionHudHook({
+      time_ms: timer_ms, kind: MISSION_HUD_KIND_SAVE_MENU, handle: -1,
+      pos: vec3(0.0, 0.0, 0.0),
+      value: if rt.frontend.activate_save_menu { 1 } else { 0 }, text: "",
+    }));
+  }
+  if rt.frontend.menu_active != mr.prev_menu_active {
+    mr.prev_menu_active = rt.frontend.menu_active;
+    mr.hud_hooks.push_back(MissionHudHook({
+      time_ms: timer_ms, kind: MISSION_HUD_KIND_MENU, handle: -1,
+      pos: vec3(0.0, 0.0, 0.0),
+      value: if rt.frontend.menu_active { 1 } else { 0 }, text: "",
+    }));
+  }
+  let bi: N32 = 0;
+  while bi < rt.blips.len() {
+    let b = rt.blips.get(bi).assume();
+    let was = if bi < mr.prev_blip_active.len() { mr.prev_blip_active.get(bi).assume() } else { false };
+    if b.active != was {
+      mr.hud_hooks.push_back(MissionHudHook({
+        time_ms: timer_ms,
+        kind: if b.active { MISSION_HUD_KIND_BLIP_ADDED } else { MISSION_HUD_KIND_BLIP_REMOVED },
+        handle: bi as I32, pos: b.pos,
+        value: b.blip_type * 1000 + b.colour, text: "",
+      }));
+      if bi < mr.prev_blip_active.len() {
+        mr.prev_blip_active.at(bi).assume().* = b.active;
+      }
+    }
+    bi += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick game-flow driver
+// ---------------------------------------------------------------------------
+
+/// Advance mission/game-flow state by one deterministic tick.
+/// `timer_ms` is the absolute game clock, `time_step_ms` the frame delta.
+pub fn mission_runtime_tick(
+  &mr: &MissionRuntime, &e: &ScriptEngine, &rt: &ScriptRuntime,
+  timer_ms: N32, time_step_ms: F32,
+) {
+  if !mr.loaded { return; }
+  mr.time_ms = timer_ms;
+  mr.frame += 1;
+  if rt.command_trace_enabled {
+    script_runtime_clear_command_trace(&rt);
+  }
+  if mr.auto_complete_streaming {
+    mission_runtime_complete_pending_streaming(&mr, &rt);
+  }
+  // Pre-script CTheScripts::Process work: wasted/busted restart timers,
+  // MISSION_REPLAY retry stage machine, FailCurrentMission countdown.
+  mr_update_restart(&mr, &e, &rt, timer_ms);
+  let skip = mr_update_retry(&mr, &e, &rt, timer_ms);
+  if rt.fail_current_mission > 0 {
+    rt.fail_current_mission -= 1;
+  }
+  if !skip {
+    script_engine_process_with_runtime(&e, &rt, timer_ms, time_step_ms);
+  } else {
+    mr_emit(&mr, MISSION_EVENT_TICK_SKIPPED, -1, rt.mission_retry_stage, 0, "", timer_ms);
+  }
+  // Unsupported command / IP desync detection.
+  if e.last_unsupported != -1 {
+    mr.unsupported_count += 1;
+    mr.last_unsupported_command = e.last_unsupported;
+    let uslot: I32 = -1;
+    let uti = rt.command_trace.len();
+    if uti > 0 { uslot = rt.command_trace.get(uti - 1).assume().slot; }
+    mr_emit(&mr, MISSION_EVENT_UNSUPPORTED, uslot, e.last_unsupported as N32, 0, "", timer_ms);
+  }
+  // Service pending LOAD_AND_LAUNCH_MISSION_INTERNAL request (reference starts
+  // the mission script before the next tick's snapshot).
+  if rt.launch_mission_requested and rt.launch_mission_internal {
+    let idx = rt.launch_mission_index;
+    let _ = mission_runtime_launch_mission(&mr, &e, &rt, idx, timer_ms);
+    mr_emit(&mr, MISSION_EVENT_LAUNCH_REQUEST, -1, idx, 0, "", timer_ms);
+  } else {
+    if rt.launch_mission_requested {
+      mr_emit(&mr, MISSION_EVENT_LAUNCH_REQUEST, -1, rt.launch_mission_index, 1, "", timer_ms);
+      rt.launch_mission_requested = false;
+    }
+  }
+  // Mission thread name update.
+  if mr.mission_slot >= +0 and (mr.mission_slot as N32) < e.scripts.len() {
+    let ms = e.scripts.get(mr.mission_slot as N32).assume();
+    if ms.active and ms.name != "noname" and ms.name != "" {
+      mr.mission_name = ms.name;
+    }
+  }
+  // Mission outcome transitions.
+  if rt.stats.mission_given > mr.mission_given_count {
+    let d = rt.stats.mission_given - mr.mission_given_count;
+    mr.mission_given_count = rt.stats.mission_given;
+    mr_emit(&mr, MISSION_EVENT_MISSION_GIVEN, mr.mission_slot, d, 0, "", timer_ms);
+  }
+  if rt.stats.mission_passed > mr.mission_pass_count {
+    let d = rt.stats.mission_passed - mr.mission_pass_count;
+    mr.mission_pass_count = rt.stats.mission_passed;
+    mr.mission_state = MISSION_FLOW_PASSED;
+    mr.mission_finish_ms = timer_ms;
+    mr.mission_last_passed_name = rt.stats.last_mission_passed_name;
+    mr_emit(&mr, MISSION_EVENT_MISSION_PASSED, mr.mission_slot, d, 0,
+      rt.stats.last_mission_passed_name, timer_ms);
+  }
+  if rt.fail_current_mission > 0 {
+    if !mr.fail_active {
+      mr.fail_active = true;
+      mr.mission_state = MISSION_FLOW_FAILED;
+      mr.mission_finish_ms = timer_ms;
+      mr.mission_fail_count += 1;
+      mr.mission_failed_reason = MISSION_FAIL_REASON_COMMAND;
+      mr_emit(&mr, MISSION_EVENT_MISSION_FAILED, mr.mission_slot,
+        MISSION_FAIL_REASON_COMMAND, 0, "", timer_ms);
+    }
+  } else {
+    mr.fail_active = false;
+  }
+  if rt.deatharrest_count > mr.mission_deatharrest_seen {
+    let d = rt.deatharrest_count - mr.mission_deatharrest_seen;
+    mr.mission_deatharrest_seen = rt.deatharrest_count;
+    let pl = script_runtime_player(&rt, 0);
+    let reason = if pl.wb_state == WBSTATE_BUSTED {
+      MISSION_FAIL_REASON_ARREST
+    } else { MISSION_FAIL_REASON_DEATH };
+    mr.mission_state = MISSION_FLOW_FAILED;
+    mr.mission_finish_ms = timer_ms;
+    mr.mission_fail_count += d;
+    mr.mission_failed_reason = reason;
+    mr_emit(&mr, MISSION_EVENT_MISSION_FAILED, mr.mission_slot, reason, d, "", timer_ms);
+  }
+  if rt.mission_finished_processed and !mr.cleanup_seen_flag {
+    mr.cleanup_seen_flag = true;
+    mr.mission_cleanup_count += 1;
+    mr_emit(&mr, MISSION_EVENT_MISSION_CLEANUP, mr.mission_slot,
+      rt.mission_cleanup_entities.len() as N32, 0, "", timer_ms);
+  }
+  // Mission script termination.
+  if mr.mission_slot >= +0 {
+    let s = e.scripts.get(mr.mission_slot as N32).assume();
+    if !s.active {
+      if mr.mission_state == MISSION_FLOW_RUNNING {
+        mr.mission_state = MISSION_FLOW_TERMINATED;
+      }
+      mr_emit(&mr, MISSION_EVENT_MISSION_TERMINATED, mr.mission_slot,
+        mr.mission_state, 0, s.name, timer_ms);
+      mr.mission_slot = -1;
+      rt.mission_script_active = false;
+      rt.mission_script_started = false;
+      rt.mission_script_index = -1;
+      if rt.mission_retry_stage == MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE {
+        mr_set_retry_stage(&mr, &rt, MISSION_RETRY_STAGE_START_PROCESSING, timer_ms);
+      }
+    }
+  }
+  // Hook capture after command dispatch.
+  mr_capture_threads(&mr, &e, &rt, timer_ms);
+  mr_capture_objectives(&mr, &rt, timer_ms);
+  mr_capture_world(&mr, &rt, timer_ms);
+  mr_capture_player(&mr, &rt, timer_ms);
+  mr_capture_text_audio_render(&mr, &rt, timer_ms);
+  mr_capture_fade_camera_hud(&mr, &rt, timer_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Read-only summaries for harnesses / tests
+// ---------------------------------------------------------------------------
+
+pub fn mission_runtime_state_name(state: N32) -> String {
+  when {
+    state == MISSION_FLOW_IDLE { "idle" }
+    state == MISSION_FLOW_RUNNING { "running" }
+    state == MISSION_FLOW_PASSED { "passed" }
+    state == MISSION_FLOW_FAILED { "failed" }
+    state == MISSION_FLOW_TERMINATED { "terminated" }
+    _ { "unknown" }
+  }
+}
+
+pub fn mission_runtime_event_name(kind: N32) -> String {
+  when {
+    kind == MISSION_EVENT_MISSION_STARTED { "mission_started" }
+    kind == MISSION_EVENT_MISSION_TERMINATED { "mission_terminated" }
+    kind == MISSION_EVENT_MISSION_PASSED { "mission_passed" }
+    kind == MISSION_EVENT_MISSION_FAILED { "mission_failed" }
+    kind == MISSION_EVENT_MISSION_GIVEN { "mission_given" }
+    kind == MISSION_EVENT_MISSION_CLEANUP { "mission_cleanup" }
+    kind == MISSION_EVENT_THREAD_STARTED { "thread_started" }
+    kind == MISSION_EVENT_THREAD_TERMINATED { "thread_terminated" }
+    kind == MISSION_EVENT_THREAD_WAIT { "thread_wait" }
+    kind == MISSION_EVENT_THREAD_RESUMED { "thread_resumed" }
+    kind == MISSION_EVENT_RETRY_STAGE { "retry_stage" }
+    kind == MISSION_EVENT_RETRY_PROMPT { "retry_prompt" }
+    kind == MISSION_EVENT_RESTART_STARTED { "restart_started" }
+    kind == MISSION_EVENT_RESTART_FADE { "restart_fade" }
+    kind == MISSION_EVENT_RESTART_COMPLETED { "restart_completed" }
+    kind == MISSION_EVENT_UNSUPPORTED { "unsupported" }
+    kind == MISSION_EVENT_RETRY_ACCEPTED { "retry_accepted" }
+    kind == MISSION_EVENT_RETRY_REJECTED { "retry_rejected" }
+    kind == MISSION_EVENT_RETRY_COMPLETE { "retry_complete" }
+    kind == MISSION_EVENT_LAUNCH_REQUEST { "launch_request" }
+    kind == MISSION_EVENT_TICK_SKIPPED { "tick_skipped" }
+    _ { "event_" ++ (kind as String) }
+  }
+}
+
+pub fn mission_runtime_event_count(&mr: &MissionRuntime, kind: N32) -> N32 {
+  let count: N32 = 0;
+  let i: N32 = 0;
+  while i < mr.events.len() {
+    if mr.events.get(i).assume().kind == kind { count += 1; }
+    i += 1;
+  }
+  count
+}
+
+/// Read mission script name from the loaded main.scm at a mission offset
+/// without launching it (diagnostics/tests).
+pub fn mission_runtime_mission_name_at(&mr: &MissionRuntime, index: N32) -> String {
+  if index >= mr.header.mission_offsets.len() { return ""; }
+  let off = mr.header.mission_offsets.get(index).assume();
+  if off < 0 or off + 16 > mr.scm_len { return ""; }
+  let max_scan = mr.scm_len - off;
+  let limit = if max_scan > 96 { 96 } else { max_scan };
+  let bi: N32 = 0;
+  while bi + 10 <= limit {
+    let w = mission_runtime_scm_byte_at(&mr, off + bi)
+      | (mission_runtime_scm_byte_at(&mr, off + bi + 1) << 8);
+    if (w & 0x7FFF) == 932 {
+      let mut_chars: List[Char] = [];
+      let ci: N32 = 0;
+      while ci < 8 {
+        let b = mission_runtime_scm_byte_at(&mr, off + bi + 2 + ci);
+        if b == 0 { ci = 8; } else {
+          let lv = if b >= 65 and b <= 90 { b + 32 } else { b };
+          mut_chars.push_back(lv as Char);
+          ci += 1;
+        }
+      }
+      return mut_chars as String;
+    }
+    bi += 1;
+  }
+  ""
+}
+
+fn mission_runtime_scm_byte_at(&mr: &MissionRuntime, off: N32) -> N32 {
+  let wi = off / 4;
+  let sh = (off % 4) * 8;
+  if wi < 0 or wi >= mr.main_scm_words.len() { return 0; }
+  (mr.main_scm_words.get(wi).assume() >> sh) & 0xFF
+}
+
+pub fn mission_runtime_command_trace(&mr: &MissionRuntime, &rt: &ScriptRuntime) -> Array[ScriptCommandTrace] {
+  rt.command_trace
+}
