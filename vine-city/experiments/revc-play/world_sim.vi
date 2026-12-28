@@ -1,0 +1,3273 @@
+/// Active reVC world simulation adapter.
+///
+/// Owns active ped/vehicle pools, population/traffic lifecycle state and
+/// runs per-tick population management, ped/vehicle AI, traffic lights,
+/// collision/ground/clearance setup and traffic generation over explicit
+/// world/player/streaming/path-find contexts.  Pure experiment adapter: no
+/// host IO, globals or threads; callers supply loaded asset data/tables and
+/// step it from play/freeroam or tests.  It intentionally does not edit
+/// play.vi/freeroam.vi/runtime_bridge.vi (player runtime ownership).
+use #root::data::Array;
+use #revc::math::{
+  Vec3, Mat4, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_length,
+  vec3_length_2d, vec3_length_sq_2d, vec3_normalize, sin_f32, cos_f32,
+  atan2_f32, mat4_set_rotate_z, PI, HALF_PI, TWO_PI,
+};
+use #revc::core::pools::{
+  pool_handle_for_slot, pool_is_free, pool_slot_get, pool_used_count,
+};
+use #revc::core::world::world_sector_index;
+use #revc::core::pad::{Pad, pad_new};
+use #revc::core::zones::ZoneInfo;
+use #revc::core::zones::zone_info_new;
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_world_line, collision_world_ground_z,
+  collision_world_find_ground_z_for_3d_coord, collision_world_process_vertical_line,
+};
+use #revc::control::path_find::{
+  PathFindState, GeneralRand, PATH_CAR, PATH_PED, path_find_connected_node,
+  path_find_find_node_closest_to_coors, path_find_take_width_into_account_for_coors,
+  path_node_get_position, general_rand_new, general_rand_seed, general_rand_get,
+  general_rand_range_i32, general_rand_range_f32, general_get_atan_of_xy,
+};
+use #revc::control::car_ai::car_ai_update_car_ai;
+use #revc::control::traffic_lights::{
+  traffic_lights_light_for_peds, traffic_lights_light_for_cars1,
+  traffic_lights_light_for_cars2,
+};
+use #revc::control::car_ctrl::{
+  CarCtrlState, CarCtrlWorld, CarModelIds, CarZoneInfo, CarWantedState,
+  CarNeighbor, CarPedNeighbor, CarOccupant, car_occupant_new, car_neighbor_from_vehicle,
+  car_zone_info_new, car_ctrl_world_new, car_wanted_state_new,
+  ControlVehicle, ControlPedPool, CarTrafficModelInfo, CarTrafficSpawnContext,
+  CarTrafficSpawnRequest, RANDOM_VEHICLE, PARKED_VEHICLE, VEHICLE_TYPE_CAR,
+  VEHICLE_TYPE_BOAT, VEHICLE_TYPE_BIKE, VEHICLE_APPEARANCE_CAR,
+  VEHICLE_APPEARANCE_BIKE, VEHICLE_APPEARANCE_BOAT,
+  car_ctrl_state_new, car_model_ids_new,
+  car_ctrl_update_car_count, car_ctrl_is_this_vehicle_interesting,
+  car_ctrl_register_vehicle_of_interest, car_ctrl_clear_interesting_vehicle_list,
+  car_ctrl_update_car_on_rails_with_ground, car_ctrl_steer_ai_car_with_physics,
+  car_ctrl_pick_next_node_according_strategy, car_ctrl_generate_one_random_car_request,
+  control_ped_pool_new, control_ped_pool_used, control_ped_pool_add_on_foot,
+  control_ped_pool_attach_occupant, control_ped_pool_release,
+  control_ped_pool_get, control_ped_pool_get_ped, control_ped_pool_slot,
+  control_ped_pool_update, control_ped_pool_alloc,
+  CAR_CLASS_COPS, CAR_CLASS_COPS_BOAT, CAR_CLASS_BIG, CAR_CLASS_EXEC,
+  CAR_CLASS_POOR, TRAFFIC_REJECT_NONE as CAR_TRAFFIC_REJECT_NONE,
+  TRAFFIC_REJECT_BUDGET, TRAFFIC_REJECT_MODEL, TRAFFIC_REJECT_NO_PATH,
+  TRAFFIC_REJECT_SPAWN_RATE, TRAFFIC_REJECT_WATER, TRAFFIC_REJECT_CLEARANCE,
+  TRAFFIC_REJECT_GROUND, TRAFFIC_REJECT_ONSCREEN, TRAFFIC_REJECT_DIRECTION,
+  TRAFFIC_REJECT_LANES,
+};
+use #revc::vehicles::car_gen::{
+  CarGenSystem, CarGenContext, CarGenModelInfo, CarGenerator, CarGenSpawnRequest,
+  car_gen_system_new, car_gen_system_process, car_gen_context_new,
+  car_gen_model_info_new, CAR_GEN_PARKED_VEHICLE, CAR_GEN_STATUS_ABANDONED,
+};
+use #revc::vehicles::handling_mgr::{
+  HandlingDB, HandlingData, handling_db_find, HANDLING_IS_VAN, HANDLING_IS_BUS,
+};
+use #revc::vehicles::automobile::{
+  Automobile, automobile_new, automobile_process_control_ctx,
+  automobile_control_context_default,
+};
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_set_position, vehicle_set_matrix, vehicle_set_status,
+  vehicle_set_heading,
+};
+use #revc::peds::ped::{
+  Ped, PedRng, PedWanderContext, ped_rng_new, ped_rng_next, ped_rng_range_i32,
+  ped_rng_range_f32, ped_new, ped_pos, ped_set_pos, ped_set_heading,
+  ped_forward, ped_set_idle, ped_set_ped_state, ped_set_move_state,
+  ped_set_wander_path_with_paths, ped_wander_next_path, ped_wander_context_new,
+  ped_seek, ped_calculate_new_velocity, ped_update_position, ped_turn_body,
+  ped_set_die, ped_set_dead, ped_dying_or_dead, ped_dead, ped_is_player,
+  PedIKFrame,
+  ped_in_vehicle, ped_give_weapon, ped_set_model_index, ped_clear_all,
+  ped_set_uses_collision, ped_near_info_from_ped,
+  PED_NONE, PED_IDLE, PED_WANDER_PATH, PED_SEEK_POS, PED_SEEK_ENTITY,
+  PED_FLEE_POS, PED_FLEE_ENTITY, PED_ATTACK, PED_AIM_GUN, PED_FALL, PED_DEAD,
+  PED_DIE, PED_DRIVING, PED_STATES_NO_AI, PEDMOVE_NONE, PEDMOVE_STILL,
+  PEDMOVE_WALK, PEDMOVE_JOG, PEDMOVE_RUN, PEDMOVE_SPRINT,
+  WALK_SPEED, RUN_SPEED, SPRINT_SPEED,
+};
+use #revc::peds::ped_type::{PedTypeTable, PEDTYPE_CIVMALE, PEDTYPE_CIVFEMALE,
+  PEDTYPE_COP, PEDTYPE_EMERGENCY, PEDTYPE_FIREMAN, PEDTYPE_GANG1, PEDTYPE_GANG9,
+  PEDTYPE_CRIMINAL, PEDTYPE_PROSTITUTE,
+};
+use #revc::peds::gangs::{GangDB, gang_get_vehicle_model, NUM_GANGS};
+use #revc::peds::population::{
+  Population, PopulationRuntime, PopulationRuntimeConfig, PopulationZoneInfo,
+  PopulationPlayerCtx, PopulationWorldCtx, PopulationSpawnDecision,
+  population_runtime_new, population_runtime_config_default,
+  population_runtime_config_copy, population_runtime_reset,
+  population_runtime_apply_config, population_runtime_tick_begin,
+  population_runtime_set_traffic_level, population_runtime_set_ped_level,
+  population_runtime_set_give_peds_weapons, population_runtime_set_all_random_peds_type,
+  population_runtime_set_cheats,
+  population_runtime_set_streamed_sectors, population_runtime_point_in_streamed_sector,
+  population_runtime_record_rejection, population_runtime_ped_budget_available,
+  population_runtime_vehicle_budget_available, population_runtime_can_attempt_ped,
+  population_runtime_can_attempt_vehicle, population_runtime_count_ped_added,
+  population_runtime_count_ped_removed, population_runtime_count_vehicle_added,
+  population_runtime_count_vehicle_removed, population_runtime_should_remove_ped,
+  population_runtime_should_remove_vehicle, population_runtime_set_ped_recycle,
+  population_runtime_set_vehicle_recycle,
+  population_zone_info_empty,
+  population_player_ctx_empty, population_add_to_population_decision,
+  population_add_ped, population_add_ped_in_car, population_choose_civilian_occupation,
+  population_ped_creation_dist_multiplier, population_gang_circle_positions,
+  population_update_totals,
+  population_gang_formation_offsets, population_choose_gang_formation_kind,
+  PedModelMetaDB, ped_model_meta_get, ped_model_meta_ped_type,
+  ped_model_meta_has_rw, ped_model_meta_cars_can_drive,
+  POP_REJECT_BUDGET, POP_REJECT_UNSTREAMED, POP_REJECT_CLEARANCE,
+  POP_REJECT_GROUND, POP_REJECT_NO_PATH, POP_REJECT_POOL_FULL,
+  POP_REJECT_DISABLED, POP_REJECT_OTHER,
+  MI_MALE01, MI_POLICE, MI_ENFORCER, MI_FIRETRUCK, MI_AMBULAN, MI_TAXI,
+};
+use #revc::peds::ped_ai::{
+  ObjectiveTarget, objective_target_empty, ped_process_objective_with_runtime,
+  PedThreatInput, PedThreatVehicle, ped_threat_input_empty,
+  ped_threat_vehicle_empty,
+};
+use #revc::peds::cop_ped::{
+  CopPed, WantedForCops, CopAIContext, CopPlayerCtx, wanted_for_cops_new,
+  cop_player_ctx_empty, cop_ai_context_empty, cop_ped_process_control,
+  cop_ped_process_heli_swat, cop_ped_process_stinger_cop, COP_STREET,
+  COP_FBI, COP_SWAT, COP_ARMY, COP_MIAMIVICE,
+  MI_COP, MI_SWAT, MI_FBI, MI_ARMY,
+};
+use #revc::peds::civilian_ped::{
+  CivilianPed, CivilianAIContext, civilian_ai_context_empty,
+  civilian_process_control,
+};
+use #revc::peds::emergency_ped::{
+  EmergencyPed, FireContext, MedicContext, fire_context_empty, medic_context_empty,
+  emergency_process_control, emergency_fireman_ai,
+  EMERGENCY_PED_READY,
+};
+use #revc::weapons::weapon_info::WeaponDB;
+use #revc::animation::anim_blend_clump_data::{
+  AnimBlendClumpData, anim_blend_clump_data_new,
+};
+use #revc::modelinfo::model_info::{
+  ModelInfoStore, model_info_get_vehicle, model_info_is_boat_model,
+  model_info_is_bike_model, model_info_is_car_model,
+};
+use #revc::modelinfo::vehicle_model_info::{
+  vehicle_model_info_get_max_passengers,
+};
+use #revc::modelinfo::model_indices::{
+  MI_CABBIE, MI_ZEBRA, MI_KAUFMAN, MI_STRETCH, MI_LOVEFIST,
+  MI_FBIRANCH, MI_PREDATOR, MI_RHINO, MI_BARRACKS, MI_VICECHEE, MI_CADDY,
+  MI_MARQUIS, MI_RIO, MI_TROPIC, MI_MRWHOOP, MI_VICE1, MI_VICE2, MI_VICE3,
+  MI_VICE4, MI_VICE5, MI_VICE6, MI_VICE7, MI_VICE8, MI_FBICAR, MI_BUS,
+};
+use #revc::entities::entity::{
+  STATUS_SIMPLE, STATUS_PHYSICS, STATUS_PLAYER, STATUS_ABANDONED, STATUS_WRECKED,
+};
+use #revc::peds::ped_fight::{ped_inflict_damage_with_context, ped_damage_context_new};
+
+// Placeholder symbols accidentally listed above? Vine fails unused imports only
+// warnings; keep imports precise after compile check.
+
+pub const WS_ROLE_NONE: N32 = 0;
+pub const WS_ROLE_CIV: N32 = 1;
+pub const WS_ROLE_COP: N32 = 2;
+pub const WS_ROLE_EMERGENCY: N32 = 3;
+pub const WS_ROLE_FIREMAN: N32 = 4;
+
+pub const WS_VEHICLE_SOURCE_NONE: N32 = 0;
+pub const WS_VEHICLE_SOURCE_TRAFFIC: N32 = 1;
+pub const WS_VEHICLE_SOURCE_PARKED: N32 = 2;
+pub const WS_VEHICLE_SOURCE_EMERGENCY: N32 = 3;
+
+pub struct* WorldSimVehicleModel(pub {
+  model_index: I32,
+  handling_id: I32,
+  loaded: Bool,
+  is_boat: Bool,
+  is_bike: Bool,
+  is_car: Bool,
+  is_van: Bool,
+  is_law_enforcer: Bool,
+  is_taxi: Bool,
+  is_fire_truck: Bool,
+  is_ambulance: Bool,
+  max_passengers: N32,
+  col_radius: F32,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+  height_above_road: F32,
+  rating: N32,
+  frequency: N32,
+});
+
+pub fn world_sim_vehicle_model_new(
+  model_index: I32, handling_id: I32, loaded: Bool,
+  is_boat: Bool, is_bike: Bool, is_car: Bool,
+  col_radius: F32, bbox_min: Vec3, bbox_max: Vec3, height_above_road: F32,
+  max_passengers: N32, rating: N32, frequency: N32,
+) -> WorldSimVehicleModel {
+  WorldSimVehicleModel({
+    model_index, handling_id, loaded, is_boat, is_bike, is_car,
+    is_van: false, is_law_enforcer: false, is_taxi: false,
+    is_fire_truck: false, is_ambulance: false,
+    max_passengers, col_radius, bbox_min, bbox_max, height_above_road,
+    rating, frequency,
+  })
+}
+
+fn ws_model_find(
+  &models: &Array[WorldSimVehicleModel], model_index: I32,
+) -> Option[WorldSimVehicleModel] {
+  let i = 0;
+  while i < models.len() {
+    let m = models.get(i).assume();
+    if m.model_index == model_index { return Some(m); }
+    i += 1;
+  }
+  None()
+}
+
+fn ws_handling_for_model(
+  &models: &Array[WorldSimVehicleModel], &handling: &HandlingDB, model_index: I32,
+) -> Option[HandlingData] {
+  match ws_model_find(&models, model_index) {
+    Some(m) {
+      if m.handling_id >= +0 {
+        handling_db_find(&handling, m.handling_id as N32)
+      } else { None() }
+    }
+    None() { None() }
+  }
+}
+
+pub fn world_sim_vehicle_model_from_info(
+  model_index: I32, loaded: Bool,
+  &store: &ModelInfoStore,
+  &handling: &HandlingDB,
+) -> Option[WorldSimVehicleModel] {
+  match model_info_get_vehicle(&store, model_index as N32) {
+    Some(mi) {
+      let h_opt = handling_db_find(&handling, mi.handling_id as N32);
+      match h_opt {
+        Some(h) {
+          let ws = if h.dimension.z * 0.45 < 0.2 { 0.2 }
+            else { if h.dimension.z * 0.45 > 0.75 { 0.75 } else { h.dimension.z * 0.45 } };
+          let spring = h.suspension_upper_limit - h.suspension_lower_limit;
+          let force = if h.suspension_force_level > 0.0001 { h.suspension_force_level } else { 1.0 };
+          let height = spring * (1.0 - 1.0 / (4.0 * force))
+            - h.suspension_upper_limit + ws * 0.5;
+          let half_w = h.dimension.x * 0.5;
+          let half_l = h.dimension.y * 0.5;
+          let half_h = h.dimension.z * 0.5;
+          let radius = (half_w * half_w + half_l * half_l + half_h * half_h).sqrt();
+          let model = WorldSimVehicleModel({
+            model_index,
+            handling_id: mi.handling_id,
+            loaded,
+            is_boat: mi.vehicle_type == +1
+              or model_info_is_boat_model(&store, model_index as N32),
+            is_bike: mi.vehicle_type == +5
+              or model_info_is_bike_model(&store, model_index as N32),
+            is_car: mi.vehicle_type == +0
+              or model_info_is_car_model(&store, model_index as N32),
+            is_van: (h.flags & HANDLING_IS_VAN) != 0,
+            is_law_enforcer: model_index == MI_POLICE or model_index == MI_ENFORCER
+              or model_index == MI_FBIRANCH or model_index == MI_PREDATOR
+              or model_index == MI_RHINO or model_index == MI_BARRACKS
+              or model_index == MI_VICECHEE or model_index == MI_FBICAR,
+            is_taxi: model_index == MI_TAXI or model_index == MI_CABBIE
+              or model_index == MI_ZEBRA or model_index == MI_KAUFMAN
+              or model_index == MI_STRETCH or model_index == MI_LOVEFIST,
+            is_fire_truck: model_index == MI_FIRETRUCK,
+            is_ambulance: model_index == MI_AMBULAN,
+            max_passengers: vehicle_model_info_get_max_passengers(&mi, model_index) as N32,
+            col_radius: if radius > 0.5 { radius } else { 0.5 },
+            bbox_min: vec3(-half_w, -half_l, -half_h),
+            bbox_max: vec3(half_w, half_l, half_h),
+            height_above_road: height,
+            rating: if mi.vehicle_class >= +0 and mi.vehicle_class < +9 {
+              mi.vehicle_class as N32
+            } else { 0 },
+            frequency: if mi.frequency > +0 { mi.frequency as N32 } else { 1 },
+          });
+          Some(model)
+        }
+        None() { None() }
+      }
+    }
+    None() { None() }
+  }
+}
+
+pub struct* WorldSimConfig(pub {
+  pop: PopulationRuntimeConfig,
+  seed: N32,
+  enable_wanted_cops: Bool,
+  enable_car_generators: Bool,
+  enable_dead_ped_accidents: Bool,
+  enable_ambient_gunfire: Bool,
+  enable_player_clearance: Bool,
+});
+
+pub fn world_sim_config_default() -> WorldSimConfig {
+  WorldSimConfig({
+    pop: population_runtime_config_default(),
+    seed: 1,
+    enable_wanted_cops: true,
+    enable_car_generators: true,
+    enable_dead_ped_accidents: false,
+    enable_ambient_gunfire: false,
+    enable_player_clearance: true,
+  })
+}
+
+pub fn world_sim_config_new(
+  peer_seed: N32, max_peds: N32, max_vehicles: N32,
+  ped_pool_size: N32, vehicle_pool_size: N32,
+) -> WorldSimConfig {
+  let cfg = world_sim_config_default();
+  cfg.seed = peer_seed;
+  cfg.pop.max_peds = max_peds;
+  cfg.pop.max_vehicles = max_vehicles;
+  cfg.pop.ped_pool_size = ped_pool_size;
+  cfg.pop.vehicle_pool_size = vehicle_pool_size;
+  cfg
+}
+
+pub struct* WorldSimPlayerCtx(pub {
+  pos: Vec3,
+  heading: F32,
+  move_speed: Vec3,
+  in_vehicle: Bool,
+  vehicle_handle: I32,
+  vehicle_model: I32,
+  vehicle_speed: Vec3,
+  vehicle_forward: Vec3,
+  vehicle_right: Vec3,
+  vehicle_up: Vec3,
+  vehicle_bbox_max: Vec3,
+  vehicle_is_taxi: Bool,
+  vehicle_is_law_enforcer: Bool,
+  vehicle_is_bike: Bool,
+  vehicle_upside_down: Bool,
+  ped_state: N32,
+  ped_dying_or_dead: Bool,
+  ped_is_dying: Bool,
+  ped_looking: Bool,
+  ped_look_timer: N32,
+  ped_weapon_type: N32,
+  ped_in_control: Bool,
+  ped_heading_rate: F32,
+  ped_entering_car: Bool,
+  ped_on_vehicle_surface: Bool,
+});
+
+pub fn world_sim_player_default() -> WorldSimPlayerCtx {
+  WorldSimPlayerCtx({
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    move_speed: vec3(0.0, 0.0, 0.0),
+    in_vehicle: false,
+    vehicle_handle: -1,
+    vehicle_model: -1,
+    vehicle_speed: vec3(0.0, 0.0, 0.0),
+    vehicle_forward: vec3(0.0, 1.0, 0.0),
+    vehicle_right: vec3(1.0, 0.0, 0.0),
+    vehicle_up: vec3(0.0, 0.0, 1.0),
+    vehicle_bbox_max: vec3(1.0, 2.0, 0.7),
+    vehicle_is_taxi: false,
+    vehicle_is_law_enforcer: false,
+    vehicle_is_bike: false,
+    vehicle_upside_down: false,
+    ped_state: PED_IDLE,
+    ped_dying_or_dead: false,
+    ped_is_dying: false,
+    ped_looking: false,
+    ped_look_timer: 0,
+    ped_weapon_type: 0,
+    ped_in_control: true,
+    ped_heading_rate: 15.0,
+    ped_entering_car: false,
+    ped_on_vehicle_surface: false,
+  })
+}
+
+pub struct* WorldSimCtx(pub {
+  time_ms: N32,
+  frame_counter: N32,
+  time_step: F32,
+  time_step_ms: F32,
+  player: WorldSimPlayerCtx,
+  zone: ZoneInfo,
+  rain: F32,
+  wind: F32,
+  interior: Bool,
+  area_mall: Bool,
+  frenzy_on_going: Bool,
+  player_on_mission: Bool,
+  ped_number_multiplier: F32,
+  car_number_multiplier: F32,
+  road_density: F32,
+  traffic_level: F32,
+  ped_level: F32,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+  camera_front_x: F32,
+  camera_front_y: F32,
+  camera_generation_dist_multiplier: F32,
+  camera_visible: Bool,
+  top_down_camera: Bool,
+  no_police_zone: Bool,
+  player_ignored_by_everyone: Bool,
+  player_ignored_by_cops: Bool,
+  no_police: Bool,
+  wind_green_cheat_override: Bool,
+});
+
+pub fn world_sim_ctx_new() -> WorldSimCtx {
+  WorldSimCtx({
+    time_ms: 0,
+    frame_counter: 0,
+    time_step: 1.0,
+    time_step_ms: 20.0,
+    player: world_sim_player_default(),
+    zone: zone_info_new(),
+    rain: 0.0,
+    wind: 0.0,
+    interior: false,
+    area_mall: false,
+    frenzy_on_going: false,
+    player_on_mission: false,
+    ped_number_multiplier: 1.0,
+    car_number_multiplier: 1.0,
+    road_density: 1.0,
+    traffic_level: 1.0,
+    ped_level: 1.0,
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    camera_forward: vec3(1.0, 0.0, 0.0),
+    camera_front_x: 1.0,
+    camera_front_y: 0.0,
+    camera_generation_dist_multiplier: 1.0,
+    camera_visible: true,
+    top_down_camera: false,
+    no_police_zone: false,
+    player_ignored_by_everyone: false,
+    player_ignored_by_cops: false,
+    no_police: false,
+    wind_green_cheat_override: false,
+  })
+}
+
+pub struct* WorldSimPedAux(pub {
+  handle: I32,
+  role: N32,
+  civ_look_counter: N32,
+  civ_just_stole: Bool,
+  civ_steal_even_if_someone: Bool,
+  civ_attractor_unk: Bool,
+  civ_attractor_cycle: I32,
+  civ_look_for_vacant: Bool,
+  cop_type: N32,
+  cop_in_pursuit: Bool,
+  cop_disabled: Bool,
+  cop_beating: Bool,
+  cop_stop_and_shoot_disabled_zone: Bool,
+  cop_drags_from_car: Bool,
+  cop_zone_disabled: Bool,
+  cop_hassle_timer: N32,
+  cop_throws_spike_trap: Bool,
+  cop_abseil_pos: F32,
+  emergency_state: N32,
+  emergency_revived: I32,
+  emergency_attended_accident: I32,
+  emergency_attended_fire: I32,
+  emergency_started_cpr: Bool,
+  emergency_field1360: I32,
+  spawn_time_ms: N32,
+  sector_id: I32,
+  on_screen: Bool,
+  extended_range_timer: N32,
+  fade_out: Bool,
+  spawned_by_vehicle: I32,
+});
+
+fn ws_ped_aux_default() -> WorldSimPedAux {
+  WorldSimPedAux({
+    handle: -1, role: WS_ROLE_NONE,
+    civ_look_counter: 0, civ_just_stole: false,
+    civ_steal_even_if_someone: false, civ_attractor_unk: false,
+    civ_attractor_cycle: +0, civ_look_for_vacant: false,
+    cop_type: COP_STREET, cop_in_pursuit: false, cop_disabled: false,
+    cop_beating: false, cop_stop_and_shoot_disabled_zone: false,
+    cop_drags_from_car: false, cop_zone_disabled: false,
+    cop_hassle_timer: 0, cop_throws_spike_trap: false, cop_abseil_pos: 0.0,
+    emergency_state: EMERGENCY_PED_READY, emergency_revived: -1,
+    emergency_attended_accident: -1, emergency_attended_fire: -1,
+    emergency_started_cpr: false, emergency_field1360: +0,
+    spawn_time_ms: 0, sector_id: -1, on_screen: false,
+    extended_range_timer: 0, fade_out: false, spawned_by_vehicle: -1,
+  })
+}
+
+fn ws_role_for_ped_type(ped_type: N32) -> N32 {
+  if ped_type == PEDTYPE_COP { WS_ROLE_COP }
+  else { if ped_type == PEDTYPE_EMERGENCY { WS_ROLE_EMERGENCY }
+  else { if ped_type == PEDTYPE_FIREMAN { WS_ROLE_FIREMAN }
+  else { WS_ROLE_CIV } } }
+}
+
+fn ws_cop_type_for_model(model_index: I32) -> N32 {
+  if model_index == MI_SWAT { COP_SWAT }
+  else { if model_index == MI_FBI { COP_FBI }
+  else { if model_index == MI_ARMY { COP_ARMY }
+  else { if model_index >= MI_VICE1 and model_index <= MI_VICE8 { COP_MIAMIVICE }
+  else { COP_STREET } } } }
+}
+
+pub struct* WorldSimVehicleSlot(pub {
+  used: Bool,
+  handle: I32,
+  source: N32,
+  model_index: I32,
+  is_cop: Bool,
+  is_law_enforcer: Bool,
+  is_ambulance: Bool,
+  is_firetruck: Bool,
+  extended_range: Bool,
+  on_screen: Bool,
+  sector_id: I32,
+  spawn_time_ms: N32,
+  time_of_death: N32,
+  generator_index: I32,
+  auto: Option[Automobile],
+  ctrl: Option[ControlVehicle],
+});
+
+fn ws_vehicle_slot_empty() -> WorldSimVehicleSlot {
+  WorldSimVehicleSlot({
+    used: false, handle: -1, source: WS_VEHICLE_SOURCE_NONE,
+    model_index: -1, auto: None(), ctrl: None(),
+    is_cop: false, is_law_enforcer: false, is_ambulance: false,
+    is_firetruck: false, extended_range: false, on_screen: false,
+    sector_id: -1, spawn_time_ms: 0, time_of_death: 0, generator_index: -1,
+  })
+}
+
+pub struct* WorldSimStats(pub {
+  ticks: N32,
+  time_ms: N32,
+  wanted_level: N32,
+  current_cops: N32,
+  max_cops: N32,
+  ped_pool_used: N32,
+  ped_pool_free: N32,
+  vehicle_pool_used: N32,
+  peds_active: N32,
+  peds_on_foot: N32,
+  peds_in_vehicles: N32,
+  peds_cops: N32,
+  peds_emergency: N32,
+  peds_spawned: N32,
+  peds_despawned: N32,
+  vehicles_active: N32,
+  vehicles_traffic: N32,
+  vehicles_parked: N32,
+  vehicles_cops: N32,
+  vehicles_emergency: N32,
+  vehicles_spawned: N32,
+  vehicles_despawned: N32,
+  traffic_spawned: N32,
+  cop_vehicles_spawned: N32,
+  parked_spawned: N32,
+  cops_spawned: N32,
+  cops_pursuing: N32,
+  ped_attempts: N32,
+  vehicle_attempts: N32,
+  reject_ped_budget: N32,
+  reject_ped_unstreamed: N32,
+  reject_ped_clearance: N32,
+  reject_ped_ground: N32,
+  reject_ped_no_path: N32,
+  reject_ped_pool: N32,
+  reject_ped_disabled: N32,
+  reject_ped_other: N32,
+  reject_veh_budget: N32,
+  reject_veh_model: N32,
+  reject_veh_no_path: N32,
+  reject_veh_unstreamed: N32,
+  reject_veh_clearance: N32,
+  reject_veh_ground: N32,
+  reject_veh_onscreen: N32,
+  reject_veh_direction: N32,
+  reject_veh_lanes: N32,
+  reject_veh_water: N32,
+  reject_veh_spawn_rate: N32,
+  reject_veh_pool: N32,
+  reject_veh_collision: N32,
+  ped_slot_recycles: N32,
+  vehicle_slot_recycles: N32,
+  traffic_light_cars1: N32,
+  traffic_light_cars2: N32,
+  traffic_light_peds: N32,
+  last_ped_type: N32,
+  last_vehicle_model: I32,
+});
+
+pub fn world_sim_stats_new() -> WorldSimStats {
+  WorldSimStats({
+    ticks: 0, time_ms: 0, wanted_level: 0, current_cops: 0, max_cops: 0,
+    ped_pool_used: 0, ped_pool_free: 0, vehicle_pool_used: 0,
+    peds_active: 0, peds_on_foot: 0, peds_in_vehicles: 0,
+    peds_cops: 0, peds_emergency: 0, peds_spawned: 0, peds_despawned: 0,
+    vehicles_active: 0, vehicles_traffic: 0, vehicles_parked: 0,
+    vehicles_cops: 0, vehicles_emergency: 0, vehicles_spawned: 0,
+    vehicles_despawned: 0, traffic_spawned: 0, cop_vehicles_spawned: 0,
+    parked_spawned: 0, cops_spawned: 0, cops_pursuing: 0,
+    ped_attempts: 0, vehicle_attempts: 0,
+    reject_ped_budget: 0, reject_ped_unstreamed: 0,
+    reject_ped_clearance: 0, reject_ped_ground: 0,
+    reject_ped_no_path: 0, reject_ped_pool: 0, reject_ped_disabled: 0,
+    reject_ped_other: 0,
+    reject_veh_budget: 0, reject_veh_model: 0, reject_veh_no_path: 0,
+    reject_veh_unstreamed: 0, reject_veh_clearance: 0, reject_veh_ground: 0,
+    reject_veh_onscreen: 0, reject_veh_direction: 0, reject_veh_lanes: 0,
+    reject_veh_water: 0, reject_veh_spawn_rate: 0, reject_veh_pool: 0,
+    reject_veh_collision: 0,
+    ped_slot_recycles: 0, vehicle_slot_recycles: 0,
+    traffic_light_cars1: 0, traffic_light_cars2: 0, traffic_light_peds: 0,
+    last_ped_type: 0, last_vehicle_model: -1,
+  })
+}
+
+pub struct* WorldSim(pub {
+  config: WorldSimConfig,
+  population: PopulationRuntime,
+  car_ctrl: CarCtrlState,
+  car_gen: CarGenSystem,
+  car_ids: CarModelIds,
+  car_zone: CarZoneInfo,
+  wanted: WantedForCops,
+  wanted_level: N32,
+  wanted_max_law_enforcer_vehicles: N32,
+  ped_pool: ControlPedPool,
+  ped_aux: Array[WorldSimPedAux],
+  vehicle_slots: Array[WorldSimVehicleSlot],
+  vehicle_ids: Array[N32],
+  vehicle_alloc_ptr: I32,
+  ped_rng: PedRng,
+  traffic_rand: GeneralRand,
+  next_ped_seed: N32,
+  frame_counter: N32,
+  time_ms: N32,
+  ticks: N32,
+  stats: WorldSimStats,
+  stats_sync_tick: N32,
+  vehicle_reject_counts: Array[N32],
+  last_clear_vehicle_count: N32,
+});
+
+pub fn world_sim_new(&config: &WorldSimConfig) -> WorldSim {
+  let pop_rt = population_runtime_new(&config.pop);
+  let ped_pool = control_ped_pool_new(config.pop.ped_pool_size);
+  let aux = Array::new(config.pop.ped_pool_size, ws_ped_aux_default());
+  let vslots = Array::new(config.pop.vehicle_pool_size, ws_vehicle_slot_empty());
+  let vids = Array::new(config.pop.vehicle_pool_size, 0);
+  let ids = car_model_ids_new();
+  set_default_car_ids(&ids);
+  let wanted = wanted_for_cops_new(config.pop.max_cops);
+  let traffic_rand = general_rand_new();
+  general_rand_seed(&traffic_rand, config.seed as I32);
+  WorldSim({
+    config: config,
+    population: pop_rt,
+    car_ctrl: car_ctrl_state_new(),
+    car_gen: car_gen_system_new(),
+    car_ids: ids,
+    car_zone: car_zone_info_new(),
+    wanted,
+    wanted_level: 0,
+    wanted_max_law_enforcer_vehicles: 0,
+    ped_pool,
+    ped_aux: aux,
+    vehicle_slots: vslots,
+    vehicle_ids: vids,
+    vehicle_alloc_ptr: -1,
+    ped_rng: ped_rng_new(config.seed),
+    traffic_rand,
+    next_ped_seed: 1,
+    frame_counter: 0,
+    time_ms: 0,
+    ticks: 0,
+    stats: world_sim_stats_new(),
+    stats_sync_tick: 0,
+    vehicle_reject_counts: Array::new(16, 0),
+    last_clear_vehicle_count: 0,
+  })
+}
+
+fn set_default_car_ids(&ids: &CarModelIds) {
+  ids.firetruck = MI_FIRETRUCK;
+  ids.ambulan = MI_AMBULAN;
+  ids.fbi_car = MI_FBICAR;
+  ids.mr_whoop = MI_MRWHOOP;
+  ids.police = MI_POLICE;
+  ids.enforcer = MI_ENFORCER;
+  ids.predator = MI_PREDATOR;
+  ids.fbi_ranch = MI_FBIRANCH;
+  ids.vicechee = MI_VICECHEE;
+  ids.rhino = MI_RHINO;
+  ids.barracks = MI_BARRACKS;
+  ids.army = +4;
+  ids.caddy = MI_CADDY;
+  ids.marquis = MI_MARQUIS;
+  ids.rio = MI_RIO;
+  ids.tropic = MI_TROPIC;
+  ids.rcbandit = +171;
+  ids.vice1 = MI_VICE1; ids.vice2 = MI_VICE2;
+  ids.vice3 = MI_VICE3; ids.vice4 = MI_VICE4;
+  ids.vice5 = MI_VICE5; ids.vice6 = MI_VICE6;
+  ids.vice7 = MI_VICE7; ids.vice8 = MI_VICE8;
+}
+
+pub fn world_sim_set_wanted_level(&sim: &WorldSim, level_in: N32) {
+  let mut_level = level_in;
+  if mut_level > 6 { mut_level = 6; }
+  sim.wanted_level = mut_level;
+  sim.wanted.wanted_level = mut_level;
+  sim.wanted.max_cops = 0;
+  sim.wanted_max_law_enforcer_vehicles = 0;
+  if mut_level == 1 {
+    sim.wanted.max_cops = 1; sim.wanted_max_law_enforcer_vehicles = 1;
+  }
+  if mut_level == 2 {
+    sim.wanted.max_cops = 3; sim.wanted_max_law_enforcer_vehicles = 2;
+  }
+  if mut_level == 3 {
+    sim.wanted.max_cops = 4; sim.wanted_max_law_enforcer_vehicles = 2;
+  }
+  if mut_level == 4 {
+    sim.wanted.max_cops = 6; sim.wanted_max_law_enforcer_vehicles = 2;
+  }
+  if mut_level == 5 {
+    sim.wanted.max_cops = 8; sim.wanted_max_law_enforcer_vehicles = 3;
+  }
+  if mut_level == 6 {
+    sim.wanted.max_cops = 10; sim.wanted_max_law_enforcer_vehicles = 3;
+  }
+}
+pub fn world_sim_set_traffic_level(&sim: &WorldSim, level: F32) {
+  sim.config.pop.traffic_level = level;
+  sim.population.config.traffic_level = level;
+  population_runtime_set_traffic_level(&sim.population, level);
+}
+pub fn world_sim_set_ped_level(&sim: &WorldSim, level: F32) {
+  sim.config.pop.ped_level = level;
+  sim.population.config.ped_level = level;
+  population_runtime_set_ped_level(&sim.population, level);
+}
+pub fn world_sim_set_density_multiplier(&sim: &WorldSim, v: F32) {
+  sim.config.pop.ped_density_multiplier = v;
+  sim.population.pop.ped_density_multiplier = v;
+}
+pub fn world_sim_set_mad_drivers(&sim: &WorldSim, v: Bool) {
+  sim.config.pop.mad_drivers_cheat = v;
+  pop_set_cheats(&sim);
+}
+pub fn world_sim_set_green_lights(&sim: &WorldSim, v: Bool) {
+  sim.config.pop.green_lights_cheat = v;
+  pop_set_cheats(&sim);
+  sim.car_ctrl.mad_drivers_cheat = sim.config.pop.mad_drivers_cheat;
+}
+pub fn world_sim_set_give_peds_weapons(&sim: &WorldSim, v: Bool) {
+  sim.config.pop.give_peds_weapons = v;
+  population_runtime_set_give_peds_weapons(&sim.population, v);
+}
+pub fn world_sim_set_all_random_peds_type(&sim: &WorldSim, ty: I32) {
+  sim.config.pop.all_random_peds_this_type = ty;
+  population_runtime_set_all_random_peds_type(&sim.population, ty);
+}
+
+fn pop_set_cheats(&sim: &WorldSim) {
+  population_runtime_set_cheats(
+    &sim.population, sim.config.pop.mad_drivers_cheat,
+    sim.config.pop.green_lights_cheat, sim.config.pop.give_peds_weapons,
+  );
+}
+
+pub fn world_sim_set_config(&sim: &WorldSim, &cfg: &WorldSimConfig) {
+  copy_pop_config(&cfg.pop, &sim.config.pop);
+  sim.config.seed = cfg.seed;
+  sim.config.enable_wanted_cops = cfg.enable_wanted_cops;
+  sim.config.enable_car_generators = cfg.enable_car_generators;
+  sim.config.enable_dead_ped_accidents = cfg.enable_dead_ped_accidents;
+  sim.config.enable_ambient_gunfire = cfg.enable_ambient_gunfire;
+  sim.config.enable_player_clearance = cfg.enable_player_clearance;
+  population_runtime_apply_config(&sim.population, &sim.config.pop);
+}
+
+fn copy_pop_config(&src: &PopulationRuntimeConfig, &dst: &PopulationRuntimeConfig) {
+  let c = population_runtime_config_copy(&src);
+  dst.ped_pool_size = c.ped_pool_size;
+  dst.vehicle_pool_size = c.vehicle_pool_size;
+  dst.max_peds = c.max_peds;
+  dst.max_peds_interior = c.max_peds_interior;
+  dst.max_vehicles = c.max_vehicles;
+  dst.max_random_cars = c.max_random_cars;
+  dst.max_parked_cars = c.max_parked_cars;
+  dst.max_cops = c.max_cops;
+  dst.max_emergency_peds = c.max_emergency_peds;
+  dst.ped_density_multiplier = c.ped_density_multiplier;
+  dst.ped_level = c.ped_level;
+  dst.traffic_level = c.traffic_level;
+  dst.give_peds_weapons = c.give_peds_weapons;
+  dst.all_random_peds_this_type = c.all_random_peds_this_type;
+  dst.mad_drivers_cheat = c.mad_drivers_cheat;
+  dst.green_lights_cheat = c.green_lights_cheat;
+  dst.spawn_peds_enabled = c.spawn_peds_enabled;
+  dst.spawn_traffic_enabled = c.spawn_traffic_enabled;
+  dst.spawn_parked_enabled = c.spawn_parked_enabled;
+  dst.require_streamed_sectors = c.require_streamed_sectors;
+  dst.ped_spawn_interval_frames = c.ped_spawn_interval_frames;
+  dst.vehicle_spawn_interval_frames = c.vehicle_spawn_interval_frames;
+  dst.max_peds_per_tick = c.max_peds_per_tick;
+  dst.max_vehicles_per_tick = c.max_vehicles_per_tick;
+  dst.ped_remove_dist = c.ped_remove_dist;
+  dst.ped_remove_dist_special = c.ped_remove_dist_special;
+  dst.offscreen_vehicle_despawn = c.offscreen_vehicle_despawn;
+  dst.onscreen_vehicle_despawn = c.onscreen_vehicle_despawn;
+  dst.extended_range_despawn_mult = c.extended_range_despawn_mult;
+  dst.min_onscreen_spawn_dist = c.min_onscreen_spawn_dist;
+  dst.request_onscreen_spawn_dist = c.request_onscreen_spawn_dist;
+  dst.passenger_probability = c.passenger_probability;
+  dst.dead_ped_accident_probability = c.dead_ped_accident_probability;
+}
+
+fn ws_local_abs(x: F32) -> F32 { if x < 0.0 { 0.0 - x } else { x } }
+fn ws_local_min(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn ws_local_max(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+fn ws_local_clamp(x: F32, lo: F32, hi: F32) -> F32 {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+// The remainder of the simulation adapter (vehicle/ped ticking, spawning and
+// snapshots) is appended below.
+
+// ---------------------------------------------------------------------------
+// Pool helpers
+// ---------------------------------------------------------------------------
+
+fn ws_vehicle_slot_for_handle(&sim: &WorldSim, handle: I32) -> I32 {
+  if handle < +0 { return -1; }
+  let slot = handle >> 8;
+  let size = sim.vehicle_slots.len() as I32;
+  if slot < +0 or slot >= size { return -1; }
+  let s = slot as N32;
+  let sl = sim.vehicle_slots.get(s).assume();
+  if !sl.used { return -1; }
+  let id = (handle & +127) as N32;
+  if sim.vehicle_ids.get(s).assume() != id { return -1; }
+  slot
+}
+
+fn ws_alloc_vehicle_slot(&sim: &WorldSim) -> I32 {
+  let size = sim.vehicle_slots.len() as I32;
+  if size <= +0 { return -1; }
+  let wrapped = false;
+  let found = false;
+  let slot: I32 = -1;
+  let mut_ptr = sim.vehicle_alloc_ptr;
+  while !found {
+    mut_ptr += +1;
+    if mut_ptr >= size {
+      mut_ptr = +0;
+      if wrapped {
+        sim.vehicle_alloc_ptr = mut_ptr;
+        return -1;
+      }
+      wrapped = true;
+    }
+    let used = sim.vehicle_slots.get(mut_ptr as N32).assume().used;
+    if !used {
+      found = true;
+      slot = mut_ptr;
+    }
+  }
+  sim.vehicle_alloc_ptr = slot;
+  let s = slot as N32;
+  let mut_sl = sim.vehicle_slots.get(s).assume();
+  mut_sl.used = true;
+  let next_id = (sim.vehicle_ids.get(s).assume() + 1) & 0x7f;
+  sim.vehicle_ids.at(s).assume().* = next_id;
+  mut_sl.handle = (slot << 8) | (next_id as I32);
+  mut_sl.source = WS_VEHICLE_SOURCE_NONE;
+  mut_sl.model_index = -1;
+  mut_sl.auto = None();
+  mut_sl.ctrl = None();
+  mut_sl.is_cop = false;
+  mut_sl.is_law_enforcer = false;
+  mut_sl.is_ambulance = false;
+  mut_sl.is_firetruck = false;
+  mut_sl.extended_range = false;
+  mut_sl.on_screen = false;
+  mut_sl.sector_id = -1;
+  mut_sl.spawn_time_ms = 0;
+  mut_sl.time_of_death = 0;
+  mut_sl.generator_index = -1;
+  sim.vehicle_slots.at(s).assume().* = mut_sl;
+  slot
+}
+
+fn ws_free_vehicle_slot(&sim: &WorldSim, slot: I32) {
+  if slot < +0 or slot >= (sim.vehicle_slots.len() as I32) { return; }
+  let s = slot as N32;
+  let mut_sl = sim.vehicle_slots.get(s).assume();
+  mut_sl.used = false;
+  mut_sl.handle = -1;
+  mut_sl.source = WS_VEHICLE_SOURCE_NONE;
+  mut_sl.model_index = -1;
+  mut_sl.auto = None();
+  mut_sl.ctrl = None();
+  mut_sl.is_cop = false;
+  mut_sl.is_law_enforcer = false;
+  mut_sl.is_ambulance = false;
+  mut_sl.is_firetruck = false;
+  mut_sl.extended_range = false;
+  mut_sl.on_screen = false;
+  mut_sl.sector_id = -1;
+  mut_sl.spawn_time_ms = 0;
+  mut_sl.time_of_death = 0;
+  mut_sl.generator_index = -1;
+  sim.vehicle_slots.at(s).assume().* = mut_sl;
+  if slot < sim.vehicle_alloc_ptr { sim.vehicle_alloc_ptr = slot; }
+}
+
+fn ws_ped_slot_aux_reset(&sim: &WorldSim, slot: N32, handle: I32, &p: &Ped, spawn_time: N32, veh: I32) {
+  let a = ws_ped_aux_default();
+  a.handle = handle;
+  a.role = ws_role_for_ped_type(p.ped_type);
+  a.cop_type = ws_cop_type_for_model(p.physical.entity.model_index);
+  a.civ_look_for_vacant = p.ped_type == PEDTYPE_CRIMINAL;
+  a.spawn_time_ms = spawn_time;
+  a.sector_id = world_sector_index(p.physical.entity.placeable.matrix.pos.x, p.physical.entity.placeable.matrix.pos.y);
+  a.spawned_by_vehicle = veh;
+  a.extended_range_timer = spawn_time + 4000;
+  sim.ped_aux.at(slot).assume().* = a;
+}
+
+
+fn ws_is_on_screen(camera_pos: Vec3, camera_forward: Vec3, pos: Vec3) -> Bool {
+  let d = vec3_sub(pos, camera_pos);
+  let len = vec3_length(d);
+  if len <= 0.001 { return false; }
+  let cl = vec3_length(camera_forward);
+  if cl <= 0.001 { return false; }
+  let dot = (d.x * camera_forward.x + d.y * camera_forward.y
+    + d.z * camera_forward.z) / (len * cl);
+  dot > 0.35
+}
+
+fn ws_wanted_remove_cop(&sim: &WorldSim, handle: I32) {
+  let i = 0;
+  while i < sim.wanted.cops.len() {
+    if sim.wanted.cops.get(i).assume() == handle {
+      sim.wanted.cops.at(i).assume().* = -1;
+      if sim.wanted.current_cops > 0 { sim.wanted.current_cops -= 1; }
+      return;
+    }
+    i += 1;
+  }
+}
+
+fn ws_clear_ped_aux_slot(&sim: &WorldSim, slot: I32) {
+  if slot < +0 or (slot as N32) >= sim.ped_aux.len() { return; }
+  sim.ped_aux.at(slot as N32).assume().* = ws_ped_aux_default();
+}
+
+fn ws_ped_handle_for_slot(&sim: &WorldSim, slot: N32) -> I32 {
+  pool_handle_for_slot(&sim.ped_pool.peds, slot as I32)
+}
+
+fn ws_remove_ped_slot(
+  &sim: &WorldSim, slot: N32, &ctx: &WorldSimCtx,
+) {
+  if slot >= sim.ped_pool.peds.entries.len() { return; }
+  if pool_is_free(&sim.ped_pool.peds, slot as I32) { return; }
+  let handle = ws_ped_handle_for_slot(&sim, slot);
+  let ped = sim.ped_pool.peds.entries.get(slot).assume();
+  let ped_type = ped.ped_type;
+  let in_veh = ped.in_vehicle;
+  if ped_type == PEDTYPE_COP {
+    ws_wanted_remove_cop(&sim, handle);
+  }
+  control_ped_pool_release(&sim.ped_pool, handle);
+  ws_clear_ped_aux_slot(&sim, slot as I32);
+  population_runtime_count_ped_removed(&sim.population, ped_type, in_veh);
+}
+
+fn ws_remove_vehicle_slot(
+  &sim: &WorldSim, idx: I32, &ctx: &WorldSimCtx,
+) {
+  if idx < +0 or idx >= (sim.vehicle_slots.len() as I32) { return; }
+  let s = idx as N32;
+  let slot = sim.vehicle_slots.get(s).assume();
+  if !slot.used { return; }
+  // Release all occupant Peds back to the shared pool.
+  match slot.ctrl {
+    Some(c) {
+      if c.has_driver and c.driver.handle >= +0 {
+        ws_release_occupant(&sim, &c.driver);
+      }
+      let pi = 0;
+      while pi < c.passengers.len() {
+        let po = c.passengers.get(pi).assume();
+        if po.handle >= +0 { ws_release_occupant(&sim, &po); }
+        pi += 1;
+      }
+      let is_cop_veh = slot.is_cop;
+      if slot.source != WS_VEHICLE_SOURCE_PARKED { let _ = slot; }
+      else {  }
+      population_runtime_count_vehicle_removed(
+        &sim.population, c.created_by, slot.is_law_enforcer, is_cop_veh,
+      );
+      car_ctrl_update_car_count(
+        &sim.car_ctrl, c.created_by, slot.is_law_enforcer or is_cop_veh, true,
+      );
+    }
+    None() { }
+  }
+  ws_free_vehicle_slot(&sim, idx);
+}
+
+fn ws_release_occupant(&sim: &WorldSim, &occ: &CarOccupant) {
+  if occ.handle < +0 { return; }
+  let slot = control_ped_pool_slot(&sim.ped_pool, occ.handle);
+  if slot < +0 { return; }
+  let maybe = control_ped_pool_get(&sim.ped_pool, occ.handle);
+  match maybe {
+    Some(o) {
+      if o.ped_type == PEDTYPE_COP {
+        ws_wanted_remove_cop(&sim, occ.handle);
+      }
+      population_runtime_count_ped_removed(&sim.population, o.ped_type, true);
+    }
+    None() { }
+  }
+  control_ped_pool_release(&sim.ped_pool, occ.handle);
+  ws_clear_ped_aux_slot(&sim, slot);
+}
+
+fn ws_release_all_vehicle_occupants(&sim: &WorldSim, slot_index: N32) {
+  let slot = sim.vehicle_slots.get(slot_index).assume();
+  match slot.ctrl {
+    Some(c) {
+      if c.has_driver and c.driver.handle >= +0 { ws_release_occupant(&sim, &c.driver); }
+      let pi = 0;
+      while pi < c.passengers.len() {
+        let po = c.passengers.get(pi).assume();
+        if po.handle >= +0 { ws_release_occupant(&sim, &po); }
+        pi += 1;
+      }
+    }
+    None() { }
+  }
+}
+
+fn ws_ground_z_at(
+  &cdb: &CollisionDB, &cw: &CollisionWorld, x: F32, y: F32, near_z: F32,
+) -> Option[F32] {
+  let (found, gz) = collision_world_find_ground_z_for_3d_coord(
+    &cdb, &cw, x, y, near_z + 50.0,
+  );
+  if found { Some(gz) } else { None() }
+}
+
+fn ws_ped_clearance_ok(
+  &sim: &WorldSim, pos: Vec3, &ctx: &WorldSimCtx,
+) -> Bool {
+  let r = 0.8;
+  let pdx = pos.x - ctx.player.pos.x;
+  let pdy = pos.y - ctx.player.pos.y;
+  if pdx * pdx + pdy * pdy < (r + 0.5) * (r + 0.5) { return false; }
+  let slotn = sim.ped_pool.peds.entries.len();
+  let i: N32 = 0;
+  while i < slotn {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let p = sim.ped_pool.peds.entries.get(i).assume();
+      let pp = ped_pos(&p);
+      let dx = pos.x - pp.x;
+      let dy = pos.y - pp.y;
+      if dx * dx + dy * dy < (r + 0.5) * (r + 0.5) { return false; }
+    }
+    i += 1;
+  }
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let vs = sim.vehicle_slots.get(vi).assume();
+    if vs.used {
+      match vs.ctrl {
+        Some(c) {
+          let dx = pos.x - c.pos.x;
+          let dy = pos.y - c.pos.y;
+          let lim = r + c.bounding_radius;
+          if dx * dx + dy * dy < lim * lim { return false; }
+        }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+  true
+}
+
+fn ws_find_ped_spawn_pos(
+  &paths: &PathFindState,
+  &rng: &PedRng,
+  player_pos: Vec3,
+  min_dist: F32, max_dist: F32,
+  &sim: &WorldSim,
+  &ctx: &WorldSimCtx,
+  &cdb: &CollisionDB, &cw: &CollisionWorld,
+) -> Option[(Vec3, N32)] {
+  let first = paths.num_car_path_nodes;
+  let last = paths.num_path_nodes;
+  let count = last - first;
+  if count <= +0 { return None(); }
+  let attempts = 96;
+  let i = 0;
+  while i < attempts {
+    let node_i = first + (ped_rng_next(&rng) % (count as N32)) as I32;
+    if node_i < +0 or node_i >= last { i += 1; continue; }
+    let n1 = paths.path_nodes.get(node_i as N32).assume();
+    if n1.num_links == 0 { i += 1; continue; }
+    let link_idx = (ped_rng_next(&rng) % (n1.num_links as N32)) as I32;
+    let node_j = path_find_connected_node(&paths, link_idx + n1.first_link);
+    if node_j < +0 or node_j >= last { i += 1; continue; }
+    let n2 = paths.path_nodes.get(node_j as N32).assume();
+    let p1 = path_node_get_position(&n1);
+    let p2 = path_node_get_position(&n2);
+    let dx = p2.x - p1.x;
+    let dy = p2.y - p1.y;
+    let fx = p1.x - player_pos.x;
+    let fy = p1.y - player_pos.y;
+    let a = dx * dx + dy * dy;
+    if a <= 0.0001 { i += 1; continue; }
+    let rdist = min_dist + ped_rng_range_f32(&rng, 0.0, max_dist - min_dist);
+    let b = 2.0 * (fx * dx + fy * dy);
+    let c = fx * fx + fy * fy - rdist * rdist;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 { i += 1; continue; }
+    let sq = disc.sqrt();
+    let t1 = (0.0 - b - sq) / (2.0 * a);
+    let t2 = (0.0 - b + sq) / (2.0 * a);
+    let mut_t = t1;
+    if mut_t < 0.0 or mut_t > 1.0 { mut_t = t2; }
+    if mut_t < 0.0 or mut_t > 1.0 { i += 1; continue; }
+    let x = p1.x + dx * mut_t;
+    let y = p1.y + dy * mut_t;
+    let rnd = ped_rng_next(&rng);
+    let (wx, wy) = path_find_take_width_into_account_for_coors(&n1, &n2, rnd, x, y);
+    // Ground + vertical clearance.
+    let g_opt = ws_ground_z_at(&cdb, &cw, wx, wy, player_pos.z);
+    match g_opt {
+      Some(gz) {
+        let z = gz + 0.7;
+        let pos = vec3(wx, wy, z);
+        if !ws_ped_clearance_ok(&sim, pos, &ctx) {
+          population_runtime_record_rejection(&sim.population, POP_REJECT_CLEARANCE);
+          i += 1; continue;
+        }
+        if !population_runtime_point_in_streamed_sector(&sim.population, pos) {
+          population_runtime_record_rejection(&sim.population, POP_REJECT_UNSTREAMED);
+          i += 1; continue;
+        }
+        let head = collision_world_line(
+          &cdb, &cw, vec3(wx, wy, z + 0.1), vec3(wx, wy, z + 1.7),
+        );
+        if head.hit and head.distance < 1.5 {
+          population_runtime_record_rejection(&sim.population, POP_REJECT_CLEARANCE);
+          i += 1; continue;
+        }
+        return Some((pos, node_i as N32));
+      }
+      None() { population_runtime_record_rejection(&sim.population, POP_REJECT_GROUND); }
+    }
+    i += 1;
+  }
+  None()
+}
+
+fn ws_objective_target_from_ctx(&ctx: &WorldSimCtx) -> ObjectiveTarget {
+  let t = objective_target_empty();
+  t.valid = true;
+  t.pos = ctx.player.pos;
+  t.state = ctx.player.ped_state;
+  t.ped_type = 0; // PEDTYPE_PLAYER1
+  t.move_state = PEDMOVE_STILL;
+  t.in_vehicle = ctx.player.in_vehicle;
+  t.vehicle = ctx.player.vehicle_handle;
+  t.vehicle_pos = ctx.player.vehicle_speed; // overwritten below if vehicle
+  if ctx.player.in_vehicle {
+    // vehicle pos isn't separately stored in player ctx; use pos as fallback
+    t.vehicle_pos = ctx.player.pos;
+  }
+  t.is_player = true;
+  t.is_dying_or_dead = ctx.player.ped_dying_or_dead;
+  t.weapon_is_melee = ctx.player.ped_weapon_type == 0 or ctx.player.ped_weapon_type == 5
+    or ctx.player.ped_weapon_type == 7;
+  t.look_target = -1;
+  t.threat_entity = -1;
+  t.heading = ctx.player.heading;
+  t.health = 100.0;
+  t
+}
+
+fn ws_ped_objective_target_for_player(
+  &ctx: &WorldSimCtx, &target_player: &ObjectiveTarget, &p: &Ped,
+) -> ObjectiveTarget {
+  let t = target_player;
+  if p.ped_in_objective >= +0 and p.ped_in_objective != +0 {
+    // Unknown entity fallback: use player target snapshot; nearby peds were
+    // installed into pg2.near_peds and are enough for most objectives.
+  }
+  t
+}
+
+
+fn ws_populate_near_peds(&sim: &WorldSim) {
+  // Build near-ped snapshot lists for every active on-foot ped from the
+  // shared pool (used by ScanForThreats/CopAI/civilian reaction trees).
+  let slotn = sim.ped_pool.peds.entries.len();
+  let i: N32 = 0;
+  while i < slotn {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let p = sim.ped_pool.peds.entries.get(i).assume();
+      let ph = ws_ped_handle_for_slot(&sim, i);
+      let near: Array[#revc::peds::ped::PedNearInfo] = Array::empty;
+      let ppos = ped_pos(&p);
+      let j: N32 = 0;
+      while j < slotn {
+        if j != i and !sim.ped_pool.peds.is_free.get(j).assume() {
+          let other = sim.ped_pool.peds.entries.get(j).assume();
+          let opos = ped_pos(&other);
+          let dx = opos.x - ppos.x;
+          let dy = opos.y - ppos.y;
+          if dx * dx + dy * dy < 20.0 * 20.0 {
+            let oh = ws_ped_handle_for_slot(&sim, j);
+            near.push_back(ped_near_info_from_ped(&other, oh));
+          }
+        }
+        j += 1;
+      }
+      p.pg2.near_peds = near;
+      sim.ped_pool.peds.entries.at(i).assume().* = p;
+      let _ = ph;
+    }
+    i += 1;
+  }
+}
+
+fn ws_build_threat_input(&sim: &WorldSim, self_handle: I32, &ctx: &WorldSimCtx) -> PedThreatInput {
+  let ti = ped_threat_input_empty();
+  ti.frame_counter = ctx.frame_counter;
+  ti.self_handle = self_handle;
+  // Vehicles/drivers nearby.
+  let vehicles: Array[PedThreatVehicle] = Array::empty;
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() and vehicles.len() < 6 {
+    let vs = sim.vehicle_slots.get(vi).assume();
+    if vs.used {
+      match vs.ctrl {
+        Some(c) {
+          if c.has_driver and c.driver.handle >= +0 {
+            match control_ped_pool_get_ped(&sim.ped_pool, c.driver.handle) {
+              Some(dp) {
+                let tv = #revc::peds::ped_ai::ped_threat_vehicle_empty();
+                tv.vehicle_pos = c.pos;
+                tv.driver = c.driver.handle;
+                tv.driver_pos = ped_pos(&dp);
+                tv.driver_ped_type = dp.ped_type;
+                tv.driver_health = dp.health;
+                tv.driver_line_ok = true;
+                vehicles.push_back(tv);
+              }
+              None() { }
+            }
+          }
+        }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+  ti.nearby_vehicles = vehicles;
+  // First dead ped as event.
+  let slotn = sim.ped_pool.peds.entries.len();
+  let i: N32 = 0;
+  while i < slotn and ti.dead_ped < +0 {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let p = sim.ped_pool.peds.entries.get(i).assume();
+      if p.pg1.ped_state == PED_DEAD {
+        ti.dead_ped = ws_ped_handle_for_slot(&sim, i);
+        ti.dead_ped_type = p.ped_type;
+        ti.dead_ped_pos = ped_pos(&p);
+      }
+    }
+    i += 1;
+  }
+  ti
+}
+
+fn ws_spawn_one_ped(
+  &sim: &WorldSim,
+  ped_type: N32, model: I32, pos: Vec3,
+  &ctx: &WorldSimCtx,
+  &paths: &PathFindState,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB,
+  &carflags: &Array[Bool],
+) -> I32 {
+  let seed = sim.next_ped_seed;
+  sim.next_ped_seed += 1;
+  match population_add_ped(
+    &sim.population.pop, ped_type, model as N32, pos, +0, seed,
+    &types, &gangs, &weapons, &carflags, &sim.ped_rng,
+  ) {
+    Some(p) {
+      p.char_created_by = 1; // RANDOM_CHAR
+      p.pg0.fade_out = false;
+      ped_set_uses_collision(&p, true);
+      let dir = (ped_rng_next(&sim.ped_rng) & 7) as I32;
+      let ok_w = ped_set_wander_path_with_paths(
+        &p, dir, &sim.ped_rng, &paths, ctx.time_ms, true,
+      );
+      if !ok_w { ped_set_idle(&p, ctx.time_ms, &sim.ped_rng); }
+      let h = control_ped_pool_add_on_foot(&sim.ped_pool, p);
+      if h < +0 {
+        population_runtime_record_rejection(&sim.population, POP_REJECT_POOL_FULL);
+        return -1;
+      }
+      let slot = control_ped_pool_slot(&sim.ped_pool, h);
+      if slot >= +0 {
+        let pcur = match control_ped_pool_get_ped(&sim.ped_pool, h) {
+          Some(x) { x } None() { p }
+        };
+        ws_ped_slot_aux_reset(&sim, slot as N32, h, &pcur, ctx.time_ms, -1);
+      }
+      population_runtime_count_ped_added(&sim.population, p.ped_type, false);
+      let _ = p.ped_type;
+      return h;
+    }
+    None() { -1 }
+  }
+}
+
+fn ws_attach_occupant(
+  &sim: &WorldSim,
+  &ctrl: &ControlVehicle,
+  seat: I32, is_driver: Bool,
+  car_model: I32, is_law: Bool, is_taxi: Bool,
+  &ctx: &WorldSimCtx,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB,
+  &carflags: &Array[Bool],
+) -> I32 {
+  let is_vice_model = car_model == sim.car_ids.vicechee and is_law;
+  let is_restrict = seat >= +0;
+  let res = population_add_ped_in_car(
+    &sim.population.pop, car_model, is_driver, is_law, is_taxi,
+    0, is_restrict, ctx.zone.ped_group, ctx.rain,
+    sim.car_ctrl.miami_vice_cycle, sim.next_ped_seed,
+    &types, &gangs, &meta, &weapons, &carflags, &sim.ped_rng,
+  );
+  sim.next_ped_seed += 1;
+  if !res.found { return -1; }
+  let model_idx = res.ped.physical.entity.model_index;
+  let ped_type = res.ped.ped_type;
+  let h = control_ped_pool_attach_occupant(
+    &sim.ped_pool, res.ped, ctrl.handle, seat, false,
+  );
+  if h < +0 {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_POOL_FULL);
+    return -1;
+  }
+  let occ = car_occupant_new(h);
+  occ.vehicle_handle = ctrl.handle;
+  occ.seat = seat;
+  occ.in_vehicle = true;
+  occ.ped_state = PED_DRIVING;
+  occ.ped_type = ped_type;
+  occ.model_index = model_idx;
+  occ.render_ped_in_car = ctrl.model_index != MI_BUS;
+  occ.miami_vice_cop = is_vice_model;
+  if is_driver {
+    ctrl.driver = occ;
+    ctrl.has_driver = true;
+  } else {
+    let s = seat as N32;
+    while ctrl.passengers.len() <= s {
+      ctrl.passengers.push_back(car_occupant_new(-1));
+    }
+    ctrl.passengers.at(s).assume().* = occ;
+    ctrl.num_passengers += 1;
+  }
+  control_ped_pool_update(&sim.ped_pool, &occ);
+  let slot = control_ped_pool_slot(&sim.ped_pool, h);
+  if slot >= +0 {
+    let pcur = match control_ped_pool_get_ped(&sim.ped_pool, h) {
+      Some(x) { x } None() { res.ped }
+    };
+    ws_ped_slot_aux_reset(&sim, slot as N32, h, &pcur, ctx.time_ms, ctrl.handle);
+  }
+  population_runtime_count_ped_added(&sim.population, ped_type, true);
+  h
+}
+
+fn ws_add_vehicle_from_request(
+  &sim: &WorldSim,
+  req: CarTrafficSpawnRequest,
+  source: N32,
+  attach_occupants: Bool,
+  generator_index: I32,
+  &ctx: &WorldSimCtx,
+  &models: &Array[WorldSimVehicleModel],
+  &handling: &HandlingDB,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB,
+  &carflags: &Array[Bool],
+) -> I32 {
+  let model_opt = ws_model_find(&models, req.model_index);
+  let model = match model_opt { Some(m) { m } None() { return -1; } };
+  let h_opt = ws_handling_for_model(&models, &handling, req.model_index);
+  let h = match h_opt { Some(x) { x } None() { return -1; } };
+  let slot_i = ws_alloc_vehicle_slot(&sim);
+  if slot_i < +0 {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_POOL_FULL);
+    return -1;
+  }
+  let s = slot_i as N32;
+  let handle = sim.vehicle_slots.get(s).assume().handle;
+  let created_by = req.created_by;
+  let veh_type = if model.is_boat { VEHICLE_TYPE_BOAT }
+    else { if model.is_bike { VEHICLE_TYPE_BIKE } else { VEHICLE_TYPE_CAR } };
+  let appearance = if model.is_boat { VEHICLE_APPEARANCE_BOAT }
+    else { if model.is_bike { VEHICLE_APPEARANCE_BIKE } else { VEHICLE_APPEARANCE_CAR } };
+  let a = automobile_new(&h, req.model_index as N32, req.pos, req.heading, created_by);
+  a.vehicle.pos = req.pos;
+  a.vehicle.heading = req.heading;
+  a.vehicle.matrix = Mat4({ right: req.right, forward: req.forward, up: req.up, pos: req.pos });
+  a.vehicle.velocity = req.move_speed;
+  a.vehicle.speed = vec3_dot(req.move_speed, req.forward);
+  a.vehicle.status = req.status;
+  a.vehicle.created_by = created_by;
+  a.vehicle.vehicle_created_by = created_by;
+  a.vehicle.veh_type = veh_type;
+  a.vehicle.is_law_enforcer = req.is_law_enforcer;
+  a.vehicle.is_ambulance_on_duty = model.is_ambulance;
+  a.vehicle.is_fire_truck_on_duty = model.is_fire_truck;
+  a.vehicle.is_van = model.is_van;
+  a.vehicle.is_bus = model.is_van and false;
+  a.vehicle.fade_out = false;
+  a.vehicle.extended_range = model.is_boat;
+  let c = #revc::control::car_ctrl::control_vehicle_new(
+    handle, req.model_index, created_by, req.pos, ctx.time_ms,
+  );
+  c.status = req.status;
+  c.forward = req.forward;
+  c.right = req.right;
+  c.up = req.up;
+  c.move_speed = req.move_speed;
+  c.bbox_min = model.bbox_min;
+  c.bbox_max = model.bbox_max;
+  c.bounding_radius = model.col_radius;
+  c.appearance = appearance;
+  c.veh_type = veh_type;
+  c.random_seed = req.random_seed;
+  c.route_seed = req.route_seed;
+  c.max_velocity = if h.transmission.max_velocity > 0.0 {
+    h.transmission.max_velocity
+  } else { 0.5 };
+  c.max_passengers = if model.max_passengers > 0 { model.max_passengers } else { 1 };
+  c.is_law_enforcer = req.is_law_enforcer;
+  c.is_ambulance_on_duty = model.is_ambulance;
+  c.is_firetruck_on_duty = model.is_fire_truck;
+  c.siren_or_alarm = req.siren_or_alarm;
+  c.engine_on = created_by == RANDOM_VEHICLE;
+  c.uses_collision = true;
+  c.can_be_deleted = true;
+  c.is_locked = false;
+  c.autopilot = req.autopilot;
+  c.occupants_have_been_generated = false;
+  if attach_occupants {
+    let _ = ws_attach_occupant(
+      &sim, &c, -1, true, req.model_index, req.is_law_enforcer, model.is_taxi,
+      &ctx, &types, &gangs, &meta, &weapons, &carflags,
+    );
+    // Additional occupants handled below by the model-specific dispatcher
+    // (rewritten after driver attach to keep one shared pool path).
+  }
+  // Remaining occupants (driver was attached above; special vehicle roles get
+  // their full crew here, civilian cars roll passenger probability).
+  if attach_occupants {
+    ws_attach_remaining_occupants(
+      &sim, &c, &model, req.model_index, &ctx, &types, &gangs, &meta,
+      &weapons, &carflags,
+    );
+  }
+  // Write back slot.
+  let mut_sl = sim.vehicle_slots.get(s).assume();
+  mut_sl.model_index = req.model_index;
+  mut_sl.source = source;
+  mut_sl.is_cop = req.is_cop;
+  mut_sl.is_law_enforcer = req.is_law_enforcer;
+  mut_sl.is_ambulance = model.is_ambulance;
+  mut_sl.is_firetruck = model.is_fire_truck;
+  mut_sl.extended_range = model.is_boat;
+  mut_sl.sector_id = world_sector_index(req.pos.x, req.pos.y);
+  mut_sl.spawn_time_ms = ctx.time_ms;
+  mut_sl.generator_index = generator_index;
+  mut_sl.auto = Some(a);
+  mut_sl.ctrl = Some(c);
+  sim.vehicle_slots.at(s).assume().* = mut_sl;
+  population_runtime_count_vehicle_added(
+    &sim.population, created_by, req.is_law_enforcer, req.is_cop,
+  );
+  if source != WS_VEHICLE_SOURCE_PARKED {  }
+  else {  }
+  car_ctrl_update_car_count(
+    &sim.car_ctrl, created_by, req.is_law_enforcer or req.is_cop, false,
+  );
+  let _ = req.model_index;
+  handle
+}
+
+fn ws_attach_remaining_occupants(
+  &sim: &WorldSim,
+  &ctrl: &ControlVehicle,
+  &model: &WorldSimVehicleModel,
+  car_model: I32,
+  &ctx: &WorldSimCtx,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB,
+  &carflags: &Array[Bool],
+) {
+  let max_p = model.max_passengers;
+  if model.is_fire_truck {
+    if max_p >= 1 {
+      let _ = ws_attach_occupant(&sim, &ctrl, +0, false, car_model, false, false, &ctx, &types, &gangs, &meta, &weapons, &carflags);
+    }
+    return;
+  }
+  if model.is_ambulance {
+    if max_p >= 1 {
+      let _ = ws_attach_occupant(&sim, &ctrl, +1, false, car_model, false, false, &ctx, &types, &gangs, &meta, &weapons, &carflags);
+    }
+    return;
+  }
+  let is_cop_vehicle = model.is_law_enforcer;
+  if is_cop_vehicle or car_model == sim.car_ids.predator {
+    if car_model == sim.car_ids.fbi_ranch or car_model == sim.car_ids.enforcer {
+      let i: I32 = +0;
+      while i < +3 and i < (max_p as I32) {
+        let _ = ws_attach_occupant(&sim, &ctrl, i, false, car_model, true, false, &ctx, &types, &gangs, &meta, &weapons, &carflags);
+        i += +1;
+      }
+    } else { if car_model == sim.car_ids.police or car_model == sim.car_ids.rhino
+      or car_model == sim.car_ids.barracks {
+      if sim.wanted_level > 1 and max_p >= 1 {
+        let _ = ws_attach_occupant(&sim, &ctrl, +0, false, car_model, true, false, &ctx, &types, &gangs, &meta, &weapons, &carflags);
+      }
+    } else { if car_model == sim.car_ids.vicechee {
+      if max_p >= 1 {
+        let _ = ws_attach_occupant(&sim, &ctrl, +0, false, car_model, true, false, &ctx, &types, &gangs, &meta, &weapons, &carflags);
+      }
+      if ctrl.has_driver { ctrl.driver.miami_vice_cop = true; }
+      if ctrl.passengers.len() > 0 {
+        let p0 = ctrl.passengers.get(0).assume();
+        if p0.handle >= +0 { p0.miami_vice_cop = true; ctrl.passengers.at(0).assume().* = p0; }
+      }
+      ctrl.miami_vice_cop_count += 2;
+      sim.car_ctrl.miami_vice_cycle = (sim.car_ctrl.miami_vice_cycle + +1) % +4;
+      sim.car_ctrl.last_time_miami_vice_generated = ctx.time_ms;
+    }}}
+    return;
+  }
+  if max_p > 0 {
+    let seed_pass = (sim.traffic_rand.seed as I32)
+      + (ctx.frame_counter as I32) * +97 + +17;
+    let local_rand = ws_rand_fresh(seed_pass as N32);
+    let max_pass = if max_p > 8 { 8 } else { max_p };
+    let i: N32 = 0;
+    while i < max_pass {
+      let r = general_rand_range_f32(&local_rand, 0.0, 1.0);
+      if r < sim.config.pop.passenger_probability {
+        let seat = i as I32;
+        if !(model.is_taxi and seat == +0) {
+          let _ = ws_attach_occupant(
+            &sim, &ctrl, seat, false, car_model, false, model.is_taxi,
+            &ctx, &types, &gangs, &meta, &weapons, &carflags,
+          );
+        }
+      }
+      i += 1;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ped / vehicle ticking
+// ---------------------------------------------------------------------------
+
+fn ws_build_car_world(&sim: &WorldSim, &ctx: &WorldSimCtx) -> CarCtrlWorld {
+  let world = car_ctrl_world_new();
+  world.time_ms = ctx.time_ms;
+  world.prev_time_ms = if ctx.time_ms >= ctx.time_step_ms as N32 {
+    ctx.time_ms - ctx.time_step_ms as N32
+  } else { 0 };
+  world.frame_counter = ctx.frame_counter;
+  world.time_step = ctx.time_step;
+  world.time_step_ms = ctx.time_step_ms;
+  world.wind = ctx.wind;
+  world.green_lights_cheat = sim.config.pop.green_lights_cheat
+    or ctx.wind_green_cheat_override;
+  world.player_pos = ctx.player.pos;
+  world.player_speed = ctx.player.move_speed;
+  world.player_heading = ctx.player.heading;
+  let pfwd = vec3(0.0 - sin_f32(ctx.player.heading), cos_f32(ctx.player.heading), 0.0);
+  let pright = vec3(cos_f32(ctx.player.heading), sin_f32(ctx.player.heading), 0.0);
+  world.player_forward = pfwd;
+  world.player_entity_forward = pfwd;
+  world.player_ped_forward = pfwd;
+  world.player_ped_move_speed = ctx.player.move_speed;
+  world.player_ped_moving_speed = vec3_length(ctx.player.move_speed);
+  world.player_ped_is_looking = ctx.player.ped_looking;
+  world.player_ped_look_timer = ctx.player.ped_look_timer;
+  world.player_ped_weapon_type = ctx.player.ped_weapon_type;
+  world.player_ped_in_control = ctx.player.ped_in_control;
+  world.player_ped_heading_rate = ctx.player.ped_heading_rate;
+  world.player_ped_is_in_vehicle = ctx.player.in_vehicle;
+  world.player_wanted_level = sim.wanted_level;
+  world.player_ignored_by_everyone = ctx.player_ignored_by_everyone;
+  world.player_ignored_by_cops = ctx.player_ignored_by_cops;
+  world.player_vehicle = ctx.player.vehicle_handle;
+  world.player_vehicle_model = ctx.player.vehicle_model;
+  world.player_vehicle_status = STATUS_SIMPLE;
+  world.player_vehicle_appearance = if ctx.player.vehicle_is_bike {
+    VEHICLE_APPEARANCE_BIKE
+  } else { VEHICLE_APPEARANCE_CAR };
+  world.player_vehicle_speed = ctx.player.vehicle_speed;
+  world.player_vehicle_forward = ctx.player.vehicle_forward;
+  world.player_vehicle_right = ctx.player.vehicle_right;
+  world.player_vehicle_up = ctx.player.vehicle_up;
+  world.player_vehicle_bbox_max = ctx.player.vehicle_bbox_max;
+  world.player_vehicle_is_bike = ctx.player.vehicle_is_bike;
+  world.player_vehicle_upside_down = ctx.player.vehicle_upside_down;
+  world.no_police = ctx.no_police;
+  world.police_abandon_cars = ctx.no_police_zone;
+  world.inside_interior = ctx.interior;
+  world.player_ped_pos = ctx.player.pos;
+  world.player_ped_objective_kill_char_any_means = false;
+  world.use_weaving = true;
+  // Vehicle neighbors.
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) { world.vehicles.push_back(car_neighbor_from_vehicle(&c)); }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+  if ctx.player.in_vehicle and ctx.player.vehicle_handle >= +0 {
+    let pn = CarNeighbor({
+      handle: ctx.player.vehicle_handle,
+      model_index: ctx.player.vehicle_model,
+      status: STATUS_SIMPLE,
+      created_by: 0,
+      pos: ctx.player.pos,
+      forward: ctx.player.vehicle_forward,
+      move_speed: ctx.player.vehicle_speed,
+      bbox_max: ctx.player.vehicle_bbox_max,
+      bbox_min: vec3(0.0 - ctx.player.vehicle_bbox_max.x,
+        0.0 - ctx.player.vehicle_bbox_max.y, 0.0),
+      bounding_radius: ctx.player.vehicle_bbox_max.x,
+      driving_style: 0,
+      time_to_start_mission: ctx.time_ms,
+      is_bike: ctx.player.vehicle_is_bike,
+      uses_collision: true,
+      is_law_enforcer: ctx.player.vehicle_is_law_enforcer,
+      is_ambulance_on_duty: false,
+      is_firetruck_on_duty: false,
+      part_of_convoy: false,
+    });
+    world.vehicles.push_back(pn);
+  }
+  // Ped neighbors (on foot).
+  let pi = 0;
+  while pi < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(pi).assume() {
+      let p = sim.ped_pool.peds.entries.get(pi).assume();
+      if !p.in_vehicle {
+        let pos = ped_pos(&p);
+        let pn = CarPedNeighbor({
+          handle: ws_ped_handle_for_slot(&sim, pi),
+          pos,
+          forward: ped_forward(&p),
+          move_speed: p.physical.move_speed,
+          uses_collision: p.physical.entity.uses_collision,
+          ped_state: p.pg1.ped_state,
+          created_by: p.char_created_by,
+          is_player: false,
+          moving_speed: vec3_length_2d(p.physical.move_speed),
+          heading_rate: p.pg1.heading_rate,
+          is_looking: p.is_looking,
+          look_timer: p.pg2.look_timer,
+          weapon_type: p.pg2.weapons.weapon_type,
+        });
+        world.peds.push_back(pn);
+      }
+    }
+    pi += 1;
+  }
+  if !ctx.player.in_vehicle {
+    let pn = CarPedNeighbor({
+      handle: +0, pos: ctx.player.pos, forward: pfwd,
+      move_speed: ctx.player.move_speed, uses_collision: true,
+      ped_state: ctx.player.ped_state, created_by: 0, is_player: true,
+      moving_speed: vec3_length_2d(ctx.player.move_speed),
+      heading_rate: ctx.player.ped_heading_rate,
+      is_looking: ctx.player.ped_looking,
+      look_timer: ctx.player.ped_look_timer,
+      weapon_type: ctx.player.ped_weapon_type,
+    });
+    world.peds.push_back(pn);
+  }
+  world
+}
+
+fn ws_sync_ctrl_from_auto(&ctrl: &ControlVehicle, &auto: &Automobile) {
+  ctrl.pos = auto.vehicle.pos;
+  ctrl.forward = auto.vehicle.matrix.forward;
+  ctrl.right = auto.vehicle.matrix.right;
+  ctrl.up = auto.vehicle.matrix.up;
+  ctrl.move_speed = auto.vehicle.velocity;
+  ctrl.status = auto.vehicle.status;
+  ctrl.steer_angle = auto.vehicle.steer_angle;
+  ctrl.gas_pedal = auto.vehicle.gas_pedal;
+  ctrl.brake_pedal = auto.vehicle.brake_pedal;
+  ctrl.handbrake_on = auto.vehicle.handbrake_on;
+}
+
+fn ws_sync_auto_from_ctrl(&auto: &Automobile, &ctrl: &ControlVehicle) {
+  auto.vehicle.pos = ctrl.pos;
+  auto.vehicle.matrix = Mat4({
+    right: ctrl.right, forward: ctrl.forward, up: ctrl.up, pos: ctrl.pos,
+  });
+  auto.vehicle.heading = atan2_f32(0.0 - ctrl.forward.x, ctrl.forward.y);
+  auto.vehicle.velocity = ctrl.move_speed;
+  auto.vehicle.speed = vec3_dot(ctrl.move_speed, ctrl.forward);
+  auto.vehicle.status = ctrl.status;
+}
+
+fn ws_place_ped(
+  &p: &Ped, x: F32, y: F32, z: F32, angle: F32,
+) {
+  // Force scalar arguments before overwriting the shared matrix record.
+  // Storing lazy projections of the old matrix's pos field into its own
+  // replacement would create self-referential thunks.
+  if x >= -1.0e30 and x <= 1.0e30
+    and y >= -1.0e30 and y <= 1.0e30
+    and z >= -1.0e30 and z <= 1.0e30
+    and angle >= -1.0e30 and angle <= 1.0e30 {
+    let r = mat4_set_rotate_z(angle);
+    p.physical.entity.placeable.matrix = Mat4({
+      right: r.right, forward: r.forward, up: r.up,
+      pos: vec3(x, y, z),
+    });
+  } else {
+    let r = mat4_set_rotate_z(angle);
+    p.physical.entity.placeable.matrix = Mat4({
+      right: r.right, forward: r.forward, up: r.up,
+      pos: vec3(x, y, z),
+    });
+  }
+}
+
+fn ws_note_vehicle_reject(&sim: &WorldSim, code: N32) {
+  if code < sim.vehicle_reject_counts.len() {
+    let n = sim.vehicle_reject_counts.get(code).assume();
+    let next = n + 1;
+    if next >= 0 {
+      sim.vehicle_reject_counts.at(code).assume().* = next;
+    } else {
+      sim.vehicle_reject_counts.at(code).assume().* = next;
+    }
+  }
+}
+
+fn ws_vehicle_reject_count(&sim: &WorldSim, code: N32) -> N32 {
+  if code < sim.vehicle_reject_counts.len() {
+    sim.vehicle_reject_counts.get(code).assume()
+  } else { 0 }
+}
+
+fn ws_rand_fresh(seed_in: N32) -> GeneralRand {
+  let r = general_rand_new();
+  let seed = seed_in;
+  if seed >= 0 { general_rand_seed(&r, seed as I32); }
+  else { general_rand_seed(&r, seed as I32); }
+  r
+}
+
+fn ws_step_peds(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &paths: &PathFindState, &types: &PedTypeTable,
+  &weapons: &WeaponDB, &cdb: &CollisionDB, &cw: &CollisionWorld,
+) {
+  ws_populate_near_peds(&sim);
+  let wc = ped_wander_context_new(&paths, ctx.time_ms, true, ctx.frame_counter, true);
+  let wopt: Option[PedWanderContext] = Some(wc);
+  let ik_opt: Option[PedIKFrame] = None();
+  let empty_clump = anim_blend_clump_data_new();
+  let target_player = ws_objective_target_from_ctx(&ctx);
+  let slotn = sim.ped_pool.peds.entries.len();
+  let i: N32 = 0;
+  while i < slotn {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let handle = ws_ped_handle_for_slot(&sim, i);
+      let mut_aux = sim.ped_aux.get(i).assume();
+      if mut_aux.handle != handle {
+        ws_clear_ped_aux_slot(&sim, i as I32);
+        mut_aux = sim.ped_aux.get(i).assume();
+      }
+      let mut_p = sim.ped_pool.peds.entries.get(i).assume();
+      if mut_p.in_vehicle {
+        i += 1; continue;
+      }
+      // Death transition & skip AI when dead.
+      if mut_p.health <= 0.0 and !ped_dying_or_dead(&mut_p) {
+        let _ = ped_set_die(&mut_p, 0xFFFFFFFF, 4.0, 0.0, ctx.time_ms);
+      }
+      if mut_p.pg1.ped_state == PED_DIE
+        and ctx.time_ms > mut_p.pg2.bloody_footprint_or_death_time + 3000 {
+        ped_set_dead(&mut_p, ctx.time_ms);
+      }
+      if ped_dying_or_dead(&mut_p) {
+        sim.ped_pool.peds.entries.at(i).assume().* = mut_p;
+        i += 1; continue;
+      }
+      let role = mut_aux.role;
+      // Generic objective processing for all ped classes.
+      let ptarget = ws_ped_objective_target_for_player(&ctx, &target_player, &mut_p);
+      ped_process_objective_with_runtime(
+        &mut_p, ctx.time_ms, &ptarget, false, &target_player, &types,
+        &sim.ped_rng, &wopt, &ik_opt, &empty_clump,
+      );
+      if role == WS_ROLE_COP {
+        let cop = CopPed({
+          ped: mut_p,
+          cop_type: mut_aux.cop_type,
+          roadblock_veh: -1,
+          distance_to_target: 0.0,
+          is_in_pursuit: mut_aux.cop_in_pursuit,
+          is_disabled_cop: mut_aux.cop_disabled,
+          field_5fe: +1,
+          beating_suspect: mut_aux.cop_beating,
+          stop_and_shoot_disabled_zone: mut_aux.cop_stop_and_shoot_disabled_zone,
+          drags_player_from_car: mut_aux.cop_drags_from_car,
+          zone_disabled: mut_aux.cop_zone_disabled,
+          abseil_pos: mut_aux.cop_abseil_pos,
+          throws_spike_trap: mut_aux.cop_throws_spike_trap,
+          rope_entity: -1,
+          rope_id: 0,
+          hassle_timer: mut_aux.cop_hassle_timer,
+          field_61c: 0,
+          stinger: -1,
+          field_624: +0,
+          field_628: -1,
+        });
+        let ai = cop_ai_context_empty();
+        ai.no_police_zone = ctx.no_police_zone;
+        ai.player.player_handle = +0;
+        ai.player.player_pos = ctx.player.pos;
+        ai.player.player_state = ctx.player.ped_state;
+        ai.player.player_in_vehicle = ctx.player.in_vehicle;
+        ai.player.player_vehicle = ctx.player.vehicle_handle;
+        ai.player.player_vehicle_pos = ctx.player.pos;
+        ai.player.player_vehicle_speed = ctx.player.vehicle_speed;
+        ai.player.player_vehicle_is_car = !ctx.player.vehicle_is_bike;
+        ai.player.player_vehicle_is_law_enforcer = ctx.player.vehicle_is_law_enforcer;
+        ai.player.player_vehicle_alarm = false;
+        ai.player.player_entering_car = ctx.player.ped_entering_car;
+        ai.player.player_dying_or_dead = ctx.player.ped_dying_or_dead;
+        ai.player.player_is_dying = ctx.player.ped_is_dying;
+        ai.player.player_on_vehicle_surface = ctx.player.ped_on_vehicle_surface;
+        ai.player.player_move_speed = vec3_length_2d(ctx.player.move_speed);
+        ai.cop_vehicle_pos = ped_pos(&cop.ped);
+        ai.cop_vehicle_exists = false;
+        ai.cop_vehicle_is_law_enforcer = false;
+        ai.cop_vehicle_driver_handle = -1;
+        ai.cop_vehicle_driver_is_player = false;
+        ai.cop_vehicle_driver_is_cop = false;
+        ai.cop_vehicle_has_driver = false;
+        if cop.ped.my_vehicle >= +0 {
+          let vsi = ws_vehicle_slot_for_handle(&sim, cop.ped.my_vehicle);
+          if vsi >= +0 {
+            match sim.vehicle_slots.get(vsi as N32).assume().ctrl {
+              Some(vc) {
+                ai.cop_vehicle_pos = vc.pos;
+                ai.cop_vehicle_exists = true;
+                ai.cop_vehicle_is_law_enforcer = vc.is_law_enforcer;
+                ai.cop_vehicle_has_driver = vc.has_driver;
+                ai.cop_vehicle_driver_handle = vc.driver.handle;
+                ai.cop_vehicle_driver_is_cop = vc.has_driver
+                  and vc.driver.ped_type == PEDTYPE_COP;
+              }
+              None() { }
+            }
+          }
+        }
+        ai.frame_counter = ctx.frame_counter;
+        ai.time_step = ctx.time_step;
+        ai.line_of_sight_to_player = true;
+        ai.wander = Some(wc);
+        let _evict = cop_ped_process_control(
+          &cop, handle, &sim.wanted, &ai, ctx.time_ms, &sim.ped_rng, &weapons,
+        );
+        mut_p = cop.ped;
+        mut_aux.cop_type = cop.cop_type;
+        mut_aux.cop_in_pursuit = cop.is_in_pursuit;
+        mut_aux.cop_disabled = cop.is_disabled_cop;
+        mut_aux.cop_beating = cop.beating_suspect;
+        mut_aux.cop_stop_and_shoot_disabled_zone = cop.stop_and_shoot_disabled_zone;
+        mut_aux.cop_drags_from_car = cop.drags_player_from_car;
+        mut_aux.cop_zone_disabled = cop.zone_disabled;
+        mut_aux.cop_hassle_timer = cop.hassle_timer;
+        mut_aux.cop_throws_spike_trap = cop.throws_spike_trap;
+        mut_aux.cop_abseil_pos = cop.abseil_pos;
+      } else { if role == WS_ROLE_CIV {
+        let civ = CivilianPed({
+          ped: mut_p,
+          look_for_vacant_cars: mut_aux.civ_look_for_vacant,
+          look_for_vacant_cars_counter: mut_aux.civ_look_counter,
+          steal_car_even_if_someone_in_it: mut_aux.civ_steal_even_if_someone,
+          just_stole_a_car: mut_aux.civ_just_stole,
+          steal_wish_list: Array::empty,
+          attractor_unk: mut_aux.civ_attractor_unk,
+          attractor_cycle_state: mut_aux.civ_attractor_cycle,
+        });
+        let cctx = civilian_ai_context_empty();
+        cctx.threat_input = ws_build_threat_input(&sim, handle, &ctx);
+        cctx.player_wanted_cops = sim.wanted_level;
+        cctx.seek_target_pos = mut_p.pg1.seek_pos;
+        cctx.seek_target_move_state = PEDMOVE_STILL;
+        cctx.wander = Some(wc);
+        let _infect = civilian_process_control(
+          &civ, &cctx, ctx.time_ms, &types, &sim.ped_rng, &weapons,
+        );
+        mut_p = civ.ped;
+        mut_aux.civ_look_for_vacant = civ.look_for_vacant_cars;
+        mut_aux.civ_look_counter = civ.look_for_vacant_cars_counter;
+        mut_aux.civ_steal_even_if_someone = civ.steal_car_even_if_someone_in_it;
+        mut_aux.civ_just_stole = civ.just_stole_a_car;
+        mut_aux.civ_attractor_unk = civ.attractor_unk;
+        mut_aux.civ_attractor_cycle = civ.attractor_cycle_state;
+      } else { if role == WS_ROLE_EMERGENCY or role == WS_ROLE_FIREMAN {
+        let em = EmergencyPed({
+          ped: mut_p,
+          revived_ped: mut_aux.emergency_revived,
+          emergency_state: mut_aux.emergency_state,
+          attended_accident: mut_aux.emergency_attended_accident,
+          attended_fire: mut_aux.emergency_attended_fire,
+          started_cpr: mut_aux.emergency_started_cpr,
+          field_1360: mut_aux.emergency_field1360,
+        });
+        if role == WS_ROLE_FIREMAN {
+          let fctx = fire_context_empty();
+          fctx.wander = Some(wc);
+          emergency_fireman_ai(&em, &fctx, ctx.time_ms, &sim.ped_rng);
+        } else {
+          let mctx = medic_context_empty();
+          mctx.wander = Some(wc);
+          let victim = em.ped;
+          let _req = emergency_process_control(
+            &em, &mctx, &victim, ctx.time_ms, ctx.time_ms, &types, &sim.ped_rng,
+          );
+        }
+        mut_p = em.ped;
+        mut_aux.emergency_revived = em.revived_ped;
+        mut_aux.emergency_state = em.emergency_state;
+        mut_aux.emergency_attended_accident = em.attended_accident;
+        mut_aux.emergency_attended_fire = em.attended_fire;
+        mut_aux.emergency_started_cpr = em.started_cpr;
+        mut_aux.emergency_field1360 = em.field_1360;
+      }}}
+      // Ped state/movement update (reVC CPed::ProcessControl movement slice).
+      if mut_p.pg1.ped_state == PED_WANDER_PATH {
+        let _ = ped_wander_next_path(&mut_p, &sim.ped_rng, &wopt);
+      } else {
+        if mut_p.pg1.ped_state == PED_SEEK_POS
+          or mut_p.pg1.ped_state == PED_SEEK_ENTITY
+          or mut_p.pg1.ped_state == PED_FLEE_POS
+          or mut_p.pg1.ped_state == PED_FLEE_ENTITY {
+          let _ = ped_seek(&mut_p, None());
+        }
+      }
+      if mut_p.look_target >= +0 or mut_p.is_looking {
+        let _ = ped_turn_body(&mut_p);
+      }
+      ped_calculate_new_velocity(&mut_p, ctx.time_step);
+      let speed = if mut_p.move_state == PEDMOVE_SPRINT { SPRINT_SPEED }
+        else { if mut_p.move_state == PEDMOVE_RUN { RUN_SPEED }
+        else { if mut_p.move_state == PEDMOVE_WALK or mut_p.move_state == PEDMOVE_JOG {
+          WALK_SPEED
+        } else { 0.0 } } };
+      let fwd = ped_forward(&mut_p);
+      let vel = vec3_scale(fwd, speed);
+      mut_p.physical.move_speed = vel;
+      mut_p.pg1.moved = vel;
+      let old_pos = ped_pos(&mut_p);
+      let old_x = old_pos.x;
+      let old_y = old_pos.y;
+      let old_z = old_pos.z + 0.0;
+      let mut_nx = old_x;
+      let mut_ny = old_y;
+      if speed > 0.0 {
+        let step = vec3_scale(vel, ctx.time_step);
+        if vec3_length(step) > 0.0001 {
+          let nx = old_x + step.x;
+          let ny = old_y + step.y;
+          let hit = collision_world_line(
+            &cdb, &cw,
+            vec3(old_x, old_y, old_z + 0.8),
+            vec3(nx, ny, old_z + 0.8),
+          );
+          if !(hit.hit and hit.distance < vec3_length(step)) {
+            mut_nx = nx; mut_ny = ny;
+          }
+        }
+      }
+      // Recompute ground Z from a constant vertical probe each tick so the
+      // stored matrix pos is a fresh value instead of an unforced projection
+      // of the previous pos field (which would alias after in-place placement).
+      let mut_nz = old_z;
+      match collision_world_ground_z(&cdb, &cw, mut_nx, mut_ny, 50.0, 100.0) {
+        Some(gz) { mut_nz = gz + 0.7; }
+        None() { }
+      }
+      let cur_rot_snapshot = mut_p.pg1.rotation_cur;
+      if mut_nz > -100000.0 {
+        ws_place_ped(&mut_p, mut_nx, mut_ny, mut_nz, cur_rot_snapshot);
+      } else {
+        ws_place_ped(&mut_p, mut_nx, mut_ny, old_z, cur_rot_snapshot);
+      }
+      let on_screen = ws_is_on_screen(ctx.camera_pos, ctx.camera_forward, ped_pos(&mut_p));
+      mut_aux.on_screen = on_screen;
+      if mut_p.pg1.extended_range_timer != 0 {
+        // Keep timer from wander/state machinery; update stale on-screen grace
+        // opportunistically for cops/extended-range peds.
+      } else { if mut_p.ped_type == PEDTYPE_COP {
+        mut_p.pg1.extended_range_timer = ctx.time_ms + 10000;
+      } else { mut_p.pg1.extended_range_timer = ctx.time_ms + 4000; } }
+      sim.ped_pool.peds.entries.at(i).assume().* = mut_p;
+      sim.ped_aux.at(i).assume().* = mut_aux;
+    }
+    i += 1;
+  }
+}
+
+fn ws_step_vehicles(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &paths: &PathFindState, &handling: &HandlingDB,
+  &cdb: &CollisionDB, &cw: &CollisionWorld,
+  &models: &Array[WorldSimVehicleModel],
+) {
+  let world = ws_build_car_world(&sim, &ctx);
+  let actx = automobile_control_context_default();
+  actx.wet_roads = ws_local_clamp(ctx.rain, 0.0, 1.0);
+  let pad_dummy = pad_new();
+  let seed_veh = (sim.traffic_rand.seed as I32)
+    + (ctx.frame_counter as I32) * +131 + +31;
+  let local_rand = ws_rand_fresh(seed_veh as N32);
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      let has_auto = match sl.auto { Some(_) { true } None() { false } };
+      let has_ctrl = match sl.ctrl { Some(_) { true } None() { false } };
+      if has_auto and has_ctrl {
+        let mut_a = match sl.auto { Some(x) { x } None() { continue; } };
+        let mut_c = match sl.ctrl { Some(x) { x } None() { continue; } };
+        let h_opt = ws_handling_for_model(&models, &handling, sl.model_index);
+        match h_opt {
+          Some(h) {
+            if mut_c.status == STATUS_SIMPLE {
+              car_ai_update_car_ai(
+                &mut_c, &world, &paths, &sim.car_ctrl, &local_rand,
+                &sim.car_ids,
+              );
+              let ahead_pos = vec3_add(mut_c.pos, vec3_scale(mut_c.forward, 1.5));
+              let behind_pos = vec3_sub(mut_c.pos, vec3_scale(mut_c.forward, 1.5));
+              let ahead = match ws_ground_z_at(&cdb, &cw, ahead_pos.x, ahead_pos.y, mut_c.pos.z) {
+                Some(z) { z } None() { mut_c.pos.z + 0.5 }
+              };
+              let behind = match ws_ground_z_at(&cdb, &cw, behind_pos.x, behind_pos.y, mut_c.pos.z) {
+                Some(z) { z } None() { mut_c.pos.z + 0.5 }
+              };
+              car_ctrl_update_car_on_rails_with_ground(
+                &mut_c, &world, &paths, &local_rand, &sim.car_ids,
+                ahead, behind,
+              );
+              ws_sync_auto_from_ctrl(&mut_a, &mut_c);
+              automobile_process_control_ctx(
+                &mut_a, &h, &pad_dummy, &cdb, &cw, ctx.time_step, false, false, false, &actx,
+              );
+              ws_sync_ctrl_from_auto(&mut_c, &mut_a);
+            } else { if mut_c.status == STATUS_PHYSICS {
+              ws_sync_ctrl_from_auto(&mut_c, &mut_a);
+              car_ai_update_car_ai(
+                &mut_c, &world, &paths, &sim.car_ctrl, &local_rand,
+                &sim.car_ids,
+              );
+              car_ctrl_steer_ai_car_with_physics(
+                &mut_c, &world, &paths, &local_rand, &sim.car_ids,
+              );
+              mut_a.vehicle.steer_angle = mut_c.steer_angle;
+              mut_a.vehicle.gas_pedal = mut_c.gas_pedal;
+              mut_a.vehicle.brake_pedal = mut_c.brake_pedal;
+              mut_a.vehicle.handbrake_on = mut_c.handbrake_on;
+              mut_a.vehicle.handbrake = if mut_c.handbrake_on { 1.0 } else { 0.0 };
+              mut_a.vehicle.status = mut_c.status;
+              automobile_process_control_ctx(
+                &mut_a, &h, &pad_dummy, &cdb, &cw, ctx.time_step, false, false, false, &actx,
+              );
+              ws_sync_ctrl_from_auto(&mut_c, &mut_a);
+            } else {
+              ws_sync_ctrl_from_auto(&mut_c, &mut_a);
+              car_ai_update_car_ai(
+                &mut_c, &world, &paths, &sim.car_ctrl, &local_rand,
+                &sim.car_ids,
+              );
+              mut_a.vehicle.status = mut_c.status;
+              automobile_process_control_ctx(
+                &mut_a, &h, &pad_dummy, &cdb, &cw, ctx.time_step, false, false, false, &actx,
+              );
+              ws_sync_ctrl_from_auto(&mut_c, &mut_a);
+            }}
+            let mut_sl2 = sim.vehicle_slots.get(vi).assume();
+            mut_sl2.auto = Some(mut_a);
+            mut_sl2.ctrl = Some(mut_c);
+            let onv = ws_is_on_screen(ctx.camera_pos, ctx.camera_forward, mut_c.pos);
+            mut_sl2.on_screen = onv;
+            sim.vehicle_slots.at(vi).assume().* = mut_sl2;
+          }
+          None() { }
+        }
+      }
+    }
+    vi += 1;
+  }
+}
+
+fn ws_detach_occupant(
+  &sim: &WorldSim, &mut_c: &ControlVehicle, &occ: &CarOccupant, is_driver: Bool,
+  &ctx: &WorldSimCtx, &cdb: &CollisionDB, &cw: &CollisionWorld,
+) {
+  if occ.handle < +0 { return; }
+  let slot = control_ped_pool_slot(&sim.ped_pool, occ.handle);
+  if slot < +0 { return; }
+  let mut_p = sim.ped_pool.peds.entries.get(slot as N32).assume();
+  let side = if is_driver { -1.0 } else { 1.0 };
+  let exit_base = vec3_add(
+    mut_c.pos,
+    vec3_scale(mut_c.right, side * (1.5 + mut_c.bbox_max.x)),
+  );
+  let exit_z = match ws_ground_z_at(&cdb, &cw, exit_base.x, exit_base.y, mut_c.pos.z) {
+    Some(z) { z + 0.7 } None() { mut_c.pos.z + 0.7 }
+  };
+  mut_p.in_vehicle = false;
+  mut_p.my_vehicle = -1;
+  mut_p.render_ped_in_car = true;
+  mut_p.pg2.leave_car_timer = 0;
+  if mut_p.objective == 16 { // OBJECTIVE_LEAVE_CAR
+    mut_p.objective = 0;
+    mut_p.pg1.ped_state = PED_IDLE;
+  }
+  ped_set_ped_state(&mut_p, PED_IDLE);
+  ped_set_move_state(&mut_p, PEDMOVE_WALK);
+  ws_place_ped(&mut_p, exit_base.x, exit_base.y, exit_z, mut_c.forward.y);
+  ped_set_uses_collision(&mut_p, true);
+  sim.ped_pool.peds.entries.at(slot as N32).assume().* = mut_p;
+  let mut_aux = sim.ped_aux.get(slot as N32).assume();
+  mut_aux.spawned_by_vehicle = -1;
+  sim.ped_aux.at(slot as N32).assume().* = mut_aux;
+  if sim.population.active_peds_in_vehicles > 0 {
+    sim.population.active_peds_in_vehicles -= 1;
+  }
+  sim.population.pop.total_car_passenger_peds = sim.population.active_peds_in_vehicles;
+  population_update_totals(&sim.population.pop);
+}
+
+fn ws_step_occupants(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &cdb: &CollisionDB, &cw: &CollisionWorld,
+) {
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) {
+          let mut_c = c;
+          let mut_changed = false;
+          if mut_c.has_driver and mut_c.driver.handle >= +0 {
+            let occ = mut_c.driver;
+            let slot = control_ped_pool_slot(&sim.ped_pool, occ.handle);
+            if slot >= +0 {
+              let mut_p = sim.ped_pool.peds.entries.get(slot as N32).assume();
+              if occ.objective == 16 { // LEAVE_CAR / FLEE request
+                mut_p.objective = occ.objective;
+                mut_p.pg2.leave_car_timer = occ.leave_car_timer;
+              }
+              sim.ped_pool.peds.entries.at(slot as N32).assume().* = mut_p;
+              if mut_p.objective == 16 and ctx.time_ms >= oc_leave_time(occ.leave_car_timer, ctx.time_ms) {
+                ws_detach_occupant(&sim, &mut_c, &occ, true, &ctx, &cdb, &cw);
+                mut_c.driver = car_occupant_new(-1);
+                mut_c.has_driver = false;
+                mut_c.status = STATUS_ABANDONED;
+                mut_c.autopilot.car_mission = 0;
+                mut_c.siren_or_alarm = false;
+                mut_changed = true;
+              }
+            }
+          }
+          let pi: N32 = 0;
+          while pi < mut_c.passengers.len() {
+            let occ = mut_c.passengers.get(pi).assume();
+            if occ.handle >= +0 {
+              let slot = control_ped_pool_slot(&sim.ped_pool, occ.handle);
+              if slot >= +0 {
+                let mut_p = sim.ped_pool.peds.entries.get(slot as N32).assume();
+                if occ.objective == 16 or occ.objective == 3 { // LEAVE_CAR or FLEE
+                  mut_p.objective = occ.objective;
+                  mut_p.pg2.leave_car_timer = occ.leave_car_timer;
+                }
+                sim.ped_pool.peds.entries.at(slot as N32).assume().* = mut_p;
+                if mut_p.objective == 16 {
+                  // Decrement passenger delay; detach when expired.
+                  let mut_occ = occ;
+                  if mut_occ.leave_car_timer > ctx.time_step_ms as N32 {
+                    mut_occ.leave_car_timer -= ctx.time_step_ms as N32;
+                    mut_c.passengers.at(pi).assume().* = mut_occ;
+                  } else {
+                    ws_detach_occupant(&sim, &mut_c, &occ, false, &ctx, &cdb, &cw);
+                    mut_c.passengers.at(pi).assume().* = car_occupant_new(-1);
+                    if mut_c.num_passengers > 0 { mut_c.num_passengers -= 1; }
+                    mut_changed = true;
+                  }
+                }
+              }
+            }
+            pi += 1;
+          }
+          if mut_changed {
+            // Sync vehicle status/occupants into Automobile and slot.
+            let mut_sl2 = sim.vehicle_slots.get(vi).assume();
+            mut_sl2.ctrl = Some(mut_c);
+            match mut_sl2.auto {
+              Some(mut_a) {
+                mut_a.vehicle.status = mut_c.status;
+                if !mut_c.has_driver { mut_a.vehicle.driver = -1; }
+                  mut_sl2.auto = Some(mut_a);
+              }
+              None() { }
+            }
+            sim.vehicle_slots.at(vi).assume().* = mut_sl2;
+          }
+        }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+}
+
+fn oc_leave_time(_timer: N32, now: N32) -> N32 { now }
+
+fn ws_step_despawn(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+) {
+  let pcdm = if ctx.player.in_vehicle {
+    population_ped_creation_dist_multiplier(
+      true, vec3_length_2d(ctx.player.vehicle_speed),
+    )
+  } else {
+    population_ped_creation_dist_multiplier(false, 0.0)
+  };
+  // Peds.
+  let slotn = sim.ped_pool.peds.entries.len();
+  let mut_i = slotn as I32 - +1;
+  while mut_i >= +0 {
+    let i = mut_i as N32;
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let p = sim.ped_pool.peds.entries.get(i).assume();
+      let aux = sim.ped_aux.get(i).assume();
+      if !p.in_vehicle {
+        let pos = ped_pos(&p);
+        let on_screen = ws_is_on_screen(ctx.camera_pos, ctx.camera_forward, pos);
+        let remove = population_runtime_should_remove_ped(
+          &sim.population, pos, ctx.player.pos, p.ped_type, p.in_vehicle,
+          ped_dead(&p), p.pg2.bloody_footprint_or_death_time,
+          p.pg0.cull_extra_far_away, p.pg1.extended_range_timer,
+          p.pg0.dead_ped_in_front_of_car and p.pg1.vehicle_in_accident >= +0,
+          on_screen, pcdm, ctx.camera_generation_dist_multiplier,
+        );
+        if remove {
+          ws_remove_ped_slot(&sim, i, &ctx);
+        } else {
+          let mut_aux2 = sim.ped_aux.get(i).assume();
+          mut_aux2.on_screen = on_screen;
+          sim.ped_aux.at(i).assume().* = mut_aux2;
+          let _ = aux;
+        }
+      }
+    }
+    mut_i -= +1;
+  }
+  // Vehicles.
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) {
+          let on_screen = ws_is_on_screen(ctx.camera_pos, ctx.camera_forward, c.pos);
+          let interesting = car_ctrl_is_this_vehicle_interesting(&sim.car_ctrl, c.handle);
+          let remove = population_runtime_should_remove_vehicle(
+            &sim.population, c.pos, ctx.player.pos, c.created_by,
+            sl.is_law_enforcer, sl.is_ambulance, sl.is_firetruck,
+            interesting, c.is_locked, c.can_be_deleted, on_screen,
+            sl.extended_range, c.status, sl.time_of_death,
+            ctx.camera_generation_dist_multiplier,
+          );
+          if remove {
+            ws_remove_vehicle_slot(&sim, vi as I32, &ctx);
+          } else {
+            let mut_sl2 = sim.vehicle_slots.get(vi as N32).assume();
+            mut_sl2.on_screen = on_screen;
+            sim.vehicle_slots.at(vi as N32).assume().* = mut_sl2;
+          }
+        }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+}
+
+fn ws_pop_zone_info(&ctx: &WorldSimCtx) -> PopulationZoneInfo {
+  let zone = population_zone_info_empty();
+  zone.ped_density = ctx.zone.ped_density as F32;
+  zone.car_density = ctx.zone.car_density as F32;
+  zone.cop_ped_threshold = ctx.zone.cop_ped_threshold;
+  zone.ped_group = ctx.zone.ped_group;
+  let i = 0;
+  while i < zone.gang_ped_threshold.len() and i < ctx.zone.gang_ped_threshold.len() {
+    zone.gang_ped_threshold.at(i).assume().* = ctx.zone.gang_ped_threshold.get(i).assume();
+    i += 1;
+  }
+  zone
+}
+
+fn ws_choose_model_for_type(
+  &sim: &WorldSim, &meta: &PedModelMetaDB, group: N32, ped_type: N32,
+) -> I32 {
+  let i: N32 = 0;
+  while i < 16 {
+    let model = #revc::peds::population::population_ped_group_model(&sim.population.pop, group, i);
+    if model >= +0 {
+      let pm = ped_model_meta_get(&meta, model);
+      if !pm.valid or pm.ped_type == ped_type { return model; }
+    }
+    i += 1;
+  }
+  MI_MALE01
+}
+
+fn ws_step_spawn_peds(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &paths: &PathFindState, &types: &PedTypeTable,
+  &gangs: &GangDB, &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB, &cdb: &CollisionDB, &cw: &CollisionWorld,
+  &carflags: &Array[Bool],
+) {
+  if !sim.config.pop.spawn_peds_enabled { return; }
+  if !population_runtime_can_attempt_ped(&sim.population) { return; }
+  let budget = population_runtime_ped_budget_available(&sim.population, ctx.interior);
+  if !budget {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_BUDGET);
+    return;
+  }
+  let zone = ws_pop_zone_info(&ctx);
+  let pctx = population_player_ctx_empty();
+  pctx.has_player_vehicle = ctx.player.in_vehicle;
+  pctx.player_in_vehicle = ctx.player.in_vehicle;
+  pctx.player_vehicle_is_taxi = ctx.player.vehicle_is_taxi;
+  pctx.player_vehicle_speed_2d = vec3_length_2d(ctx.player.vehicle_speed);
+  pctx.road_density = ctx.road_density;
+  pctx.traffic_multiplier = ctx.zone.car_density as F32 * ctx.road_density;
+  pctx.wanted_level = sim.wanted_level;
+  pctx.max_cops = sim.wanted.max_cops;
+  pctx.num_law_enforcer_cars = sim.car_ctrl.num_law_enforcer_cars;
+  pctx.num_random_cars = sim.car_ctrl.num_random_cars;
+  pctx.num_firetrucks_on_duty = sim.car_ctrl.num_firetrucks_on_duty;
+  pctx.num_ambulances_on_duty = sim.car_ctrl.num_ambulances_on_duty;
+  pctx.num_parked_cars = sim.car_ctrl.num_parked_cars;
+  pctx.num_mission_cars = sim.car_ctrl.num_mission_cars;
+  pctx.max_number_of_cars_in_use = sim.car_ctrl.max_number_of_cars_in_use;
+  pctx.max_law_enforcer_vehicles = sim.wanted_max_law_enforcer_vehicles as I32;
+  pctx.car_density_multiplier = sim.car_ctrl.car_density_multiplier;
+  let wctx = PopulationWorldCtx({
+    interior: ctx.interior,
+    area_mall: ctx.area_mall,
+    rain: ctx.rain,
+    frenzy_on_going: ctx.frenzy_on_going,
+    player_on_mission: ctx.player_on_mission,
+    ped_number_multiplier: ctx.ped_number_multiplier,
+    camera_visible: ctx.camera_visible,
+  });
+  sim.population.ped_attempts += 1;
+  let d = population_add_to_population_decision(
+    &sim.population.pop, &zone, &pctx, &wctx, &gangs, &meta, &sim.ped_rng,
+  );
+  if !d.has_spawn { return; }
+  let min_dist = d.path_min_dist * ctx.camera_generation_dist_multiplier;
+  let max_dist = d.path_max_dist * ctx.camera_generation_dist_multiplier;
+  let spawn_opt = ws_find_ped_spawn_pos(
+    &paths, &sim.ped_rng, ctx.player.pos, min_dist, max_dist,
+    &sim, &ctx, &cdb, &cw,
+  );
+  let spawn = match spawn_opt {
+    Some(v) { v }
+    None() {
+      population_runtime_record_rejection(&sim.population, POP_REJECT_NO_PATH);
+      return;
+    }
+  };
+  let pos = spawn.0;
+  let mut_model = d.model;
+  if mut_model < +0 and d.kind == 2 {
+    mut_model = ws_choose_model_for_type(&sim, &meta, zone.ped_group, d.ped_type);
+  }
+  if d.kind == 3 {
+    // Couple.
+    let man_type = if d.man_model >= +0 {
+      ped_model_meta_ped_type(&meta, d.man_model)
+    } else { PEDTYPE_CIVMALE };
+    let woman_type = if d.woman_model >= +0 {
+      ped_model_meta_ped_type(&meta, d.woman_model)
+    } else { PEDTYPE_CIVFEMALE };
+    let _ = ws_spawn_one_ped(&sim, man_type, d.man_model, pos, &ctx, &paths,
+      &types, &gangs, &meta, &weapons, &carflags);
+    let pos2 = vec3(pos.x + 0.8, pos.y, pos.z);
+    let _ = ws_spawn_one_ped(&sim, woman_type, d.woman_model, pos2, &ctx, &paths,
+      &types, &gangs, &meta, &weapons, &carflags);
+  } else { if d.kind == 2 {
+    // Gang group: formation or circle offsets around spawn coords.
+    if mut_model < +0 { mut_model = MI_MALE01; }
+    let mut_count = d.ped_amount;
+    let remaining_cap = if ctx.interior {
+      sim.config.pop.max_peds_interior
+    } else { sim.config.pop.max_peds };
+    let active = sim.population.active_peds;
+    if active >= remaining_cap { mut_count = +0; }
+    else { if active + (mut_count as N32) > remaining_cap {
+      mut_count = (remaining_cap - active) as I32;
+    }}
+    if mut_count > +0 {
+      if population_choose_gang_formation_kind(&sim.ped_rng) == 1 {
+        let offsets = population_gang_circle_positions(
+          mut_count, pos, &sim.ped_rng,
+        );
+        let k = 0;
+        while k < offsets.len() {
+          let op = offsets.get(k).assume();
+          let _ = ws_spawn_one_ped(&sim, d.ped_type, mut_model, op, &ctx,
+            &paths, &types, &gangs, &meta, &weapons, &carflags);
+          k += 1;
+        }
+      } else {
+        let _ = ws_spawn_one_ped(&sim, d.ped_type, mut_model, pos, &ctx,
+          &paths, &types, &gangs, &meta, &weapons, &carflags);
+        let foffs = population_gang_formation_offsets(mut_count, &sim.ped_rng);
+        let k = 0;
+        while k < foffs.len() {
+          let o = foffs.get(k).assume();
+          let op = vec3(pos.x + o.x, pos.y + o.y, pos.z);
+          let _ = ws_spawn_one_ped(&sim, d.ped_type, mut_model, op, &ctx,
+            &paths, &types, &gangs, &meta, &weapons, &carflags);
+          k += 1;
+        }
+      }
+    }
+  } else {
+    // Single/mall/cop.  Cops pass eCopType in `model`; others pass MI model.
+    if d.ped_type == PEDTYPE_COP {
+      let cop_type = d.model;
+      let _ = ws_spawn_one_ped(&sim, PEDTYPE_COP, cop_type, pos, &ctx,
+        &paths, &types, &gangs, &meta, &weapons, &carflags);
+    } else {
+      if mut_model < +0 { mut_model = MI_MALE01; }
+      let _ = ws_spawn_one_ped(&sim, d.ped_type, mut_model, pos, &ctx,
+        &paths, &types, &gangs, &meta, &weapons, &carflags);
+    }
+  }}
+}
+
+fn ws_sync_car_models(
+  &sim: &WorldSim, &models: &Array[WorldSimVehicleModel],
+) {
+  let i = 0;
+  while i < models.len() {
+    let m = models.get(i).assume();
+    if m.loaded and m.model_index >= +0 and m.rating < 11 {
+      // Check whether this model is already registered in the rating array.
+      let base = m.rating * 25;
+      let found = false;
+      let j = 0;
+      while j < 25 and base + j < sim.car_ctrl.loaded_cars_array.len() {
+        if sim.car_ctrl.loaded_cars_array.get(base + j).assume() == m.model_index {
+          found = true;
+        }
+        j += 1;
+      }
+      if !found {
+        #revc::control::car_ctrl::car_ctrl_add_to_loaded_vehicle_array(
+          &sim.car_ctrl, m.model_index, m.rating, m.frequency,
+        );
+      }
+    }
+    i += 1;
+  }
+}
+
+fn ws_traffic_reject(&sim: &WorldSim, reason: N32) {
+  ws_note_vehicle_reject(&sim, reason);
+  if reason == TRAFFIC_REJECT_BUDGET {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_BUDGET);
+  } else { if reason == TRAFFIC_REJECT_NO_PATH {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_NO_PATH);
+  } else { if reason == TRAFFIC_REJECT_CLEARANCE {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_CLEARANCE);
+  } else { if reason == TRAFFIC_REJECT_GROUND {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_GROUND);
+  } else {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_OTHER);
+  }}}}
+}
+
+fn ws_make_car_zone(&ctx: &WorldSimCtx) -> CarZoneInfo {
+  CarZoneInfo({
+    car_threshold: ctx.zone.car_threshold,
+    boat_threshold: ctx.zone.boat_threshold,
+    gang_threshold: ctx.zone.gang_threshold,
+    cop_threshold: ctx.zone.cop_threshold,
+  })
+}
+
+fn ws_step_spawn_traffic(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &paths: &PathFindState, &gangs: &GangDB, &types: &PedTypeTable,
+  &meta: &PedModelMetaDB, &weapons: &WeaponDB,
+  &cdb: &CollisionDB, &cw: &CollisionWorld,
+  &models: &Array[WorldSimVehicleModel], &carflags: &Array[Bool],
+  &handling: &HandlingDB,
+) {
+  if !sim.config.pop.spawn_traffic_enabled { return; }
+  if !population_runtime_can_attempt_vehicle(&sim.population) { return; }
+  if !population_runtime_vehicle_budget_available(&sim.population, true, false) {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_BUDGET);
+    return;
+  }
+  ws_sync_car_models(&sim, &models);
+  let traffic_zone = ws_make_car_zone(&ctx);
+  sim.population.vehicle_attempts += 1;
+  // Loaded model bitset and per-model metadata for the request.
+  let loaded: Array[Bool] = Array::new(512, false);
+  let ct_models: Array[CarTrafficModelInfo] = Array::empty;
+  let mi = 0;
+  while mi < models.len() {
+    let m = models.get(mi).assume();
+    if m.model_index >= +0 and m.model_index < +512 {
+      loaded.at(m.model_index as N32).assume().* = m.loaded;
+    }
+    ct_models.push_back(CarTrafficModelInfo({
+      model_index: m.model_index, loaded: m.loaded,
+      is_boat: m.is_boat, is_bike: m.is_bike, is_car: m.is_car,
+      col_radius: m.col_radius, bbox_min: m.bbox_min, bbox_max: m.bbox_max,
+      height_above_road: m.height_above_road,
+    }));
+    mi += 1;
+  }
+  let gang_models: Array[I32] = Array::new(#revc::peds::gangs::NUM_GANGS, -1);
+  let gang_loaded: Array[Bool] = Array::new(#revc::peds::gangs::NUM_GANGS, false);
+  let gi: I32 = +0;
+  while gi < (#revc::peds::gangs::NUM_GANGS as I32) {
+    let gm = gang_get_vehicle_model(&gangs, gi);
+    gang_models.at(gi as N32).assume().* = gm;
+    if gm >= +0 and gm < +512 { gang_loaded.at(gi as N32).assume().* = loaded.get(gm as N32).assume(); }
+    gi += +1;
+  }
+  let ws = car_wanted_state_new();
+  ws.level = sim.wanted_level;
+  ws.miami_vice_required = sim.wanted_level >= 3;
+  ws.swat_required = sim.wanted_level == 4;
+  ws.fbi_required = sim.wanted_level == 5;
+  ws.army_required = sim.wanted_level == 6;
+  let pctx = CarTrafficSpawnContext({
+    time_ms: ctx.time_ms,
+    frame_counter: ctx.frame_counter,
+    player_pos: ctx.player.pos,
+    player_speed: ctx.player.move_speed,
+    player_vehicle: ctx.player.vehicle_handle,
+    player_vehicle_speed: ctx.player.vehicle_speed,
+    player_vehicle_forward: ctx.player.vehicle_forward,
+    camera_pos: ctx.camera_pos,
+    camera_forward: ctx.camera_forward,
+    camera_generation_dist_multiplier: ctx.camera_generation_dist_multiplier,
+    zone: traffic_zone,
+    zone_car_density: ctx.zone.car_density as F32,
+    road_density: ctx.road_density,
+    car_density_multiplier: sim.car_ctrl.car_density_multiplier,
+    car_number_multiplier: ctx.car_number_multiplier,
+    loaded,
+    gang_models,
+    gang_loaded,
+    wanted: ws,
+    wanted_level: sim.wanted_level,
+    current_cops: sim.wanted.current_cops,
+    max_cops: sim.wanted.max_cops,
+    max_law_enforcer_vehicles: sim.wanted_max_law_enforcer_vehicles,
+    num_law_enforcer_cars: sim.car_ctrl.num_law_enforcer_cars as N32,
+    num_random_cars: sim.car_ctrl.num_random_cars as N32,
+    num_firetrucks_on_duty: sim.car_ctrl.num_firetrucks_on_duty as N32,
+    num_ambulances_on_duty: sim.car_ctrl.num_ambulances_on_duty as N32,
+    num_parked_cars: sim.car_ctrl.num_parked_cars as N32,
+    num_mission_cars: sim.car_ctrl.num_mission_cars as N32,
+    max_number_of_cars_in_use: sim.car_ctrl.max_number_of_cars_in_use as N32,
+    interior: ctx.interior,
+    models: ct_models,
+    vehicles: Array::empty,
+    mad_drivers_cheat: sim.config.pop.mad_drivers_cheat,
+    top_down_camera: ctx.top_down_camera,
+    water_z: 0.0,
+    has_water_level: false,
+    camera_visible: ctx.camera_visible,
+  });
+  // Add nearby vehicle neighbors for clearance checks.
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) { pctx.vehicles.push_back(car_neighbor_from_vehicle(&c)); }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+  if ctx.player.in_vehicle and ctx.player.vehicle_handle >= +0 {
+    let pn = CarNeighbor({
+      handle: ctx.player.vehicle_handle,
+      model_index: ctx.player.vehicle_model,
+      status: STATUS_SIMPLE,
+      created_by: 0,
+      pos: ctx.player.pos,
+      forward: ctx.player.vehicle_forward,
+      move_speed: ctx.player.vehicle_speed,
+      bbox_max: ctx.player.vehicle_bbox_max,
+      bbox_min: vec3(0.0 - ctx.player.vehicle_bbox_max.x,
+        0.0 - ctx.player.vehicle_bbox_max.y, 0.0),
+      bounding_radius: ctx.player.vehicle_bbox_max.x,
+      driving_style: 0,
+      time_to_start_mission: ctx.time_ms,
+      is_bike: ctx.player.vehicle_is_bike,
+      uses_collision: true,
+      is_law_enforcer: ctx.player.vehicle_is_law_enforcer,
+      is_ambulance_on_duty: false,
+      is_firetruck_on_duty: false,
+      part_of_convoy: false,
+    });
+    pctx.vehicles.push_back(pn);
+  }
+  let seed_traffic = (sim.traffic_rand.seed as I32)
+    + (ctx.frame_counter as I32) * +197 + +57;
+  let local_rand = ws_rand_fresh(seed_traffic as N32);
+  let req = car_ctrl_generate_one_random_car_request(
+    &sim.car_ctrl, &pctx, &paths, &local_rand, &sim.car_ids, &cdb, &cw,
+  );
+  if !req.should_spawn {
+    ws_traffic_reject(&sim, req.reject_reason);
+    return;
+  }
+  if !population_runtime_point_in_streamed_sector(&sim.population, req.pos) {
+    population_runtime_record_rejection(&sim.population, POP_REJECT_UNSTREAMED);
+    ws_note_vehicle_reject(&sim, 12);
+    return;
+  }
+  let req_cop = req.is_cop;
+  let req_law = req.is_law_enforcer;
+  let h = ws_add_vehicle_from_request(
+    &sim, req, WS_VEHICLE_SOURCE_TRAFFIC, true, -1, &ctx, &models,
+    &handling, &types, &gangs, &meta, &weapons, &carflags,
+  );
+  if h < +0 {
+    ws_note_vehicle_reject(&sim, 13);
+    return;
+  }
+  if req_cop or req_law {
+    
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Car generators (parked vehicles)
+// ---------------------------------------------------------------------------
+
+fn ws_peek_vehicle_handle(&sim: &WorldSim) -> I32 {
+  let size = sim.vehicle_slots.len() as I32;
+  if size <= +0 { return -1; }
+  let wrapped = false;
+  let found = false;
+  let slot: I32 = -1;
+  let ptr = sim.vehicle_alloc_ptr;
+  while !found {
+    ptr += +1;
+    if ptr >= size {
+      ptr = +0;
+      if wrapped { return -1; }
+      wrapped = true;
+    }
+    if !sim.vehicle_slots.get(ptr as N32).assume().used {
+      found = true;
+      slot = ptr;
+    }
+  }
+  if slot < +0 { return -1; }
+  let next_id = (sim.vehicle_ids.get(slot as N32).assume() + 1) & 0x7f;
+  (slot << 8) | (next_id as I32)
+}
+
+fn ws_zone_choice_model(&sim: &WorldSim, &models: &Array[WorldSimVehicleModel]) -> I32 {
+  let i = 0;
+  while i < models.len() {
+    let m = models.get(i).assume();
+    if m.loaded and m.is_car and !m.is_bike and !m.is_boat { return m.model_index; }
+    i += 1;
+  }
+  -1
+}
+
+fn ws_step_car_generators(
+  &sim: &WorldSim, &ctx: &WorldSimCtx,
+  &gangs: &GangDB, &types: &PedTypeTable, &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB, &cdb: &CollisionDB, &cw: &CollisionWorld,
+  &models: &Array[WorldSimVehicleModel], &carflags: &Array[Bool],
+  &handling: &HandlingDB,
+) {
+  if !sim.config.enable_car_generators or !sim.config.pop.spawn_parked_enabled { return; }
+  if sim.car_gen.num_generators == 0 { return; }
+  if !population_runtime_vehicle_budget_available(&sim.population, false, true) {
+    return;
+  }
+  let cg = car_gen_context_new();
+  cg.now_ms = ctx.time_ms;
+  cg.player_pos = ctx.player.pos;
+  cg.player_speed = ctx.player.move_speed;
+  cg.camera_generation_dist_multiplier = ctx.camera_generation_dist_multiplier;
+  cg.parked_car_count = sim.car_ctrl.num_parked_cars;
+  cg.zone_choice_model = ws_zone_choice_model(&sim, &models);
+  let mi = 0;
+  while mi < models.len() {
+    let m = models.get(mi).assume();
+    cg.models.push_back(car_gen_model_info_new(
+      m.model_index as N32, m.loaded, m.is_boat, m.is_bike,
+      m.col_radius, m.bbox_min, m.bbox_max,
+    ));
+    mi += 1;
+  }
+  cg.vehicle_exists = Array::new((sim.vehicle_slots.len() as N32) * 256, false);
+  cg.vehicle_status = Array::new((sim.vehicle_slots.len() as N32) * 256, +0);
+  let si = 0;
+  while si < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(si).assume();
+    if sl.used and sl.handle >= +0
+      and (sl.handle as N32) < cg.vehicle_exists.len() {
+      cg.vehicle_exists.at(sl.handle as N32).assume().* = true;
+      match sl.ctrl {
+        Some(c) { cg.vehicle_status.at(sl.handle as N32).assume().* = c.status as I32; }
+        None() { }
+      }
+    }
+    si += 1;
+  }
+  let seed_cg = (sim.traffic_rand.seed as I32)
+    + (ctx.frame_counter as I32) * +251 + +83;
+  let cg_rand = ws_rand_fresh(seed_cg as N32);
+  cg.next_vehicle_handle = ws_peek_vehicle_handle(&sim);
+  cg.random_alarm_100 = general_rand_get(&cg_rand) % 100;
+  cg.random_lock_100 = general_rand_get(&cg_rand) % 100;
+  cg.boat_visible_and_not_occluded = true;
+  let spawns = car_gen_system_process(&sim.car_gen, &cg, &cdb, &cw);
+  let i = 0;
+  while i < spawns.len() {
+    let r = spawns.get(i).assume();
+    if population_runtime_point_in_streamed_sector(&sim.population, r.pos) {
+      let fx = 0.0 - sin_f32(r.angle);
+      let fy = cos_f32(r.angle);
+      let ap = #revc::control::auto_pilot::auto_pilot_new(ctx.time_ms);
+      let req = CarTrafficSpawnRequest({
+        should_spawn: true,
+        reject_reason: 0,
+        model_index: r.model_index,
+        car_class: 0,
+        pos: r.pos,
+        heading: r.angle,
+        forward: vec3(fx, fy, 0.0),
+        right: vec3(fy, 0.0 - fx, 0.0),
+        up: vec3(0.0, 0.0, 1.0),
+        move_speed: vec3(0.0, 0.0, 0.0),
+        autopilot: ap,
+        status: r.status,
+        created_by: r.created_by,
+        is_cop: false,
+        is_law_enforcer: false,
+        is_boat: r.is_boat,
+        is_bike: r.is_bike,
+        is_car: !r.is_boat and !r.is_bike,
+        siren_or_alarm: false,
+        random_seed: 0,
+        route_seed: +0,
+        cur_node: -1,
+        next_node: -1,
+        connection_id: -1,
+        position_between_nodes: 0.0,
+        cruise_speed: 0,
+      });
+      let h = ws_add_vehicle_from_request(
+        &sim, req, WS_VEHICLE_SOURCE_PARKED, false, r.generator_index as I32,
+        &ctx, &models, &handling, &types, &gangs, &meta, &weapons, &carflags,
+      );
+      if h < +0 {
+        ws_note_vehicle_reject(&sim, 13);
+      }
+    } else {
+      ws_note_vehicle_reject(&sim, 12);
+    }
+    i += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stats / snapshots / hash
+// ---------------------------------------------------------------------------
+
+pub struct* WorldSimPedSnapshot(pub {
+  handle: I32,
+  ped_type: N32,
+  model_index: I32,
+  pos: Vec3,
+  heading: F32,
+  ped_state: N32,
+  move_state: N32,
+  objective: N32,
+  health: F32,
+  armour: F32,
+  in_vehicle: Bool,
+  vehicle_handle: I32,
+  role: N32,
+  is_cop: Bool,
+  is_pursuit: Bool,
+  spawn_time_ms: N32,
+  sector_id: I32,
+});
+
+pub struct* WorldSimVehicleSnapshot(pub {
+  handle: I32,
+  model_index: I32,
+  pos: Vec3,
+  heading: F32,
+  speed: F32,
+  status: N32,
+  created_by: N32,
+  source: N32,
+  is_cop: Bool,
+  is_law_enforcer: Bool,
+  has_driver: Bool,
+  driver_handle: I32,
+  num_passengers: N32,
+  mission: N32,
+  temp_action: N32,
+  current_lane: I32,
+  current_route_node: I32,
+  next_route_node: I32,
+  move_speed: Vec3,
+  extended_range: Bool,
+  on_screen: Bool,
+  spawn_time_ms: N32,
+});
+
+fn ws_refresh_stats(&sim: &WorldSim, &ctx: &WorldSimCtx) {
+  let active_peds: N32 = 0;
+  let on_foot: N32 = 0;
+  let in_veh: N32 = 0;
+  let peds_cop: N32 = 0;
+  let peds_emerg: N32 = 0;
+  let pursuing: N32 = 0;
+  let pi = 0;
+  while pi < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(pi).assume() {
+      active_peds += 1;
+      let p = sim.ped_pool.peds.entries.get(pi).assume();
+      if p.in_vehicle { in_veh += 1; } else { on_foot += 1; }
+      if p.ped_type == PEDTYPE_COP {
+        peds_cop += 1;
+        let aux = sim.ped_aux.get(pi).assume();
+        if aux.cop_in_pursuit { pursuing += 1; }
+      }
+      if p.ped_type == PEDTYPE_EMERGENCY or p.ped_type == PEDTYPE_FIREMAN {
+        peds_emerg += 1;
+      }
+    }
+    pi += 1;
+  }
+  let pool_used = pool_used_count(&sim.ped_pool.peds);
+  let pool_len = sim.ped_pool.peds.entries.len();
+  let cheat = sim.config.pop.green_lights_cheat or ctx.wind_green_cheat_override;
+  let st = WorldSimStats({
+    ticks: ctx.frame_counter,
+    time_ms: ctx.time_ms,
+    wanted_level: sim.wanted_level,
+    current_cops: sim.wanted.current_cops,
+    max_cops: sim.wanted.max_cops,
+    ped_pool_used: pool_used,
+    ped_pool_free: pool_len - pool_used,
+    vehicle_pool_used: sim.population.active_vehicles,
+    peds_active: active_peds,
+    peds_on_foot: on_foot,
+    peds_in_vehicles: in_veh,
+    peds_cops: peds_cop,
+    peds_emergency: peds_emerg,
+    peds_spawned: sim.population.peds_spawned_total,
+    peds_despawned: sim.population.peds_removed_total,
+    vehicles_active: sim.population.active_vehicles,
+    vehicles_traffic: sim.population.active_random_cars,
+    vehicles_parked: sim.population.active_parked_cars,
+    vehicles_cops: sim.population.active_law_enforcer_cars,
+    vehicles_emergency: 0,
+    vehicles_spawned: sim.population.vehicles_spawned_total,
+    vehicles_despawned: sim.population.vehicles_removed_total,
+    traffic_spawned: sim.population.vehicles_spawned_total,
+    cop_vehicles_spawned: 0,
+    parked_spawned: sim.population.active_parked_cars,
+    cops_spawned: 0,
+    cops_pursuing: pursuing,
+    ped_attempts: sim.population.ped_attempts,
+    vehicle_attempts: sim.population.vehicle_attempts,
+    reject_ped_budget: sim.population.reject_budget,
+    reject_ped_unstreamed: sim.population.reject_unstreamed,
+    reject_ped_clearance: sim.population.reject_clearance,
+    reject_ped_ground: sim.population.reject_ground,
+    reject_ped_no_path: sim.population.reject_no_path,
+    reject_ped_pool: sim.population.reject_pool_full,
+    reject_ped_disabled: sim.population.reject_disabled,
+    reject_ped_other: sim.population.reject_other,
+    reject_veh_budget: ws_vehicle_reject_count(&sim, 1),
+    reject_veh_model: ws_vehicle_reject_count(&sim, 2),
+    reject_veh_no_path: ws_vehicle_reject_count(&sim, 3),
+    reject_veh_unstreamed: ws_vehicle_reject_count(&sim, 12),
+    reject_veh_clearance: ws_vehicle_reject_count(&sim, 6),
+    reject_veh_ground: ws_vehicle_reject_count(&sim, 7),
+    reject_veh_onscreen: ws_vehicle_reject_count(&sim, 8),
+    reject_veh_direction: ws_vehicle_reject_count(&sim, 9),
+    reject_veh_lanes: ws_vehicle_reject_count(&sim, 10),
+    reject_veh_water: ws_vehicle_reject_count(&sim, 5),
+    reject_veh_spawn_rate: ws_vehicle_reject_count(&sim, 4),
+    reject_veh_pool: ws_vehicle_reject_count(&sim, 13),
+    reject_veh_collision: ws_vehicle_reject_count(&sim, 6),
+    ped_slot_recycles: sim.population.ped_slot_recycles,
+    vehicle_slot_recycles: sim.population.vehicle_slot_recycles,
+    traffic_light_cars1: traffic_lights_light_for_cars1(ctx.time_ms, ctx.wind, cheat),
+    traffic_light_cars2: traffic_lights_light_for_cars2(ctx.time_ms, ctx.wind, cheat),
+    traffic_light_peds: traffic_lights_light_for_peds(ctx.time_ms),
+    last_ped_type: 0,
+    last_vehicle_model: -1,
+  });
+  sim.stats = st;
+}
+pub fn world_sim_update(
+  &sim: &WorldSim,
+  &ctx: &WorldSimCtx,
+  &paths: &PathFindState,
+  &types: &PedTypeTable,
+  &gangs: &GangDB,
+  &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB,
+  &handling: &HandlingDB,
+  &cdb: &CollisionDB,
+  &cw: &CollisionWorld,
+  &models: &Array[WorldSimVehicleModel],
+  &streamed_sectors: &Array[I32],
+  &carflags: &Array[Bool],
+) {
+  sim.frame_counter = ctx.frame_counter;
+  sim.ticks = ctx.frame_counter;
+  sim.time_ms = ctx.time_ms;
+  sim.wanted.wanted_level = sim.wanted_level;
+  population_runtime_tick_begin(&sim.population, ctx.time_ms, ctx.frame_counter);
+  population_runtime_set_streamed_sectors(&sim.population, &streamed_sectors);
+  // Sync configurable knobs from WorldSimConfig/ctx each tick.
+  population_runtime_apply_config(&sim.population, &sim.config.pop);
+  sim.population.pop.ped_density_multiplier =
+    sim.config.pop.ped_density_multiplier * sim.config.pop.ped_level * ctx.ped_level;
+  sim.car_ctrl.car_density_multiplier =
+    sim.config.pop.traffic_level * ctx.traffic_level;
+  sim.car_ctrl.mad_drivers_cheat = sim.config.pop.mad_drivers_cheat;
+  sim.car_ctrl.max_number_of_cars_in_use = sim.config.pop.max_vehicles as I32;
+  // Tick ped/vehicle AI and physics.
+  ws_step_peds(&sim, &ctx, &paths, &types, &weapons, &cdb, &cw);
+  ws_step_vehicles(&sim, &ctx, &paths, &handling, &cdb, &cw, &models);
+  ws_step_occupants(&sim, &ctx, &cdb, &cw);
+  ws_step_despawn(&sim, &ctx);
+  // Spawn population/traffic.
+  ws_step_spawn_peds(
+    &sim, &ctx, &paths, &types, &gangs, &meta, &weapons, &cdb, &cw, &carflags,
+  );
+  ws_step_spawn_traffic(
+    &sim, &ctx, &paths, &gangs, &types, &meta, &weapons, &cdb, &cw, &models,
+    &carflags, &handling,
+  );
+  ws_step_car_generators(
+    &sim, &ctx, &gangs, &types, &meta, &weapons, &cdb, &cw, &models,
+    &carflags, &handling,
+  );
+  ws_refresh_stats(&sim, &ctx);
+}
+
+pub fn world_sim_stats(&sim: &WorldSim) -> WorldSimStats { sim.stats }
+
+pub fn world_sim_ped_count(&sim: &WorldSim) -> N32 {
+  pool_used_count(&sim.ped_pool.peds)
+}
+pub fn world_sim_vehicle_count(&sim: &WorldSim) -> N32 {
+  let n: N32 = 0;
+  let i = 0;
+  while i < sim.vehicle_slots.len() {
+    if sim.vehicle_slots.get(i).assume().used { n += 1; }
+    i += 1;
+  }
+  n
+}
+
+pub fn world_sim_ped_snapshots(&sim: &WorldSim) -> Array[WorldSimPedSnapshot] {
+  let out: Array[WorldSimPedSnapshot] = Array::empty;
+  let i = 0;
+  while i < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      let p = sim.ped_pool.peds.entries.get(i).assume();
+      let aux = sim.ped_aux.get(i).assume();
+      let ppos = ped_pos(&p);
+      let ppos_x = ppos.x;
+      let ppos_y = ppos.y;
+      let ppos_z = ppos.z;
+      out.push_back(WorldSimPedSnapshot({
+        handle: ws_ped_handle_for_slot(&sim, i),
+        ped_type: p.ped_type,
+        model_index: p.physical.entity.model_index,
+        pos: vec3(ppos_x, ppos_y, ppos_z),
+        heading: p.pg1.rotation_cur,
+        ped_state: p.pg1.ped_state,
+        move_state: p.move_state,
+        objective: p.objective,
+        health: p.health,
+        armour: p.armour,
+        in_vehicle: p.in_vehicle,
+        vehicle_handle: p.my_vehicle,
+        role: aux.role,
+        is_cop: p.ped_type == PEDTYPE_COP,
+        is_pursuit: aux.cop_in_pursuit,
+        spawn_time_ms: aux.spawn_time_ms,
+        sector_id: aux.sector_id,
+      }));
+    }
+    i += 1;
+  }
+  out
+}
+
+pub fn world_sim_vehicle_snapshots(&sim: &WorldSim) -> Array[WorldSimVehicleSnapshot] {
+  let out: Array[WorldSimVehicleSnapshot] = Array::empty;
+  let i = 0;
+  while i < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(i).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) {
+          out.push_back(WorldSimVehicleSnapshot({
+            handle: c.handle,
+            model_index: c.model_index,
+            pos: c.pos,
+            heading: atan2_f32(0.0 - c.forward.x, c.forward.y),
+            speed: vec3_dot(c.move_speed, c.forward),
+            status: c.status,
+            created_by: c.created_by,
+            source: sl.source,
+            is_cop: sl.is_cop,
+            is_law_enforcer: sl.is_law_enforcer,
+            has_driver: c.has_driver,
+            driver_handle: if c.has_driver { c.driver.handle } else { -1 },
+            num_passengers: c.num_passengers,
+            mission: c.autopilot.car_mission,
+            temp_action: c.autopilot.temp_action,
+            current_lane: c.autopilot.current_lane,
+            current_route_node: c.autopilot.current_route_node,
+            next_route_node: c.autopilot.next_route_node,
+            move_speed: c.move_speed,
+            extended_range: sl.extended_range,
+            on_screen: sl.on_screen,
+            spawn_time_ms: sl.spawn_time_ms,
+          }));
+        }
+        None() { }
+      }
+    }
+    i += 1;
+  }
+  out
+}
+
+fn ws_fnv(h: N32, v: N32) -> N32 { (h ^ (v & 0xFFFFFFFF)) * 16777619 }
+fn ws_hash_f32(h: N32, v: F32, scale: F32, bias: F32) -> N32 {
+  let q = ((v * scale + bias) as I32) as N32;
+  ws_fnv(h, q)
+}
+
+pub fn world_sim_snapshot_hash(&sim: &WorldSim) -> N32 {
+  let h: N32 = 2166136261;
+  h = ws_fnv(h, sim.frame_counter);
+  h = ws_fnv(h, sim.wanted_level);
+  h = ws_fnv(h, sim.wanted.current_cops);
+  let pi = 0;
+  while pi < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(pi).assume() {
+      let p = sim.ped_pool.peds.entries.get(pi).assume();
+      let pos = ped_pos(&p);
+      h = ws_fnv(h, ws_ped_handle_for_slot(&sim, pi) as N32);
+      h = ws_fnv(h, p.ped_type);
+      h = ws_fnv(h, p.physical.entity.model_index as N32);
+      h = ws_fnv(h, p.pg1.ped_state);
+      h = ws_fnv(h, p.objective);
+      h = ws_fnv(h, p.move_state);
+      h = ws_hash_f32(h, pos.x, 1000.0, 1000000.0);
+      h = ws_hash_f32(h, pos.y, 1000.0, 1000000.0);
+      h = ws_hash_f32(h, pos.z, 1000.0, 1000000.0);
+      h = ws_hash_f32(h, p.pg1.rotation_cur, 10000.0, 100000000.0);
+      h = ws_hash_f32(h, p.health, 100.0, 100000.0);
+    }
+    pi += 1;
+  }
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    let sl = sim.vehicle_slots.get(vi).assume();
+    if sl.used {
+      match sl.ctrl {
+        Some(c) {
+          h = ws_fnv(h, c.handle as N32);
+          h = ws_fnv(h, c.model_index as N32);
+          h = ws_fnv(h, c.status);
+          h = ws_fnv(h, c.created_by);
+          h = ws_fnv(h, c.autopilot.car_mission);
+          h = ws_fnv(h, c.autopilot.current_lane as N32);
+          h = ws_fnv(h, if c.has_driver { 1 } else { 0 });
+          h = ws_fnv(h, c.num_passengers);
+          h = ws_hash_f32(h, c.pos.x, 1000.0, 1000000.0);
+          h = ws_hash_f32(h, c.pos.y, 1000.0, 1000000.0);
+          h = ws_hash_f32(h, c.pos.z, 1000.0, 1000000.0);
+          h = ws_hash_f32(h, c.move_speed.x, 10000.0, 1000000.0);
+          h = ws_hash_f32(h, c.move_speed.y, 10000.0, 1000000.0);
+        }
+        None() { }
+      }
+    }
+    vi += 1;
+  }
+  h
+}
+
+pub fn world_sim_clear(&sim: &WorldSim, &ctx: &WorldSimCtx) {
+  let i = 0;
+  while i < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      ws_remove_ped_slot(&sim, i, &ctx);
+    }
+    i += 1;
+  }
+  let vi = 0;
+  while vi < sim.vehicle_slots.len() {
+    if sim.vehicle_slots.get(vi).assume().used {
+      ws_remove_vehicle_slot(&sim, vi as I32, &ctx);
+    }
+    vi += 1;
+  }
+  while sim.wanted.cops.len() > 0 { let _ = sim.wanted.cops.pop_back(); }
+  let ci = 0;
+  while ci < sim.config.pop.max_cops as N32 {
+    sim.wanted.cops.push_back(-1);
+    ci += 1;
+  }
+  sim.wanted.current_cops = 0;
+  car_ctrl_clear_interesting_vehicle_list(&sim.car_ctrl);
+  ws_refresh_stats(&sim, &ctx);
+}
+
+pub fn world_sim_damage_ped(
+  &sim: &WorldSim, handle: I32, damage: F32, time_ms: N32,
+) -> Bool {
+  let slot = control_ped_pool_slot(&sim.ped_pool, handle);
+  if slot < +0 { return false; }
+  let s = slot as N32;
+  let mut_p = sim.ped_pool.peds.entries.get(s).assume();
+  if ped_dying_or_dead(&mut_p) { return false; }
+  mut_p.health = mut_p.health - damage;
+  if mut_p.health <= 0.0 {
+    mut_p.health = 0.0;
+    let _ = ped_set_die(&mut_p, 0xFFFFFFFF, 4.0, 0.0, time_ms);
+  }
+  sim.ped_pool.peds.entries.at(s).assume().* = mut_p;
+  true
+}
+
+pub fn world_sim_force_remove_ped(&sim: &WorldSim, &ctx: &WorldSimCtx) -> N32 {
+  let before = pool_used_count(&sim.ped_pool.peds);
+  let i = 0;
+  while i < sim.ped_pool.peds.entries.len() {
+    if !sim.ped_pool.peds.is_free.get(i).assume() {
+      ws_remove_ped_slot(&sim, i, &ctx);
+    }
+    i += 1;
+  }
+  before
+}
