@@ -1,0 +1,1247 @@
+/// Game-state block serializers/deserializers over explicit Buffers for the
+/// ported save subsystems.  Layouts mirror the reVC save functions where the
+/// corresponding subsystem state is ported:
+///  - `CPlayerInfo::SavePlayerInfo` field order/sizes,
+///  - `CStats::SaveStats` field order/sizes (including LastMissionPassedName[8]
+///    and FavoriteRadioStationList[10]),
+///  - `CTheZones::SaveAllZones` ('ZNS\0' + header + fixed arrays),
+///  - `CRadar::SaveAllRadarBlips` ('RDR\0' + 75 fixed packed traces),
+///  - `CRestart::SaveAllRestartPoints` ('RST\0' + 292 bytes),
+///  - `PlayerPed`/weapon inventory, `Automobile` core state and streaming
+///    focus/config blocks (`PED\0`/`VEH\0`/`STR\0`) covering the gameplay
+///    state currently supported by the pure port.
+///
+/// Pure library: explicit Buffers only, no host IO/globals/threads.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3};
+use #revc::core::player_info::PlayerInfo;
+use #revc::core::stats::{
+  Stats, STATS_NUM_PEDTYPES, TOTAL_FASTEST_TIMES, TOTAL_HIGHEST_SCORES,
+  TOTAL_BEST_POSITIONS, TOTAL_PROPERTIES, STATS_NUM_RADIOS,
+};
+use #revc::core::zones::{
+  TheZones, Zone, ZoneInfo, zone_new, zone_info_new,
+  NUMNAVIGZONES, NUMINFOZONES, NUMMAPZONES, NUMAUDIOZONES,
+  ZONES_NUM_CAR_CLASSES, ZONES_NUM_BOAT_CLASSES, ZONES_NUM_GANGS,
+  ZONE_NAVIG, ZONE_INFO, ZONE_MAPZONE,
+};
+use #revc::renderer::radar::{
+  RadarState, RadarBlip, radar_blip_default,
+  RADAR_TRACE_LIGHT_BLUE, BLIP_DISPLAY_NEITHER, RADAR_SPRITE_NONE,
+};
+use #revc::control::restart::{Restart, NUM_RESTART_POINTS};
+use #revc::peds::player_ped::PlayerPed;
+use #revc::weapons::weapon_info::TOTAL_WEAPON_SLOTS;
+use #revc::weapons::weapon::WeaponSlot;
+use #revc::vehicles::automobile::Automobile;
+use #revc::vehicles::vehicle::{
+  Vehicle, vehicle_set_position, vehicle_set_heading, vehicle_set_status,
+};
+use #revc::core::streaming::{CityStreamer, StreamingConfig};
+use #revc::save::generic_game_storage::SaveSimpleVars;
+
+pub const SAVE_BLOCK_HEADER_SIZE: N32 = 8;
+pub const NUM_RADAR_BLIPS_SAVE: N32 = 75;
+pub const RADAR_TRACE_SAVE_SIZE: N32 = 48;
+pub const ZONE_SAVE_SIZE: N32 = 56;
+pub const ZONE_INFO_SAVE_SIZE: N32 = 68;
+pub const RESTART_BLOCK_SIZE: N32 = 292;
+pub const PLAYER_INFO_BLOCK_SIZE: N32 = 108;
+pub const STATS_BLOCK_SIZE: N32 = 1024;
+pub const PLAYER_PED_BLOCK_SIZE: N32 = 1024;
+pub const AUTOMOBILE_BLOCK_SIZE: N32 = 1024;
+pub const STREAMING_BLOCK_SIZE: N32 = 256;
+pub const ZONES_BLOCK_SIZE: N32 = 40960;
+pub const RADAR_BLOCK_SIZE: N32 = 4096;
+pub const AUDIO_OBJECTS_BLOCK_SIZE: N32 = 32768;
+
+// ---------------------------------------------------------------------------
+// Buffer byte helpers (little-endian, byte addressed)
+// ---------------------------------------------------------------------------
+
+fn gs_u8(&b: &Buffer, off: N32) -> N32 {
+  match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } }
+}
+fn gs_u32(&b: &Buffer, off: N32) -> N32 {
+  let lo = gs_u8(&b, off);
+  let b1 = gs_u8(&b, off + 1);
+  let b2 = gs_u8(&b, off + 2);
+  let b3 = gs_u8(&b, off + 3);
+  lo | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+fn gs_i32(&b: &Buffer, off: N32) -> I32 { gs_u32(&b, off) as I32 }
+fn gs_f32(&b: &Buffer, off: N32) -> F32 { F32::from_bits(gs_u32(&b, off)) }
+fn gs_wr_u8(&b: &Buffer, off: N32, v: N32) {
+  let word = off / 4;
+  let shift = (off % 4) * 8;
+  let old = match b.load_u32(word) { Ok(x) { x } Err(_) { 0 } };
+  let mask = (0xFF as N32) << shift;
+  let nw = (old & (0xFFFFFFFF - mask)) | ((v & 0xFF) << shift);
+  let _ = b.store_u32(word, nw);
+}
+fn gs_wr_u32(&b: &Buffer, off: N32, v: N32) {
+  gs_wr_u8(&b, off, v & 0xFF);
+  gs_wr_u8(&b, off + 1, (v >> 8) & 0xFF);
+  gs_wr_u8(&b, off + 2, (v >> 16) & 0xFF);
+  gs_wr_u8(&b, off + 3, (v >> 24) & 0xFF);
+}
+fn gs_wr_i32(&b: &Buffer, off: N32, v: I32) { gs_wr_u32(&b, off, v as N32); }
+fn gs_wr_f32(&b: &Buffer, off: N32, v: F32) { gs_wr_u32(&b, off, v.to_bits()); }
+fn gs_wr_bool(&b: &Buffer, off: N32, v: Bool) { gs_wr_u8(&b, off, if v { 1 } else { 0 }); }
+fn gs_rd_bool(&b: &Buffer, off: N32) -> Bool {
+  if gs_u8(&b, off) != 0 { true } else { false }
+}
+fn gs_wr_u16(&b: &Buffer, off: N32, v: N32) {
+  gs_wr_u8(&b, off, v & 0xFF); gs_wr_u8(&b, off + 1, (v >> 8) & 0xFF);
+}
+fn gs_wr_i16(&b: &Buffer, off: N32, v: I32) { gs_wr_u16(&b, off, (v as N32) & 0xFFFF); }
+fn gs_rd_u16(&b: &Buffer, off: N32) -> N32 {
+  gs_u8(&b, off) | (gs_u8(&b, off + 1) << 8)
+}
+fn gs_rd_i16(&b: &Buffer, off: N32) -> I32 {
+  let x = (gs_rd_u16(&b, off) & 0xFFFF) as I32;
+  if x >= +32768 { x - +65536 } else { x }
+}
+fn i16_wrap(v: N32) -> I32 {
+  let x = (v & 0xFFFF) as I32;
+  if x >= +32768 { x - +65536 } else { x }
+}
+fn gs_wr_vec(&b: &Buffer, off: N32, v: Vec3) -> N32 {
+  gs_wr_f32(&b, off, v.x); gs_wr_f32(&b, off + 4, v.y); gs_wr_f32(&b, off + 8, v.z);
+  off + 12
+}
+fn gs_rd_vec(&b: &Buffer, off: N32) -> Vec3 {
+  vec3(gs_f32(&b, off), gs_f32(&b, off + 4), gs_f32(&b, off + 8))
+}
+fn gs_wr_tag(&b: &Buffer, off: N32, a: N32, c: N32, d: N32, e: N32) {
+  gs_wr_u8(&b, off, a); gs_wr_u8(&b, off + 1, c);
+  gs_wr_u8(&b, off + 2, d); gs_wr_u8(&b, off + 3, e);
+}
+fn gs_check_tag(&b: &Buffer, off: N32, a: N32, c: N32, d: N32, e: N32) -> Bool {
+  gs_u8(&b, off) == a and gs_u8(&b, off + 1) == c
+    and gs_u8(&b, off + 2) == d and gs_u8(&b, off + 3) == e
+}
+fn gs_wr_ascii(&b: &Buffer, off: N32, s: String, count: N32) {
+  let chars: List[Char] = s as List[Char];
+  let i = 0;
+  while i < count {
+    let code: N32 = if i < chars.len() { (chars.get(i).assume() as N32) & 0xFF } else { 0 };
+    gs_wr_u8(&b, off + i, code);
+    i += 1;
+  }
+}
+fn gs_rd_ascii(&b: &Buffer, off: N32, count: N32) -> String {
+  let out: List[Char] = [];
+  let stop = false;
+  let i = 0;
+  while i < count and !stop {
+    let code = gs_u8(&b, off + i) & 0xFF;
+    if code == 0 { stop = true; } else { out.push_back(code as Char); }
+    i += 1;
+  }
+  out as String
+}
+
+// ---------------------------------------------------------------------------
+// PlayerInfo (CPlayerInfo::SavePlayerInfo field order; written size 111)
+// ---------------------------------------------------------------------------
+
+pub fn save_player_info_serialize(&b: &Buffer, &pi: &PlayerInfo) -> N32 {
+  if b.byte_len() < PLAYER_INFO_BLOCK_SIZE { return 0; }
+  let p = 0;
+  gs_wr_i32(&b, p, pi.money); p += 4;
+  gs_wr_u8(&b, p, pi.wb_state & 0xFF); p += 1;
+  gs_wr_u32(&b, p, pi.wb_time); p += 4;
+  gs_wr_i16(&b, p, pi.traffic_multiplier as I32); p += 2;
+  gs_wr_f32(&b, p, pi.road_density); p += 4;
+  gs_wr_i32(&b, p, pi.visible_money); p += 4;
+  gs_wr_i32(&b, p, pi.collected_packages as I32); p += 4;
+  gs_wr_i32(&b, p, pi.total_packages as I32); p += 4;
+  gs_wr_bool(&b, p, pi.infinite_sprint); p += 1;
+  gs_wr_bool(&b, p, pi.fast_reload); p += 1;
+  gs_wr_bool(&b, p, pi.fireproof); p += 1;
+  gs_wr_u8(&b, p, pi.max_health & 0xFF); p += 1;
+  gs_wr_u8(&b, p, pi.max_armour & 0xFF); p += 1;
+  gs_wr_bool(&b, p, pi.get_out_of_jail_free); p += 1;
+  gs_wr_bool(&b, p, pi.get_out_of_hospital_free); p += 1;
+  gs_wr_bool(&b, p, pi.drive_by_allowed); p += 1;
+  gs_wr_ascii(&b, p, pi.player_name, 70); p += 70;
+  gs_wr_u8(&b, p, pi.busted_audio_status & 0xFF); p += 1;
+  gs_wr_i16(&b, p, pi.current_busted_audio as I32); p += 2;
+  p
+}
+
+pub fn save_player_info_deserialize(&b: &Buffer, len: N32, &pi: &PlayerInfo) -> Bool {
+  if len < PLAYER_INFO_BLOCK_SIZE { return false; }
+  let p = 0;
+  pi.money = gs_i32(&b, p); p += 4;
+  pi.wb_state = gs_u8(&b, p); p += 1;
+  pi.wb_time = gs_u32(&b, p); p += 4;
+  pi.traffic_multiplier = i16_wrap(gs_rd_u16(&b, p)) as N32; p += 2;
+  pi.road_density = gs_f32(&b, p); p += 4;
+  pi.visible_money = gs_i32(&b, p); p += 4;
+  pi.collected_packages = gs_i32(&b, p) as N32; p += 4;
+  pi.total_packages = gs_i32(&b, p) as N32; p += 4;
+  pi.infinite_sprint = gs_rd_bool(&b, p); p += 1;
+  pi.fast_reload = gs_rd_bool(&b, p); p += 1;
+  pi.fireproof = gs_rd_bool(&b, p); p += 1;
+  pi.max_health = gs_u8(&b, p); p += 1;
+  pi.max_armour = gs_u8(&b, p); p += 1;
+  pi.get_out_of_jail_free = gs_rd_bool(&b, p); p += 1;
+  pi.get_out_of_hospital_free = gs_rd_bool(&b, p); p += 1;
+  pi.drive_by_allowed = gs_rd_bool(&b, p); p += 1;
+  pi.player_name = gs_rd_ascii(&b, p, 70); p += 70;
+  pi.busted_audio_status = gs_u8(&b, p); p += 1;
+  pi.current_busted_audio = gs_rd_i16(&b, p) as N32;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Stats (CStats::SaveStats/LoadStats exact field order)
+// ---------------------------------------------------------------------------
+
+pub fn save_stats_serialize(&b: &Buffer, &s: &Stats) -> N32 {
+  let p = 0;
+  gs_wr_i32(&b, p, s.people_killed_by_player as I32); p += 4;
+  gs_wr_i32(&b, p, s.people_killed_by_others as I32); p += 4;
+  gs_wr_i32(&b, p, s.cars_exploded as I32); p += 4;
+  gs_wr_i32(&b, p, s.boats_exploded as I32); p += 4;
+  gs_wr_i32(&b, p, s.tyres_popped as I32); p += 4;
+  gs_wr_i32(&b, p, s.rounds_fired_by_player as I32); p += 4;
+  let i = 0;
+  while i < STATS_NUM_PEDTYPES and i < s.peds_killed_of_this_type.len() {
+    gs_wr_i32(&b, p, s.peds_killed_of_this_type.get(i).assume() as I32); p += 4;
+    i += 1;
+  }
+  while i < STATS_NUM_PEDTYPES { gs_wr_i32(&b, p, +0); p += 4; i += 1; }
+  gs_wr_i32(&b, p, s.helis_destroyed as I32); p += 4;
+  gs_wr_f32(&b, p, s.progress_made); p += 4;
+  gs_wr_f32(&b, p, s.total_progress_in_game); p += 4;
+  gs_wr_i32(&b, p, s.kgs_of_explosives_used as I32); p += 4;
+  gs_wr_i32(&b, p, s.bullets_that_hit as I32); p += 4;
+  gs_wr_i32(&b, p, s.heads_popped as I32); p += 4;
+  gs_wr_i32(&b, p, s.wanted_stars_attained); p += 4;
+  gs_wr_i32(&b, p, s.wanted_stars_evaded); p += 4;
+  gs_wr_i32(&b, p, s.times_arrested as I32); p += 4;
+  gs_wr_i32(&b, p, s.times_died as I32); p += 4;
+  gs_wr_i32(&b, p, s.days_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.safe_house_visits as I32); p += 4;
+  gs_wr_i32(&b, p, s.sprayings as I32); p += 4;
+  gs_wr_f32(&b, p, s.maximum_jump_distance); p += 4;
+  gs_wr_f32(&b, p, s.maximum_jump_height); p += 4;
+  gs_wr_i32(&b, p, s.maximum_jump_flips as I32); p += 4;
+  gs_wr_i32(&b, p, s.maximum_jump_spins as I32); p += 4;
+  gs_wr_i32(&b, p, s.best_stunt_jump as I32); p += 4;
+  gs_wr_i32(&b, p, s.number_of_unique_jumps_found as I32); p += 4;
+  gs_wr_i32(&b, p, s.total_number_of_unique_jumps as I32); p += 4;
+  gs_wr_i32(&b, p, s.missions_given as I32); p += 4;
+  gs_wr_i32(&b, p, s.passengers_dropped_off_with_taxi as I32); p += 4;
+  gs_wr_i32(&b, p, s.money_made_with_taxi as I32); p += 4;
+  gs_wr_i32(&b, p, s.industrial_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.commercial_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.suburban_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.pamphlet_mission_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.no_more_hurricanes as I32); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_on_foot); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_car); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_bike); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_boat); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_golf_cart); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_helicoptor); p += 4;
+  gs_wr_f32(&b, p, s.distance_travelled_by_plane); p += 4;
+  gs_wr_i32(&b, p, s.lives_saved_with_ambulance as I32); p += 4;
+  gs_wr_i32(&b, p, s.criminals_caught as I32); p += 4;
+  gs_wr_i32(&b, p, s.fires_extinguished as I32); p += 4;
+  gs_wr_i32(&b, p, s.highest_level_vigilante_mission as I32); p += 4;
+  gs_wr_i32(&b, p, s.highest_level_ambulance_mission as I32); p += 4;
+  gs_wr_i32(&b, p, s.highest_level_fire_mission as I32); p += 4;
+  gs_wr_i32(&b, p, s.photos_taken as I32); p += 4;
+  gs_wr_i32(&b, p, s.number_kill_frenzies_passed as I32); p += 4;
+  gs_wr_i32(&b, p, s.total_number_kill_frenzies as I32); p += 4;
+  gs_wr_i32(&b, p, s.total_number_missions as I32); p += 4;
+  gs_wr_i32(&b, p, s.flight_time as I32); p += 4;
+  gs_wr_i32(&b, p, s.times_drowned as I32); p += 4;
+  gs_wr_i32(&b, p, s.seagulls_killed as I32); p += 4;
+  gs_wr_f32(&b, p, s.weapon_budget); p += 4;
+  gs_wr_f32(&b, p, s.fashion_budget); p += 4;
+  gs_wr_f32(&b, p, s.loan_sharks); p += 4;
+  gs_wr_f32(&b, p, s.stores_knocked_off); p += 4;
+  gs_wr_f32(&b, p, s.movie_stunts); p += 4;
+  gs_wr_f32(&b, p, s.assassinations); p += 4;
+  gs_wr_f32(&b, p, s.pizzas_delivered); p += 4;
+  gs_wr_f32(&b, p, s.garbage_pickups); p += 4;
+  gs_wr_f32(&b, p, s.ice_cream_sold); p += 4;
+  gs_wr_f32(&b, p, s.top_shooting_range_score); p += 4;
+  gs_wr_f32(&b, p, s.shooting_rank); p += 4;
+  gs_wr_i32(&b, p, s.longest_wheelie as I32); p += 4;
+  gs_wr_i32(&b, p, s.longest_stoppie as I32); p += 4;
+  gs_wr_i32(&b, p, s.longest_2wheel as I32); p += 4;
+  gs_wr_f32(&b, p, s.longest_wheelie_dist); p += 4;
+  gs_wr_f32(&b, p, s.longest_stoppie_dist); p += 4;
+  gs_wr_f32(&b, p, s.longest_2wheel_dist); p += 4;
+  gs_wr_f32(&b, p, s.property_budget); p += 4;
+  gs_wr_f32(&b, p, s.auto_painting_budget); p += 4;
+  gs_wr_i32(&b, p, s.property_destroyed as I32); p += 4;
+  gs_wr_i32(&b, p, s.num_property_owned as I32); p += 4;
+  gs_wr_i32(&b, p, s.blood_ring_kills as I32); p += 4;
+  gs_wr_i32(&b, p, s.blood_ring_time as I32); p += 4;
+  i = 0;
+  while i < TOTAL_PROPERTIES {
+    let v = if i < s.property_owned.len() { s.property_owned.get(i).assume() } else { false };
+    gs_wr_bool(&b, p, v); p += 1; i += 1;
+  }
+  gs_wr_f32(&b, p, s.highest_chase_value); p += 4;
+  i = 0;
+  while i < TOTAL_FASTEST_TIMES {
+    let v = if i < s.fastest_times.len() { s.fastest_times.get(i).assume() as I32 } else { +0 };
+    gs_wr_i32(&b, p, v); p += 4; i += 1;
+  }
+  i = 0;
+  while i < TOTAL_HIGHEST_SCORES {
+    let v = if i < s.highest_scores.len() { s.highest_scores.get(i).assume() as I32 } else { +0 };
+    gs_wr_i32(&b, p, v); p += 4; i += 1;
+  }
+  i = 0;
+  while i < TOTAL_BEST_POSITIONS {
+    let v = if i < s.best_positions.len() { s.best_positions.get(i).assume() as I32 } else { +0 };
+    gs_wr_i32(&b, p, v); p += 4; i += 1;
+  }
+  gs_wr_i32(&b, p, s.kills_since_last_checkpoint as I32); p += 4;
+  gs_wr_i32(&b, p, s.total_legitimate_kills as I32); p += 4;
+  gs_wr_ascii(&b, p, s.last_mission_passed_name, 8); p += 8;
+  gs_wr_i32(&b, p, s.cheated_count as I32); p += 4;
+  i = 0;
+  while i < STATS_NUM_RADIOS {
+    let v = if i < s.favorite_radio_station_list.len() {
+      s.favorite_radio_station_list.get(i).assume()
+    } else { 0.0 };
+    gs_wr_f32(&b, p, v); p += 4; i += 1;
+  }
+  p
+}
+
+pub fn save_stats_deserialize(&b: &Buffer, len: N32, &s: &Stats) -> Bool {
+  if len < 480 { return false; }
+  let p = 0;
+  s.people_killed_by_player = gs_i32(&b, p) as N32; p += 4;
+  s.people_killed_by_others = gs_i32(&b, p) as N32; p += 4;
+  s.cars_exploded = gs_i32(&b, p) as N32; p += 4;
+  s.boats_exploded = gs_i32(&b, p) as N32; p += 4;
+  s.tyres_popped = gs_i32(&b, p) as N32; p += 4;
+  s.rounds_fired_by_player = gs_i32(&b, p) as N32; p += 4;
+  let i = 0;
+  while i < STATS_NUM_PEDTYPES and i < s.peds_killed_of_this_type.len() {
+    s.peds_killed_of_this_type.at(i).assume().* = gs_i32(&b, p) as N32;
+    p += 4; i += 1;
+  }
+  while i < STATS_NUM_PEDTYPES { p += 4; i += 1; }
+  s.helis_destroyed = gs_i32(&b, p) as N32; p += 4;
+  s.progress_made = gs_f32(&b, p); p += 4;
+  s.total_progress_in_game = gs_f32(&b, p); p += 4;
+  s.kgs_of_explosives_used = gs_i32(&b, p) as N32; p += 4;
+  s.bullets_that_hit = gs_i32(&b, p) as N32; p += 4;
+  s.heads_popped = gs_i32(&b, p) as N32; p += 4;
+  s.wanted_stars_attained = gs_i32(&b, p); p += 4;
+  s.wanted_stars_evaded = gs_i32(&b, p); p += 4;
+  s.times_arrested = gs_i32(&b, p) as N32; p += 4;
+  s.times_died = gs_i32(&b, p) as N32; p += 4;
+  s.days_passed = gs_i32(&b, p) as N32; p += 4;
+  s.safe_house_visits = gs_i32(&b, p) as N32; p += 4;
+  s.sprayings = gs_i32(&b, p) as N32; p += 4;
+  s.maximum_jump_distance = gs_f32(&b, p); p += 4;
+  s.maximum_jump_height = gs_f32(&b, p); p += 4;
+  s.maximum_jump_flips = gs_i32(&b, p) as N32; p += 4;
+  s.maximum_jump_spins = gs_i32(&b, p) as N32; p += 4;
+  s.best_stunt_jump = gs_i32(&b, p) as N32; p += 4;
+  s.number_of_unique_jumps_found = gs_i32(&b, p) as N32; p += 4;
+  s.total_number_of_unique_jumps = gs_i32(&b, p) as N32; p += 4;
+  s.missions_given = gs_i32(&b, p) as N32; p += 4;
+  s.passengers_dropped_off_with_taxi = gs_i32(&b, p) as N32; p += 4;
+  s.money_made_with_taxi = gs_i32(&b, p) as N32; p += 4;
+  s.industrial_passed = gs_i32(&b, p) as N32; p += 4;
+  s.commercial_passed = gs_i32(&b, p) as N32; p += 4;
+  s.suburban_passed = gs_i32(&b, p) as N32; p += 4;
+  s.pamphlet_mission_passed = gs_i32(&b, p) as N32; p += 4;
+  s.no_more_hurricanes = gs_i32(&b, p) as N32; p += 4;
+  s.distance_travelled_on_foot = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_car = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_bike = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_boat = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_golf_cart = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_helicoptor = gs_f32(&b, p); p += 4;
+  s.distance_travelled_by_plane = gs_f32(&b, p); p += 4;
+  s.lives_saved_with_ambulance = gs_i32(&b, p) as N32; p += 4;
+  s.criminals_caught = gs_i32(&b, p) as N32; p += 4;
+  s.fires_extinguished = gs_i32(&b, p) as N32; p += 4;
+  s.highest_level_vigilante_mission = gs_i32(&b, p) as N32; p += 4;
+  s.highest_level_ambulance_mission = gs_i32(&b, p) as N32; p += 4;
+  s.highest_level_fire_mission = gs_i32(&b, p) as N32; p += 4;
+  s.photos_taken = gs_i32(&b, p) as N32; p += 4;
+  s.number_kill_frenzies_passed = gs_i32(&b, p) as N32; p += 4;
+  s.total_number_kill_frenzies = gs_i32(&b, p) as N32; p += 4;
+  s.total_number_missions = gs_i32(&b, p) as N32; p += 4;
+  s.flight_time = gs_i32(&b, p) as N32; p += 4;
+  s.times_drowned = gs_i32(&b, p) as N32; p += 4;
+  s.seagulls_killed = gs_i32(&b, p) as N32; p += 4;
+  s.weapon_budget = gs_f32(&b, p); p += 4;
+  s.fashion_budget = gs_f32(&b, p); p += 4;
+  s.loan_sharks = gs_f32(&b, p); p += 4;
+  s.stores_knocked_off = gs_f32(&b, p); p += 4;
+  s.movie_stunts = gs_f32(&b, p); p += 4;
+  s.assassinations = gs_f32(&b, p); p += 4;
+  s.pizzas_delivered = gs_f32(&b, p); p += 4;
+  s.garbage_pickups = gs_f32(&b, p); p += 4;
+  s.ice_cream_sold = gs_f32(&b, p); p += 4;
+  s.top_shooting_range_score = gs_f32(&b, p); p += 4;
+  s.shooting_rank = gs_f32(&b, p); p += 4;
+  s.longest_wheelie = gs_i32(&b, p) as N32; p += 4;
+  s.longest_stoppie = gs_i32(&b, p) as N32; p += 4;
+  s.longest_2wheel = gs_i32(&b, p) as N32; p += 4;
+  s.longest_wheelie_dist = gs_f32(&b, p); p += 4;
+  s.longest_stoppie_dist = gs_f32(&b, p); p += 4;
+  s.longest_2wheel_dist = gs_f32(&b, p); p += 4;
+  s.property_budget = gs_f32(&b, p); p += 4;
+  s.auto_painting_budget = gs_f32(&b, p); p += 4;
+  s.property_destroyed = gs_i32(&b, p) as N32; p += 4;
+  s.num_property_owned = gs_i32(&b, p) as N32; p += 4;
+  s.blood_ring_kills = gs_i32(&b, p) as N32; p += 4;
+  s.blood_ring_time = gs_i32(&b, p) as N32; p += 4;
+  i = 0;
+  while i < TOTAL_PROPERTIES {
+    if i < s.property_owned.len() {
+      s.property_owned.at(i).assume().* = gs_rd_bool(&b, p);
+    }
+    p += 1; i += 1;
+  }
+  s.highest_chase_value = gs_f32(&b, p); p += 4;
+  i = 0;
+  while i < TOTAL_FASTEST_TIMES {
+    let v = gs_i32(&b, p) as N32;
+    if i < s.fastest_times.len() { s.fastest_times.at(i).assume().* = v; }
+    p += 4; i += 1;
+  }
+  i = 0;
+  while i < TOTAL_HIGHEST_SCORES {
+    let v = gs_i32(&b, p) as N32;
+    if i < s.highest_scores.len() { s.highest_scores.at(i).assume().* = v; }
+    p += 4; i += 1;
+  }
+  i = 0;
+  while i < TOTAL_BEST_POSITIONS {
+    let v = gs_i32(&b, p) as N32;
+    if i < s.best_positions.len() { s.best_positions.at(i).assume().* = v; }
+    p += 4; i += 1;
+  }
+  s.kills_since_last_checkpoint = gs_i32(&b, p) as N32; p += 4;
+  s.total_legitimate_kills = gs_i32(&b, p) as N32; p += 4;
+  s.last_mission_passed_name = gs_rd_ascii(&b, p, 8); p += 8;
+  s.cheated_count = gs_i32(&b, p) as N32; p += 4;
+  i = 0;
+  while i < STATS_NUM_RADIOS {
+    let v = gs_f32(&b, p);
+    if i < s.favorite_radio_station_list.len() {
+      s.favorite_radio_station_list.at(i).assume().* = v;
+    }
+    p += 4; i += 1;
+  }
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Zones (CTheZones::SaveAllZones / LoadAllZones)
+// ---------------------------------------------------------------------------
+
+fn zone_save_one(&b: &Buffer, p_in: N32, &z: &Zone) -> N32 {
+  let p = p_in;
+  gs_wr_ascii(&b, p, z.name, 8); p += 8;
+  gs_wr_f32(&b, p, z.minx); p += 4;
+  gs_wr_f32(&b, p, z.miny); p += 4;
+  gs_wr_f32(&b, p, z.minz); p += 4;
+  gs_wr_f32(&b, p, z.maxx); p += 4;
+  gs_wr_f32(&b, p, z.maxy); p += 4;
+  gs_wr_f32(&b, p, z.maxz); p += 4;
+  gs_wr_i32(&b, p, z.zone_type as I32); p += 4;
+  gs_wr_i32(&b, p, z.level as I32); p += 4;
+  gs_wr_i16(&b, p, z.zoneinfo_day as I32); p += 2;
+  gs_wr_i16(&b, p, z.zoneinfo_night as I32); p += 2;
+  gs_wr_i32(&b, p, z.child); p += 4;
+  gs_wr_i32(&b, p, z.parent); p += 4;
+  gs_wr_i32(&b, p, z.next); p += 4;
+  p
+}
+
+fn zone_load_one(&b: &Buffer, p_in: N32, &z: &Zone) -> N32 {
+  let p = p_in;
+  z.name = gs_rd_ascii(&b, p, 8); p += 8;
+  z.minx = gs_f32(&b, p); p += 4;
+  z.miny = gs_f32(&b, p); p += 4;
+  z.minz = gs_f32(&b, p); p += 4;
+  z.maxx = gs_f32(&b, p); p += 4;
+  z.maxy = gs_f32(&b, p); p += 4;
+  z.maxz = gs_f32(&b, p); p += 4;
+  z.zone_type = gs_i32(&b, p) as N32; p += 4;
+  z.level = gs_i32(&b, p) as N32; p += 4;
+  z.zoneinfo_day = i16_wrap(gs_rd_u16(&b, p)) as N32; p += 2;
+  z.zoneinfo_night = i16_wrap(gs_rd_u16(&b, p)) as N32; p += 2;
+  z.child = gs_i32(&b, p); p += 4;
+  z.parent = gs_i32(&b, p); p += 4;
+  z.next = gs_i32(&b, p); p += 4;
+  p
+}
+
+fn zone_info_save_one(&b: &Buffer, p_in: N32, &zi: &ZoneInfo) -> N32 {
+  let p = p_in;
+  gs_wr_i16(&b, p, zi.car_density as I32); p += 2;
+  let i = 0;
+  while i < ZONES_NUM_CAR_CLASSES {
+    gs_wr_i16(&b, p, zi.car_threshold.get(i).assume() as I32); p += 2; i += 1;
+  }
+  i = 0;
+  while i < ZONES_NUM_BOAT_CLASSES {
+    gs_wr_i16(&b, p, zi.boat_threshold.get(i).assume() as I32); p += 2; i += 1;
+  }
+  i = 0;
+  while i < ZONES_NUM_GANGS {
+    gs_wr_i16(&b, p, zi.gang_threshold.get(i).assume() as I32); p += 2; i += 1;
+  }
+  gs_wr_i16(&b, p, zi.cop_threshold as I32); p += 2;
+  gs_wr_u16(&b, p, zi.ped_density & 0xFFFF); p += 2;
+  i = 0;
+  while i < ZONES_NUM_GANGS {
+    gs_wr_u16(&b, p, zi.gang_ped_threshold.get(i).assume() & 0xFFFF); p += 2; i += 1;
+  }
+  gs_wr_u16(&b, p, zi.cop_ped_threshold & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, zi.ped_group & 0xFFFF); p += 2;
+  p
+}
+
+fn zone_info_load_one(&b: &Buffer, p_in: N32, &zi: &ZoneInfo) -> N32 {
+  let p = p_in;
+  zi.car_density = gs_rd_i16(&b, p) as N32; p += 2;
+  let i = 0;
+  while i < ZONES_NUM_CAR_CLASSES {
+    zi.car_threshold.at(i).assume().* = gs_rd_i16(&b, p) as N32; p += 2; i += 1;
+  }
+  i = 0;
+  while i < ZONES_NUM_BOAT_CLASSES {
+    zi.boat_threshold.at(i).assume().* = gs_rd_i16(&b, p) as N32; p += 2; i += 1;
+  }
+  i = 0;
+  while i < ZONES_NUM_GANGS {
+    zi.gang_threshold.at(i).assume().* = gs_rd_i16(&b, p) as N32; p += 2; i += 1;
+  }
+  zi.cop_threshold = gs_rd_i16(&b, p) as N32; p += 2;
+  zi.ped_density = gs_rd_u16(&b, p); p += 2;
+  i = 0;
+  while i < ZONES_NUM_GANGS {
+    zi.gang_ped_threshold.at(i).assume().* = gs_rd_u16(&b, p); p += 2; i += 1;
+  }
+  zi.cop_ped_threshold = gs_rd_u16(&b, p); p += 2;
+  zi.ped_group = gs_rd_u16(&b, p); p += 2;
+  p
+}
+
+pub fn save_zones_serialize(&b: &Buffer, &z: &TheZones) -> N32 {
+  if b.byte_len() < 40960 { return 0; }
+  let payload = 4 + 4 + NUMNAVIGZONES * ZONE_SAVE_SIZE
+    + NUMINFOZONES * ZONE_SAVE_SIZE + (2 * NUMINFOZONES) * ZONE_INFO_SAVE_SIZE
+    + 8 + NUMMAPZONES * ZONE_SAVE_SIZE + NUMAUDIOZONES * 2 + 4;
+  gs_wr_tag(&b, 0, 90, 78, 83, 0); // 'Z','N','S',0
+  gs_wr_u32(&b, 4, payload);
+  let p = 8;
+  gs_wr_i32(&b, p, z.curr_level as I32); p += 4;
+  gs_wr_i16(&b, p, z.find_index as I32); p += 2;
+  gs_wr_u16(&b, p, 0); p += 2;
+  let i = 0;
+  while i < NUMNAVIGZONES {
+    p = zone_save_one(&b, p, &z.navigation_zone_array.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < NUMINFOZONES {
+    p = zone_save_one(&b, p, &z.info_zone_array.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < 2 * NUMINFOZONES {
+    p = zone_info_save_one(&b, p, &z.zone_info_array.get(i).assume());
+    i += 1;
+  }
+  gs_wr_u16(&b, p, z.total_number_navigation_zones & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, z.total_number_info_zones & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, z.total_number_zone_infos & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, 0); p += 2;
+  i = 0;
+  while i < NUMMAPZONES {
+    p = zone_save_one(&b, p, &z.map_zone_array.get(i).assume());
+    i += 1;
+  }
+  i = 0;
+  while i < NUMAUDIOZONES {
+    let a: I32 = if i < z.audio_zone_array.len() {
+      z.audio_zone_array.get(i).assume()
+    } else { -1 };
+    gs_wr_i16(&b, p, a); p += 2; i += 1;
+  }
+  gs_wr_u16(&b, p, z.total_number_map_zones & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, z.num_audio_zones & 0xFFFF); p += 2;
+  p
+}
+
+pub fn save_zones_deserialize(&b: &Buffer, len: N32, &z: &TheZones) -> Bool {
+  if len < 8 or !gs_check_tag(&b, 0, 90, 78, 83, 0) { return false; }
+  let payload = gs_u32(&b, 4);
+  if payload + 8 > len { return false; }
+  let p = 8;
+  if p + 8 > len { return false; }
+  z.curr_level = gs_i32(&b, p) as N32; p += 4;
+  z.find_index = gs_rd_i16(&b, p) as N32; p += 2;
+  p += 2;
+  let i = 0;
+  while i < NUMNAVIGZONES {
+    let zone = z.navigation_zone_array.get(i).assume();
+    p = zone_load_one(&b, p, &zone);
+    z.navigation_zone_array.at(i).assume().* = zone;
+    i += 1;
+  }
+  i = 0;
+  while i < NUMINFOZONES {
+    let zone = z.info_zone_array.get(i).assume();
+    p = zone_load_one(&b, p, &zone);
+    z.info_zone_array.at(i).assume().* = zone;
+    i += 1;
+  }
+  i = 0;
+  while i < 2 * NUMINFOZONES {
+    let zi = z.zone_info_array.get(i).assume();
+    p = zone_info_load_one(&b, p, &zi);
+    z.zone_info_array.at(i).assume().* = zi;
+    i += 1;
+  }
+  z.total_number_navigation_zones = gs_rd_u16(&b, p); p += 2;
+  z.total_number_info_zones = gs_rd_u16(&b, p); p += 2;
+  z.total_number_zone_infos = gs_rd_u16(&b, p); p += 2;
+  p += 2;
+  i = 0;
+  while i < NUMMAPZONES {
+    let zone = z.map_zone_array.get(i).assume();
+    p = zone_load_one(&b, p, &zone);
+    z.map_zone_array.at(i).assume().* = zone;
+    i += 1;
+  }
+  i = 0;
+  while i < NUMAUDIOZONES {
+    let a = gs_rd_i16(&b, p);
+    if i < z.audio_zone_array.len() { z.audio_zone_array.at(i).assume().* = a; }
+    p += 2; i += 1;
+  }
+  z.total_number_map_zones = gs_rd_u16(&b, p); p += 2;
+  z.num_audio_zones = gs_rd_u16(&b, p); p += 2;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Radar blips (CRadar::SaveAllRadarBlips / LoadAllRadarBlips)
+// ---------------------------------------------------------------------------
+
+pub fn save_radar_serialize(&b: &Buffer, &r: &RadarState) -> N32 {
+  if b.byte_len() < 3608 { return 0; }
+  let payload = NUM_RADAR_BLIPS_SAVE * RADAR_TRACE_SAVE_SIZE;
+  gs_wr_tag(&b, 0, 82, 68, 82, 0); // 'R','D','R',0
+  gs_wr_u32(&b, 4, payload);
+  let i = 0;
+  let p = 8;
+  while i < NUM_RADAR_BLIPS_SAVE {
+    let off = p + i * RADAR_TRACE_SAVE_SIZE;
+    let mut_q = off;
+    if i < r.blips.len() {
+      let bp2 = r.blips.get(i).assume();
+      gs_wr_u32(&b, mut_q, bp2.trace_color); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.radius); mut_q += 4;
+      gs_wr_u32(&b, mut_q, bp2.blip_type); mut_q += 4;
+      gs_wr_i32(&b, mut_q, bp2.entity_handle); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.x); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.y); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.x); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.y); mut_q += 4;
+      gs_wr_f32(&b, mut_q, bp2.z); mut_q += 4;
+      gs_wr_u16(&b, mut_q, bp2.source_handle as N32 & 0xFFFF); mut_q += 2;
+      gs_wr_bool(&b, mut_q, bp2.dim); mut_q += 1;
+      gs_wr_bool(&b, mut_q, bp2.in_use); mut_q += 1;
+      gs_wr_bool(&b, mut_q, bp2.short_range); mut_q += 1;
+      gs_wr_u8(&b, mut_q, 0); mut_q += 1;
+      gs_wr_i16(&b, mut_q, (bp2.scale as I32) & +65535); mut_q += 2;
+      gs_wr_u16(&b, mut_q, bp2.display & 0xFFFF); mut_q += 2;
+      gs_wr_u16(&b, mut_q, (bp2.sprite as N32) & 0xFFFF); mut_q += 2;
+    } else {
+      let j = 0;
+      while j < RADAR_TRACE_SAVE_SIZE { gs_wr_u8(&b, mut_q + j, 0); j += 1; }
+    }
+    i += 1;
+  }
+  p + payload
+}
+
+pub fn save_radar_deserialize(&b: &Buffer, len: N32, &r: &RadarState) -> Bool {
+  if len < 8 + NUM_RADAR_BLIPS_SAVE * RADAR_TRACE_SAVE_SIZE { return false; }
+  if !gs_check_tag(&b, 0, 82, 68, 82, 0) { return false; }
+  let payload = gs_u32(&b, 4);
+  if payload != NUM_RADAR_BLIPS_SAVE * RADAR_TRACE_SAVE_SIZE { return false; }
+  let out: Array[RadarBlip] = Array::empty;
+  let i = 0;
+  while i < NUM_RADAR_BLIPS_SAVE {
+    let off = 8 + i * RADAR_TRACE_SAVE_SIZE;
+    let bp = radar_blip_default();
+    bp.trace_color = gs_u32(&b, off);
+    bp.radius = gs_f32(&b, off + 4);
+    bp.blip_type = gs_u32(&b, off + 8);
+    bp.entity_handle = gs_i32(&b, off + 12);
+    bp.x = gs_f32(&b, off + 16);
+    bp.y = gs_f32(&b, off + 20);
+    bp.z = gs_f32(&b, off + 32);
+    bp.source_handle = gs_rd_u16(&b, off + 36) as I32;
+    bp.dim = gs_rd_bool(&b, off + 38);
+    bp.in_use = gs_rd_bool(&b, off + 39);
+    bp.short_range = gs_rd_bool(&b, off + 40);
+    bp.scale = gs_rd_i16(&b, off + 42) as N32;
+    bp.display = gs_rd_u16(&b, off + 44);
+    bp.sprite = i16_wrap(gs_rd_u16(&b, off + 46)) as I32;
+    out.push_back(bp);
+    i += 1;
+  }
+  r.blips = out;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Restart points (CRestart::SaveAllRestartPoints / LoadAllRestartPoints)
+// ---------------------------------------------------------------------------
+
+pub fn save_restart_serialize(&b: &Buffer, &r: &Restart) -> N32 {
+  if b.byte_len() < 80 { return 0; }
+  let payload = RESTART_BLOCK_SIZE - 8;
+  gs_wr_tag(&b, 0, 82, 83, 84, 0); // 'R','S','T',0
+  gs_wr_u32(&b, 4, payload);
+  let p = 8;
+  let i = 0;
+  while i < NUM_RESTART_POINTS {
+    p = gs_wr_vec(&b, p, r.hospital_restart_points.get(i).assume());
+    gs_wr_f32(&b, p, r.hospital_restart_headings.get(i).assume()); p += 4;
+    i += 1;
+  }
+  i = 0;
+  while i < NUM_RESTART_POINTS {
+    p = gs_wr_vec(&b, p, r.police_restart_points.get(i).assume());
+    gs_wr_f32(&b, p, r.police_restart_headings.get(i).assume()); p += 4;
+    i += 1;
+  }
+  gs_wr_u16(&b, p, r.number_of_hospital_restarts & 0xFFFF); p += 2;
+  gs_wr_u16(&b, p, r.number_of_police_restarts & 0xFFFF); p += 2;
+  gs_wr_bool(&b, p, r.override_restart); p += 1;
+  gs_wr_u8(&b, p, 0); p += 1;
+  gs_wr_u16(&b, p, 0); p += 2;
+  p = gs_wr_vec(&b, p, r.override_position);
+  gs_wr_f32(&b, p, r.override_heading); p += 4;
+  gs_wr_bool(&b, p, r.fade_in_after_next_death); p += 1;
+  gs_wr_bool(&b, p, r.fade_in_after_next_arrest); p += 1;
+  gs_wr_u8(&b, p, r.override_hospital_level as N32 & 0xFF); p += 1;
+  gs_wr_u8(&b, p, r.override_police_station_level as N32 & 0xFF); p += 1;
+  p
+}
+
+pub fn save_restart_deserialize(&b: &Buffer, len: N32, &r: &Restart) -> Bool {
+  if len < RESTART_BLOCK_SIZE or !gs_check_tag(&b, 0, 82, 83, 84, 0) { return false; }
+  if gs_u32(&b, 4) != RESTART_BLOCK_SIZE - 8 { return false; }
+  let p = 8;
+  let mut_p = p;
+  let i = 0;
+  while i < NUM_RESTART_POINTS {
+    r.hospital_restart_points.at(i).assume().* = gs_rd_vec(&b, mut_p); mut_p += 12;
+    r.hospital_restart_headings.at(i).assume().* = gs_f32(&b, mut_p); mut_p += 4;
+    i += 1;
+  }
+  i = 0;
+  while i < NUM_RESTART_POINTS {
+    r.police_restart_points.at(i).assume().* = gs_rd_vec(&b, mut_p); mut_p += 12;
+    r.police_restart_headings.at(i).assume().* = gs_f32(&b, mut_p); mut_p += 4;
+    i += 1;
+  }
+  r.number_of_hospital_restarts = gs_rd_u16(&b, mut_p); mut_p += 2;
+  r.number_of_police_restarts = gs_rd_u16(&b, mut_p); mut_p += 2;
+  r.override_restart = gs_rd_bool(&b, mut_p); mut_p += 1;
+  mut_p += 1;
+  mut_p += 2;
+  r.override_position = gs_rd_vec(&b, mut_p); mut_p += 12;
+  r.override_heading = gs_f32(&b, mut_p); mut_p += 4;
+  r.fade_in_after_next_death = gs_rd_bool(&b, mut_p); mut_p += 1;
+  r.fade_in_after_next_arrest = gs_rd_bool(&b, mut_p); mut_p += 1;
+  r.override_hospital_level = gs_u8(&b, mut_p) as I32; mut_p += 1;
+  r.override_police_station_level = gs_u8(&b, mut_p) as I32; mut_p += 1;
+  let _ = p;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// PlayerPed + weapon inventory (custom PED\0 block)
+// ---------------------------------------------------------------------------
+
+fn weapon_slot_save(&b: &Buffer, p_in: N32, &s: &WeaponSlot) -> N32 {
+  let p = p_in;
+  gs_wr_u32(&b, p, s.weapon_type); p += 4;
+  gs_wr_i32(&b, p, s.clip_ammo); p += 4;
+  gs_wr_i32(&b, p, s.reserve_ammo); p += 4;
+  gs_wr_bool(&b, p, s.owned); p += 1;
+  gs_wr_u32(&b, p, s.state); p += 4;
+  gs_wr_f32(&b, p, s.cooldown_ms); p += 4;
+  gs_wr_f32(&b, p, s.reload_ms); p += 4;
+  gs_wr_bool(&b, p, s.aiming); p += 1;
+  p
+}
+
+fn weapon_slot_load(&b: &Buffer, p_in: N32, &s: &WeaponSlot) -> N32 {
+  let p = p_in;
+  s.weapon_type = gs_u32(&b, p); p += 4;
+  s.clip_ammo = gs_i32(&b, p); p += 4;
+  s.reserve_ammo = gs_i32(&b, p); p += 4;
+  s.owned = gs_rd_bool(&b, p); p += 1;
+  s.state = gs_u32(&b, p); p += 4;
+  s.cooldown_ms = gs_f32(&b, p); p += 4;
+  s.reload_ms = gs_f32(&b, p); p += 4;
+  s.aiming = gs_rd_bool(&b, p); p += 1;
+  p
+}
+
+pub fn save_player_ped_serialize(&b: &Buffer, &ped: &PlayerPed) -> N32 {
+  if b.byte_len() < 256 { return 0; }
+  gs_wr_tag(&b, 0, 80, 69, 68, 0); // 'P','E','D',0
+  let p = 4;
+  gs_wr_vec(&b, p, ped.pos); p += 12;
+  gs_wr_f32(&b, p, ped.heading); p += 4;
+  gs_wr_vec(&b, p, ped.velocity); p += 12;
+  gs_wr_f32(&b, p, ped.health); p += 4;
+  gs_wr_f32(&b, p, ped.armor); p += 4;
+  gs_wr_bool(&b, p, ped.on_ground); p += 1;
+  gs_wr_bool(&b, p, ped.crouched); p += 1;
+  gs_wr_u32(&b, p, ped.state); p += 4;
+  gs_wr_u32(&b, p, ped.action); p += 4;
+  gs_wr_u32(&b, p, ped.move_state); p += 4;
+  gs_wr_f32(&b, p, ped.stamina); p += 4;
+  gs_wr_f32(&b, p, ped.max_stamina); p += 4;
+  gs_wr_bool(&b, p, ped.in_vehicle); p += 1;
+  gs_wr_i32(&b, p, ped.vehicle_handle); p += 4;
+  gs_wr_bool(&b, p, ped.aiming); p += 1;
+  gs_wr_f32(&b, p, ped.fire_cooldown_ms); p += 4;
+  gs_wr_f32(&b, p, ped.melee_cooldown_ms); p += 4;
+  gs_wr_f32(&b, p, ped.hit_flash); p += 4;
+  gs_wr_f32(&b, p, ped.last_damage); p += 4;
+  gs_wr_f32(&b, p, ped.move_speed); p += 4;
+  gs_wr_i32(&b, p, ped.handle); p += 4;
+  gs_wr_u32(&b, p, ped.selected_slot); p += 4;
+  gs_wr_u32(&b, p, ped.ped_state); p += 4;
+  gs_wr_u32(&b, p, ped.anim_group); p += 4;
+  gs_wr_f32(&b, p, ped.stamina_progress); p += 4;
+  gs_wr_f32(&b, p, ped.weapon_accuracy); p += 4;
+  gs_wr_bool(&b, p, ped.can_be_damaged); p += 1;
+  gs_wr_bool(&b, p, ped.fireproof); p += 1;
+  gs_wr_u32(&b, p, ped.objective); p += 4;
+  gs_wr_u32(&b, p, ped.vehicle_seat); p += 4;
+  gs_wr_i32(&b, p, ped.stored_weapon); p += 4;
+  gs_wr_bool(&b, p, ped.dying); p += 1;
+  gs_wr_u32(&b, p, ped.death_time_ms); p += 4;
+  // WeaponState active + slots
+  let w = ped.weapon;
+  gs_wr_u32(&b, p, w.current_slot); p += 4;
+  gs_wr_u32(&b, p, w.weapon_type); p += 4;
+  gs_wr_i32(&b, p, w.clip_ammo); p += 4;
+  gs_wr_i32(&b, p, w.reserve_ammo); p += 4;
+  gs_wr_f32(&b, p, w.cooldown_ms); p += 4;
+  gs_wr_f32(&b, p, w.reload_ms); p += 4;
+  gs_wr_u32(&b, p, w.state); p += 4;
+  gs_wr_bool(&b, p, w.aiming); p += 1;
+  gs_wr_u32(&b, p, w.rng_seed); p += 4;
+  gs_wr_u32(&b, p, w.shot_counter); p += 4;
+  gs_wr_f32(&b, p, w.melee_cooldown_ms); p += 4;
+  let i = 0;
+  while i < TOTAL_WEAPON_SLOTS {
+    if i < w.slots.len() {
+      p = weapon_slot_save(&b, p, &w.slots.get(i).assume());
+    } else {
+      let empty = WeaponSlot({
+        weapon_type: 0, clip_ammo: +0, reserve_ammo: +0, owned: false,
+        state: 0, cooldown_ms: 0.0, reload_ms: 0.0, aiming: false,
+      });
+      p = weapon_slot_save(&b, p, &empty);
+    }
+    i += 1;
+  }
+  p
+}
+
+pub fn save_player_ped_deserialize(&b: &Buffer, len: N32, &ped: &PlayerPed) -> Bool {
+  if len < 256 or !gs_check_tag(&b, 0, 80, 69, 68, 0) { return false; }
+  let p = 4;
+  if p + 16 + 200 > len { return false; }
+  ped.pos = gs_rd_vec(&b, p); p += 12;
+  ped.heading = gs_f32(&b, p); p += 4;
+  ped.velocity = gs_rd_vec(&b, p); p += 12;
+  ped.health = gs_f32(&b, p); p += 4;
+  ped.armor = gs_f32(&b, p); p += 4;
+  ped.on_ground = gs_rd_bool(&b, p); p += 1;
+  ped.crouched = gs_rd_bool(&b, p); p += 1;
+  ped.state = gs_u32(&b, p); p += 4;
+  ped.action = gs_u32(&b, p); p += 4;
+  ped.move_state = gs_u32(&b, p); p += 4;
+  ped.stamina = gs_f32(&b, p); p += 4;
+  ped.max_stamina = gs_f32(&b, p); p += 4;
+  ped.in_vehicle = gs_rd_bool(&b, p); p += 1;
+  ped.vehicle_handle = gs_i32(&b, p); p += 4;
+  ped.aiming = gs_rd_bool(&b, p); p += 1;
+  ped.fire_cooldown_ms = gs_f32(&b, p); p += 4;
+  ped.melee_cooldown_ms = gs_f32(&b, p); p += 4;
+  ped.hit_flash = gs_f32(&b, p); p += 4;
+  ped.last_damage = gs_f32(&b, p); p += 4;
+  ped.move_speed = gs_f32(&b, p); p += 4;
+  ped.handle = gs_i32(&b, p); p += 4;
+  ped.selected_slot = gs_u32(&b, p); p += 4;
+  ped.ped_state = gs_u32(&b, p); p += 4;
+  ped.anim_group = gs_u32(&b, p); p += 4;
+  ped.stamina_progress = gs_f32(&b, p); p += 4;
+  ped.weapon_accuracy = gs_f32(&b, p); p += 4;
+  ped.can_be_damaged = gs_rd_bool(&b, p); p += 1;
+  ped.fireproof = gs_rd_bool(&b, p); p += 1;
+  ped.objective = gs_u32(&b, p); p += 4;
+  ped.vehicle_seat = gs_u32(&b, p); p += 4;
+  ped.stored_weapon = gs_i32(&b, p); p += 4;
+  ped.dying = gs_rd_bool(&b, p); p += 1;
+  ped.death_time_ms = gs_u32(&b, p); p += 4;
+  let w = ped.weapon;
+  w.current_slot = gs_u32(&b, p); p += 4;
+  w.weapon_type = gs_u32(&b, p); p += 4;
+  w.clip_ammo = gs_i32(&b, p); p += 4;
+  w.reserve_ammo = gs_i32(&b, p); p += 4;
+  w.cooldown_ms = gs_f32(&b, p); p += 4;
+  w.reload_ms = gs_f32(&b, p); p += 4;
+  w.state = gs_u32(&b, p); p += 4;
+  w.aiming = gs_rd_bool(&b, p); p += 1;
+  w.rng_seed = gs_u32(&b, p); p += 4;
+  w.shot_counter = gs_u32(&b, p); p += 4;
+  w.melee_cooldown_ms = gs_f32(&b, p); p += 4;
+  let i = 0;
+  while i < TOTAL_WEAPON_SLOTS {
+    if i < w.slots.len() {
+      let s = w.slots.get(i).assume();
+      p = weapon_slot_load(&b, p, &s);
+      w.slots.at(i).assume().* = s;
+    }
+    i += 1;
+  }
+  ped.weapon = w;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Automobile/Vehicle core gameplay state (custom VEH\0 block)
+// ---------------------------------------------------------------------------
+
+pub fn save_automobile_serialize(&b: &Buffer, &a: &Automobile, present: Bool) -> N32 {
+  if b.byte_len() < 256 { return 0; }
+  gs_wr_tag(&b, 0, 86, 69, 72, 0); // 'V','E','H',0
+  gs_wr_bool(&b, 4, present);
+  let p = 8;
+  let v = a.vehicle;
+  gs_wr_i32(&b, p, v.handling_index); p += 4;
+  gs_wr_u32(&b, p, v.handling_id); p += 4;
+  gs_wr_u32(&b, p, v.model_id); p += 4;
+  p = gs_wr_vec(&b, p, v.pos);
+  gs_wr_f32(&b, p, v.heading); p += 4;
+  gs_wr_f32(&b, p, v.speed); p += 4;
+  gs_wr_u32(&b, p, v.gear); p += 4;
+  gs_wr_f32(&b, p, v.steering); p += 4;
+  gs_wr_f32(&b, p, v.steer_angle); p += 4;
+  gs_wr_f32(&b, p, v.gas_pedal); p += 4;
+  gs_wr_f32(&b, p, v.brake_pedal); p += 4;
+  gs_wr_f32(&b, p, v.handbrake); p += 4;
+  p = gs_wr_vec(&b, p, v.velocity);
+  p = gs_wr_vec(&b, p, v.angular_velocity);
+  gs_wr_f32(&b, p, v.pitch); p += 4;
+  gs_wr_f32(&b, p, v.roll); p += 4;
+  gs_wr_bool(&b, p, v.on_ground); p += 1;
+  gs_wr_u32(&b, p, v.wheel_contact_count); p += 4;
+  gs_wr_bool(&b, p, v.occupied); p += 1;
+  gs_wr_f32(&b, p, v.health); p += 4;
+  gs_wr_bool(&b, p, v.horn); p += 1;
+  gs_wr_bool(&b, p, v.handbrake_on); p += 1;
+  gs_wr_u32(&b, p, v.veh_type); p += 4;
+  gs_wr_u32(&b, p, v.status); p += 4;
+  gs_wr_u32(&b, p, v.created_by); p += 4;
+  gs_wr_u32(&b, p, v.current_colour1); p += 4;
+  gs_wr_u32(&b, p, v.current_colour2); p += 4;
+  gs_wr_i32(&b, p, v.extra0); p += 4;
+  gs_wr_i32(&b, p, v.extra1); p += 4;
+  gs_wr_i32(&b, p, v.alarm_state); p += 4;
+  gs_wr_i32(&b, p, v.route_seed); p += 4;
+  gs_wr_i32(&b, p, v.driver); p += 4;
+  gs_wr_u32(&b, p, v.num_passengers); p += 4;
+  gs_wr_u32(&b, p, v.num_max_passengers); p += 4;
+  let i = 0;
+  while i < 8 {
+    let h: I32 = if i < v.passengers.len() { v.passengers.get(i).assume() } else { -1 };
+    gs_wr_i32(&b, p, h); p += 4; i += 1;
+  }
+  gs_wr_bool(&b, p, v.engine_on); p += 1;
+  gs_wr_bool(&b, p, v.lights_on); p += 1;
+  gs_wr_bool(&b, p, v.is_law_enforcer); p += 1;
+  gs_wr_bool(&b, p, v.is_locked); p += 1;
+  gs_wr_bool(&b, p, v.siren_or_alarm); p += 1;
+  gs_wr_u32(&b, p, v.radio_station); p += 4;
+  gs_wr_u32(&b, p, v.bomb_type); p += 4;
+  gs_wr_i32(&b, p, v.bomb_timer); p += 4;
+  gs_wr_u32(&b, p, v.door_lock); p += 4;
+  gs_wr_bool(&b, p, v.driver_last_frame); p += 1;
+  gs_wr_bool(&b, p, v.is_damaged); p += 1;
+  gs_wr_bool(&b, p, v.has_been_owned_by_player); p += 1;
+  gs_wr_bool(&b, p, v.audio_changing_gear); p += 1;
+  // Automobile extension fields
+  gs_wr_u32(&b, p, a.wheels_on_ground); p += 4;
+  gs_wr_u32(&b, p, a.drive_wheels_on_ground); p += 4;
+  gs_wr_u32(&b, p, a.drive_wheels_on_ground_prev); p += 4;
+  gs_wr_f32(&b, p, a.gas_pedal_audio); p += 4;
+  gs_wr_f32(&b, p, a.height_above_road); p += 4;
+  gs_wr_f32(&b, p, a.traction); p += 4;
+  gs_wr_f32(&b, p, a.tire_temperature); p += 4;
+  gs_wr_f32(&b, p, a.orientation); p += 4;
+  gs_wr_f32(&b, p, a.plane_steer); p += 4;
+  gs_wr_f32(&b, p, a.velocity_change_for_audio); p += 4;
+  gs_wr_u32(&b, p, a.hydraulic_state); p += 4;
+  gs_wr_bool(&b, p, a.taxi_light); p += 1;
+  gs_wr_bool(&b, p, a.fixed_colour); p += 1;
+  gs_wr_bool(&b, p, a.big_wheels); p += 1;
+  gs_wr_bool(&b, p, a.water_tight); p += 1;
+  gs_wr_bool(&b, p, a.not_damaged_upside_down); p += 1;
+  gs_wr_bool(&b, p, a.more_resistant_to_damage); p += 1;
+  gs_wr_bool(&b, p, a.tank_detonate_cars); p += 1;
+  gs_wr_bool(&b, p, a.stuck_in_sand); p += 1;
+  gs_wr_bool(&b, p, a.heli_destroyed); p += 1;
+  i = 0;
+  while i < 4 {
+    let ws: N32 = if i < a.wheel_state.len() { a.wheel_state.get(i).assume() } else { 0 };
+    gs_wr_u32(&b, p, ws); p += 4; i += 1;
+  }
+  i = 0;
+  while i < 4 {
+    let wr: F32 = if i < a.wheel_rotation.len() { a.wheel_rotation.get(i).assume() } else { 0.0 };
+    gs_wr_f32(&b, p, wr); p += 4; i += 1;
+  }
+  gs_wr_u32(&b, p, a.rng_state); p += 4;
+  gs_wr_bool(&b, p, a.disable_remote_detonation); p += 1;
+  gs_wr_bool(&b, p, a.disable_remote_detonation_on_contact); p += 1;
+  p
+}
+
+pub fn save_automobile_deserialize(&b: &Buffer, len: N32, &a: &Automobile) -> Bool {
+  if len < 256 or !gs_check_tag(&b, 0, 86, 69, 72, 0) { return false; }
+  let present = gs_rd_bool(&b, 4);
+  if !present { return true; }
+  let p = 8;
+  let v = a.vehicle;
+  v.handling_index = gs_i32(&b, p); p += 4;
+  v.handling_id = gs_u32(&b, p); p += 4;
+  v.model_id = gs_u32(&b, p); p += 4;
+  v.pos = gs_rd_vec(&b, p); p += 12;
+  v.heading = gs_f32(&b, p); p += 4;
+  v.speed = gs_f32(&b, p); p += 4;
+  v.gear = gs_u32(&b, p); p += 4;
+  v.steering = gs_f32(&b, p); p += 4;
+  v.steer_angle = gs_f32(&b, p); p += 4;
+  v.gas_pedal = gs_f32(&b, p); p += 4;
+  v.brake_pedal = gs_f32(&b, p); p += 4;
+  v.handbrake = gs_f32(&b, p); p += 4;
+  v.velocity = gs_rd_vec(&b, p); p += 12;
+  v.angular_velocity = gs_rd_vec(&b, p); p += 12;
+  v.pitch = gs_f32(&b, p); p += 4;
+  v.roll = gs_f32(&b, p); p += 4;
+  v.on_ground = gs_rd_bool(&b, p); p += 1;
+  v.wheel_contact_count = gs_u32(&b, p); p += 4;
+  v.occupied = gs_rd_bool(&b, p); p += 1;
+  v.health = gs_f32(&b, p); p += 4;
+  v.horn = gs_rd_bool(&b, p); p += 1;
+  v.handbrake_on = gs_rd_bool(&b, p); p += 1;
+  v.veh_type = gs_u32(&b, p); p += 4;
+  v.status = gs_u32(&b, p); p += 4;
+  v.created_by = gs_u32(&b, p); p += 4;
+  v.current_colour1 = gs_u32(&b, p); p += 4;
+  v.current_colour2 = gs_u32(&b, p); p += 4;
+  v.extra0 = gs_i32(&b, p); p += 4;
+  v.extra1 = gs_i32(&b, p); p += 4;
+  v.alarm_state = gs_i32(&b, p); p += 4;
+  v.route_seed = gs_i32(&b, p); p += 4;
+  v.driver = gs_i32(&b, p); p += 4;
+  v.num_passengers = gs_u32(&b, p); p += 4;
+  v.num_max_passengers = gs_u32(&b, p); p += 4;
+  let i = 0;
+  while i < 8 {
+    let h = gs_i32(&b, p);
+    if i < v.passengers.len() { v.passengers.at(i).assume().* = h; }
+    p += 4; i += 1;
+  }
+  v.engine_on = gs_rd_bool(&b, p); p += 1;
+  v.lights_on = gs_rd_bool(&b, p); p += 1;
+  v.is_law_enforcer = gs_rd_bool(&b, p); p += 1;
+  v.is_locked = gs_rd_bool(&b, p); p += 1;
+  v.siren_or_alarm = gs_rd_bool(&b, p); p += 1;
+  v.radio_station = gs_u32(&b, p); p += 4;
+  v.bomb_type = gs_u32(&b, p); p += 4;
+  v.bomb_timer = gs_i32(&b, p); p += 4;
+  v.door_lock = gs_u32(&b, p); p += 4;
+  v.driver_last_frame = gs_rd_bool(&b, p); p += 1;
+  v.is_damaged = gs_rd_bool(&b, p); p += 1;
+  v.has_been_owned_by_player = gs_rd_bool(&b, p); p += 1;
+  v.audio_changing_gear = gs_rd_bool(&b, p); p += 1;
+  let saved_pos = v.pos;
+  let saved_heading = v.heading;
+  let saved_status = v.status;
+  vehicle_set_position(&v, saved_pos);
+  vehicle_set_heading(&v, saved_heading);
+  vehicle_set_status(&v, saved_status);
+  a.vehicle = v;
+  a.wheels_on_ground = gs_u32(&b, p); p += 4;
+  a.drive_wheels_on_ground = gs_u32(&b, p); p += 4;
+  a.drive_wheels_on_ground_prev = gs_u32(&b, p); p += 4;
+  a.gas_pedal_audio = gs_f32(&b, p); p += 4;
+  a.height_above_road = gs_f32(&b, p); p += 4;
+  a.traction = gs_f32(&b, p); p += 4;
+  a.tire_temperature = gs_f32(&b, p); p += 4;
+  a.orientation = gs_f32(&b, p); p += 4;
+  a.plane_steer = gs_f32(&b, p); p += 4;
+  a.velocity_change_for_audio = gs_f32(&b, p); p += 4;
+  a.hydraulic_state = gs_u32(&b, p); p += 4;
+  a.taxi_light = gs_rd_bool(&b, p); p += 1;
+  a.fixed_colour = gs_rd_bool(&b, p); p += 1;
+  a.big_wheels = gs_rd_bool(&b, p); p += 1;
+  a.water_tight = gs_rd_bool(&b, p); p += 1;
+  a.not_damaged_upside_down = gs_rd_bool(&b, p); p += 1;
+  a.more_resistant_to_damage = gs_rd_bool(&b, p); p += 1;
+  a.tank_detonate_cars = gs_rd_bool(&b, p); p += 1;
+  a.stuck_in_sand = gs_rd_bool(&b, p); p += 1;
+  a.heli_destroyed = gs_rd_bool(&b, p); p += 1;
+  i = 0;
+  while i < 4 {
+    if i < a.wheel_state.len() { a.wheel_state.at(i).assume().* = gs_u32(&b, p); }
+    p += 4; i += 1;
+  }
+  i = 0;
+  while i < 4 {
+    if i < a.wheel_rotation.len() { a.wheel_rotation.at(i).assume().* = gs_f32(&b, p); }
+    p += 4; i += 1;
+  }
+  a.rng_state = gs_u32(&b, p); p += 4;
+  a.disable_remote_detonation = gs_rd_bool(&b, p); p += 1;
+  a.disable_remote_detonation_on_contact = gs_rd_bool(&b, p); p += 1;
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Streaming focus/config (custom STR\0 block)
+// ---------------------------------------------------------------------------
+
+pub fn save_streaming_serialize(&b: &Buffer, &st: &CityStreamer) -> N32 {
+  if b.byte_len() < 128 { return 0; }
+  gs_wr_tag(&b, 0, 83, 84, 82, 0); // 'S','T','R',0
+  let p = 4;
+  gs_wr_f32(&b, p, st.stats.focus_x); p += 4;
+  gs_wr_f32(&b, p, st.stats.focus_y); p += 4;
+  gs_wr_f32(&b, p, st.stats.focus_z); p += 4;
+  gs_wr_f32(&b, p, st.config.load_radius); p += 4;
+  gs_wr_f32(&b, p, st.config.unload_radius); p += 4;
+  gs_wr_u32(&b, p, st.config.max_cached_models); p += 4;
+  gs_wr_u32(&b, p, st.config.max_cached_txds); p += 4;
+  gs_wr_f32(&b, p, st.config.draw_distance_scale); p += 4;
+  gs_wr_bool(&b, p, st.config.include_lods); p += 1;
+  gs_wr_bool(&b, p, st.config.prefer_near_lods); p += 1;
+  gs_wr_f32(&b, p, st.config.lod_near_distance); p += 4;
+  gs_wr_bool(&b, p, st.config.use_collision); p += 1;
+  gs_wr_u32(&b, p, st.update_count); p += 4;
+  gs_wr_u32(&b, p, st.active_sectors.len()); p += 4;
+  let i = 0;
+  while i < st.active_sectors.len() {
+    let sec = st.active_sectors.get(i).assume();
+    gs_wr_u32(&b, p, sec.sector_id); p += 4;
+    gs_wr_i32(&b, p, sec.gx); p += 4;
+    gs_wr_i32(&b, p, sec.gy); p += 4;
+    i += 1;
+  }
+  p
+}
+
+pub fn save_streaming_deserialize(&b: &Buffer, len: N32, &st: &CityStreamer) -> Bool {
+  if len < 51 or !gs_check_tag(&b, 0, 83, 84, 82, 0) { return false; }
+  let p = 4;
+  st.stats.focus_x = gs_f32(&b, p); p += 4;
+  st.stats.focus_y = gs_f32(&b, p); p += 4;
+  st.stats.focus_z = gs_f32(&b, p); p += 4;
+  let cfg = st.config;
+  cfg.load_radius = gs_f32(&b, p); p += 4;
+  cfg.unload_radius = gs_f32(&b, p); p += 4;
+  cfg.max_cached_models = gs_u32(&b, p); p += 4;
+  cfg.max_cached_txds = gs_u32(&b, p); p += 4;
+  cfg.draw_distance_scale = gs_f32(&b, p); p += 4;
+  cfg.include_lods = gs_rd_bool(&b, p); p += 1;
+  cfg.prefer_near_lods = gs_rd_bool(&b, p); p += 1;
+  cfg.lod_near_distance = gs_f32(&b, p); p += 4;
+  cfg.use_collision = gs_rd_bool(&b, p); p += 1;
+  if cfg.unload_radius < cfg.load_radius { cfg.unload_radius = cfg.load_radius; }
+  st.config = cfg;
+  st.update_count = gs_u32(&b, p); p += 4;
+  let n = gs_u32(&b, p); p += 4;
+  let _ = n;
+  true
+}
+
+pub fn save_streaming_focus(&b: &Buffer, len: N32) -> (Bool, Vec3) {
+  if len < 16 or !gs_check_tag(&b, 0, 83, 84, 82, 0) { return (false, vec3(0.0, 0.0, 0.0)); }
+  (true, vec3(gs_f32(&b, 4), gs_f32(&b, 8), gs_f32(&b, 12)))
+}
+
+/// Copy SaveSimpleVars fields (including radio_positions array) between
+/// explicit records without aliasing the array.
+pub fn save_simple_vars_copy(&dst: &SaveSimpleVars, &src: &SaveSimpleVars) {
+  dst.save_name = src.save_name;
+  dst.save_time = src.save_time;
+  dst.save_size = src.save_size;
+  dst.level = src.level;
+  dst.cam_x = src.cam_x;
+  dst.cam_y = src.cam_y;
+  dst.cam_z = src.cam_z;
+  dst.ms_per_game_minute = src.ms_per_game_minute;
+  dst.last_clock_tick = src.last_clock_tick;
+  dst.game_clock_hours = src.game_clock_hours;
+  dst.game_clock_minutes = src.game_clock_minutes;
+  dst.pad_mode = src.pad_mode;
+  dst.timer_time_ms = src.timer_time_ms;
+  dst.timer_time_scale = src.timer_time_scale;
+  dst.timer_time_step = src.timer_time_step;
+  dst.timer_time_step_non_clipped = src.timer_time_step_non_clipped;
+  dst.timer_frame_counter = src.timer_frame_counter;
+  dst.timestep_time_step = src.timestep_time_step;
+  dst.timestep_frames_per_update = src.timestep_frames_per_update;
+  dst.timestep_time_scale = src.timestep_time_scale;
+  dst.weather_old_type = src.weather_old_type;
+  dst.weather_new_type = src.weather_new_type;
+  dst.weather_forced_type = src.weather_forced_type;
+  dst.weather_interpolation_value = src.weather_interpolation_value;
+  dst.weather_type_in_list = src.weather_type_in_list;
+  dst.car_zoom_indicator = src.car_zoom_indicator;
+  dst.ped_zoom_indicator = src.ped_zoom_indicator;
+  dst.curr_area = src.curr_area;
+  dst.all_taxis_have_nitro = src.all_taxis_have_nitro;
+  dst.invert_look4pad = src.invert_look4pad;
+  dst.extra_colour = src.extra_colour;
+  dst.extra_colour_on = src.extra_colour_on;
+  dst.extra_colour_inter = src.extra_colour_inter;
+  let i = 0;
+  while i < dst.radio_positions.len() and i < src.radio_positions.len() {
+    dst.radio_positions.at(i).assume().* = src.radio_positions.get(i).assume();
+    i += 1;
+  }
+}

@@ -1,0 +1,913 @@
+/// Explicit gameplay save/load runtime adapter over the ported reVC save
+/// modules (`save/*`, `PCSave`, `GenericGameStorage`, `MemoryCard`).
+///
+/// The adapter owns:
+///  - a `SaveGameState` with fixed per-block Buffers filled by capture helpers
+///    from live gameplay state (simple vars/clock/weather/settings, player
+///    info, player ped + weapon inventory, automobile, streaming focus/config,
+///    stats, zones, radar blips, restart points, audio script objects),
+///  - a complete PC-format save container built with the reference chunk
+///    framing/checksum (`PcClassSaveRoutine`/`WriteSaveDataBlock`,
+///    `GenericSave` padding + checksum, PC slot header at file offset 0),
+///  - an in-memory 8-slot file store (`Buffer` pool + per-slot lengths) with
+///    explicit lifecycle methods (save slot, load slot, extract/import bytes,
+///    delete slot, refresh slot metadata via `C_PcSave::PopulateSlotInfo`),
+///  - apply helpers that deserialize loaded blocks back into live game state.
+///
+/// Pure adapter: no raw `&IO`, host files, threads or globals.  Callers that
+/// need a real host file can use the extract/import Buffer APIs with their own
+/// capability/IO code outside `revc`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::Vec3;
+use #revc::skel::crossplatform::SystemTime;
+use #revc::core::player_info::PlayerInfo;
+use #revc::core::stats::{Stats, stats_checkpoint_reached_successfully};
+use #revc::core::zones::TheZones;
+use #revc::renderer::radar::RadarState;
+use #revc::control::restart::Restart;
+use #revc::peds::player_ped::PlayerPed;
+use #revc::vehicles::automobile::Automobile;
+use #revc::core::streaming::CityStreamer;
+use #revc::audio::audio_script_object::{
+  AudioScriptObjectStore, audio_script_object_store_save,
+};
+use #revc::audio::dmaudio::{
+  DMAudio, dmaudio_load_all_script_objects,
+};
+use #revc::save::generic_game_storage::{
+  save_simple_vars_new, save_simple_vars_serialize,
+  save_simple_vars_deserialize, SaveSimpleVars, GenericStorageState,
+  generic_storage_state_new, GenericSaveState, generic_save_state_new,
+  generic_write_block, generic_save_finish, generic_build_simple_and_script_payload,
+  generic_check_data_not_corrupt, generic_build_save_name, align4bytes,
+  SLOT_COUNT, SIZE_OF_SIMPLEVARS, SIZE_OF_ONE_GAME_IN_BYTES, BLOCK_COUNT,
+  generic_block_name,
+};
+use #revc::save::pc_save::{
+  PcSave, pc_save_new, pc_save_set_save_directory, pc_save_begin_save,
+  pc_save_finish_save, pc_save_class_save_routine, pc_save_populate_slot_from_buffer,
+  pc_save_reset_slot_info, pc_save_delete_slot, pc_save_check_slot_data_valid,
+  pc_save_get_slot_status, pc_save_get_slot_file_name, pc_save_get_slot_save_date,
+  pc_save_decode_slot_header, pc_save_make_valid_save_name, pc_save_slot_filename,
+  pc_save_get_error,
+  SAVESTATUS_SUCCESSFUL, SAVESTATUS_ERR_SAVE_CREATE, SAVESTATUS_ERR_SAVE_WRITE,
+  SAVESTATUS_ERR_SAVE_CLOSE, SAVESTATUS_ERR_LOAD_OPEN, SAVESTATUS_ERR_LOAD_READ,
+  SAVESTATUS_ERR_DATA_INVALID, SLOT_OK, SLOT_EMPTY, SLOT_CORRUPTED,
+  PC_SLOT_HEADER_SIZE,
+};
+use #revc::save::memory_card::{
+  MemoryCard, memory_card_new,
+};
+use #revc::save::game_state::{
+  PLAYER_INFO_BLOCK_SIZE, STATS_BLOCK_SIZE, PLAYER_PED_BLOCK_SIZE,
+  AUTOMOBILE_BLOCK_SIZE, STREAMING_BLOCK_SIZE, ZONES_BLOCK_SIZE,
+  RADAR_BLOCK_SIZE, RESTART_BLOCK_SIZE, AUDIO_OBJECTS_BLOCK_SIZE,
+  save_player_info_serialize, save_player_info_deserialize,
+  save_stats_serialize, save_stats_deserialize,
+  save_zones_serialize, save_zones_deserialize,
+  save_radar_serialize, save_radar_deserialize,
+  save_restart_serialize, save_restart_deserialize,
+  save_player_ped_serialize, save_player_ped_deserialize,
+  save_automobile_serialize, save_automobile_deserialize,
+  save_streaming_serialize, save_streaming_deserialize,
+  save_streaming_focus, save_simple_vars_copy,
+};
+
+pub const SAVE_RUNTIME_FILE_BYTES: N32 = 202000;
+pub const SAVE_RUNTIME_SLOT_STRIDE: N32 = 202000;
+pub const SAVE_RUNTIME_BLOCK_COUNT: N32 = 22;
+pub const SAVE_RUNTIME_SCRIPT_EMPTY: N32 = 0;
+
+// Block slots matching GenericGameStorage block order.
+pub const BLOCK_PED_POOL: N32 = 0;
+pub const BLOCK_GARAGES: N32 = 1;
+pub const BLOCK_GAMELOGIC: N32 = 2;
+pub const BLOCK_VEH_POOL: N32 = 3;
+pub const BLOCK_RESTART: N32 = 9;
+pub const BLOCK_RADAR: N32 = 10;
+pub const BLOCK_ZONES: N32 = 11;
+pub const BLOCK_AUDIO_OBJECTS: N32 = 15;
+pub const BLOCK_PLAYER_INFO: N32 = 17;
+pub const BLOCK_STATS: N32 = 18;
+pub const BLOCK_STREAMING: N32 = 20;
+
+pub struct SaveGameState(pub {
+  simple: SaveSimpleVars,
+  player_info_buf: Buffer,
+  player_info_len: N32,
+  ped_buf: Buffer,
+  ped_len: N32,
+  vehicle_buf: Buffer,
+  vehicle_len: N32,
+  streaming_buf: Buffer,
+  streaming_len: N32,
+  stats_buf: Buffer,
+  stats_len: N32,
+  zones_buf: Buffer,
+  zones_len: N32,
+  radar_buf: Buffer,
+  radar_len: N32,
+  restart_buf: Buffer,
+  restart_len: N32,
+  audio_buf: Buffer,
+  audio_len: N32,
+  captured_simple: Bool,
+  captured_player_info: Bool,
+  captured_ped: Bool,
+  captured_vehicle: Bool,
+  captured_streaming: Bool,
+  captured_stats: Bool,
+  captured_zones: Bool,
+  captured_radar: Bool,
+  captured_restart: Bool,
+  captured_audio: Bool,
+});
+
+fn save_runtime_alloc_for(bytes: N32) -> Buffer {
+  let words = (bytes + 3) / 4;
+  if words < 1 { Buffer::alloc(1).assume() } else { Buffer::alloc(words).assume() }
+}
+
+pub fn save_game_state_new() -> SaveGameState {
+  SaveGameState({
+    simple: save_simple_vars_new(),
+    player_info_buf: save_runtime_alloc_for(PLAYER_INFO_BLOCK_SIZE),
+    player_info_len: 0,
+    ped_buf: save_runtime_alloc_for(PLAYER_PED_BLOCK_SIZE),
+    ped_len: 0,
+    vehicle_buf: save_runtime_alloc_for(AUTOMOBILE_BLOCK_SIZE),
+    vehicle_len: 0,
+    streaming_buf: save_runtime_alloc_for(STREAMING_BLOCK_SIZE),
+    streaming_len: 0,
+    stats_buf: save_runtime_alloc_for(STATS_BLOCK_SIZE),
+    stats_len: 0,
+    zones_buf: save_runtime_alloc_for(ZONES_BLOCK_SIZE),
+    zones_len: 0,
+    radar_buf: save_runtime_alloc_for(RADAR_BLOCK_SIZE),
+    radar_len: 0,
+    restart_buf: save_runtime_alloc_for(RESTART_BLOCK_SIZE),
+    restart_len: 0,
+    audio_buf: save_runtime_alloc_for(AUDIO_OBJECTS_BLOCK_SIZE),
+    audio_len: 0,
+    captured_simple: false,
+    captured_player_info: false,
+    captured_ped: false,
+    captured_vehicle: false,
+    captured_streaming: false,
+    captured_stats: false,
+    captured_zones: false,
+    captured_radar: false,
+    captured_restart: false,
+    captured_audio: false,
+  })
+}
+
+pub mod SaveGameState {
+  pub impl : Drop[SaveGameState] {
+    fn drop(self: SaveGameState) {
+      let SaveGameState({
+        simple, player_info_buf, player_info_len, ped_buf, ped_len,
+        vehicle_buf, vehicle_len, streaming_buf, streaming_len,
+        stats_buf, stats_len, zones_buf, zones_len, radar_buf, radar_len,
+        restart_buf, restart_len, audio_buf, audio_len,
+        captured_simple, captured_player_info, captured_ped,
+        captured_vehicle, captured_streaming, captured_stats,
+        captured_zones, captured_radar, captured_restart, captured_audio,
+      }) = self;
+      player_info_buf.free().or_use(());
+      ped_buf.free().or_use(());
+      vehicle_buf.free().or_use(());
+      streaming_buf.free().or_use(());
+      stats_buf.free().or_use(());
+      zones_buf.free().or_use(());
+      radar_buf.free().or_use(());
+      restart_buf.free().or_use(());
+      audio_buf.free().or_use(());
+      let _ = (simple, player_info_len, ped_len, vehicle_len, streaming_len,
+        stats_len, zones_len, radar_len, restart_len, audio_len,
+        captured_simple, captured_player_info, captured_ped,
+        captured_vehicle, captured_streaming, captured_stats,
+        captured_zones, captured_radar, captured_restart, captured_audio);
+    }
+  }
+}
+
+pub struct SaveRuntime(pub {
+  initialised: Bool,
+  pc: PcSave,
+  storage: GenericStorageState,
+  card: MemoryCard,
+  state: SaveGameState,
+  slot_pool: Buffer,
+  slot_lengths: Array[N32],
+  scratch: Buffer,
+  payload_buf: Buffer,
+  empty_script: Buffer,
+  scratch_len: N32,
+  last_error: I32,
+  last_bytes: N32,
+  last_checksum: N32,
+  saves: N32,
+  loads: N32,
+});
+
+pub fn save_runtime_new() -> SaveRuntime {
+  let pc = pc_save_new();
+  pc_save_set_save_directory(&pc, "SAVE");
+  let storage = generic_storage_state_new();
+  storage.default_pc_save_file_name = pc.default_save_file_name;
+  let card = memory_card_new();
+  let state = save_game_state_new();
+  let pool_words = (SAVE_RUNTIME_SLOT_STRIDE * (SLOT_COUNT as N32) + 3) / 4;
+  let slot_pool = Buffer::alloc(pool_words).assume();
+  let scratch = save_runtime_alloc_for(SAVE_RUNTIME_FILE_BYTES);
+  let payload_buf = save_runtime_alloc_for(SIZE_OF_SIMPLEVARS + 4 + 8);
+  let empty_script = Buffer::alloc(1).assume();
+  SaveRuntime({
+    initialised: true,
+    pc,
+    storage,
+    card,
+    state,
+    slot_pool,
+    slot_lengths: Array::new(SLOT_COUNT, 0),
+    scratch,
+    payload_buf,
+    empty_script,
+    scratch_len: 0,
+    last_error: SAVESTATUS_SUCCESSFUL,
+    last_bytes: 0,
+    last_checksum: 0,
+    saves: 0,
+    loads: 0,
+  })
+}
+
+pub mod SaveRuntime {
+  pub impl : Drop[SaveRuntime] {
+    fn drop(self: SaveRuntime) {
+      let SaveRuntime({
+        initialised, pc, storage, card, state, slot_pool, slot_lengths,
+        scratch, payload_buf, empty_script, scratch_len, last_error,
+        last_bytes, last_checksum, saves, loads,
+      }) = self;
+      slot_pool.free().or_use(());
+      scratch.free().or_use(());
+      payload_buf.free().or_use(());
+      empty_script.free().or_use(());
+      let _ = (initialised, pc, storage, card, state, slot_lengths,
+        scratch_len, last_error, last_bytes, last_checksum, saves, loads);
+    }
+  }
+}
+
+pub fn save_runtime_set_directory(&rt: &SaveRuntime, path: String) {
+  pc_save_set_save_directory(&rt.pc, path);
+  rt.storage.default_pc_save_file_name = rt.pc.default_save_file_name;
+}
+
+pub fn save_runtime_last_error(&rt: &SaveRuntime) -> I32 { rt.last_error }
+pub fn save_runtime_last_bytes(&rt: &SaveRuntime) -> N32 { rt.last_bytes }
+pub fn save_runtime_last_checksum(&rt: &SaveRuntime) -> N32 { rt.last_checksum }
+pub fn save_runtime_save_count(&rt: &SaveRuntime) -> N32 { rt.saves }
+pub fn save_runtime_load_count(&rt: &SaveRuntime) -> N32 { rt.loads }
+pub fn save_runtime_block_name(index: N32) -> String { generic_block_name(index) }
+
+// ---------------------------------------------------------------------------
+// Capture helpers (live state -> per-block buffers)
+// ---------------------------------------------------------------------------
+
+pub fn save_runtime_capture_simple(&rt: &SaveRuntime, &vars: &SaveSimpleVars) {
+  save_simple_vars_copy(&rt.state.simple, &vars);
+  let s = rt.state.simple;
+  if s.save_name == "" {
+    s.save_name = generic_build_save_name("SAVED GAME");
+  }
+  s.save_size = SIZE_OF_ONE_GAME_IN_BYTES;
+  rt.state.simple = s;
+  rt.state.captured_simple = true;
+}
+
+pub fn save_runtime_set_save_time(&rt: &SaveRuntime, &time: &SystemTime) {
+  let s = rt.state.simple;
+  s.save_time = time;
+  rt.state.simple = s;
+}
+
+pub fn save_runtime_capture_player_info(&rt: &SaveRuntime, &pi: &PlayerInfo) {
+  let n = save_player_info_serialize(&rt.state.player_info_buf, &pi);
+  rt.state.player_info_len = n;
+  rt.state.captured_player_info = n > 0;
+}
+
+pub fn save_runtime_capture_ped(&rt: &SaveRuntime, &ped: &PlayerPed) {
+  let n = save_player_ped_serialize(&rt.state.ped_buf, &ped);
+  rt.state.ped_len = n;
+  rt.state.captured_ped = n > 0;
+}
+
+pub fn save_runtime_capture_vehicle(&rt: &SaveRuntime, &a: &Automobile, present: Bool) {
+  let n = save_automobile_serialize(&rt.state.vehicle_buf, &a, present);
+  rt.state.vehicle_len = n;
+  rt.state.captured_vehicle = n > 0;
+}
+
+pub fn save_runtime_capture_streaming(&rt: &SaveRuntime, &st: &CityStreamer) {
+  let n = save_streaming_serialize(&rt.state.streaming_buf, &st);
+  rt.state.streaming_len = n;
+  rt.state.captured_streaming = n > 0;
+}
+
+pub fn save_runtime_capture_stats(&rt: &SaveRuntime, &stats: &Stats) {
+  // Reference CStats::SaveStats calls CheckPointReachedSuccessfully first.
+  stats_checkpoint_reached_successfully(&stats);
+  let n = save_stats_serialize(&rt.state.stats_buf, &stats);
+  rt.state.stats_len = n;
+  rt.state.captured_stats = n > 0;
+}
+
+pub fn save_runtime_capture_zones(&rt: &SaveRuntime, &z: &TheZones) {
+  let n = save_zones_serialize(&rt.state.zones_buf, &z);
+  rt.state.zones_len = n;
+  rt.state.captured_zones = n > 0;
+}
+
+pub fn save_runtime_capture_radar(&rt: &SaveRuntime, &r: &RadarState) {
+  let n = save_radar_serialize(&rt.state.radar_buf, &r);
+  rt.state.radar_len = n;
+  rt.state.captured_radar = n > 0;
+}
+
+pub fn save_runtime_capture_restart(&rt: &SaveRuntime, &r: &Restart) {
+  let n = save_restart_serialize(&rt.state.restart_buf, &r);
+  rt.state.restart_len = n;
+  rt.state.captured_restart = n > 0;
+}
+
+fn save_runtime_copy_bytes(&dst: &Buffer, dst_off: N32, &src: &Buffer, src_off: N32, count: N32) {
+  if count <= 0 { return; }
+  let mut_n = count;
+  let avail = src.byte_len();
+  if src_off + mut_n > avail { mut_n = if avail > src_off { avail - src_off } else { 0 }; }
+  if mut_n <= 0 { return; }
+  let done = 0;
+  while done < mut_n {
+    let chunk = if mut_n - done > 1024 { 1024 } else { mut_n - done };
+    match src.read_bytes(src_off + done, chunk) {
+      Ok(bytes) { let _ = dst.write_bytes(dst_off + done, bytes); }
+      Err(_) {
+        let bytes: List[N32] = [];
+        let i = 0;
+        while i < chunk {
+          bytes.push_back(match src.load_u8(src_off + done + i) { Ok(v) { v } Err(_) { 0 } });
+          i += 1;
+        }
+        let _ = dst.write_bytes(dst_off + done, bytes);
+      }
+    }
+    done += chunk;
+  }
+}
+
+pub fn save_runtime_capture_audio(&rt: &SaveRuntime, &store: &AudioScriptObjectStore) {
+  let tmp = audio_script_object_store_save(&store);
+  let len = tmp.byte_len();
+  if len <= rt.state.audio_buf.byte_len() {
+    save_runtime_copy_bytes(&rt.state.audio_buf, 0, &tmp, 0, len);
+    rt.state.audio_len = len;
+    rt.state.captured_audio = true;
+  } else {
+    rt.state.audio_len = 0;
+    rt.state.captured_audio = false;
+  }
+  let _ = tmp.free();
+}
+
+// ---------------------------------------------------------------------------
+// PC save container builder / parser
+// ---------------------------------------------------------------------------
+
+fn save_runtime_write_block_for(
+  &rt: &SaveRuntime, index: N32, offset: N32, &st: &GenericSaveState,
+) -> N32 {
+  when {
+    index == BLOCK_PED_POOL {
+      if rt.state.captured_ped {
+        return generic_write_block(&rt.scratch, offset, &rt.state.ped_buf, 0, rt.state.ped_len, &st);
+      }
+    }
+    index == BLOCK_VEH_POOL {
+      if rt.state.captured_vehicle {
+        return generic_write_block(&rt.scratch, offset, &rt.state.vehicle_buf, 0, rt.state.vehicle_len, &st);
+      }
+    }
+    index == BLOCK_RESTART {
+      if rt.state.captured_restart {
+        return generic_write_block(&rt.scratch, offset, &rt.state.restart_buf, 0, rt.state.restart_len, &st);
+      }
+    }
+    index == BLOCK_RADAR {
+      if rt.state.captured_radar {
+        return generic_write_block(&rt.scratch, offset, &rt.state.radar_buf, 0, rt.state.radar_len, &st);
+      }
+    }
+    index == BLOCK_ZONES {
+      if rt.state.captured_zones {
+        return generic_write_block(&rt.scratch, offset, &rt.state.zones_buf, 0, rt.state.zones_len, &st);
+      }
+    }
+    index == BLOCK_AUDIO_OBJECTS {
+      if rt.state.captured_audio {
+        return generic_write_block(&rt.scratch, offset, &rt.state.audio_buf, 0, rt.state.audio_len, &st);
+      }
+    }
+    index == BLOCK_PLAYER_INFO {
+      if rt.state.captured_player_info {
+        return generic_write_block(&rt.scratch, offset, &rt.state.player_info_buf, 0, rt.state.player_info_len, &st);
+      }
+    }
+    index == BLOCK_STATS {
+      if rt.state.captured_stats {
+        return generic_write_block(&rt.scratch, offset, &rt.state.stats_buf, 0, rt.state.stats_len, &st);
+      }
+    }
+    index == BLOCK_STREAMING {
+      if rt.state.captured_streaming {
+        return generic_write_block(&rt.scratch, offset, &rt.state.streaming_buf, 0, rt.state.streaming_len, &st);
+      }
+    }
+    _ { }
+  }
+  generic_write_block(&rt.scratch, offset, &rt.state.player_info_buf, 0, 0, &st)
+}
+
+fn save_runtime_build_file(&rt: &SaveRuntime) -> I32 {
+  if !rt.initialised { return SAVESTATUS_ERR_SAVE_CREATE; }
+  // Prepare the simple-vars + nested empty script chunk.
+  let plen = generic_build_simple_and_script_payload(
+    &rt.payload_buf, &rt.state.simple, &rt.empty_script, 0, 0,
+  );
+  let st = generic_save_state_new();
+  let r0 = pc_save_class_save_routine(&rt.pc, &rt.scratch, 0, &rt.payload_buf, 0, plen, &st);
+  if !r0.0 {
+    rt.last_error = pc_save_get_error(&rt.pc);
+    return rt.last_error;
+  }
+  let mut_off = r0.1;
+  let i = 0;
+  while i < BLOCK_COUNT {
+    mut_off = save_runtime_write_block_for(&rt, i, mut_off, &st);
+    if mut_off > SAVE_RUNTIME_FILE_BYTES {
+      rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+      return rt.last_error;
+    }
+    i += 1;
+  }
+  let final_off = generic_save_finish(&rt.scratch, mut_off, &st);
+  if final_off > SAVE_RUNTIME_FILE_BYTES {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  rt.scratch_len = final_off;
+  rt.last_bytes = final_off;
+  rt.last_checksum = st.checksum;
+  SAVESTATUS_SUCCESSFUL
+}
+
+fn save_runtime_get_u32(&b: &Buffer, off: N32) -> N32 {
+  let b0 = match b.load_u8(off) { Ok(v) { v } Err(_) { 0 } };
+  let b1 = match b.load_u8(off + 1) { Ok(v) { v } Err(_) { 0 } };
+  let b2 = match b.load_u8(off + 2) { Ok(v) { v } Err(_) { 0 } };
+  let b3 = match b.load_u8(off + 3) { Ok(v) { v } Err(_) { 0 } };
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn save_runtime_read_into_state(&rt: &SaveRuntime, index: N32, off: N32, size: N32) -> Bool {
+  when {
+    index == BLOCK_PED_POOL {
+      if size > rt.state.ped_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.ped_buf, 0, &rt.scratch, off, size);
+      rt.state.ped_len = size; rt.state.captured_ped = size > 0;
+    }
+    index == BLOCK_VEH_POOL {
+      if size > rt.state.vehicle_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.vehicle_buf, 0, &rt.scratch, off, size);
+      rt.state.vehicle_len = size; rt.state.captured_vehicle = size > 0;
+    }
+    index == BLOCK_RESTART {
+      if size > rt.state.restart_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.restart_buf, 0, &rt.scratch, off, size);
+      rt.state.restart_len = size; rt.state.captured_restart = size > 0;
+    }
+    index == BLOCK_RADAR {
+      if size > rt.state.radar_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.radar_buf, 0, &rt.scratch, off, size);
+      rt.state.radar_len = size; rt.state.captured_radar = size > 0;
+    }
+    index == BLOCK_ZONES {
+      if size > rt.state.zones_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.zones_buf, 0, &rt.scratch, off, size);
+      rt.state.zones_len = size; rt.state.captured_zones = size > 0;
+    }
+    index == BLOCK_AUDIO_OBJECTS {
+      if size > rt.state.audio_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.audio_buf, 0, &rt.scratch, off, size);
+      rt.state.audio_len = size; rt.state.captured_audio = size > 0;
+    }
+    index == BLOCK_PLAYER_INFO {
+      if size > rt.state.player_info_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.player_info_buf, 0, &rt.scratch, off, size);
+      rt.state.player_info_len = size; rt.state.captured_player_info = size > 0;
+    }
+    index == BLOCK_STATS {
+      if size > rt.state.stats_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.stats_buf, 0, &rt.scratch, off, size);
+      rt.state.stats_len = size; rt.state.captured_stats = size > 0;
+    }
+    index == BLOCK_STREAMING {
+      if size > rt.state.streaming_buf.byte_len() { return false; }
+      save_runtime_copy_bytes(&rt.state.streaming_buf, 0, &rt.scratch, off, size);
+      rt.state.streaming_len = size; rt.state.captured_streaming = size > 0;
+    }
+    _ { }
+  }
+  true
+}
+
+fn save_runtime_parse_file(&rt: &SaveRuntime, len: N32) -> I32 {
+  if len < PC_SLOT_HEADER_SIZE { return SAVESTATUS_ERR_LOAD_READ; }
+  let verify = generic_check_data_not_corrupt(&rt.scratch, len);
+  if !verify.valid { return SAVESTATUS_ERR_DATA_INVALID; }
+  let outer = save_runtime_get_u32(&rt.scratch, 0);
+  let aligned_outer = align4bytes(outer as I32) as N32;
+  if outer < SIZE_OF_SIMPLEVARS + 4 or 4 + aligned_outer > len {
+    return SAVESTATUS_ERR_DATA_INVALID;
+  }
+  let simple_ok = save_simple_vars_deserialize(&rt.scratch, 4, &rt.state.simple);
+  if !simple_ok { return SAVESTATUS_ERR_DATA_INVALID; }
+  rt.state.captured_simple = true;
+  let mut_off = 4 + aligned_outer;
+  let i = 0;
+  while i < BLOCK_COUNT {
+    if mut_off + 8 > len { return SAVESTATUS_ERR_LOAD_READ; }
+    let outer_b = save_runtime_get_u32(&rt.scratch, mut_off);
+    let inner = save_runtime_get_u32(&rt.scratch, mut_off + 4);
+    let aligned_inner = align4bytes(inner as I32) as N32;
+    if outer_b != 4 + aligned_inner { return SAVESTATUS_ERR_DATA_INVALID; }
+    if mut_off + 4 + outer_b > len { return SAVESTATUS_ERR_LOAD_READ; }
+    if !save_runtime_read_into_state(&rt, i, mut_off + 8, inner) {
+      return SAVESTATUS_ERR_DATA_INVALID;
+    }
+    mut_off = mut_off + 4 + outer_b;
+    i += 1;
+  }
+  // level/area metadata for the start-load screen.
+  rt.storage.level_to_load = rt.state.simple.level;
+  rt.loads += 1;
+  SAVESTATUS_SUCCESSFUL
+}
+
+// ---------------------------------------------------------------------------
+// Slot file store + metadata lifecycle
+// ---------------------------------------------------------------------------
+
+fn save_runtime_slot_offset(slot: N32) -> N32 {
+  slot * SAVE_RUNTIME_SLOT_STRIDE
+}
+
+fn save_runtime_store_slot(&rt: &SaveRuntime, slot: N32, len: N32) -> Bool {
+  if slot >= SLOT_COUNT or len > SAVE_RUNTIME_SLOT_STRIDE { return false; }
+  save_runtime_copy_bytes(&rt.slot_pool, save_runtime_slot_offset(slot), &rt.scratch, 0, len);
+  rt.slot_lengths.at(slot).assume().* = len;
+  true
+}
+
+fn save_runtime_slot_length(&rt: &SaveRuntime, slot: N32) -> N32 {
+  if slot < SLOT_COUNT { rt.slot_lengths.get(slot).assume() } else { 0 }
+}
+
+fn save_runtime_load_slot_to_scratch(&rt: &SaveRuntime, slot: N32) -> N32 {
+  let len = save_runtime_slot_length(&rt, slot);
+  if len <= 0 { return 0; }
+  save_runtime_copy_bytes(&rt.scratch, 0, &rt.slot_pool, save_runtime_slot_offset(slot), len);
+  rt.scratch_len = len;
+  len
+}
+
+fn save_runtime_sync_metadata_from_pc(&rt: &SaveRuntime) {
+  let i = 0;
+  while i < SLOT_COUNT {
+    let st = pc_save_get_slot_status(&rt.pc, i);
+    rt.storage.slots.at(i).assume().* = st;
+    let name = pc_save_get_slot_file_name(&rt.pc, i);
+    let date = pc_save_get_slot_save_date(&rt.pc, i);
+    let _ = rt.storage.slot_file_names.at(i).assume().* = name;
+    let _ = rt.storage.slot_save_dates.at(i).assume().* = date;
+    i += 1;
+  }
+}
+
+/// Scan all stored slot files and populate PcSave/GenericStorage slot
+/// metadata (mirrors C_PcSave::PopulateSlotInfo over the in-memory store).
+pub fn save_runtime_refresh_slots(&rt: &SaveRuntime) {
+  pc_save_reset_slot_info(&rt.pc);
+  let i = 0;
+  while i < SLOT_COUNT {
+    let len = save_runtime_load_slot_to_scratch(&rt, i);
+    if len > 0 {
+      let _ = pc_save_populate_slot_from_buffer(&rt.pc, i, &rt.scratch, len);
+    }
+    i += 1;
+  }
+  save_runtime_sync_metadata_from_pc(&rt);
+}
+
+/// Serialize captured `SaveGameState` into a full PC save file and store it
+/// in the explicit slot pool. Returns SAVESTATUS_* (0 success).
+pub fn save_runtime_save_slot(&rt: &SaveRuntime, slot: I32) -> I32 {
+  rt.last_error = SAVESTATUS_SUCCESSFUL;
+  if !rt.initialised { rt.last_error = SAVESTATUS_ERR_SAVE_CREATE; return rt.last_error; }
+  if slot < +0 or (slot as N32) >= SLOT_COUNT {
+    rt.last_error = SAVESTATUS_ERR_SAVE_CREATE;
+    return rt.last_error;
+  }
+  let s: N32 = slot as N32;
+  let valid = pc_save_begin_save(&rt.pc, slot);
+  if valid == "" { rt.last_error = SAVESTATUS_ERR_SAVE_CREATE; return rt.last_error; }
+  rt.storage.valid_save_name = valid;
+  let name = valid;
+  rt.pc.save_file_name_just_saved = name;
+  rt.storage.save_file_name_just_saved = name;
+  let build_err = save_runtime_build_file(&rt);
+  if build_err != SAVESTATUS_SUCCESSFUL {
+    rt.last_error = build_err;
+    return build_err;
+  }
+  let sl = rt.scratch_len;
+  if !save_runtime_store_slot(&rt, s, sl) {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  // Populate this slot's metadata from the freshly written header/checksum.
+  let status = pc_save_populate_slot_from_buffer(&rt.pc, s, &rt.scratch, rt.scratch_len);
+  if status != SLOT_OK {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  save_runtime_sync_metadata_from_pc(&rt);
+  let finish = pc_save_finish_save(&rt.pc, true, true);
+  if finish != +0 {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  rt.saves += 1;
+  rt.last_error = SAVESTATUS_SUCCESSFUL;
+  SAVESTATUS_SUCCESSFUL
+}
+
+/// Load a stored slot into the runtime's `SaveGameState` (checksum verified,
+/// PC container parsed, per-block buffers refreshed). Returns SAVESTATUS_*.
+pub fn save_runtime_load_slot(&rt: &SaveRuntime, slot: I32) -> I32 {
+  rt.last_error = SAVESTATUS_SUCCESSFUL;
+  if !rt.initialised { rt.last_error = SAVESTATUS_ERR_LOAD_OPEN; return rt.last_error; }
+  if slot < +0 or (slot as N32) >= SLOT_COUNT {
+    rt.last_error = SAVESTATUS_ERR_LOAD_OPEN;
+    return rt.last_error;
+  }
+  let s: N32 = slot as N32;
+  let len = save_runtime_load_slot_to_scratch(&rt, s);
+  if len <= 0 {
+    rt.last_error = SAVESTATUS_ERR_LOAD_OPEN;
+    return rt.last_error;
+  }
+  if !pc_save_check_slot_data_valid(&rt.pc, &rt.scratch, len) {
+    rt.last_error = SAVESTATUS_ERR_DATA_INVALID;
+    return rt.last_error;
+  }
+  let err = save_runtime_parse_file(&rt, len);
+  if err != SAVESTATUS_SUCCESSFUL {
+    rt.last_error = err;
+    return err;
+  }
+  let _ = pc_save_populate_slot_from_buffer(&rt.pc, s, &rt.scratch, len);
+  save_runtime_sync_metadata_from_pc(&rt);
+  rt.storage.found_recent_saved_game_want_to_load = true;
+  rt.storage.just_loaded_dont_fade_in_yet = true;
+  rt.storage.still_to_fade_out = true;
+  rt.last_error = SAVESTATUS_SUCCESSFUL;
+  SAVESTATUS_SUCCESSFUL
+}
+
+pub fn save_runtime_delete_slot(&rt: &SaveRuntime, slot: I32) -> Bool {
+  if slot < +0 or (slot as N32) >= SLOT_COUNT { return false; }
+  let s: N32 = slot as N32;
+  rt.slot_lengths.at(s).assume().* = 0;
+  let _ = pc_save_delete_slot(&rt.pc, slot);
+  save_runtime_refresh_slots(&rt);
+  true
+}
+
+pub fn save_runtime_slot_len(&rt: &SaveRuntime, slot: N32) -> N32 {
+  save_runtime_slot_length(&rt, slot)
+}
+
+/// Copy a stored slot's bytes into a caller-owned Buffer (caller frees).
+pub fn save_runtime_extract_slot(&rt: &SaveRuntime, slot: N32) -> (Bool, Buffer, N32) {
+  let len = save_runtime_slot_length(&rt, slot);
+  if len <= 0 {
+    let empty = Buffer::alloc(1).assume();
+    return (false, empty, 0);
+  }
+  let out = save_runtime_alloc_for(len);
+  save_runtime_copy_bytes(&out, 0, &rt.slot_pool, save_runtime_slot_offset(slot), len);
+  (true, out, len)
+}
+
+/// Import a serialized PC save file from a caller Buffer into a slot, then
+/// refresh slot metadata. Returns SAVESTATUS_*.
+pub fn save_runtime_import_slot(&rt: &SaveRuntime, slot: N32, &buf: &Buffer, len: N32) -> I32 {
+  if slot >= SLOT_COUNT or len <= 0 or len > SAVE_RUNTIME_SLOT_STRIDE {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  save_runtime_copy_bytes(&rt.scratch, 0, &buf, 0, len);
+  rt.scratch_len = len;
+  let verify = generic_check_data_not_corrupt(&rt.scratch, len);
+  if !verify.valid {
+    rt.last_error = SAVESTATUS_ERR_DATA_INVALID;
+    return rt.last_error;
+  }
+  if !save_runtime_store_slot(&rt, slot, len) {
+    rt.last_error = SAVESTATUS_ERR_SAVE_WRITE;
+    return rt.last_error;
+  }
+  let status = pc_save_populate_slot_from_buffer(&rt.pc, slot, &rt.scratch, len);
+  save_runtime_sync_metadata_from_pc(&rt);
+  if status != SLOT_OK {
+    rt.last_error = SAVESTATUS_ERR_DATA_INVALID;
+    return rt.last_error;
+  }
+  rt.last_error = SAVESTATUS_SUCCESSFUL;
+  SAVESTATUS_SUCCESSFUL
+}
+
+/// Serialize the captured state into a caller-owned Buffer without storing it
+/// in a slot (useful for host file export or tests).
+pub fn save_runtime_build_buffer(&rt: &SaveRuntime) -> (Bool, Buffer, N32) {
+  let err = save_runtime_build_file(&rt);
+  if err != SAVESTATUS_SUCCESSFUL {
+    let empty = Buffer::alloc(1).assume();
+    return (false, empty, 0);
+  }
+  let out = save_runtime_alloc_for(rt.scratch_len);
+  save_runtime_copy_bytes(&out, 0, &rt.scratch, 0, rt.scratch_len);
+  (true, out, rt.scratch_len)
+}
+
+/// Parse a caller-provided complete PC save file buffer directly into the
+/// runtime's block state (no slot store update). Returns SAVESTATUS_*.
+pub fn save_runtime_parse_buffer(&rt: &SaveRuntime, &buf: &Buffer, len: N32) -> I32 {
+  if len <= 0 or len > SAVE_RUNTIME_FILE_BYTES {
+    rt.last_error = SAVESTATUS_ERR_LOAD_READ;
+    return rt.last_error;
+  }
+  save_runtime_copy_bytes(&rt.scratch, 0, &buf, 0, len);
+  rt.scratch_len = len;
+  let err = save_runtime_parse_file(&rt, len);
+  rt.last_error = err;
+  err
+}
+
+// ---------------------------------------------------------------------------
+// Slot metadata accessors
+// ---------------------------------------------------------------------------
+
+pub fn save_runtime_slot_status(&rt: &SaveRuntime, slot: N32) -> I32 {
+  pc_save_get_slot_status(&rt.pc, slot)
+}
+pub fn save_runtime_slot_file_name(&rt: &SaveRuntime, slot: N32) -> String {
+  pc_save_get_slot_file_name(&rt.pc, slot)
+}
+pub fn save_runtime_slot_save_date(&rt: &SaveRuntime, slot: N32) -> String {
+  pc_save_get_slot_save_date(&rt.pc, slot)
+}
+pub fn save_runtime_slot_filename(&rt: &SaveRuntime, slot: N32) -> String {
+  pc_save_slot_filename(&rt.pc, slot)
+}
+pub fn save_runtime_storage(&rt: &SaveRuntime) -> GenericStorageState { rt.storage }
+pub fn save_runtime_pc_save(&rt: &SaveRuntime) -> PcSave { rt.pc }
+pub fn save_runtime_memory_card(&rt: &SaveRuntime) -> MemoryCard { rt.card }
+
+// ---------------------------------------------------------------------------
+// Apply loaded block state to live game objects
+// ---------------------------------------------------------------------------
+
+pub fn save_runtime_apply_simple(&rt: &SaveRuntime, &dst: &SaveSimpleVars) -> Bool {
+  if !rt.state.captured_simple { return false; }
+  save_simple_vars_copy(&dst, &rt.state.simple);
+  true
+}
+
+pub fn save_runtime_apply_player_info(&rt: &SaveRuntime, &pi: &PlayerInfo) -> Bool {
+  if !rt.state.captured_player_info { return false; }
+  save_player_info_deserialize(&rt.state.player_info_buf, rt.state.player_info_len, &pi)
+}
+
+pub fn save_runtime_apply_ped(&rt: &SaveRuntime, &ped: &PlayerPed) -> Bool {
+  if !rt.state.captured_ped { return false; }
+  save_player_ped_deserialize(&rt.state.ped_buf, rt.state.ped_len, &ped)
+}
+
+pub fn save_runtime_apply_vehicle(&rt: &SaveRuntime, &a: &Automobile) -> Bool {
+  if !rt.state.captured_vehicle { return false; }
+  save_automobile_deserialize(&rt.state.vehicle_buf, rt.state.vehicle_len, &a)
+}
+
+pub fn save_runtime_apply_streaming(&rt: &SaveRuntime, &st: &CityStreamer) -> Bool {
+  if !rt.state.captured_streaming { return false; }
+  save_streaming_deserialize(&rt.state.streaming_buf, rt.state.streaming_len, &st)
+}
+
+pub fn save_runtime_apply_stats(&rt: &SaveRuntime, &stats: &Stats) -> Bool {
+  if !rt.state.captured_stats { return false; }
+  save_stats_deserialize(&rt.state.stats_buf, rt.state.stats_len, &stats)
+}
+
+pub fn save_runtime_apply_zones(&rt: &SaveRuntime, &z: &TheZones) -> Bool {
+  if !rt.state.captured_zones { return false; }
+  save_zones_deserialize(&rt.state.zones_buf, rt.state.zones_len, &z)
+}
+
+pub fn save_runtime_apply_radar(&rt: &SaveRuntime, &r: &RadarState) -> Bool {
+  if !rt.state.captured_radar { return false; }
+  save_radar_deserialize(&rt.state.radar_buf, rt.state.radar_len, &r)
+}
+
+pub fn save_runtime_apply_restart(&rt: &SaveRuntime, &r: &Restart) -> Bool {
+  if !rt.state.captured_restart { return false; }
+  save_restart_deserialize(&rt.state.restart_buf, rt.state.restart_len, &r)
+}
+
+pub fn save_runtime_streaming_focus(&rt: &SaveRuntime) -> (Bool, Vec3) {
+  if !rt.state.captured_streaming { return (false, #revc::math::vec3(0.0, 0.0, 0.0)); }
+  save_streaming_focus(&rt.state.streaming_buf, rt.state.streaming_len)
+}
+
+/// Load saved `AUD\0` script-objects block into DMAudio (allocates a temporary
+/// exact-sized Buffer, loads, then frees it). Returns entity handle count.
+pub fn save_runtime_apply_audio_objects(&rt: &SaveRuntime, &d: &DMAudio) -> N32 {
+  if !rt.state.captured_audio or rt.state.audio_len < 8 { return 0; }
+  let len = rt.state.audio_len;
+  let words = (len + 3) / 4;
+  let tmp = Buffer::alloc(words).assume();
+  save_runtime_copy_bytes(&tmp, 0, &rt.state.audio_buf, 0, len);
+  let n = dmaudio_load_all_script_objects(&d, &tmp);
+  let _ = tmp.free();
+  n
+}
+
+/// Convenience: apply every captured block that has an apply target.  Caller
+/// passes the live state objects; returns true if all present blocks applied.
+pub fn save_runtime_apply_all(
+  &rt: &SaveRuntime,
+  &simple: &SaveSimpleVars,
+  &pi: &PlayerInfo,
+  &ped: &PlayerPed,
+  &auto: &Automobile,
+  &stream: &CityStreamer,
+  &stats: &Stats,
+  &zones: &TheZones,
+  &radar: &RadarState,
+  &restart: &Restart,
+  &d: &DMAudio,
+) -> Bool {
+  let ok = true;
+  if rt.state.captured_simple { if !save_runtime_apply_simple(&rt, &simple) { ok = false; } }
+  if rt.state.captured_player_info { if !save_runtime_apply_player_info(&rt, &pi) { ok = false; } }
+  if rt.state.captured_ped { if !save_runtime_apply_ped(&rt, &ped) { ok = false; } }
+  if rt.state.captured_vehicle { if !save_runtime_apply_vehicle(&rt, &auto) { ok = false; } }
+  if rt.state.captured_streaming { if !save_runtime_apply_streaming(&rt, &stream) { ok = false; } }
+  if rt.state.captured_stats { if !save_runtime_apply_stats(&rt, &stats) { ok = false; } }
+  if rt.state.captured_zones { if !save_runtime_apply_zones(&rt, &zones) { ok = false; } }
+  if rt.state.captured_radar { if !save_runtime_apply_radar(&rt, &radar) { ok = false; } }
+  if rt.state.captured_restart { if !save_runtime_apply_restart(&rt, &restart) { ok = false; } }
+  if rt.state.captured_audio { let _ = save_runtime_apply_audio_objects(&rt, &d); }
+  ok
+}
+
+/// Lightweight status JSON for play integration diagnostics/logging.
+pub fn save_runtime_status_json(&rt: &SaveRuntime, slot: N32) -> String {
+  let len = save_runtime_slot_length(&rt, slot);
+  let status = save_runtime_slot_status(&rt, slot);
+  let name = save_runtime_slot_file_name(&rt, slot);
+  let date = save_runtime_slot_save_date(&rt, slot);
+  "\{\"slot\":" ++ (slot as String)
+    ++ ",\"status\":" ++ (status as String)
+    ++ ",\"bytes\":" ++ (len as String)
+    ++ ",\"name\":\"" ++ name ++ "\""
+    ++ ",\"date\":\"" ++ date ++ "\""
+    ++ ",\"saves\":" ++ (rt.saves as String)
+    ++ ",\"loads\":" ++ (rt.loads as String)
+    ++ ",\"checksum\":" ++ (rt.last_checksum as String) ++ "}"
+}

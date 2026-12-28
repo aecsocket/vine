@@ -22,6 +22,7 @@ use #revc::audio::audio_collision;
 use #revc::audio::pol_radio;
 use #revc::audio::music_manager;
 use #revc::audio::audio_script_object;
+use #revc::audio::vehicle_samples;
 use #revc::control::garages::{
   GS_CLOSING, GS_OPENING, GS_AFTERDROPOFF, GARAGE_NONE, GARAGE_CRUSHER,
 };
@@ -398,6 +399,36 @@ pub struct* VehicleAudioState(pub {
   wheel_speed1: F32,
   distance_calculated: Bool,
   distance: F32,
+  // Continuous engine emitter state (ProcessVehicleEngine subset).
+  engine_on: Bool,
+  is_player_vehicle: Bool,
+  is_drowning: Bool,
+  handbrake_on: Bool,
+  status_simple: Bool,
+  gas_pedal: F32,
+  gas_pedal_audio: F32,
+  velocity_change: F32,
+  current_gear: N32,
+  drive_wheels_on_ground: N32,
+  drive_wheels_on_ground_prev: N32,
+  wheel_states: Array[N32],
+  // Explicit transmission snapshot used by the engine formula.
+  transmission_drive_type: N32,
+  transmission_number_of_gears: N32,
+  transmission_max_velocity: F32,
+  transmission_max_reverse_velocity: F32,
+  gear_max_velocity: Array[F32],
+  gear_shift_up_velocity: Array[F32],
+  gear_shift_down_velocity: Array[F32],
+  // Last-processed engine loop outputs (for runtime/HUD/mixer state queries).
+  engine_sample: N32,
+  engine_bank: N32,
+  engine_frequency: N32,
+  engine_volume: N32,
+  engine_emitting_volume: N32,
+  engine_distance: F32,
+  engine_active: Bool,
+  engine_counter: N32,
 });
 
 pub fn vehicle_audio_state_new() -> VehicleAudioState {
@@ -407,6 +438,19 @@ pub fn vehicle_audio_state_new() -> VehicleAudioState {
     driver_present: false, driver_weapon_type: WEAPONTYPE_COLT45_A,
     driver_is_player: false, wheel_speed1: 0.0, distance_calculated: false,
     distance: 0.0,
+    engine_on: false, is_player_vehicle: false, is_drowning: false,
+    handbrake_on: false, status_simple: false, gas_pedal: 0.0,
+    gas_pedal_audio: 0.0, velocity_change: 0.0, current_gear: 1,
+    drive_wheels_on_ground: 4, drive_wheels_on_ground_prev: 4,
+    wheel_states: Array::new(4, 0),
+    transmission_drive_type: 0, transmission_number_of_gears: 0,
+    transmission_max_velocity: 0.0, transmission_max_reverse_velocity: 0.0,
+    gear_max_velocity: Array::new(6, 0.0),
+    gear_shift_up_velocity: Array::new(6, 0.0),
+    gear_shift_down_velocity: Array::new(6, 0.0),
+    engine_sample: audio_enums::NO_SAMPLE, engine_bank: 0, engine_frequency: 0,
+    engine_volume: 0, engine_emitting_volume: 0, engine_distance: 0.0,
+    engine_active: false, engine_counter: 0,
   })
 }
 
@@ -874,23 +918,21 @@ pub fn audio_logic_ped_comments_process(&am: &audio_manager::AudioManager, &samp
       }
     }
   }
-  let other = if am.ped_comment_active_queue == 0 { 1 } else { 0 };
-  if am.ped_comment_active_queue == 0 {
-    am.ped_comment_active_queue = 1;
-  } else {
-    am.ped_comment_active_queue = 0;
-  }
-  let obase = other * audio_enums::NUM_PED_COMMENTS_SLOTS;
+  // Reference switches active queue to `other`, then drains the OLD active
+  // queue (queue) into the new active queue while decrementing timeouts.
+  let old_queue = am.ped_comment_active_queue;
+  let other = if old_queue == 0 { 1 } else { 0 };
+  am.ped_comment_active_queue = other;
+  let obase = old_queue * audio_enums::NUM_PED_COMMENTS_SLOTS;
   let i = 0;
-  while i < am.ped_comment_count.get(other).assume() {
+  while i < am.ped_comment_count.get(old_queue).assume() {
     let idx = am.ped_comment_order.get(obase + i).assume();
-    let &c = am.ped_comment_queue.at(obase + idx).assume();
+    let c = am.ped_comment_queue.get(obase + idx).assume();
     if c.loading_timeout > +0 {
-      c.loading_timeout -= +1;
       let copy = audio_enums::ped_comment_new();
       copy.sample_index = c.sample_index; copy.entity_index = c.entity_index;
       copy.pos = c.pos; copy.distance = c.distance; copy.volume = c.volume;
-      copy.loading_timeout = c.loading_timeout; copy.emitting_volume = c.emitting_volume;
+      copy.loading_timeout = c.loading_timeout - +1; copy.emitting_volume = c.emitting_volume;
       audio_logic_ped_comments_add(&am, &copy);
     }
     i += 1;
@@ -900,7 +942,7 @@ pub fn audio_logic_ped_comments_process(&am: &audio_manager::AudioManager, &samp
     am.ped_comment_order.at(obase + k).assume().* = audio_enums::NUM_PED_COMMENTS_SLOTS;
     k += 1;
   }
-  am.ped_comment_count.at(other).assume().* = 0;
+  am.ped_comment_count.at(old_queue).assume().* = 0;
 }
 
 /// SetupPedComments: handles generic (ped == nil) and ped-bound comments.
@@ -1115,6 +1157,8 @@ pub fn audio_logic_process_physical(
     let veh = scene.vehicles.get(vi as N32).assume();
     am.queue_sample.pos = veh.pos;
     audio_logic_process_vehicle_one_shots(&am, &samples, &scene, vi as N32, id);
+    am.queue_sample.entity_index = id;
+    audio_logic_process_vehicle_engine(&am, &samples, &scene, vi as N32);
   }
   let _ = music;
 }
@@ -2241,6 +2285,265 @@ pub fn audio_logic_process_fire_hydrant(
       audio_manager::audio_manager_add_sample_to_requested_queue(&am);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Continuous vehicle engine loop (AudioLogic.cpp ProcessVehicleEngine subset)
+// ---------------------------------------------------------------------------
+
+fn logic_abs_f32(v: F32) -> F32 { if v < 0.0 { -v } else { v } }
+fn logic_min_f32(a: F32, b: F32) -> F32 { if a < b { a } else { b } }
+fn logic_max_f32(a: F32, b: F32) -> F32 { if a > b { a } else { b } }
+
+fn logic_engine_gear_shift_up(&veh: &VehicleAudioState, idx: N32) -> F32 {
+  if idx < veh.gear_shift_up_velocity.len() {
+    veh.gear_shift_up_velocity.get(idx).assume()
+  } else { 0.0 }
+}
+fn logic_engine_gear_shift_down(&veh: &VehicleAudioState, idx: N32) -> F32 {
+  if idx < veh.gear_shift_down_velocity.len() {
+    veh.gear_shift_down_velocity.get(idx).assume()
+  } else { 0.0 }
+}
+
+/// `UpdateGasPedalAudio`: slew the engine audio pedal toward |gas pedal|.
+pub fn audio_logic_update_gas_pedal_audio(&veh: &VehicleAudioState) {
+  if veh.vehicle_type != VEHICLE_TYPE_CAR and veh.vehicle_type != VEHICLE_TYPE_BIKE {
+    return;
+  }
+  let gas = logic_abs_f32(veh.gas_pedal);
+  if veh.gas_pedal_audio < gas {
+    veh.gas_pedal_audio = logic_min_f32(veh.gas_pedal_audio + 0.09, gas);
+  } else {
+    veh.gas_pedal_audio = logic_max_f32(veh.gas_pedal_audio - 0.07, gas);
+  }
+}
+
+/// Port of the common car/bike branch of `cAudioManager::ProcessVehicleEngine`
+/// over explicit `VehicleAudioState`: computes engine loop sample/frequency/
+/// volume from model settings, transmission, wheel traction and pedal audio,
+/// queues a looping 3D engine sample, and records the last engine outputs on
+/// the scene vehicle record.  Player-specific gear-change sample choreography
+/// is represented by the common formula + explicit gas pedal; see slop note.
+pub fn audio_logic_process_vehicle_engine(
+  &am: &audio_manager::AudioManager,
+  &samples: &sampman::SampleManager,
+  &scene: &AudioLogicScene,
+  vi: N32,
+) {
+  if vi >= scene.vehicles.len() { return; }
+  let veh = scene.vehicles.get(vi).assume();
+  if !veh.engine_on {
+    veh.engine_active = false;
+    scene.vehicles.at(vi).assume().* = veh;
+    return;
+  }
+  let dist_sq = logic_distance_sq_to_camera(&scene, veh.pos);
+  if dist_sq >= (VEHICLE_ENGINE_MAX_DIST as F32) * (VEHICLE_ENGINE_MAX_DIST as F32) {
+    veh.engine_active = false;
+    scene.vehicles.at(vi).assume().* = veh;
+    return;
+  }
+  audio_logic_update_gas_pedal_audio(&veh);
+  let model = veh.model_index;
+  let is_moped = model == audio_enums::MI_PIZZABOY or model == audio_enums::MI_FAGGIO;
+  let is_golf_cart = model == audio_enums::MI_CADDY;
+  let current_gear: N32 = if is_moped or is_golf_cart {
+    veh.transmission_number_of_gears
+  } else { veh.current_gear };
+  let wheels_on_ground = veh.drive_wheels_on_ground;
+  let wheels_on_ground_prev = veh.drive_wheels_on_ground_prev;
+  let mut_traction: F32 = 0.0;
+  let mut_modificator: F32 = 0.0;
+  let mut_freq: N32 = 0;
+  let mut_vol: N32 = VEHICLE_ENGINE_BASE_VOLUME;
+  let mut_counter: N32 = 2;
+  if wheels_on_ground > 0 {
+    if veh.handbrake_on and (!is_moped or !is_golf_cart) {
+      if veh.velocity_change == 0.0 { mut_traction = 0.9; }
+    } else {
+      if veh.status_simple or is_moped or is_golf_cart {
+        mut_traction = 0.0;
+      } else {
+        let dt = veh.transmission_drive_type;
+        if dt == 52 { // '4'
+          if veh.vehicle_type == VEHICLE_TYPE_BIKE {
+            let i = 0;
+            while i < 2 {
+              if veh.wheel_states.get(i).assume() == 1 { mut_traction += 0.1; }
+              i += 1;
+            }
+          } else {
+            let i = 0;
+            while i < 4 {
+              if veh.wheel_states.get(i).assume() == 1 { mut_traction += 0.05; }
+              i += 1;
+            }
+          }
+        } else {
+          if dt == 70 { // 'F'
+            if veh.vehicle_type == VEHICLE_TYPE_BIKE {
+              if veh.wheel_states.get(0).assume() == 1 { mut_traction += 0.2; }
+            } else {
+              if veh.wheel_states.get(0).assume() == 1 { mut_traction += 0.1; }
+              if veh.wheel_states.get(1).assume() == 1 { mut_traction += 0.1; }
+            }
+          } else {
+            if dt == 82 { // 'R'
+              if veh.vehicle_type == VEHICLE_TYPE_BIKE {
+                if veh.wheel_states.get(1).assume() == 1 { mut_traction += 0.2; }
+              } else {
+                if veh.wheel_states.get(2).assume() == 1 { mut_traction += 0.1; }
+                if veh.wheel_states.get(3).assume() == 1 { mut_traction += 0.1; }
+              }
+            }
+          }
+        }
+      }
+    }
+    if veh.transmission_max_velocity > 0.0 {
+      if is_moped or is_golf_cart {
+        let ratio = logic_abs_f32(veh.velocity_change / veh.transmission_max_velocity);
+        mut_modificator = if ratio > 1.0 { 1.0 } else { ratio };
+      } else {
+        if current_gear > 0 {
+          let raw = (veh.velocity_change - logic_engine_gear_shift_down(&veh, current_gear))
+            / veh.transmission_max_velocity * 2.5;
+          let relative_gear_change = if raw > 1.0 { 1.0 } else { raw };
+          if mut_traction == 0.0 and !veh.status_simple {
+            if veh.velocity_change < logic_engine_gear_shift_up(&veh, 1) {
+              mut_traction = 0.7;
+            }
+          }
+          mut_modificator = mut_traction * veh.gas_pedal_audio * 0.95
+            + (1.0 - mut_traction) * relative_gear_change;
+        } else {
+          let denom = veh.transmission_max_reverse_velocity;
+          let ratio = if denom != 0.0 {
+            logic_abs_f32((veh.velocity_change
+              - logic_engine_gear_shift_down(&veh, 0)) / denom)
+          } else { 1.0 };
+          let v = 1.0 - ratio;
+          mut_modificator = if v > 1.0 { 1.0 } else { v };
+        }
+      }
+    } else {
+      mut_modificator = 0.0;
+    }
+  } else {
+    if wheels_on_ground_prev > 0 {
+      veh.gas_pedal_audio *= 0.4;
+    }
+    mut_modificator = veh.gas_pedal_audio;
+  }
+  if current_gear == 0 or wheels_on_ground > 0 {
+    if veh.vehicle_type == VEHICLE_TYPE_BIKE {
+      mut_freq = 22050;
+    } else {
+      mut_freq = (13000.0 * mut_modificator + 14000.0) as N32;
+    }
+  } else {
+    mut_freq = (1200.0 * (current_gear as F32) + 18000.0 * mut_modificator + 14000.0) as N32;
+  }
+  if mut_modificator < 0.75 {
+    let r = (mut_modificator / 0.75
+      * ((VEHICLE_ENGINE_FULL_VOLUME - VEHICLE_ENGINE_BASE_VOLUME) as F32)) as N32;
+    mut_vol = r + VEHICLE_ENGINE_BASE_VOLUME;
+  } else {
+    mut_vol = VEHICLE_ENGINE_FULL_VOLUME;
+  }
+  if veh.is_drowning { mut_vol >>= 2; }
+  if is_golf_cart {
+    mut_vol = (100.0 * mut_modificator) as N32;
+    mut_freq = (2130.0 * mut_modificator + 4270.0) as N32;
+    mut_counter = 2;
+  }
+  let settings = vehicle_samples::vehicle_sample_settings_for_model(model);
+  let mut_sample: N32 = audio_enums::NO_SAMPLE;
+  if is_golf_cart {
+    if veh.is_player_vehicle {
+      mut_sample = audio_samples::SFX_CAR_AFTER_ACCEL_12;
+    } else {
+      mut_sample = audio_samples::SFX_CAR_REV_12;
+    }
+  } else {
+    let idle_sample: N32 = if settings.bank >= audio_enums::CAR_SFX_BANKS_OFFSET {
+      settings.bank - audio_enums::CAR_SFX_BANKS_OFFSET + audio_samples::SFX_CAR_IDLE_1
+    } else {
+      audio_samples::SFX_CAR_IDLE_1
+    };
+    if veh.status_simple {
+      if mut_modificator < 0.02 {
+        mut_sample = idle_sample;
+        mut_freq = (10000.0 * mut_modificator + 22050.0) as N32;
+        mut_counter = 52;
+      } else {
+        mut_sample = settings.acceleration_sample;
+        mut_counter = 2;
+      }
+    } else {
+      if veh.gas_pedal < 0.02 {
+        mut_sample = idle_sample;
+        mut_freq = (10000.0 * mut_modificator + 22050.0) as N32;
+        mut_counter = 52;
+      } else {
+        mut_sample = settings.acceleration_sample;
+        mut_counter = 2;
+      }
+    }
+  }
+  let mut_final_freq: N32 = mut_freq;
+  if is_golf_cart {
+    let entity: N32 = if am.queue_sample.entity_index >= +0 {
+      am.queue_sample.entity_index as N32
+    } else { 0 };
+    mut_final_freq = mut_freq + (20 * entity) % 100;
+  } else {
+    let entity: N32 = if am.queue_sample.entity_index >= +0 {
+      am.queue_sample.entity_index as N32
+    } else { 0 };
+    mut_final_freq = mut_freq + (100 * entity) % 1000;
+    if mut_sample == audio_samples::SFX_CAR_IDLE_5
+      or mut_sample == audio_samples::SFX_CAR_REV_5 {
+      mut_final_freq >>= 1;
+    }
+  }
+  let max_d = VEHICLE_ENGINE_MAX_DIST as F32;
+  let distance = if dist_sq > 0.0 { dist_sq.sqrt() } else { 0.0 };
+  let qvol = audio_manager::audio_manager_compute_volume(mut_vol, max_d, distance);
+  veh.engine_sample = mut_sample;
+  veh.engine_bank = if is_golf_cart { audio_enums::SFX_BANK_0 } else { audio_enums::SFX_BANK_0 };
+  veh.engine_frequency = mut_final_freq;
+  veh.engine_emitting_volume = mut_vol;
+  veh.engine_distance = distance;
+  veh.engine_counter = mut_counter;
+  if qvol > 0 and mut_sample < audio_enums::NO_SAMPLE {
+    am.queue_sample.pos = veh.pos;
+    am.queue_sample.sample_index = mut_sample;
+    am.queue_sample.bank_index = veh.engine_bank;
+    am.queue_sample.counter = mut_counter;
+    am.queue_sample.frequency = mut_final_freq;
+    am.queue_sample.volume = qvol;
+    am.queue_sample.emitting_volume = mut_vol;
+    am.queue_sample.max_distance = max_d;
+    am.queue_sample.distance = distance;
+    am.queue_sample.is_2d = false;
+    am.queue_sample.priority = 3;
+    am.queue_sample.loop_count = 0;
+    am.queue_sample.loop_start = sampman::sampman_get_sample_loop_start(&samples, mut_sample);
+    am.queue_sample.loop_end = sampman::sampman_get_sample_loop_end(&samples, mut_sample);
+    am.queue_sample.speed_multiplier = 6.0;
+    am.queue_sample.is_static = false;
+    am.queue_sample.frames_to_play = 8.0;
+    am.queue_sample.reverb = true;
+    am.queue_sample.speed_multiplier = 6.0;
+    audio_manager::audio_manager_add_sample_to_requested_queue(&am);
+    veh.engine_active = true;
+  } else {
+    veh.engine_active = false;
+  }
+  veh.engine_volume = qvol;
+  scene.vehicles.at(vi).assume().* = veh;
 }
 
 // ---------------------------------------------------------------------------

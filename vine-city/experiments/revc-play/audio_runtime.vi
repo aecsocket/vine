@@ -1,0 +1,1547 @@
+/// Explicit live game-audio runtime adapter for the playable reVC experiment.
+///
+/// Owns the ported `DMAudio` facade (`SampleManager`/`AudioManager`/`MusicManager`/
+/// `PolRadio`/script objects) plus game-facing emitter bindings, an explicit
+/// event queue (`AudioGameEvent`) consumed once per tick, a per-frame scene
+/// snapshot (`AudioGameFrame`), radio/music/mission routing, continuous
+/// vehicle engine state and an explicit mixer-command / mixer-state surface.
+///
+/// Sound-device IO remains external: every channel/stream change is recorded
+/// as a `sampman::MixerCommand` (drainable here) and mixer state can be
+/// snapshotted for a future host/hardware audio capability.  Pure adapter:
+/// no raw `&IO`, host threads, globals or device APIs.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, Mat4, vec3, mat4_from_pos_rot_z, mat4_identity};
+use #revc::core::surface_table;
+use #revc::audio::audio_enums;
+use #revc::audio::audio_samples;
+use #revc::audio::soundlist;
+use #revc::audio::sampman;
+use #revc::audio::audio_manager;
+use #revc::audio::audio_logic;
+use #revc::audio::audio_collision;
+use #revc::audio::pol_radio;
+use #revc::audio::music_manager;
+use #revc::audio::audio_script_object;
+use #revc::audio::dmaudio;
+use #revc::audio::vehicle_samples;
+use #revc::vehicles::transmission::Transmission;
+use #revc::vehicles::automobile::Automobile;
+use #revc::vehicles::handling_mgr::HandlingData;
+use #revc::vehicles::vehicle::{Vehicle, vehicle_get_status};
+use #revc::vehicles::automobile::vehicle_forward_speed;
+use #revc::entities::entity::{STATUS_WRECKED};
+use #revc::peds::player_ped::{PlayerPed, PlayerHooks};
+use #revc::weapons::weapon_info::WEAPONTYPE_UNARMED;
+
+// ---------------------------------------------------------------------------
+// Event kinds (explicit gameplay -> audio commands)
+// ---------------------------------------------------------------------------
+
+pub const AUDIO_EVENT_PED_ONESHOT: N32 = 1;
+pub const AUDIO_EVENT_VEHICLE_ONESHOT: N32 = 2;
+pub const AUDIO_EVENT_FRONTEND_SOUND: N32 = 3;
+pub const AUDIO_EVENT_FRONTEND_TRACK: N32 = 4;
+pub const AUDIO_EVENT_STOP_FRONTEND_TRACK: N32 = 5;
+pub const AUDIO_EVENT_RADIO_ANNOUNCEMENT: N32 = 6;
+pub const AUDIO_EVENT_RADIO_STATION: N32 = 7;
+pub const AUDIO_EVENT_RADIO_CYCLE: N32 = 8;
+pub const AUDIO_EVENT_RADIO_IN_CAR: N32 = 9;
+pub const AUDIO_EVENT_MUSIC_MODE: N32 = 10;
+pub const AUDIO_EVENT_CUTSCENE_PRELOAD: N32 = 11;
+pub const AUDIO_EVENT_CUTSCENE_PLAY: N32 = 12;
+pub const AUDIO_EVENT_CUTSCENE_STOP: N32 = 13;
+pub const AUDIO_EVENT_SCRIPT_ONESHOT: N32 = 14;
+pub const AUDIO_EVENT_SCRIPT_LOOP_START: N32 = 15;
+pub const AUDIO_EVENT_SCRIPT_LOOP_STOP: N32 = 16;
+pub const AUDIO_EVENT_MISSION_PRELOAD: N32 = 17;
+pub const AUDIO_EVENT_MISSION_LOCATION: N32 = 18;
+pub const AUDIO_EVENT_MISSION_PLAY: N32 = 19;
+pub const AUDIO_EVENT_MISSION_CLEAR: N32 = 20;
+pub const AUDIO_EVENT_CRIME: N32 = 21;
+pub const AUDIO_EVENT_SUSPECT_LAST_SEEN: N32 = 22;
+pub const AUDIO_EVENT_LIGHTNING: N32 = 23;
+pub const AUDIO_EVENT_EXPLOSION: N32 = 24;
+pub const AUDIO_EVENT_COLLISION: N32 = 25;
+pub const AUDIO_EVENT_MP3_BOOST: N32 = 26;
+pub const AUDIO_EVENT_MASTER_VOLUMES: N32 = 27;
+pub const AUDIO_EVENT_GARAGE_ONESHOT: N32 = 28;
+
+pub struct* AudioGameEvent(pub {
+  kind: N32,
+  uid: I32,
+  sound: N32,
+  arg0: I32,
+  arg1: I32,
+  arg2: N32,
+  arg3: N32,
+  volume: F32,
+  value: F32,
+  pos: Vec3,
+  pos_b: Vec3,
+  flag0: Bool,
+  flag1: Bool,
+  label: String,
+});
+
+pub fn audio_game_event_default(kind: N32) -> AudioGameEvent {
+  AudioGameEvent({
+    kind,
+    uid: -1,
+    sound: audio_enums::NO_SAMPLE,
+    arg0: +0,
+    arg1: +0,
+    arg2: 0,
+    arg3: 0,
+    volume: 0.0,
+    value: 0.0,
+    pos: vec3(0.0, 0.0, 0.0),
+    pos_b: vec3(0.0, 0.0, 0.0),
+    flag0: false,
+    flag1: false,
+    label: "",
+  })
+}
+
+pub fn audio_event_ped_oneshot(uid: I32, sound: N32, volume: F32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_PED_ONESHOT);
+  e.uid = uid; e.sound = sound; e.volume = volume;
+  e
+}
+
+pub fn audio_event_vehicle_oneshot(uid: I32, sound: N32, volume: F32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_VEHICLE_ONESHOT);
+  e.uid = uid; e.sound = sound; e.volume = volume;
+  e
+}
+
+pub fn audio_event_frontend_sound(sound: N32, volume: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_FRONTEND_SOUND);
+  e.sound = sound; e.volume = volume as F32;
+  e
+}
+
+pub fn audio_event_frontend_track(track: N32, frontend_flag: Bool) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_FRONTEND_TRACK);
+  e.sound = track; e.flag0 = frontend_flag;
+  e
+}
+
+pub fn audio_event_stop_frontend_track() -> AudioGameEvent {
+  audio_game_event_default(AUDIO_EVENT_STOP_FRONTEND_TRACK)
+}
+
+pub fn audio_event_radio_announcement(announcement: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_RADIO_ANNOUNCEMENT);
+  e.sound = announcement;
+  e
+}
+
+pub fn audio_event_radio_station(station: N32, pos: I32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_RADIO_STATION);
+  e.arg2 = station; e.arg0 = pos;
+  e
+}
+
+pub fn audio_event_radio_cycle(steps: I32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_RADIO_CYCLE);
+  e.arg0 = steps;
+  e
+}
+
+pub fn audio_event_radio_in_car(station: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_RADIO_IN_CAR);
+  e.arg2 = station;
+  e
+}
+
+pub fn audio_event_music_mode(mode: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MUSIC_MODE);
+  e.arg2 = mode;
+  e
+}
+
+pub fn audio_event_cutscene_preload(track: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_CUTSCENE_PRELOAD);
+  e.sound = track;
+  e
+}
+
+pub fn audio_event_cutscene_play() -> AudioGameEvent {
+  audio_game_event_default(AUDIO_EVENT_CUTSCENE_PLAY)
+}
+
+pub fn audio_event_cutscene_stop() -> AudioGameEvent {
+  audio_game_event_default(AUDIO_EVENT_CUTSCENE_STOP)
+}
+
+pub fn audio_event_script_oneshot(sound: N32, pos: Vec3) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_SCRIPT_ONESHOT);
+  e.sound = sound; e.pos = pos;
+  e
+}
+
+pub fn audio_event_script_loop_start(uid: I32, sound: N32, pos: Vec3) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_SCRIPT_LOOP_START);
+  e.uid = uid; e.sound = sound; e.pos = pos;
+  e
+}
+
+pub fn audio_event_script_loop_stop(uid: I32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_SCRIPT_LOOP_STOP);
+  e.uid = uid;
+  e
+}
+
+pub fn audio_event_mission_preload(slot: N32, label: String) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MISSION_PRELOAD);
+  e.arg2 = slot; e.label = label;
+  e
+}
+
+pub fn audio_event_mission_location(slot: N32, pos: Vec3) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MISSION_LOCATION);
+  e.arg2 = slot; e.pos = pos;
+  e
+}
+
+pub fn audio_event_mission_play(slot: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MISSION_PLAY);
+  e.arg2 = slot;
+  e
+}
+
+pub fn audio_event_mission_clear(slot: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MISSION_CLEAR);
+  e.arg2 = slot;
+  e
+}
+
+pub fn audio_event_crime(crime: N32, pos: Vec3) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_CRIME);
+  e.arg2 = crime; e.pos = pos;
+  e
+}
+
+pub fn audio_event_suspect_last_seen(pos: Vec3) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_SUSPECT_LAST_SEEN);
+  e.pos = pos;
+  e
+}
+
+pub fn audio_event_lightning(volume: F32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_LIGHTNING);
+  e.volume = volume;
+  e
+}
+
+pub fn audio_event_explosion(explosion_type: N32, pos: Vec3, makes_sound: Bool) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_EXPLOSION);
+  e.arg2 = explosion_type; e.pos = pos; e.flag0 = makes_sound;
+  e
+}
+
+pub fn audio_event_collision(
+  entity_a: I32, is_building_a: Bool, pos_a: Vec3,
+  entity_b: I32, is_building_b: Bool, pos_b: Vec3,
+  surface_a: N32, surface_b: N32, collision_power: F32, velocity: F32,
+) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_COLLISION);
+  e.arg0 = entity_a; e.arg1 = entity_b;
+  e.arg2 = surface_a; e.arg3 = surface_b;
+  e.value = collision_power; e.volume = velocity;
+  e.pos = pos_a; e.pos_b = pos_b;
+  e.flag0 = is_building_a; e.flag1 = is_building_b;
+  e
+}
+
+pub fn audio_event_mp3_boost(volume: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MP3_BOOST);
+  e.arg2 = volume;
+  e
+}
+
+pub fn audio_event_master_volumes(effects: N32, music: N32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_MASTER_VOLUMES);
+  e.arg2 = effects; e.arg3 = music;
+  e
+}
+
+pub fn audio_event_garage_oneshot(uid: I32, sound: N32, volume: F32) -> AudioGameEvent {
+  let e = audio_game_event_default(AUDIO_EVENT_GARAGE_ONESHOT);
+  e.uid = uid; e.sound = sound; e.volume = volume;
+  e
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame game snapshot
+// ---------------------------------------------------------------------------
+
+pub struct* AudioGameFrame(pub {
+  time_ms: N32,
+  time_ms_pause: N32,
+  user_paused: Bool,
+  time_step_fix: F32,
+  time_scale: F32,
+  // Camera / world
+  camera_pos: Vec3,
+  camera_heading: F32,
+  camera_custom_matrix: Bool,
+  camera_matrix: Mat4,
+  camera_sound_dist_up: F32,
+  camera_target_pos: Vec3,
+  camera_target_valid: Bool,
+  camera_distance_to_water: F32,
+  slow_motion: Bool,
+  // Area / weather / zone ambience
+  area: N32,
+  at_beach_for_audio: Bool,
+  weather_old: N32,
+  weather_new: N32,
+  weather_rain: F32,
+  weather_no_cam_no_rain: Bool,
+  weather_no_player_no_rain: Bool,
+  weather_wind: F32,
+  distance_to_nearest_tree: F32,
+  riot_intensity: N32,
+  // Wanted / mission
+  wanted_level: N32,
+  last_mission_passed_time: I32,
+  duck_mission_audio_0: Bool,
+  duck_mission_audio_1: Bool,
+  // Player / scene
+  player_present: Bool,
+  player_in_vehicle: Bool,
+  player_entering_car: Bool,
+  remote_vehicle: Bool,
+  player_ped_state: N32,
+  player_surface_touched: N32,
+  ped_comment_los_clear: Bool,
+  // MusicManager adapter snapshot
+  player_vehicle_present: Bool,
+  player_vehicle_model: N32,
+  player_vehicle_colour: N32,
+  player_vehicle_uses_siren: Bool,
+  player_vehicle_radio_station: N32,
+  player_vehicle_status: N32,
+  player_ped_present: Bool,
+  player_has_met_debbie_harry: Bool,
+  radio_change_just_down: Bool,
+});
+
+pub fn audio_game_frame_new() -> AudioGameFrame {
+  AudioGameFrame({
+    time_ms: 0,
+    time_ms_pause: 0,
+    user_paused: false,
+    time_step_fix: 1.0,
+    time_scale: 1.0,
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    camera_heading: 0.0,
+    camera_custom_matrix: false,
+    camera_matrix: mat4_identity(),
+    camera_sound_dist_up: 0.0,
+    camera_target_pos: vec3(0.0, 0.0, 0.0),
+    camera_target_valid: false,
+    camera_distance_to_water: 200.0,
+    slow_motion: false,
+    area: 0,
+    at_beach_for_audio: false,
+    weather_old: 0,
+    weather_new: 0,
+    weather_rain: 0.0,
+    weather_no_cam_no_rain: false,
+    weather_no_player_no_rain: false,
+    weather_wind: 0.0,
+    distance_to_nearest_tree: 999999.9,
+    riot_intensity: 0,
+    wanted_level: 0,
+    last_mission_passed_time: -1,
+    duck_mission_audio_0: false,
+    duck_mission_audio_1: false,
+    player_present: true,
+    player_in_vehicle: false,
+    player_entering_car: false,
+    remote_vehicle: false,
+    player_ped_state: audio_enums::PED_IDLE,
+    player_surface_touched: surface_table::SURFACE_DEFAULT,
+    ped_comment_los_clear: true,
+    player_vehicle_present: false,
+    player_vehicle_model: 0,
+    player_vehicle_colour: 0,
+    player_vehicle_uses_siren: false,
+    player_vehicle_radio_station: audio_enums::RADIO_OFF,
+    player_vehicle_status: 0,
+    player_ped_present: true,
+    player_has_met_debbie_harry: false,
+    radio_change_just_down: false,
+  })
+}
+
+pub fn audio_game_frame_set_camera(&f: &AudioGameFrame, pos: Vec3, heading: F32) {
+  f.camera_pos = pos;
+  f.camera_heading = heading;
+  f.camera_custom_matrix = false;
+}
+
+pub fn audio_game_frame_set_camera_matrix(&f: &AudioGameFrame, pos: Vec3, m: Mat4) {
+  f.camera_pos = pos;
+  f.camera_matrix = m;
+  f.camera_custom_matrix = true;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state / bindings
+// ---------------------------------------------------------------------------
+
+pub struct* AudioPedBinding(pub {
+  uid: I32,
+  entity_id: I32,
+  active: Bool,
+  state: audio_logic::PedAudioState,
+});
+
+pub struct* AudioVehicleBinding(pub {
+  uid: I32,
+  entity_id: I32,
+  active: Bool,
+  state: audio_logic::VehicleAudioState,
+});
+
+pub struct* AudioGarageBinding(pub {
+  uid: I32,
+  entity_id: I32,
+  active: Bool,
+  info: audio_logic::GarageAudio,
+});
+
+pub struct* AudioScriptLoopBinding(pub {
+  uid: I32,
+  entity_id: I32,
+  active: Bool,
+});
+
+pub struct* AudioRuntimeStats(pub {
+  events_queued: N32,
+  events_dispatched: N32,
+  one_shots_played: N32,
+  script_objects_created: N32,
+  engine_updates: N32,
+  collisions_reported: N32,
+  crimes_reported: N32,
+  music_mode_changes: N32,
+  radio_cycles: N32,
+  ticks: N32,
+  mixer_commands_seen: N32,
+  last_mixer_command_count: N32,
+});
+
+pub fn audio_runtime_stats_new() -> AudioRuntimeStats {
+  AudioRuntimeStats({
+    events_queued: 0,
+    events_dispatched: 0,
+    one_shots_played: 0,
+    script_objects_created: 0,
+    engine_updates: 0,
+    collisions_reported: 0,
+    crimes_reported: 0,
+    music_mode_changes: 0,
+    radio_cycles: 0,
+    ticks: 0,
+    mixer_commands_seen: 0,
+    last_mixer_command_count: 0,
+  })
+}
+
+pub struct* AudioRuntime(pub {
+  dmaudio: dmaudio::DMAudio,
+  initialised: Bool,
+  weather_entity: I32,
+  explosion_entity: I32,
+  fire_hydrant_entity: I32,
+  player_uid: I32,
+  player_entity: I32,
+  pending_events: Array[AudioGameEvent],
+  pending_radio_cycles: I32,
+  peds: Array[AudioPedBinding],
+  vehicles: Array[AudioVehicleBinding],
+  garages: Array[AudioGarageBinding],
+  script_loops: Array[AudioScriptLoopBinding],
+  stats: AudioRuntimeStats,
+  last_frame: AudioGameFrame,
+  last_engine_sample: N32,
+  last_engine_frequency: N32,
+  last_engine_emitting_volume: N32,
+});
+
+pub fn audio_runtime_new() -> AudioRuntime {
+  let d = dmaudio::dmaudio_new();
+  dmaudio::dmaudio_initialise(&d);
+  let rt = AudioRuntime({
+    dmaudio: d,
+    initialised: false,
+    weather_entity: audio_enums::AEHANDLE_NONE,
+    explosion_entity: audio_enums::AEHANDLE_NONE,
+    fire_hydrant_entity: audio_enums::AEHANDLE_NONE,
+    player_uid: -1,
+    player_entity: audio_enums::AEHANDLE_NONE,
+    pending_events: Array::empty,
+    pending_radio_cycles: +0,
+    peds: Array::empty,
+    vehicles: Array::empty,
+    garages: Array::empty,
+    script_loops: Array::empty,
+    stats: audio_runtime_stats_new(),
+    last_frame: audio_game_frame_new(),
+    last_engine_sample: audio_enums::NO_SAMPLE,
+    last_engine_frequency: 0,
+    last_engine_emitting_volume: 0,
+  });
+  rt.initialised = dmaudio::dmaudio_is_audio_initialised(&rt.dmaudio);
+  if rt.initialised {
+    let we = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_WEATHER, +1);
+    rt.weather_entity = we;
+    if we >= +0 { dmaudio::dmaudio_set_entity_status(&rt.dmaudio, we, true); }
+    let ee = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_EXPLOSION, +1);
+    rt.explosion_entity = ee;
+    if ee >= +0 { dmaudio::dmaudio_set_entity_status(&rt.dmaudio, ee, true); }
+    let he = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_FIREHYDRANT, +1);
+    rt.fire_hydrant_entity = he;
+    if he >= +0 { dmaudio::dmaudio_set_entity_status(&rt.dmaudio, he, true); }
+  }
+  rt
+}
+
+pub fn audio_runtime_initialised(&rt: &AudioRuntime) -> Bool {
+  rt.initialised and dmaudio::dmaudio_is_audio_initialised(&rt.dmaudio)
+}
+
+pub fn audio_runtime_shutdown(&rt: &AudioRuntime) {
+  if rt.initialised {
+    dmaudio::dmaudio_terminate(&rt.dmaudio);
+  }
+  rt.initialised = false;
+}
+
+fn audio_runtime_find_ped(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = 0;
+  while i < rt.peds.len() {
+    let b = rt.peds.get(i).assume();
+    if b.uid == uid and b.active { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+fn audio_runtime_find_vehicle(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = 0;
+  while i < rt.vehicles.len() {
+    let b = rt.vehicles.get(i).assume();
+    if b.uid == uid and b.active { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+fn audio_runtime_find_garage(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = 0;
+  while i < rt.garages.len() {
+    let b = rt.garages.get(i).assume();
+    if b.uid == uid and b.active { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+fn audio_runtime_find_script_loop(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = 0;
+  while i < rt.script_loops.len() {
+    let b = rt.script_loops.get(i).assume();
+    if b.uid == uid and b.active { return i as I32; }
+    i += 1;
+  }
+  -1
+}
+
+pub fn audio_runtime_entity_for_ped(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = audio_runtime_find_ped(&rt, uid);
+  if i >= +0 { rt.peds.get(i as N32).assume().entity_id } else { audio_enums::AEHANDLE_NONE }
+}
+pub fn audio_runtime_entity_for_vehicle(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i >= +0 { rt.vehicles.get(i as N32).assume().entity_id } else { audio_enums::AEHANDLE_NONE }
+}
+pub fn audio_runtime_entity_for_garage(&rt: &AudioRuntime, uid: I32) -> I32 {
+  let i = audio_runtime_find_garage(&rt, uid);
+  if i >= +0 { rt.garages.get(i as N32).assume().entity_id } else { audio_enums::AEHANDLE_NONE }
+}
+
+pub fn audio_runtime_add_ped(&rt: &AudioRuntime, uid: I32, is_player: Bool) -> I32 {
+  if !rt.initialised or uid < +0 { return audio_enums::AEHANDLE_ERROR_NOAUDIOSYS; }
+  let existing = audio_runtime_find_ped(&rt, uid);
+  if existing >= +0 { return rt.peds.get(existing as N32).assume().entity_id; }
+  let entity = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_PHYSICAL, uid);
+  if entity < +0 { return entity; }
+  dmaudio::dmaudio_set_entity_status(&rt.dmaudio, entity, true);
+  let st = audio_logic::ped_audio_state_new();
+  st.audio_entity_id = uid;
+  st.is_player = is_player;
+  let b = AudioPedBinding({ uid, entity_id: entity, active: true, state: st });
+  rt.peds.push_back(b);
+  if is_player {
+    rt.player_uid = uid;
+    rt.player_entity = entity;
+  }
+  entity
+}
+
+pub fn audio_runtime_add_vehicle(&rt: &AudioRuntime, uid: I32, model_index: N32) -> I32 {
+  if !rt.initialised or uid < +0 { return audio_enums::AEHANDLE_ERROR_NOAUDIOSYS; }
+  let existing = audio_runtime_find_vehicle(&rt, uid);
+  if existing >= +0 { return rt.vehicles.get(existing as N32).assume().entity_id; }
+  let entity = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_PHYSICAL, uid);
+  if entity < +0 { return entity; }
+  dmaudio::dmaudio_set_entity_status(&rt.dmaudio, entity, true);
+  let st = audio_logic::vehicle_audio_state_new();
+  st.audio_entity_id = uid;
+  st.model_index = model_index;
+  st.index = if model_index >= audio_enums::MI_FIRST_VEHICLE {
+    model_index - audio_enums::MI_FIRST_VEHICLE
+  } else { 0 };
+  let settings = vehicle_samples::vehicle_sample_settings_for_model(model_index);
+  st.door_type = settings.door_type;
+  st.engine_counter = 2;
+  rt.vehicles.push_back(AudioVehicleBinding({ uid, entity_id: entity, active: true, state: st }));
+  entity
+}
+
+pub fn audio_runtime_add_garage(&rt: &AudioRuntime, uid: I32) -> I32 {
+  if !rt.initialised or uid < +0 { return audio_enums::AEHANDLE_ERROR_NOAUDIOSYS; }
+  let existing = audio_runtime_find_garage(&rt, uid);
+  if existing >= +0 { return rt.garages.get(existing as N32).assume().entity_id; }
+  let entity = dmaudio::dmaudio_create_entity(&rt.dmaudio, audio_enums::AUDIOTYPE_GARAGE, uid);
+  if entity < +0 { return entity; }
+  dmaudio::dmaudio_set_entity_status(&rt.dmaudio, entity, true);
+  let info = audio_logic::garage_audio_new();
+  rt.garages.push_back(AudioGarageBinding({ uid, entity_id: entity, active: true, info }));
+  entity
+}
+
+pub fn audio_runtime_remove_ped(&rt: &AudioRuntime, uid: I32) -> Bool {
+  let i = audio_runtime_find_ped(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.peds.get(i as N32).assume();
+  dmaudio::dmaudio_destroy_entity(&rt.dmaudio, b.entity_id);
+  b.active = false;
+  rt.peds.at(i as N32).assume().* = b;
+  if rt.player_uid == uid { rt.player_entity = audio_enums::AEHANDLE_NONE; }
+  true
+}
+
+pub fn audio_runtime_remove_vehicle(&rt: &AudioRuntime, uid: I32) -> Bool {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.vehicles.get(i as N32).assume();
+  dmaudio::dmaudio_destroy_entity(&rt.dmaudio, b.entity_id);
+  b.active = false;
+  rt.vehicles.at(i as N32).assume().* = b;
+  true
+}
+
+pub fn audio_runtime_remove_garage(&rt: &AudioRuntime, uid: I32) -> Bool {
+  let i = audio_runtime_find_garage(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.garages.get(i as N32).assume();
+  dmaudio::dmaudio_destroy_entity(&rt.dmaudio, b.entity_id);
+  b.active = false;
+  rt.garages.at(i as N32).assume().* = b;
+  true
+}
+
+pub fn audio_runtime_ped_state(&rt: &AudioRuntime, uid: I32) -> audio_logic::PedAudioState {
+  let i = audio_runtime_find_ped(&rt, uid);
+  if i >= +0 { rt.peds.get(i as N32).assume().state } else { audio_logic::ped_audio_state_new() }
+}
+
+pub fn audio_runtime_vehicle_state(&rt: &AudioRuntime, uid: I32) -> audio_logic::VehicleAudioState {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i >= +0 { rt.vehicles.get(i as N32).assume().state } else { audio_logic::vehicle_audio_state_new() }
+}
+
+pub fn audio_runtime_update_ped(
+  &rt: &AudioRuntime,
+  uid: I32,
+  pos: Vec3,
+  surface_touched: N32,
+  move_state: N32,
+  in_air: Bool,
+  is_player: Bool,
+  can_talk: Bool,
+  has_weapon: Bool,
+  weapon_type: N32,
+  ped_state: N32,
+  model_index: N32,
+  in_vehicle: Bool,
+  vehicle_model: N32,
+  vehicle_radio_station: N32,
+) -> Bool {
+  let i = audio_runtime_find_ped(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.peds.get(i as N32).assume();
+  let st = b.state;
+  st.pos = pos;
+  st.surface_touched = surface_touched;
+  st.move_state = move_state;
+  st.in_air = in_air;
+  st.is_player = is_player;
+  st.can_talk = can_talk;
+  st.has_weapon = has_weapon;
+  st.weapon_type = weapon_type;
+  st.ped_state = ped_state;
+  st.model_index = model_index;
+  st.in_vehicle = in_vehicle;
+  st.vehicle_model = vehicle_model;
+  st.vehicle_radio_station = vehicle_radio_station;
+  b.state = st;
+  rt.peds.at(i as N32).assume().* = b;
+  true
+}
+
+pub fn audio_runtime_update_player_from_ped(
+  &rt: &AudioRuntime,
+  uid: I32,
+  &pl: &PlayerPed,
+  surface_touched: N32,
+) -> Bool {
+  let has_weapon = pl.weapon.weapon_type != WEAPONTYPE_UNARMED;
+  audio_runtime_update_ped(
+    &rt, uid, pl.pos, surface_touched, pl.move_state, !pl.on_ground,
+    true, true, has_weapon, pl.weapon.weapon_type, pl.ped_state, 0,
+    pl.in_vehicle, 0, audio_enums::RADIO_OFF,
+  )
+}
+
+pub fn audio_runtime_update_vehicle(
+  &rt: &AudioRuntime,
+  uid: I32,
+  pos: Vec3,
+  model_index: N32,
+  vehicle_type: N32,
+  appearance: N32,
+  door_type: N32,
+  driver_present: Bool,
+  driver_is_player: Bool,
+  engine_on: Bool,
+  handbrake_on: Bool,
+  status_simple: Bool,
+  is_player_vehicle: Bool,
+  is_drowning: Bool,
+  gas_pedal: F32,
+  velocity_change: F32,
+  current_gear: N32,
+  drive_wheels_on_ground: N32,
+  drive_wheels_on_ground_prev: N32,
+) -> Bool {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.vehicles.get(i as N32).assume();
+  let st = b.state;
+  st.audio_entity_id = uid;
+  st.pos = pos;
+  st.model_index = model_index;
+  st.index = if model_index >= audio_enums::MI_FIRST_VEHICLE {
+    model_index - audio_enums::MI_FIRST_VEHICLE
+  } else { 0 };
+  st.vehicle_type = vehicle_type;
+  st.appearance = appearance;
+  st.door_type = door_type;
+  st.driver_present = driver_present;
+  st.driver_is_player = driver_is_player;
+  st.engine_on = engine_on;
+  st.handbrake_on = handbrake_on;
+  st.status_simple = status_simple;
+  st.is_player_vehicle = is_player_vehicle;
+  st.is_drowning = is_drowning;
+  st.gas_pedal = gas_pedal;
+  st.velocity_change = velocity_change;
+  st.current_gear = current_gear;
+  st.drive_wheels_on_ground = drive_wheels_on_ground;
+  st.drive_wheels_on_ground_prev = drive_wheels_on_ground_prev;
+  b.state = st;
+  rt.vehicles.at(i as N32).assume().* = b;
+  true
+}
+
+/// Configure the explicit transmission snapshot used by the engine loop.
+pub fn audio_runtime_set_vehicle_transmission(
+  &rt: &AudioRuntime,
+  uid: I32,
+  &t: &Transmission,
+) -> Bool {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.vehicles.get(i as N32).assume();
+  let st = b.state;
+  st.transmission_drive_type = t.n_drive_type;
+  st.transmission_number_of_gears = t.n_number_of_gears;
+  st.transmission_max_velocity = t.max_velocity;
+  st.transmission_max_reverse_velocity = t.max_reverse_velocity;
+  let g = 0;
+  while g < 6 {
+    let &gear = t.gears.at(g as N32).assume();
+    st.gear_max_velocity.at(g as N32).assume().* = gear.max_velocity;
+    st.gear_shift_up_velocity.at(g as N32).assume().* = gear.shift_up_velocity;
+    st.gear_shift_down_velocity.at(g as N32).assume().* = gear.shift_down_velocity;
+    g += 1;
+  }
+  b.state = st;
+  rt.vehicles.at(i as N32).assume().* = b;
+  true
+}
+
+pub fn audio_runtime_set_vehicle_wheel_states(
+  &rt: &AudioRuntime, uid: I32,
+  fl: N32, fr: N32, rl: N32, rr: N32,
+) -> Bool {
+  let i = audio_runtime_find_vehicle(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.vehicles.get(i as N32).assume();
+  b.state.wheel_states.at(0).assume().* = fl;
+  b.state.wheel_states.at(1).assume().* = fr;
+  b.state.wheel_states.at(2).assume().* = rl;
+  b.state.wheel_states.at(3).assume().* = rr;
+  rt.vehicles.at(i as N32).assume().* = b;
+  true
+}
+
+fn audio_vehicle_appearance_from_handling(&h: &HandlingData, veh_type: N32) -> N32 {
+  if (h.flags & 0x80000) != 0 { return audio_logic::VEHICLE_APPEARANCE_BOAT; }
+  if (h.flags & 0x40000) != 0 { return audio_logic::VEHICLE_APPEARANCE_PLANE; }
+  if (h.flags & 0x20000) != 0 { return audio_logic::VEHICLE_APPEARANCE_HELI; }
+  if (h.flags & 0x10000) != 0 or veh_type == audio_logic::VEHICLE_TYPE_BIKE {
+    return audio_logic::VEHICLE_APPEARANCE_BIKE;
+  }
+  audio_logic::VEHICLE_APPEARANCE_CAR
+}
+
+/// Capture live `Automobile` + handling state into a vehicle audio binding.
+/// Engine runs when `engine_on` or the car is occupied (play runtime sets
+/// `occupied` on enter); transmission/wheels/pedals feed the engine formula.
+pub fn audio_runtime_update_vehicle_from_automobile(
+  &rt: &AudioRuntime,
+  uid: I32,
+  &a: &Automobile,
+  &h: &HandlingData,
+  is_player_vehicle: Bool,
+  is_drowning: Bool,
+) -> Bool {
+  let v = a.vehicle;
+  let status = vehicle_get_status(&v);
+  let appearance = audio_vehicle_appearance_from_handling(&h, v.veh_type);
+  let settings = vehicle_samples::vehicle_sample_settings_for_model(v.model_id);
+  let ok = audio_runtime_update_vehicle(
+    &rt, uid, v.pos, v.model_id, v.veh_type, appearance, settings.door_type,
+    v.driver >= +0 or v.occupied, is_player_vehicle,
+    v.engine_on or v.occupied, v.handbrake_on, status == 2, is_player_vehicle,
+    is_drowning, v.gas_pedal, vehicle_forward_speed(&v), v.gear,
+    a.wheels_on_ground, a.drive_wheels_on_ground_prev,
+  );
+  if ok {
+    let _ = audio_runtime_set_vehicle_transmission(&rt, uid, &h.transmission);
+    let _ = audio_runtime_set_vehicle_wheel_states(
+      &rt, uid, a.wheel_state.get(0).assume(), a.wheel_state.get(1).assume(),
+      a.wheel_state.get(2).assume(), a.wheel_state.get(3).assume(),
+    );
+    let i = audio_runtime_find_vehicle(&rt, uid);
+    if i >= +0 {
+      let b = rt.vehicles.get(i as N32).assume();
+      b.state.gas_pedal_audio = a.gas_pedal_audio;
+      rt.vehicles.at(i as N32).assume().* = b;
+    }
+  }
+  ok
+}
+
+pub fn audio_runtime_update_garage(
+  &rt: &AudioRuntime,
+  uid: I32,
+  pos: Vec3,
+  garage_type: N32,
+  garage_state: N32,
+  present: Bool,
+) -> Bool {
+  let i = audio_runtime_find_garage(&rt, uid);
+  if i < +0 { return false; }
+  let b = rt.garages.get(i as N32).assume();
+  let info = b.info;
+  info.pos = pos;
+  info.garage_type = garage_type;
+  info.state = garage_state;
+  info.present = present;
+  info.audio_entity_id = uid;
+  b.info = info;
+  rt.garages.at(i as N32).assume().* = b;
+  true
+}
+
+pub fn audio_runtime_set_police_zone_bounds(
+  &rt: &AudioRuntime,
+  zone_index: N32,
+  min_x: F32, min_y: F32, max_x: F32, max_y: F32,
+) -> Bool {
+  if zone_index >= rt.dmaudio.audio.audio_zones.len() { return false; }
+  let &z = rt.dmaudio.audio.audio_zones.at(zone_index).assume();
+  z.min_x = min_x; z.min_y = min_y; z.max_x = max_x; z.max_y = max_y;
+  true
+}
+
+pub fn audio_runtime_set_police_zone_bounds_by_name(
+  &rt: &AudioRuntime,
+  name: String,
+  min_x: F32, min_y: F32, max_x: F32, max_y: F32,
+) -> Bool {
+  let i = 0;
+  while i < rt.dmaudio.audio.audio_zones.len() {
+    let z = rt.dmaudio.audio.audio_zones.get(i).assume();
+    if z.name == name {
+      let _ = audio_runtime_set_police_zone_bounds(&rt, i, min_x, min_y, max_x, max_y);
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Event queue / dispatch helpers
+// ---------------------------------------------------------------------------
+
+pub fn audio_runtime_queue_event(&rt: &AudioRuntime, event: AudioGameEvent) {
+  rt.pending_events.push_back(event);
+  rt.stats.events_queued += 1;
+}
+
+pub fn audio_runtime_pending_event_count(&rt: &AudioRuntime) -> N32 {
+  rt.pending_events.len()
+}
+
+pub fn audio_runtime_emit_ped_oneshot(&rt: &AudioRuntime, uid: I32, sound: N32, volume: F32) {
+  audio_runtime_queue_event(&rt, audio_event_ped_oneshot(uid, sound, volume));
+}
+pub fn audio_runtime_emit_vehicle_oneshot(&rt: &AudioRuntime, uid: I32, sound: N32, volume: F32) {
+  audio_runtime_queue_event(&rt, audio_event_vehicle_oneshot(uid, sound, volume));
+}
+pub fn audio_runtime_emit_garage_oneshot(&rt: &AudioRuntime, uid: I32, sound: N32, volume: F32) {
+  audio_runtime_queue_event(&rt, audio_event_garage_oneshot(uid, sound, volume));
+}
+pub fn audio_runtime_emit_frontend_sound(&rt: &AudioRuntime, sound: N32, volume: N32) {
+  audio_runtime_queue_event(&rt, audio_event_frontend_sound(sound, volume));
+}
+pub fn audio_runtime_cycle_radio(&rt: &AudioRuntime, steps: I32) {
+  audio_runtime_queue_event(&rt, audio_event_radio_cycle(steps));
+}
+pub fn audio_runtime_set_radio_station(&rt: &AudioRuntime, station: N32, pos: I32) {
+  audio_runtime_queue_event(&rt, audio_event_radio_station(station, pos));
+}
+pub fn audio_runtime_set_music_mode(&rt: &AudioRuntime, mode: N32) {
+  audio_runtime_queue_event(&rt, audio_event_music_mode(mode));
+}
+
+/// Push all unprocessed `PlayerHooks.audio` cues to the bound player ped.
+/// `from_index` is the index of the first hook not yet consumed; returns the
+/// new consumed index.  `arg`/volume follow the reference `PlayerAudioHook`
+/// convention: explicit positive volume wins, otherwise `arg` is forwarded as
+/// the ped-one-shot event volume (weapon-type/param arguments).
+pub fn audio_runtime_ingest_player_hooks(
+  &rt: &AudioRuntime,
+  uid: I32,
+  &hooks: &PlayerHooks,
+  from_index: N32,
+) -> N32 {
+  let i = from_index;
+  let ve = audio_runtime_entity_for_ped(&rt, uid);
+  while i < hooks.audio.len() {
+    let h = hooks.audio.get(i).assume();
+    if ve >= +0 {
+      let ev = if h.volume > 0.0 { h.volume } else { h.arg as F32 };
+      audio_runtime_queue_event(&rt, audio_event_ped_oneshot(uid, h.sound, ev));
+    }
+    i += 1;
+  }
+  i
+}
+
+/// Mark a channel finished from the future hardware/host audio capability.
+pub fn audio_runtime_mark_channel_finished(&rt: &AudioRuntime, channel: N32) {
+  sampman::sampman_mark_channel_finished(&rt.dmaudio.samples, channel);
+}
+
+/// Hardware/host service tick for streamed media positions.
+pub fn audio_runtime_service_streams(&rt: &AudioRuntime, delta_ms: N32) {
+  sampman::sampman_service(&rt.dmaudio.samples, delta_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Frame application / scene synchronization
+// ---------------------------------------------------------------------------
+
+fn audio_runtime_apply_frame(&rt: &AudioRuntime, &frame: &AudioGameFrame) {
+  let prev = rt.last_frame;
+  rt.last_frame = frame;
+  let scene = rt.dmaudio.scene;
+  scene.camera_pos = frame.camera_pos;
+  scene.camera_matrix = if frame.camera_custom_matrix {
+    frame.camera_matrix
+  } else {
+    mat4_from_pos_rot_z(frame.camera_pos, frame.camera_heading)
+  };
+  scene.camera_sound_dist_up = frame.camera_sound_dist_up;
+  scene.player_ped_present = frame.player_present;
+  scene.player_in_vehicle = frame.player_in_vehicle;
+  scene.player_entering_car = frame.player_entering_car;
+  scene.remote_vehicle = frame.remote_vehicle;
+  scene.player_ped_state = frame.player_ped_state;
+  scene.wanted_level = frame.wanted_level;
+  scene.last_mission_passed_time = frame.last_mission_passed_time;
+  scene.current_time = frame.time_ms;
+  scene.weather_rain = frame.weather_rain;
+  scene.weather_no_cam_no_rain = frame.weather_no_cam_no_rain;
+  scene.weather_no_player_no_rain = frame.weather_no_player_no_rain;
+  scene.weather_wind = frame.weather_wind;
+  scene.distance_to_nearest_tree = frame.distance_to_nearest_tree;
+  scene.ped_comment_los_clear = frame.ped_comment_los_clear;
+  scene.player_surface_touched = frame.player_surface_touched;
+  scene.player_present = frame.player_present;
+  // Preserve the player ped audio-entity pointer when bound.
+  if rt.player_entity >= +0 {
+    scene.player_ped_audio_entity = rt.player_entity;
+  }
+  rt.dmaudio.scene = scene;
+
+  let mc = rt.dmaudio.music_ctx;
+  mc.time_ms = frame.time_ms;
+  mc.time_ms_pause = frame.time_ms_pause;
+  mc.camera_pos = frame.camera_pos;
+  mc.camera_target_pos = frame.camera_target_pos;
+  mc.camera_target_valid = frame.camera_target_valid;
+  mc.camera_distance_to_water = frame.camera_distance_to_water;
+  mc.slow_motion = frame.slow_motion;
+  mc.area = frame.area;
+  mc.at_beach_for_audio = frame.at_beach_for_audio;
+  mc.old_weather = frame.weather_old;
+  mc.new_weather = frame.weather_new;
+  mc.wind = frame.weather_wind;
+  mc.riot_intensity = frame.riot_intensity;
+  mc.duck_mission_audio_0 = frame.duck_mission_audio_0;
+  mc.duck_mission_audio_1 = frame.duck_mission_audio_1;
+  rt.dmaudio.music_ctx = mc;
+
+  let m = rt.dmaudio.music;
+  m.player_vehicle_present = frame.player_vehicle_present;
+  m.player_vehicle_model = frame.player_vehicle_model;
+  m.player_vehicle_uses_siren = frame.player_vehicle_uses_siren;
+  // Only adopt a caller-provided vehicle radio station when the frame value
+  // changes (or vehicle presence changes); retuning/cycling state is owned by
+  // MusicManager between ticks.
+  if !frame.player_vehicle_present
+    or frame.player_vehicle_radio_station != prev.player_vehicle_radio_station
+    or !prev.player_vehicle_present {
+    m.player_vehicle_radio_station = frame.player_vehicle_radio_station;
+  }
+  m.player_vehicle_status = frame.player_vehicle_status;
+  m.player_ped_present = frame.player_ped_present;
+  m.player_ped_state = frame.player_ped_state;
+  m.player_has_met_debbie_harry = frame.player_has_met_debbie_harry;
+  rt.dmaudio.music = m;
+
+  let am = rt.dmaudio.audio;
+  am.player_wanted_level = frame.wanted_level;
+  am.last_mission_passed_time = frame.last_mission_passed_time;
+  am.current_time_ms = frame.time_ms;
+  am.player_vehicle_present = frame.player_vehicle_present;
+  am.player_vehicle_colour = frame.player_vehicle_colour;
+  am.player_vehicle_model = frame.player_vehicle_model;
+  rt.dmaudio.audio = am;
+}
+
+fn audio_runtime_sync_scene(&rt: &AudioRuntime) {
+  let peds: Array[audio_logic::PedAudioState] = Array::empty;
+  let i = 0;
+  while i < rt.peds.len() {
+    let b = rt.peds.get(i).assume();
+    if b.active { peds.push_back(b.state); }
+    i += 1;
+  }
+  let vehicles: Array[audio_logic::VehicleAudioState] = Array::empty;
+  i = 0;
+  while i < rt.vehicles.len() {
+    let b = rt.vehicles.get(i).assume();
+    if b.active { vehicles.push_back(b.state); }
+    i += 1;
+  }
+  let garages: Array[audio_logic::GarageAudio] = Array::empty;
+  i = 0;
+  while i < rt.garages.len() {
+    let b = rt.garages.get(i).assume();
+    if b.active { garages.push_back(b.info); }
+    i += 1;
+  }
+  let scene = rt.dmaudio.scene;
+  scene.peds = peds;
+  scene.vehicles = vehicles;
+  scene.garages = garages;
+  if rt.player_entity >= +0 {
+    scene.player_ped_audio_entity = rt.player_entity;
+  }
+  rt.dmaudio.scene = scene;
+}
+
+fn audio_runtime_dispatch_events(&rt: &AudioRuntime) {
+  let events = rt.pending_events;
+  rt.pending_events = Array::empty;
+  let i = 0;
+  while i < events.len() {
+    let ev = events.get(i).assume();
+    when {
+      ev.kind == AUDIO_EVENT_PED_ONESHOT {
+        let entity = audio_runtime_entity_for_ped(&rt, ev.uid);
+        if entity >= +0 {
+          audio_manager::audio_manager_play_one_shot(
+            &rt.dmaudio.audio, entity, ev.sound, ev.volume,
+          );
+          rt.stats.one_shots_played += 1;
+        }
+      }
+      ev.kind == AUDIO_EVENT_VEHICLE_ONESHOT {
+        let entity = audio_runtime_entity_for_vehicle(&rt, ev.uid);
+        if entity >= +0 {
+          audio_manager::audio_manager_play_one_shot(
+            &rt.dmaudio.audio, entity, ev.sound, ev.volume,
+          );
+          rt.stats.one_shots_played += 1;
+        }
+      }
+      ev.kind == AUDIO_EVENT_GARAGE_ONESHOT {
+        let entity = audio_runtime_entity_for_garage(&rt, ev.uid);
+        if entity >= +0 {
+          audio_manager::audio_manager_play_one_shot(
+            &rt.dmaudio.audio, entity, ev.sound, ev.volume,
+          );
+          rt.stats.one_shots_played += 1;
+        }
+      }
+      ev.kind == AUDIO_EVENT_FRONTEND_SOUND {
+        dmaudio::dmaudio_play_front_end_sound(&rt.dmaudio, ev.sound, ev.volume as N32);
+        rt.stats.one_shots_played += 1;
+      }
+      ev.kind == AUDIO_EVENT_FRONTEND_TRACK {
+        dmaudio::dmaudio_play_front_end_track(&rt.dmaudio, ev.sound, ev.flag0);
+      }
+      ev.kind == AUDIO_EVENT_STOP_FRONTEND_TRACK {
+        dmaudio::dmaudio_stop_front_end_track(&rt.dmaudio);
+      }
+      ev.kind == AUDIO_EVENT_RADIO_ANNOUNCEMENT {
+        dmaudio::dmaudio_play_radio_announcement(&rt.dmaudio, ev.sound);
+      }
+      ev.kind == AUDIO_EVENT_RADIO_STATION {
+        dmaudio::dmaudio_set_radio_channel(&rt.dmaudio, ev.arg2, ev.arg0);
+      }
+      ev.kind == AUDIO_EVENT_RADIO_CYCLE {
+        rt.pending_radio_cycles += ev.arg0;
+        rt.stats.radio_cycles += 1;
+      }
+      ev.kind == AUDIO_EVENT_RADIO_IN_CAR {
+        dmaudio::dmaudio_set_radio_in_car(&rt.dmaudio, ev.arg2);
+      }
+      ev.kind == AUDIO_EVENT_MUSIC_MODE {
+        dmaudio::dmaudio_change_music_mode(&rt.dmaudio, ev.arg2);
+        rt.stats.music_mode_changes += 1;
+      }
+      ev.kind == AUDIO_EVENT_CUTSCENE_PRELOAD {
+        dmaudio::dmaudio_preload_cutscene_music(&rt.dmaudio, ev.sound);
+      }
+      ev.kind == AUDIO_EVENT_CUTSCENE_PLAY {
+        dmaudio::dmaudio_play_preloaded_cutscene_music(&rt.dmaudio);
+      }
+      ev.kind == AUDIO_EVENT_CUTSCENE_STOP {
+        dmaudio::dmaudio_stop_cutscene_music(&rt.dmaudio);
+      }
+      ev.kind == AUDIO_EVENT_SCRIPT_ONESHOT {
+        let _ = dmaudio::dmaudio_play_one_shot_script_object(&rt.dmaudio, ev.sound, ev.pos);
+        rt.stats.script_objects_created += 1;
+      }
+      ev.kind == AUDIO_EVENT_SCRIPT_LOOP_START {
+        let existing = audio_runtime_find_script_loop(&rt, ev.uid);
+        if existing < +0 {
+          let obj = audio_script_object::audio_script_object_new();
+          obj.audio_id = ev.sound;
+          obj.posn = ev.pos;
+          let ent = dmaudio::dmaudio_create_looping_script_object(&rt.dmaudio, obj);
+          if ent >= +0 {
+            rt.script_loops.push_back(AudioScriptLoopBinding({
+              uid: ev.uid, entity_id: ent, active: true,
+            }));
+            rt.stats.script_objects_created += 1;
+          }
+        }
+      }
+      ev.kind == AUDIO_EVENT_SCRIPT_LOOP_STOP {
+        let existing = audio_runtime_find_script_loop(&rt, ev.uid);
+        if existing >= +0 {
+          let b = rt.script_loops.get(existing as N32).assume();
+          dmaudio::dmaudio_destroy_looping_script_object(&rt.dmaudio, b.entity_id);
+          b.active = false;
+          rt.script_loops.at(existing as N32).assume().* = b;
+        }
+      }
+      ev.kind == AUDIO_EVENT_MISSION_PRELOAD {
+        dmaudio::dmaudio_preload_mission_audio(&rt.dmaudio, ev.arg2, ev.label);
+      }
+      ev.kind == AUDIO_EVENT_MISSION_LOCATION {
+        dmaudio::dmaudio_set_mission_audio_location(
+          &rt.dmaudio, ev.arg2, ev.pos.x, ev.pos.y, ev.pos.z,
+        );
+      }
+      ev.kind == AUDIO_EVENT_MISSION_PLAY {
+        dmaudio::dmaudio_play_loaded_mission_audio(&rt.dmaudio, ev.arg2);
+      }
+      ev.kind == AUDIO_EVENT_MISSION_CLEAR {
+        dmaudio::dmaudio_clear_mission_audio(&rt.dmaudio, ev.arg2);
+      }
+      ev.kind == AUDIO_EVENT_CRIME {
+        dmaudio::dmaudio_report_crime(&rt.dmaudio, ev.arg2, ev.pos);
+        rt.stats.crimes_reported += 1;
+      }
+      ev.kind == AUDIO_EVENT_SUSPECT_LAST_SEEN {
+        dmaudio::dmaudio_play_suspect_last_seen(&rt.dmaudio, ev.pos.x, ev.pos.y, ev.pos.z);
+      }
+      ev.kind == AUDIO_EVENT_LIGHTNING {
+        if rt.weather_entity >= +0 {
+          audio_manager::audio_manager_play_one_shot(
+            &rt.dmaudio.audio, rt.weather_entity, soundlist::SOUND_LIGHTNING, ev.volume,
+          );
+          rt.stats.one_shots_played += 1;
+        }
+      }
+      ev.kind == AUDIO_EVENT_EXPLOSION {
+        if rt.explosion_entity >= +0 and ev.flag0 {
+          let ex = audio_logic::explosion_audio_new();
+          ex.active_counter = 1;
+          ex.explosion_type = ev.arg2;
+          ex.pos = ev.pos;
+          ex.makes_sound = true;
+          rt.dmaudio.scene.explosions.push_back(ex);
+          rt.stats.one_shots_played += 1;
+        }
+      }
+      ev.kind == AUDIO_EVENT_COLLISION {
+        let ok = dmaudio::dmaudio_report_collision(
+          &rt.dmaudio, ev.arg0, ev.flag0, ev.pos, ev.arg1, ev.flag1, ev.pos_b,
+          ev.arg2, ev.arg3, ev.value, ev.volume,
+        );
+        if ok { rt.stats.collisions_reported += 1; }
+      }
+      ev.kind == AUDIO_EVENT_MP3_BOOST {
+        dmaudio::dmaudio_set_mp3_boost_volume(&rt.dmaudio, ev.arg2);
+      }
+      ev.kind == AUDIO_EVENT_MASTER_VOLUMES {
+        dmaudio::dmaudio_set_effects_master_volume(&rt.dmaudio, ev.arg2);
+        dmaudio::dmaudio_set_music_master_volume(&rt.dmaudio, ev.arg3);
+      }
+      _ { }
+    }
+    rt.stats.events_dispatched += 1;
+    i += 1;
+  }
+}
+
+/// Service one gameplay-audio tick: apply frame snapshot, sync emitter
+/// bindings to the audio scene, dispatch queued events, run DMAudio/Music/
+/// AudioLogic/PolRad/script/mixer service, then advance streamed media by
+/// `delta_ms` (pass 0 to keep stream positions frozen, e.g. deterministic tests).
+pub fn audio_runtime_tick(&rt: &AudioRuntime, &frame: &AudioGameFrame, delta_ms: N32) {
+  if !rt.initialised { return; }
+  audio_runtime_apply_frame(&rt, &frame);
+  audio_runtime_sync_scene(&rt);
+  audio_runtime_dispatch_events(&rt);
+  let mc = rt.dmaudio.music_ctx;
+  if rt.pending_radio_cycles > +0 {
+    mc.change_station_just_down = true;
+    rt.pending_radio_cycles -= +1;
+  } else {
+    mc.change_station_just_down = frame.radio_change_just_down;
+  }
+  rt.dmaudio.music_ctx = mc;
+  dmaudio::dmaudio_service(
+    &rt.dmaudio, frame.user_paused, frame.time_step_fix, frame.time_scale,
+  );
+  if delta_ms > 0 {
+    sampman::sampman_service(&rt.dmaudio.samples, delta_ms);
+  }
+  // Publish computed engine outputs / clear finished explosions lazily.
+  let i = 0;
+  while i < rt.vehicles.len() {
+    let b = rt.vehicles.get(i).assume();
+    if b.active {
+      // Engine function writes into dmaudio.scene.vehicles each tick, which is
+      // rebuilt from bindings. Keep binding outputs mirrored for querying.
+    }
+    i += 1;
+  }
+  // Refresh binding state from scene outputs (engine loop telemetry + ped
+  // comment counters updated by service).
+  let scene = rt.dmaudio.scene;
+  let idx = 0;
+  while idx < scene.vehicles.len() {
+    let sv = scene.vehicles.get(idx).assume();
+    let vi = 0;
+    while vi < rt.vehicles.len() {
+      let b = rt.vehicles.get(vi).assume();
+      if b.active and b.uid == sv.audio_entity_id {
+        let mut_b = b;
+        mut_b.state = sv;
+        rt.vehicles.at(vi).assume().* = mut_b;
+        rt.last_engine_sample = sv.engine_sample;
+        rt.last_engine_frequency = sv.engine_frequency;
+        rt.last_engine_emitting_volume = sv.engine_emitting_volume;
+        rt.stats.engine_updates += 1;
+        vi = rt.vehicles.len();
+      } else { vi += 1; }
+    }
+    idx += 1;
+  }
+  let cmd_n = rt.dmaudio.samples.mixer_commands.len();
+  rt.stats.last_mixer_command_count = cmd_n;
+  rt.stats.mixer_commands_seen += cmd_n;
+  rt.stats.ticks += 1;
+}
+
+/// Consume the queued mixer commands (Array[MixerCommand]) for a future
+/// host/hardware audio backend.  Also returns the number drained by updating
+/// stats is left to caller; command records are complete state/IO descriptors.
+pub fn audio_runtime_drain_commands(&rt: &AudioRuntime) -> Array[sampman::MixerCommand] {
+  dmaudio::dmaudio_drain_mixer_commands(&rt.dmaudio)
+}
+
+pub fn audio_runtime_pending_command_count(&rt: &AudioRuntime) -> N32 {
+  rt.dmaudio.samples.mixer_commands.len()
+}
+
+pub fn audio_runtime_engine_sample(&rt: &AudioRuntime) -> N32 { rt.last_engine_sample }
+pub fn audio_runtime_engine_frequency(&rt: &AudioRuntime) -> N32 { rt.last_engine_frequency }
+pub fn audio_runtime_engine_emitting_volume(&rt: &AudioRuntime) -> N32 {
+  rt.last_engine_emitting_volume
+}
+
+// ---------------------------------------------------------------------------
+// Direct world/ambient helpers (fire/water/escalator/hydrant/script objects)
+// ---------------------------------------------------------------------------
+
+pub fn audio_runtime_add_fire(
+  &rt: &AudioRuntime, pos: Vec3, entity_type: N32, entity_present: Bool,
+) -> N32 {
+  let f = audio_logic::fire_audio_new();
+  f.is_ongoing = true;
+  f.is_audio_set = true;
+  f.entity_type = entity_type;
+  f.entity_present = entity_present;
+  f.pos = pos;
+  let n = rt.dmaudio.scene.fires.len();
+  rt.dmaudio.scene.fires.push_back(f);
+  n + 1
+}
+
+pub fn audio_runtime_clear_fires(&rt: &AudioRuntime) {
+  rt.dmaudio.scene.fires = Array::empty;
+}
+
+pub fn audio_runtime_add_escalator(&rt: &AudioRuntime, pos: Vec3) -> N32 {
+  let e = audio_logic::escalator_audio_new();
+  e.active = true;
+  e.pos = pos;
+  let n = rt.dmaudio.scene.escalators.len();
+  rt.dmaudio.scene.escalators.push_back(e);
+  n + 1
+}
+
+pub fn audio_runtime_add_water_cannon(&rt: &AudioRuntime, pos: Vec3) -> N32 {
+  let w = audio_logic::water_cannon_audio_new();
+  w.active = true;
+  w.pos = pos;
+  let n = rt.dmaudio.scene.water_cannons.len();
+  rt.dmaudio.scene.water_cannons.push_back(w);
+  n + 1
+}
+
+pub fn audio_runtime_set_fire_hydrant(&rt: &AudioRuntime, active: Bool, pos: Vec3) {
+  rt.dmaudio.scene.fire_hydrant_active = active;
+  rt.dmaudio.scene.fire_hydrant_pos = pos;
+}
+
+pub fn audio_runtime_add_projectile(&rt: &AudioRuntime, weapon_type: N32, pos: Vec3) -> N32 {
+  let p = audio_logic::projectile_audio_new();
+  p.in_use = true;
+  p.weapon_type = weapon_type;
+  p.pos = pos;
+  let n = rt.dmaudio.scene.projectiles.len();
+  rt.dmaudio.scene.projectiles.push_back(p);
+  n + 1
+}
+
+pub fn audio_runtime_clear_projectiles(&rt: &AudioRuntime) {
+  rt.dmaudio.scene.projectiles = Array::empty;
+}
+
+/// Load `AUD\0` save-block data into the runtime (wraps DMAudio script store
+/// load/entity creation). Returns handles count.
+pub fn audio_runtime_load_script_objects(&rt: &AudioRuntime, &buf: &Buffer) -> N32 {
+  dmaudio::dmaudio_load_all_script_objects(&rt.dmaudio, &buf)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit mixer state snapshot
+// ---------------------------------------------------------------------------
+
+pub struct* AudioMixerState(pub {
+  time_ms: N32,
+  frame_counter: N32,
+  ticks: N32,
+  music_mode: N32,
+  playing_track: N32,
+  radio_in_car: N32,
+  frontend_track: N32,
+  music_volume: N32,
+  effects_volume: N32,
+  effects_fade_volume: N32,
+  music_fade_volume: N32,
+  mp3_boost_volume: N32,
+  active_streams: N32,
+  stream0_track: N32,
+  stream0_playing: Bool,
+  stream0_position: N32,
+  stream0_length: N32,
+  stream0_volume: N32,
+  used_channels: N32,
+  started_channels: N32,
+  active_generic_samples: N32,
+  requested_queue_count: N32,
+  pending_mixer_commands: N32,
+  active_peds: N32,
+  active_vehicles: N32,
+  active_garages: N32,
+  active_script_loops: N32,
+  last_engine_sample: N32,
+  last_engine_frequency: N32,
+  last_engine_emitting_volume: N32,
+  last_event_count: N32,
+  last_oneshot_count: N32,
+  last_collision_count: N32,
+  last_crime_count: N32,
+});
+
+pub fn audio_runtime_mixer_state(&rt: &AudioRuntime) -> AudioMixerState {
+  let used_ch = 0;
+  let started_ch = 0;
+  let c = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    let &ch = rt.dmaudio.samples.channels.at(c).assume();
+    if ch.initialised { used_ch += 1; }
+    if ch.started { started_ch += 1; }
+    c += 1;
+  }
+  let active_streams = 0;
+  let s = 0;
+  while s < audio_enums::MAX_STREAMS {
+    let &st = rt.dmaudio.samples.streams.at(s).assume();
+    if st.active and st.playing { active_streams += 1; }
+    s += 1;
+  }
+  let &s0 = rt.dmaudio.samples.streams.at(0).assume();
+  let active_generic = 0;
+  let a = 0;
+  while a < rt.dmaudio.audio.active_samples {
+    let &active_s = rt.dmaudio.audio.active_samples_arr.at(a).assume();
+    if active_s.sample_index != audio_enums::NO_SAMPLE { active_generic += 1; }
+    a += 1;
+  }
+  let q = rt.dmaudio.audio.active_queue;
+  let req_count = rt.dmaudio.audio.requested_count.get(q).assume();
+  let active_peds = 0;
+  let i = 0;
+  while i < rt.peds.len() {
+    if rt.peds.get(i).assume().active { active_peds += 1; }
+    i += 1;
+  }
+  let active_vehicles = 0;
+  i = 0;
+  while i < rt.vehicles.len() {
+    if rt.vehicles.get(i).assume().active { active_vehicles += 1; }
+    i += 1;
+  }
+  let active_garages = 0;
+  i = 0;
+  while i < rt.garages.len() {
+    if rt.garages.get(i).assume().active { active_garages += 1; }
+    i += 1;
+  }
+  let active_loops = 0;
+  i = 0;
+  while i < rt.script_loops.len() {
+    if rt.script_loops.get(i).assume().active { active_loops += 1; }
+    i += 1;
+  }
+  AudioMixerState({
+    time_ms: rt.last_frame.time_ms,
+    frame_counter: rt.dmaudio.audio.frame_counter,
+    ticks: rt.stats.ticks,
+    music_mode: rt.dmaudio.music.music_mode,
+    playing_track: rt.dmaudio.music.playing_track,
+    radio_in_car: dmaudio::dmaudio_get_radio_in_car(&rt.dmaudio),
+    frontend_track: rt.dmaudio.music.frontend_track,
+    music_volume: rt.dmaudio.samples.music_volume,
+    effects_volume: rt.dmaudio.samples.effects_volume,
+    effects_fade_volume: rt.dmaudio.samples.effects_fade_volume,
+    music_fade_volume: rt.dmaudio.samples.music_fade_volume,
+    mp3_boost_volume: rt.dmaudio.samples.mp3_boost_volume,
+    active_streams,
+    stream0_track: s0.track,
+    stream0_playing: s0.playing,
+    stream0_position: s0.position,
+    stream0_length: s0.length,
+    stream0_volume: s0.volume,
+    used_channels: used_ch,
+    started_channels: started_ch,
+    active_generic_samples: active_generic,
+    requested_queue_count: req_count,
+    pending_mixer_commands: rt.dmaudio.samples.mixer_commands.len(),
+    active_peds,
+    active_vehicles,
+    active_garages,
+    active_script_loops: active_loops,
+    last_engine_sample: rt.last_engine_sample,
+    last_engine_frequency: rt.last_engine_frequency,
+    last_engine_emitting_volume: rt.last_engine_emitting_volume,
+    last_event_count: rt.stats.events_dispatched,
+    last_oneshot_count: rt.stats.one_shots_played,
+    last_collision_count: rt.stats.collisions_reported,
+    last_crime_count: rt.stats.crimes_reported,
+  })
+}
+
+/// Snapshot one mixer channel's explicit state (sample, volume, pan, 3D pos,
+/// frequency, loop points/count, reverb, flags).
+pub fn audio_runtime_channel_state(
+  &rt: &AudioRuntime, channel: N32,
+) -> sampman::ChannelState {
+  if channel >= audio_enums::NUM_CHANNELS { return sampman::channel_state_new(); }
+  rt.dmaudio.samples.channels.get(channel).assume()
+}
+
+/// Snapshot one streamed channel state (track, position, volume, loop flags).
+pub fn audio_runtime_stream_state(
+  &rt: &AudioRuntime, stream: N32,
+) -> sampman::StreamState {
+  if stream >= audio_enums::MAX_STREAMS { return sampman::stream_state_new(); }
+  rt.dmaudio.samples.streams.get(stream).assume()
+}
