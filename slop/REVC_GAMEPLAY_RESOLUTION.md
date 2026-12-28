@@ -76,9 +76,18 @@ integration branch), note commit pending.
   `tests_runtime_integration`, `tests_mission_runtime`,
   `tests_population_runtime`, `tests_audio_runtime`, `tests_save_runtime`,
   `tests_parity_*`, `frontend_harness`, `tests_play_input`.
-- Full merged-tree `run.py`/`run_freeroam.py` + headless Ocean Beach
-  quick-launch verification running in background; results appended on
-  completion (see `slop/REVC_PARITY.md` §0).
+- Full merged-tree verification at `99538579` (note `983caa09`):
+  - `run.py`: **45/45 PASS**, `slice.golden_hash obs=1848565296 exp=1848565296`.
+  - `run_freeroam.py`: **79/79 PASS**, `gameplay.golden_hash obs=850149922 exp=850149922`.
+  - Headless Ocean Beach quick-launch (`--headless --max-presents 4 --quick-launch ocean-beach`, `ulimit -s 16384`): rc=0, `ALL_REVC_PLAY ok=true`; logs:
+    `play_integration frontend=false mission=true zones=210 store=(107,127) meta=127 models=107 paths=23484 path_nodes=9642 audio=true`,
+    `play_warmup peds=6 vehicles=2 peds_spawned=6 vehicles_spawned=2`,
+    `play_first_frame pixels=58061 tris=45929 vis=94 status=0`,
+    `play_population peds=7 vehicles=2 ... hash=437286324`,
+    `play_mission loaded=true started=true ticks=4 state=running index=1 name=intro unsupported=0 active=51 ...`,
+    `play_audio initialised=true ticks=4 events=4 ... engine_sample=297 engine_freq=20150 engine_vol=75 mixer_cmds=58`,
+    `play_save saves=0 loads=0 slot0_status=1 ...`,
+    `play_end ticks=4 frames=4 ... script_blips=10`.
 
 ## Remaining documented debt / caveats
 

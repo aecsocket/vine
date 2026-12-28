@@ -173,6 +173,13 @@ events, and live save/load. See `slop/REVC_GAMEPLAY_RESOLUTION.md` and
 `slop/REVC_GAMEPLAY_*.md`. Slice/freeroam golden hashes remain `1848565296` /
 `850149922`.
 
+Final gameplay-wave verification at `99538579`: `run.py` 45/45 PASS
+(`1848565296`), `run_freeroam.py` 79/79 PASS (`850149922`), and headless Ocean
+Beach quick-launch rc=0 with `ALL_REVC_PLAY ok=true` (mission loaded/started
+`intro`, active population `peds=7 vehicles=2`, audio runtime initialised,
+save runtime ready, 10 radar blips, `play_first_frame pixels=58061 tris=45929
+vis=94 status=0`).
+
 ## 1. Scope and outcome of this first pass (historical)
 
 > The following §1–§10 describe the initial structural pass and its
