@@ -1,0 +1,294 @@
+/// Deterministic real-main.scm mission/game-flow harness.
+///
+/// Loads the shipped Vice City `data/main.scm`, starts the main script and
+/// mission threads through `revc::control::mission_runtime`, and runs fixed
+/// 16 ms ticks while logging state, command dispatch, threads, objectives and
+/// captured world/player/vehicle/ped/object/audio/UI/render hooks.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::control::mission_runtime::{
+  MissionRuntime, mission_runtime_new, mission_runtime_load_main, mission_runtime_start,
+  mission_runtime_tick, mission_runtime_enable_trace, mission_runtime_set_auto_complete_streaming,
+  mission_runtime_state_name, mission_runtime_event_name, mission_runtime_mission_name_at,
+  MISSION_EVENT_MISSION_PASSED, MISSION_EVENT_MISSION_FAILED, MISSION_EVENT_MISSION_STARTED,
+};
+use #revc::control::script_types::{script_engine_new, MAX_NUM_SCRIPTS};
+use #revc::control::script_runtime::{
+  ScriptRuntime, script_runtime_new, script_runtime_player, script_runtime_ped,
+  script_runtime_clear_command_trace, script_runtime_alloc_ped, script_runtime_set_ped,
+  script_runtime_alloc_vehicle, script_runtime_set_vehicle,
+};
+use #revc::control::control_defs::{
+  WBSTATE_PLAYING, OBJECTIVE_GOTO_AREA_ON_FOOT, PEDTYPE_CIVMALE, RANDOM_CHAR, RANDOM_VEHICLE,
+  MISSION_NONE,
+};
+use #revc::modelinfo::model_indices::{MI_MALE01, MI_INFERNUS};
+use #revc::math::vec3;
+use #revc::control::script_debug::script_debug_command_name;
+use #revc::core::zones::{zones_create_zone, zones_post_zone_creation};
+use #librw::gta::text::{buffer_lines, split_fields, parse_n32, parse_f32};
+
+fn load_zon_file(&rt: &ScriptRuntime, path: String) -> N32 {
+  match Buffer::from_file(path) {
+    Err(_) { 0 }
+    Ok(zb) {
+      let len = zb.byte_len();
+      let lines = buffer_lines(&zb, len);
+      zb.free().or_use(());
+      let added: N32 = 0;
+      let i: N32 = 0;
+      while i < lines.len() {
+        let line = lines.get(i).assume();
+        let trimmed = line.trim();
+        if trimmed.len() > 0 and trimmed != "zone" and trimmed != "end" {
+          let f = split_fields(trimmed);
+          if f.len() >= 9 {
+            let name = f.get(0).assume().trim();
+            let zt = parse_n32(f.get(1).assume().trim(), 0);
+            let minx = parse_f32(f.get(2).assume().trim(), 0.0);
+            let miny = parse_f32(f.get(3).assume().trim(), 0.0);
+            let minz = parse_f32(f.get(4).assume().trim(), 0.0);
+            let maxx = parse_f32(f.get(5).assume().trim(), 0.0);
+            let maxy = parse_f32(f.get(6).assume().trim(), 0.0);
+            let maxz = parse_f32(f.get(7).assume().trim(), 0.0);
+            let lev = parse_n32(f.get(8).assume().trim(), 0);
+            zones_create_zone(&rt.zones, name, zt, minx, miny, minz, maxx, maxy, maxz, lev);
+            added += 1;
+          }
+        }
+        i += 1;
+      }
+      added
+    }
+  }
+}
+
+fn finish_zones(&rt: &ScriptRuntime) {
+  zones_post_zone_creation(&rt.zones);
+}
+
+const TICK_MS: N32 = 16;
+const TICKS: N32 = 32;
+const TRACE_LIMIT: N32 = 12000;
+
+fn count_active_peds(&rt: &ScriptRuntime) -> N32 {
+  let n: N32 = 0; let i: N32 = 0;
+  while i < rt.peds.len() { if rt.peds.get(i).assume().active { n += 1; } i += 1; }
+  n
+}
+fn count_active_vehicles(&rt: &ScriptRuntime) -> N32 {
+  let n: N32 = 0; let i: N32 = 0;
+  while i < rt.vehicles.len() { if rt.vehicles.get(i).assume().active { n += 1; } i += 1; }
+  n
+}
+fn count_active_objects(&rt: &ScriptRuntime) -> N32 {
+  let n: N32 = 0; let i: N32 = 0;
+  while i < rt.objects.len() { if rt.objects.get(i).assume().active { n += 1; } i += 1; }
+  n
+}
+
+pub fn main(&io: &IO) {
+  let loaded = false;
+  let start_ok = false;
+  let mr = mission_runtime_new();
+  let e = script_engine_new();
+  let rt = script_runtime_new();
+  match Buffer::from_file("vine-city/references/gtavc/data/main.scm") {
+    Err(code) {
+      io.println("mission_harness load_file failed err={code}");
+    }
+    Ok(scm) {
+      let len = scm.byte_len();
+      loaded = mission_runtime_load_main(&mr, &e, &rt, &scm, len);
+      scm.free().or_use(());
+      io.println("mission_harness load ok={loaded.show()} bytes={len} var_space={mr.header.var_space_size} objects={mr.header.used_object_count} missions={mr.header.mission_count} main_size={mr.header.main_script_size} first_offset={mr.header.mission_offsets.get(0).assume()} last_offset={mr.header.mission_offsets.get(96).assume()}");
+      if loaded {
+        // Real mission names decoded from the shipped main.scm offsets.
+        let ni: N32 = 0;
+        while ni < 8 {
+          io.println("mission_harness mission_name index={ni} name={mission_runtime_mission_name_at(&mr, ni)}");
+          ni += 1;
+        }
+        let zi = load_zon_file(&rt, "vine-city/references/gtavc/data/info.zon");
+        let zm = load_zon_file(&rt, "vine-city/references/gtavc/data/map.zon");
+        let zn = load_zon_file(&rt, "vine-city/references/gtavc/data/navig.zon");
+        finish_zones(&rt);
+        io.println("mission_harness zones info={zi} map={zm} nav={zn} info_total={rt.zones.total_number_info_zones} nav_total={rt.zones.total_number_navigation_zones} map_total={rt.zones.total_number_map_zones}");
+        // Explicit deterministic world fixture (ped with a mission objective +
+        // mission-owned vehicle) so the ladder captures ped/vehicle/objective
+        // hooks even before traffic/population consumers exist.
+        let target_ped = script_runtime_alloc_ped(&rt, vec3(485.0, -118.0, 9.53));
+        if target_ped >= +0 {
+          let mut_p = script_runtime_ped(&rt, target_ped);
+          mut_p.ped_type = PEDTYPE_CIVMALE;
+          mut_p.model_index = MI_MALE01 as N32;
+          mut_p.created_by = RANDOM_CHAR;
+          mut_p.objective = OBJECTIVE_GOTO_AREA_ON_FOOT;
+          mut_p.objective_pos = vec3(470.0, -112.0, 9.53);
+          mut_p.objective_radius = 2.0;
+          mut_p.responds_to_threats = true;
+          script_runtime_set_ped(&rt, target_ped, &mut_p);
+        }
+        let target_car = script_runtime_alloc_vehicle(&rt, vec3(485.0, -110.0, 9.53), MI_INFERNUS as N32);
+        if target_car >= +0 {
+          let mut_v = rt.vehicles.get(target_car as N32).assume();
+          mut_v.heading = 0.0;
+          mut_v.created_by = RANDOM_VEHICLE;
+          mut_v.car_mission = MISSION_NONE;
+          script_runtime_set_vehicle(&rt, target_car, &mut_v);
+        }
+        io.println("mission_harness fixture target_ped={target_ped} target_car={target_car} peds_active={count_active_peds(&rt)} vehicles_active={count_active_vehicles(&rt)} objects_active={count_active_objects(&rt)}");
+        start_ok = mission_runtime_start(&mr, &e, &rt);
+        mission_runtime_enable_trace(&mr, &rt, TRACE_LIMIT);
+        // Deterministic streaming adapter: complete requested special chars and
+        // models so shipped mission INTRO can progress past its load waits.
+        mission_runtime_set_auto_complete_streaming(&mr, true);
+        io.println("mission_harness start ok={start_ok.show()} main_slot={mr.main_slot} retry_stage={rt.mission_retry_stage}");
+
+        let prev_events: N32 = 0;
+        let prev_threads: N32 = 0;
+        let prev_objectives: N32 = 0;
+        let prev_world: N32 = 0;
+        let prev_text: N32 = 0;
+        let prev_help: N32 = 0;
+        let prev_audio: N32 = 0;
+        let prev_render: N32 = 0;
+        let prev_fade: N32 = 0;
+        let prev_camera: N32 = 0;
+        let prev_hud: N32 = 0;
+        let prev_player: N32 = 0;
+        let tick: N32 = 0;
+        while tick < TICKS {
+          let timer_ms = tick * TICK_MS;
+          mission_runtime_tick(&mr, &e, &rt, timer_ms, TICK_MS as F32);
+          let active = e.active.len();
+          let ms = if mr.mission_slot >= +0 {
+            e.scripts.get(mr.mission_slot as N32).assume()
+          } else {
+            e.scripts.get(0).assume()
+          };
+          let main_s = e.scripts.get(if mr.main_slot >= +0 { mr.main_slot as N32 } else { 0 }).assume();
+          let pl = script_runtime_player(&rt, 0);
+          let ped = script_runtime_ped(&rt, pl.ped_handle);
+          io.println("mission_tick tick={tick} t={timer_ms} cmds={e.commands_executed} scripts_updated={e.scripts_updated} active={active} main_ip={main_s.ip} mission_state={mission_runtime_state_name(mr.mission_state)} mission_index={mr.mission_index} mission_slot={mr.mission_slot} mission_name={mr.mission_name} mission_ip={ms.ip} fail_cd={rt.fail_current_mission} retry_stage={rt.mission_retry_stage} restart_active={mr.restart_active.show()} unsupported={mr.unsupported_count} last_unsupported={mr.last_unsupported_command} player=({ped.pos.x},{ped.pos.y},{ped.pos.z}) health={ped.health} wb={pl.wb_state} money={pl.money} world_active=({count_active_peds(&rt)},{count_active_vehicles(&rt)},{count_active_objects(&rt)}) blips={rt.blips.len()}");
+          // Command dispatch trace sample (first 8 commands of this tick).
+          let tr_n = rt.command_trace.len();
+          let ci: N32 = 0;
+          while ci < tr_n and ci < 8 {
+            let c = rt.command_trace.get(ci).assume();
+            io.println("mission_cmd tick={tick} slot={c.slot} ip={c.ip} cmd={c.command} name={script_debug_command_name(c.command)}");
+            ci += 1;
+          }
+          if tr_n > 8 {
+            let lastc = rt.command_trace.get(tr_n - 1).assume();
+            io.println("mission_cmd_summary tick={tick} trace={tr_n} first=({rt.command_trace.get(0).assume().slot},{rt.command_trace.get(0).assume().ip},{rt.command_trace.get(0).assume().command}) last=({lastc.slot},{lastc.ip},{lastc.command})");
+          }
+          // Script/mission/thread/restart/retry events.
+          while prev_events < mr.events.len() {
+            let ev = mr.events.get(prev_events).assume();
+            io.println("mission_event t={ev.time_ms} kind={mission_runtime_event_name(ev.kind)} slot={ev.slot} value={ev.value} value2={ev.value2} text={ev.text}");
+            prev_events += 1;
+          }
+          // Thread events (waits/timers/starts/terminations).
+          while prev_threads < mr.thread_events.len() {
+            let te = mr.thread_events.get(prev_threads).assume();
+            let tn = when {
+              te.kind == 1 { "started" }
+              te.kind == 2 { "terminated" }
+              te.kind == 3 { "wait" }
+              te.kind == 4 { "resumed" }
+              _ { "other" }
+            };
+            io.println("mission_thread t={te.time_ms} kind={tn} slot={te.slot} name={te.name} ip={te.ip} wake={te.wake_time} mission_script={te.mission_script.show()} mission_flag={te.mission_flag.show()}");
+            prev_threads += 1;
+          }
+          // Active script snapshot on selected ticks.
+          if tick == 0 or tick == 2 or tick == 3 or tick == TICKS - 1 {
+            let si: N32 = 0;
+            while si < MAX_NUM_SCRIPTS {
+              let s = e.scripts.get(si).assume();
+              if s.active {
+                io.println("mission_script_snapshot tick={tick} slot={si} name={s.name} ip={s.ip} wake={s.wake_time} waiting={s.wake_time > timer_ms} mission_script={s.mission_script.show()} mission_flag={s.mission_flag.show()} stack={s.stack_pointer}");
+              }
+              si += 1;
+            }
+          }
+          // Objective hooks.
+          while prev_objectives < mr.objective_hooks.len() {
+            let ob = mr.objective_hooks.get(prev_objectives).assume();
+            io.println("mission_objective t={ob.time_ms} ped={ob.ped_handle} old={ob.old_objective} objective={ob.objective} actor={ob.actor_handle} vehicle={ob.vehicle_handle} radius={ob.radius} completed={ob.completed.show()} pos=({ob.pos.x},{ob.pos.y},{ob.pos.z})");
+            prev_objectives += 1;
+          }
+          // World/entity hooks sample (cap printing for verbose INITIAL tick).
+          let w_start = prev_world;
+          let w_new = mr.world_hooks.len() - prev_world;
+          if w_new > 0 and (tick != 1 or w_new < 20) {
+            let wi: N32 = 0;
+            while wi < mr.world_hooks.len() and wi < prev_world + 8 {
+              let w = mr.world_hooks.get(wi).assume();
+              if wi >= prev_world {
+                io.println("mission_world_hook t={w.time_ms} kind={w.kind} pool={w.pool} handle={w.handle} model={w.model_index} created_by={w.created_by}");
+              }
+              wi += 1;
+            }
+          }
+          if w_new > 0 {
+            io.println("mission_world_hooks_summary tick={tick} new={w_new} total={mr.world_hooks.len()} first_kind={mr.world_hooks.get(w_start).assume().kind} last_kind={mr.world_hooks.get(mr.world_hooks.len() - 1).assume().kind}");
+          }
+          prev_world = mr.world_hooks.len();
+          // Text/help/audio/render/fade/camera/HUD/player hook summaries.
+          if mr.text_hooks.len() > prev_text {
+            let i = prev_text;
+            while i < mr.text_hooks.len() {
+              let t = mr.text_hooks.get(i).assume();
+              io.println("mission_text_hook t={t.time_ms} kind={t.kind} key={t.key} style={t.style} value={t.value}");
+              i += 1;
+            }
+            prev_text = mr.text_hooks.len();
+          }
+          if mr.help_hooks.len() > prev_help {
+            let h = mr.help_hooks.get(mr.help_hooks.len() - 1).assume();
+            io.println("mission_help_hook t={h.time_ms} active={h.active.show()} key={h.key} duration={h.duration_ms}");
+            prev_help = mr.help_hooks.len();
+          }
+          if mr.audio_hooks.len() > prev_audio {
+            let a = mr.audio_hooks.get(mr.audio_hooks.len() - 1).assume();
+            io.println("mission_audio_hook t={a.time_ms} kind={a.kind} sound={a.sound_id} front={a.front_end.show()} loop={a.is_loop.show()} text={a.text} total={mr.audio_hooks.len()}");
+            prev_audio = mr.audio_hooks.len();
+          }
+          if mr.render_hooks.len() > prev_render {
+            let r = mr.render_hooks.get(mr.render_hooks.len() - 1).assume();
+            io.println("mission_render_hook t={r.time_ms} kind={r.kind} value={r.value} radius={r.radius} total={mr.render_hooks.len()}");
+            prev_render = mr.render_hooks.len();
+          }
+          if mr.fade_hooks.len() > prev_fade {
+            let f = mr.fade_hooks.get(mr.fade_hooks.len() - 1).assume();
+            io.println("mission_fade_hook t={f.time_ms} active={f.active.show()} dir={f.direction} colour=({f.red},{f.green},{f.blue}) time={f.fade_time} total={mr.fade_hooks.len()}");
+            prev_fade = mr.fade_hooks.len();
+          }
+          if mr.camera_hooks.len() > prev_camera {
+            let c = mr.camera_hooks.get(mr.camera_hooks.len() - 1).assume();
+            io.println("mission_camera_hook t={c.time_ms} control={c.control} active_cam={c.active_cam} mode={c.mode} target={c.target_entity} fixed=({c.fixed_source.x},{c.fixed_source.y},{c.fixed_source.z}) total={mr.camera_hooks.len()}");
+            prev_camera = mr.camera_hooks.len();
+          }
+          if mr.hud_hooks.len() > prev_hud {
+            let h = mr.hud_hooks.get(mr.hud_hooks.len() - 1).assume();
+            io.println("mission_hud_hook t={h.time_ms} kind={h.kind} handle={h.handle} value={h.value} text={h.text} total={mr.hud_hooks.len()}");
+            prev_hud = mr.hud_hooks.len();
+          }
+          if mr.player_hooks.len() > prev_player {
+            let p = mr.player_hooks.get(mr.player_hooks.len() - 1).assume();
+            io.println("mission_player_hook t={p.time_ms} money={p.money} wanted={p.wanted_level} control={p.control_enabled.show()} wb={p.wb_state} health={p.health} total={mr.player_hooks.len()}");
+            prev_player = mr.player_hooks.len();
+          }
+          prev_events = mr.events.len();
+          tick += 1;
+        }
+        io.println("mission_summary loaded={loaded.show()} start={start_ok.show()} ticks={TICKS} cmds_last={e.commands_executed} active={e.active.len()} unsupported={mr.unsupported_count} mission_state={mission_runtime_state_name(mr.mission_state)} mission_index={mr.mission_index} mission_name={mr.mission_name} pass_count={mr.mission_pass_count} fail_count={mr.mission_fail_count} cleanup_count={mr.mission_cleanup_count} events={mr.events.len()} threads={mr.thread_events.len()} objectives={mr.objective_hooks.len()} world={mr.world_hooks.len()} player={mr.player_hooks.len()} text={mr.text_hooks.len()} help={mr.help_hooks.len()} audio={mr.audio_hooks.len()} render={mr.render_hooks.len()} fade={mr.fade_hooks.len()} camera={mr.camera_hooks.len()} hud={mr.hud_hooks.len()}");
+      }
+    }
+  }
+  let ok = loaded and start_ok and mr.unsupported_count == 0;
+  io.println("ALL_MISSION_HARNESS ok={ok.show()}");
+  let _ = (mr, e, rt);
+}

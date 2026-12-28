@@ -7,9 +7,14 @@
 ///
 /// Pure library code: no host IO, no globals, no threads.
 use #root::data::Array;
+use #root::data::List;
 use #revc::math::{Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_length, sin_f32, cos_f32};
 use #revc::entities::entity::STATUS_ABANDONED;
-use #revc::control::script_types::{ScriptEngine, script_get_var_i32};
+use #revc::control::script_types::{
+ScriptEngine, script_get_var_i32, MISSION_RETRY_STAGE_NORMAL,
+MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE,
+MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART,
+MISSION_RETRY_STAGE_START_RESTARTING, MISSION_RETRY_STAGE_START_PROCESSING };
 use #revc::control::garages::{Garages, garages_new};
 use #revc::core::clock::clock_new;
 use #revc::core::zones::{TheZones, zones_new};
@@ -1085,6 +1090,13 @@ pub fn ground_patch_new(min_x: F32, min_y: F32, max_x: F32, max_y: F32, z: F32) 
   GroundPatch({ min_x, min_y, max_x, max_y, z })
 }
 
+pub struct* ScriptCommandTrace(pub {
+  slot: I32,
+  ip: N32,
+  command: N32,
+  timer_ms: N32,
+});
+
 pub struct* ScriptRuntime(pub {
   rng: Rng,
   time_ms: N32,
@@ -1134,6 +1146,17 @@ pub struct* ScriptRuntime(pub {
   in_ammunation: Bool,
   mission_replay_allowed: Bool,
   mission_skip_level: I32,
+  // CTheScripts::FailCurrentMission / MISSION_REPLAY explicit game-flow state.
+  fail_current_mission: N32,
+  mission_retry_stage: N32,
+  mission_retry_script_index: I32,
+  mission_script_active: Bool,
+  mission_script_index: I32,
+  number_of_exclusive_mission_scripts: N32,
+  deatharrest_count: N32,
+  command_trace_enabled: Bool,
+  command_trace_limit: N32,
+  command_trace: Array[ScriptCommandTrace],
   progress_total: N32,
   progress_made: Bool,
   pad_mode: N32,
@@ -1380,7 +1403,17 @@ pub fn script_runtime_new() -> ScriptRuntime {
     player_in_stadium: false,
     in_ammunation: false,
     mission_replay_allowed: false,
-    mission_skip_level: -1,
+    mission_skip_level: +0,
+    fail_current_mission: 0,
+    mission_retry_stage: MISSION_RETRY_STAGE_NORMAL,
+    mission_retry_script_index: -1,
+    mission_script_active: false,
+    mission_script_index: -1,
+    number_of_exclusive_mission_scripts: 0,
+    deatharrest_count: 0,
+    command_trace_enabled: false,
+    command_trace_limit: 0,
+    command_trace: Array::empty,
     progress_total: 0,
     progress_made: false,
     pad_mode: 0,
@@ -2499,25 +2532,53 @@ pub fn script_runtime_set_mission_doesnt_require_special_char(&rt: &ScriptRuntim
 }
 
 pub fn script_runtime_special_model_state(&rt: &ScriptRuntime, index: N32) -> N32 {
-  if index >= rt.special_model_states.len() { return MODEL_STREAM_UNLOADED; }
-  rt.special_model_states.get(index).assume()
+  if index < rt.special_model_states.len() {
+    return rt.special_model_states.get(index).assume();
+  }
+  if index < rt.model_stream_state.len() {
+    return rt.model_stream_state.get(index).assume();
+  }
+  MODEL_STREAM_UNLOADED
 }
 pub fn script_runtime_request_special_model(&rt: &ScriptRuntime, index: N32, name: String) {
-  if index >= rt.special_model_states.len() { return; }
-  if rt.special_model_states.get(index).assume() == MODEL_STREAM_UNLOADED {
-    rt.special_model_states.at(index).assume().* = MODEL_STREAM_LOADING;
+  // Reference CStreaming::RequestSpecialModel uses the model id directly, so
+  // shipped mission scripts pass ids like 295..298; mirror those into the
+  // per-model stream table while keeping the small explicit special slots for
+  // 0..7 compatibility callers.
+  if index < rt.special_model_states.len() {
+    if rt.special_model_states.get(index).assume() == MODEL_STREAM_UNLOADED {
+      rt.special_model_states.at(index).assume().* = MODEL_STREAM_LOADING;
+    }
+    rt.special_model_names.at(index).assume().* = name;
   }
-  rt.special_model_names.at(index).assume().* = name;
+  if index < rt.model_stream_state.len() {
+    if rt.model_stream_state.get(index).assume() == MODEL_STREAM_UNLOADED {
+      rt.model_stream_state.at(index).assume().* = MODEL_STREAM_LOADING;
+    }
+  }
 }
 pub fn script_runtime_complete_special_model_load(&rt: &ScriptRuntime, index: N32) -> Bool {
-  if index >= rt.special_model_states.len() { return false; }
-  if rt.special_model_states.get(index).assume() != MODEL_STREAM_LOADING { return false; }
-  rt.special_model_states.at(index).assume().* = MODEL_STREAM_LOADED;
-  true
+  let ok = false;
+  if index < rt.special_model_states.len()
+    and rt.special_model_states.get(index).assume() == MODEL_STREAM_LOADING {
+    rt.special_model_states.at(index).assume().* = MODEL_STREAM_LOADED;
+    ok = true;
+  }
+  if index < rt.model_stream_state.len()
+    and rt.model_stream_state.get(index).assume() == MODEL_STREAM_LOADING {
+    rt.model_stream_state.at(index).assume().* = MODEL_STREAM_LOADED;
+    ok = true;
+  }
+  ok
 }
 pub fn script_runtime_has_special_model_loaded(&rt: &ScriptRuntime, index: N32) -> Bool {
-  if index >= rt.special_model_states.len() { return false; }
-  rt.special_model_states.get(index).assume() == MODEL_STREAM_LOADED
+  if index < rt.special_model_states.len() {
+    return rt.special_model_states.get(index).assume() == MODEL_STREAM_LOADED;
+  }
+  if index < rt.model_stream_state.len() {
+    return rt.model_stream_state.get(index).assume() == MODEL_STREAM_LOADED;
+  }
+  false
 }
 
 pub fn script_runtime_create_car_generator(
@@ -2583,4 +2644,106 @@ pub fn script_runtime_glass_has_shattered_nearby(&rt: &ScriptRuntime, pos: Vec3)
     i += 1;
   }
   false
+}
+
+// ---------------------------------------------------------------------------
+// Mission/game-flow runtime explicit state helpers
+// ---------------------------------------------------------------------------
+
+pub fn script_runtime_trace_command(
+  &rt: &ScriptRuntime, slot: I32, ip: N32, command: N32, timer_ms: N32,
+) {
+  if !rt.command_trace_enabled { return; }
+  if rt.command_trace_limit > 0 and rt.command_trace.len() >= rt.command_trace_limit {
+    return;
+  }
+  rt.command_trace.push_back(ScriptCommandTrace({ slot, ip, command, timer_ms }));
+}
+
+pub fn script_runtime_set_command_trace(
+  &rt: &ScriptRuntime, enabled: Bool, limit: N32,
+) {
+  rt.command_trace_enabled = enabled;
+  rt.command_trace_limit = limit;
+  if !enabled { rt.command_trace = Array::empty; }
+}
+
+pub fn script_runtime_clear_command_trace(&rt: &ScriptRuntime) {
+  rt.command_trace = Array::empty;
+}
+
+fn rt_script_name_lower(name: String) -> String {
+  let chars: List[Char] = [];
+  for c in name {
+    let v = c as N32;
+    if v >= 65 and v <= 90 {
+      chars.push_back((v + 32) as Char);
+    } else {
+      chars.push_back(c);
+    }
+  }
+  chars as String
+}
+
+/// CRunningScript::CanAllowMissionReplay name check (MISSION_REPLAY list).
+pub fn script_runtime_mission_supports_replay(script_name: String) -> Bool {
+  let name = rt_script_name_lower(script_name);
+  let names: Array[String] = Array::empty;
+  names.push_back("lawyer1"); names.push_back("lawyer2");
+  names.push_back("lawyer3"); names.push_back("lawyer4");
+  names.push_back("generl1"); names.push_back("col2");
+  names.push_back("generl3"); names.push_back("col_4");
+  names.push_back("col_5"); names.push_back("baron1");
+  names.push_back("baron2"); names.push_back("baron3");
+  names.push_back("baron4"); names.push_back("kent1");
+  names.push_back("baron5"); names.push_back("serg1");
+  names.push_back("serg2"); names.push_back("serg3");
+  names.push_back("bankjo1"); names.push_back("bankjo2");
+  names.push_back("bankjo3"); names.push_back("bankjo4");
+  names.push_back("phil1"); names.push_back("phil2");
+  names.push_back("porno1"); names.push_back("porno2");
+  names.push_back("porno3"); names.push_back("porno4");
+  names.push_back("protec1"); names.push_back("protec2");
+  names.push_back("protec3"); names.push_back("count1");
+  names.push_back("count2"); names.push_back("cap_1");
+  names.push_back("fin_1"); names.push_back("bike1");
+  names.push_back("bike2"); names.push_back("bike3");
+  names.push_back("rockb1"); names.push_back("rockb2");
+  names.push_back("rockb3"); names.push_back("cuban1");
+  names.push_back("cuban2"); names.push_back("cuban3");
+  names.push_back("cuban4"); names.push_back("hait1");
+  names.push_back("hait2"); names.push_back("hait3");
+  names.push_back("assin1"); names.push_back("assin2");
+  names.push_back("assin3"); names.push_back("assin4");
+  names.push_back("assin5"); names.push_back("taxwar1");
+  names.push_back("taxwar2"); names.push_back("taxwar3");
+  let i: N32 = 0;
+  while i < names.len() {
+    if name == names.get(i).assume() { return true; }
+    i += 1;
+  }
+  false
+}
+
+/// Deatharrest/M_FAIL arming rule from Script.cpp/Script5.cpp:
+/// WAIT_FOR_TIMER_AFTER_RESTART -> NORMAL; if NORMAL and script is a
+/// replayable mission -> WAIT_FOR_SCRIPT_TO_TERMINATE.
+pub fn script_runtime_mission_retry_arm(&rt: &ScriptRuntime, script_name: String) {
+  if rt.mission_retry_stage == MISSION_RETRY_STAGE_WAIT_FOR_TIMER_AFTER_RESTART {
+    rt.mission_retry_stage = MISSION_RETRY_STAGE_NORMAL;
+  }
+  if rt.mission_retry_stage == MISSION_RETRY_STAGE_NORMAL
+    and script_runtime_mission_supports_replay(script_name) {
+    rt.mission_retry_stage = MISSION_RETRY_STAGE_WAIT_FOR_SCRIPT_TO_TERMINATE;
+  }
+}
+
+/// RetryMission(MISSION_RETRY_TYPE_BEGIN_RESTARTING) script-side transition.
+pub fn script_runtime_mission_retry_begin_restarting(&rt: &ScriptRuntime) {
+  rt.mission_retry_stage = MISSION_RETRY_STAGE_START_RESTARTING;
+}
+
+/// Frontend MENUACTION_REJECT_RETRY transition.
+pub fn script_runtime_mission_retry_reject(&rt: &ScriptRuntime) {
+  rt.mission_retry_stage = MISSION_RETRY_STAGE_NORMAL;
 }
