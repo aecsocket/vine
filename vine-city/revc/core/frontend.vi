@@ -60,9 +60,31 @@ use #revc::core::menu_screens::{
   HOVEROPTION_INCREASE_MP3BOOST, HOVEROPTION_DECREASE_MP3BOOST,
   HOVEROPTION_PREV_RADIO, HOVEROPTION_NEXT_RADIO,
   MENURADIO_SELECTOR_START_Y, MENURADIO_SELECTOR_HEIGHT,
+  HOVEROPTION_SKIN, HOVEROPTION_USESKIN,
+};
+use #revc::core::controller_config::{
+  ControllerConfig, controller_config_get_key,
+  controller_config_clear_settings,
+  controller_config_delete_matching_action_initiators,
+  controller_config_set_key, controller_config_set_mouse_button,
+  controller_config_is_action_button_combo,
+  controller_config_setup_num_options, controller_config_setup_action,
+  controller_config_num_settings,
+  CONTROLLER_KEYBOARD, CONTROLLER_OPTIONAL_EXTRA, CONTROLLER_MOUSE,
+  CONTROLLER_JOYSTICK, MAX_CONTROLLERTYPES,
+  RS_ESC, RS_NULL, RS_F1, RS_F2, RS_F3, RS_F9, RS_LWIN, RS_RWIN, RS_RALT,
+  RS_MOUSELEFTBUTTON,
 };
 
 pub const FRONTEND_SCREEN_PREV: N32 = 0xFFFFFFFE;
+// CDraw aspect ratio mode enum (renderer/Draw.h).
+pub const AR_AUTO: N32 = 0;
+pub const AR_4_3: N32 = 1;
+pub const AR_5_4: N32 = 2;
+pub const AR_16_10: N32 = 3;
+pub const AR_16_9: N32 = 4;
+pub const AR_21_9: N32 = 5;
+pub const AR_MAX: N32 = 6;
 pub const FRONTEND_DEFAULT_WIDTH: N32 = 640;
 pub const FRONTEND_DEFAULT_HEIGHT: N32 = 448;
 
@@ -131,6 +153,7 @@ pub const FRONTEND_EVT_AUDIO_SET_SPEAKERS: N32 = 34;
 pub const FRONTEND_EVT_AUDIO_SET_DMA: N32 = 35;
 pub const FRONTEND_EVT_AUDIO_SET_PROVIDER: N32 = 36;
 pub const FRONTEND_EVT_CURSOR_SAVE: N32 = 37;
+pub const FRONTEND_EVT_AUDIO_PLAY_FRONTEND_TRACK: N32 = 38;
 
 pub struct* FrontendInput(pub {
   up_just_down: Bool,
@@ -305,6 +328,17 @@ pub struct* FrontendManager(pub {
   // Internal static flags from reference
   waited_for_screen: Bool,
   stats_pressed_s: Bool,
+  // Audio/radio state (Frontend.cpp Initialise FIX_BUGS firstTime + MP3).
+  prefs_mp3_available: Bool,
+  radio_in_car: N32,
+  radio_synced_once: Bool,
+  // PC_PLAYER_CONTROLS Camera::m_bUseMouse3rdPerson mirror.
+  use_mouse_3rd_person: Bool,
+  // DrawBackground fade timestamps (`LastFade`/forceFadeInCounter statics).
+  last_menu_fade_time: N32,
+  force_fade_in_counter: N32,
+  // Input edge bookkeeping for harness/input snapshots.
+  frame_time_ms: N32,
 });
 
 pub fn frontend_new() -> FrontendManager {
@@ -421,6 +455,13 @@ pub fn frontend_new() -> FrontendManager {
     events: Array::empty,
     waited_for_screen: false,
     stats_pressed_s: false,
+    prefs_mp3_available: false,
+    radio_in_car: 0,
+    radio_synced_once: false,
+    use_mouse_3rd_person: true,
+    last_menu_fade_time: 0,
+    force_fade_in_counter: 0,
+    frame_time_ms: 0,
   })
 }
 
@@ -502,15 +543,32 @@ fn frontend_scroll_has_auto(&m: &FrontendManager) -> Bool {
   m.total_list_row > 12 and !frontend_has_native_list(m.curr_screen)
 }
 
-/// `GetPreviousPageOption`.
+/// `GetPreviousPageOption` (Frontend.cpp:354-374, CUSTOM_FRONTEND_OPTIONS).
+/// Resolves the previous page (including game-loaded PAUSE_MENU mapping) and
+/// scans that page for the entry whose target is the current screen.
 pub fn frontend_get_previous_page_option(&m: &FrontendManager) -> I32 {
   let sc = m.curr_screen;
-  if !m.game_not_loaded {
-    frontend_screen(&m, sc).parent_entry as I32
-  } else { if m.curr_screen == MENUPAGE_NEW_GAME { +0 }
-  else { if m.curr_screen == MENUPAGE_OPTIONS { +1 }
-  else { if m.curr_screen == MENUPAGE_EXIT { +2 }
-  else { frontend_screen(&m, sc).parent_entry as I32 } } } }
+  let raw_prev = frontend_screen(&m, sc).previous_page;
+  let prev_page = if !m.game_not_loaded {
+    raw_prev
+  } else {
+    if sc == MENUPAGE_NEW_GAME or sc == MENUPAGE_OPTIONS or sc == MENUPAGE_EXIT {
+      MENUPAGE_START_MENU
+    } else { raw_prev }
+  };
+  if prev_page == MENUPAGE_DISABLED { return +0; }
+  let page = if prev_page == MENUPAGE_NONE {
+    if !m.game_not_loaded { MENUPAGE_PAUSE_MENU } else { MENUPAGE_START_MENU }
+  } else { prev_page };
+  let i: N32 = 0;
+  while i < NUM_MENUROWS {
+    let e = frontend_entry(&m, page, i);
+    if e.action >= MENUACTION_NOTHING and e.target_menu == sc {
+      return i as I32;
+    }
+    i += 1;
+  }
+  +0
 }
 
 /// `ScrollUpListByOne`.
@@ -579,17 +637,29 @@ pub fn frontend_page_down_list(&m: &FrontendManager, play_sound: Bool) {
   }
 }
 
-/// `GetPreviousPageOption` / previous screen used by SwitchToNewScreen(-2).
+/// Previous page resolution used by SwitchToNewScreen(-2) / helpers.
 fn frontend_previous_page(&m: &FrontendManager) -> N32 {
   let sc_p = m.curr_screen;
   let prev = frontend_screen(&m, sc_p).previous_page;
   if m.game_not_loaded and (m.curr_screen == MENUPAGE_NEW_GAME or m.curr_screen == MENUPAGE_OPTIONS or m.curr_screen == MENUPAGE_EXIT) {
     return MENUPAGE_START_MENU;
   }
-  if prev == MENUPAGE_DISABLED { return 0; }
+  if prev == MENUPAGE_DISABLED { return MENUPAGE_NONE; }
   if prev == MENUPAGE_NONE {
     if m.game_not_loaded { MENUPAGE_START_MENU } else { MENUPAGE_PAUSE_MENU }
   } else { prev }
+}
+
+/// SETUP_SCROLLING macro (Frontend.cpp:77-85).
+fn frontend_setup_scrolling(&m: &FrontendManager, screen: N32) {
+  if !frontend_has_native_list(screen) {
+    m.total_list_row = frontend_get_option_count(&m, screen);
+    if m.total_list_row > 12 {
+      m.selected_list_row = 0;
+      m.first_visible_row_on_list = 0;
+      m.scrollbar_top_margin = 0.0;
+    }
+  }
 }
 
 /// `ThingsToDoBeforeLeavingPage` (non-CFO part).
@@ -644,15 +714,8 @@ pub fn frontend_switch_to_new_screen(&m: &FrontendManager, screen: N32, now_ms: 
     }
   }
   // SETUP_SCROLLING
-  if !frontend_has_native_list(m.curr_screen) {
-    let sc_cnt = m.curr_screen;
-    m.total_list_row = frontend_get_option_count(&m, sc_cnt);
-    if m.total_list_row > 12 {
-      m.selected_list_row = 0;
-      m.first_visible_row_on_list = 0;
-      m.scrollbar_top_margin = 0.0;
-    }
-  }
+  let sc_new = m.curr_screen;
+  frontend_setup_scrolling(&m, sc_new);
   if frontend_has_native_list(m.prev_screen) {
     m.total_list_row = 0;
   }
@@ -694,12 +757,49 @@ pub fn frontend_initialise(&m: &FrontendManager, now_ms: N32, random_sample: N32
   frontend_emit(&m, FRONTEND_EVT_AUDIO_MASTER_VOLUMES);
   frontend_emit(&m, FRONTEND_EVT_AUDIO_RADIO_IN_CAR);
   frontend_emit(&m, FRONTEND_EVT_AUDIO_MP3_BOOST);
-  // radio station validity check
-  if m.prefs_radio_station < WILDSTYLE or m.prefs_radio_station > WAVE {
-    m.prefs_radio_station = random_sample % (WAVE + 1);
+  // Frontend.cpp:608-620: first menu open seeds radio-in-car from prefs,
+  // later opens read the live audio radio station; MP3 availability widens
+  // the valid range through USERTRACK.
+  if !m.radio_synced_once {
+    m.radio_in_car = m.prefs_radio_station;
+    m.radio_synced_once = true;
+  } else {
+    m.prefs_radio_station = m.radio_in_car;
   }
+  if m.prefs_mp3_available {
+    if m.prefs_radio_station < WILDSTYLE or m.prefs_radio_station > USERTRACK {
+      m.prefs_radio_station = random_sample % (USERTRACK + 1);
+    }
+  } else {
+    if m.prefs_radio_station < WILDSTYLE or m.prefs_radio_station > WAVE {
+      m.prefs_radio_station = random_sample % (WAVE + 1);
+    }
+  }
+  m.radio_in_car = m.prefs_radio_station;
   frontend_emit(&m, FRONTEND_EVT_POPULATE_SLOTS);
   frontend_emit(&m, FRONTEND_EVT_TIMER_START_USER_PAUSE);
+}
+
+/// `CMenuManager::DrawFrontEnd` stateful head (Frontend.cpp:2263-2287):
+/// resolves MENUPAGE_NONE to start/pause, sets up scrolling and skips a
+/// leading label row.  The caller then draws the current screen widgets.
+pub fn frontend_draw_frontend(&m: &FrontendManager) {
+  if m.curr_screen == MENUPAGE_NONE {
+    if m.game_not_loaded { m.curr_screen = MENUPAGE_START_MENU; }
+    else { m.curr_screen = MENUPAGE_PAUSE_MENU; }
+    let sc = m.curr_screen;
+    frontend_setup_scrolling(&m, sc);
+  }
+  let sc_opt = m.curr_screen;
+  if m.curr_option == 0 and frontend_entry(&m, sc_opt, 0).action == MENUACTION_LABEL {
+    m.curr_option = 1;
+  }
+  if m.first_start_counter == +255 and m.menu_fade_alpha == 255 {
+    m.menu_change_ongoing = false;
+  }
+  if m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS {
+    frontend_refresh_control_action(&m);
+  }
 }
 
 /// `ChangeRadioStation`.
@@ -810,27 +910,163 @@ pub fn frontend_request_startup(&m: &FrontendManager) {
   m.start_up_front_end_requested = true;
 }
 
-/// `CheckCodesForControls` (rebind result into controller config is emitted as
-/// event; the actual ControllerConfig mutation is performed by caller via
-/// `controller_config_set_key`/`delete_matching_action_initiators`).
+/// `CheckCodesForControls` resolve-only variant with explicit ControllerConfig
+/// (Frontend.cpp:636-695): computes type-to-save (KEYBOARD vs OPTIONAL_EXTRA
+/// when the action already has a keyboard binding), validates ESC/F-keys,
+/// detects button-combo actions, and mutates the provided config exactly like
+/// ClearSettingsAssociatedWithAction / DeleteMatchingActionInitiators /
+/// SetControllerKeyAssociatedWithAction.  Returns true if a binding was saved.
+pub fn frontend_apply_control_binding_with_config(
+  &m: &FrontendManager,
+  &cfg: &ControllerConfig,
+  type_of_control: N32,
+  key_pressed: N32,
+) -> Bool {
+  m.display_combo_button_err_msg = false;
+  let action = m.curr_cntrl_action;
+  let invalid_key = false;
+  let esc_pressed = false;
+  let type_to_save: N32 = type_of_control;
+  if type_of_control == CONTROLLER_KEYBOARD {
+    if key_pressed == RS_ESC {
+      esc_pressed = true;
+    } else {
+      if key_pressed != RS_F1 and key_pressed != RS_F2 and key_pressed != RS_F3
+        and key_pressed != RS_F9 and key_pressed != RS_LWIN
+        and key_pressed != RS_RWIN and key_pressed != RS_RALT
+      {
+        type_to_save = CONTROLLER_KEYBOARD;
+        if controller_config_get_key(&cfg, action, CONTROLLER_KEYBOARD) != RS_NULL
+          and key_pressed != controller_config_get_key(&cfg, action, CONTROLLER_KEYBOARD)
+        {
+          type_to_save = CONTROLLER_OPTIONAL_EXTRA;
+        }
+      } else { invalid_key = true; }
+    }
+  } else {
+    if type_of_control == CONTROLLER_MOUSE {
+      type_to_save = CONTROLLER_MOUSE;
+    } else {
+      if type_of_control == CONTROLLER_JOYSTICK {
+        type_to_save = CONTROLLER_JOYSTICK;
+        if controller_config_is_action_button_combo(action) {
+          m.display_combo_button_err_msg = true;
+        }
+      }
+    }
+  }
+  let saved = false;
+  // FIX_BUGS: clear the target setting slot whenever input is not esc/invalid
+  // (runs even for combo errors so an old joystick binding is removed).
+  if !esc_pressed and !invalid_key {
+    controller_config_clear_settings(&cfg, action, type_to_save);
+  }
+  if !m.display_combo_button_err_msg and !esc_pressed and !invalid_key {
+    if type_of_control == CONTROLLER_KEYBOARD {
+      controller_config_delete_matching_action_initiators(
+        &cfg, action, key_pressed, CONTROLLER_KEYBOARD, m.control_method,
+      );
+      controller_config_delete_matching_action_initiators(
+        &cfg, action, key_pressed, CONTROLLER_OPTIONAL_EXTRA, m.control_method,
+      );
+      controller_config_set_key(&cfg, action, key_pressed, type_to_save);
+    } else {
+      if type_of_control == CONTROLLER_MOUSE {
+        let btn = if key_pressed == 0 { RS_MOUSELEFTBUTTON } else { key_pressed };
+        controller_config_delete_matching_action_initiators(
+          &cfg, action, btn, CONTROLLER_MOUSE, m.control_method,
+        );
+        controller_config_set_mouse_button(&cfg, action, btn);
+      } else {
+        if type_of_control == CONTROLLER_JOYSTICK {
+          controller_config_delete_matching_action_initiators(
+            &cfg, action, key_pressed, CONTROLLER_JOYSTICK, m.control_method,
+          );
+          controller_config_set_key(&cfg, action, key_pressed, type_to_save);
+        }
+      }
+    }
+    m.waiting_for_new_key_bind = false;
+    m.key_pressed_code = 0xFFFFFFFF;
+    m.start_waiting_for_key_bind = false;
+    frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
+    frontend_emit(&m, FRONTEND_EVT_CONTROLLER_SAVE);
+    saved = true;
+  }
+  saved
+}
+
+/// `CheckCodesForControls` result-only variant with explicit config.
+pub fn frontend_check_codes_for_controls_with_config(
+  &m: &FrontendManager,
+  &cfg: &ControllerConfig,
+  type_of_control: N32,
+  key_pressed: N32,
+) -> N32 {
+  m.display_combo_button_err_msg = false;
+  let action = m.curr_cntrl_action;
+  let invalid_key = false;
+  let esc_pressed = false;
+  let type_to_save: N32 = type_of_control;
+  if type_of_control == CONTROLLER_KEYBOARD {
+    if key_pressed == RS_ESC {
+      esc_pressed = true;
+    } else {
+      if key_pressed != RS_F1 and key_pressed != RS_F2 and key_pressed != RS_F3
+        and key_pressed != RS_F9 and key_pressed != RS_LWIN
+        and key_pressed != RS_RWIN and key_pressed != RS_RALT
+      {
+        type_to_save = CONTROLLER_KEYBOARD;
+        if controller_config_get_key(&cfg, action, CONTROLLER_KEYBOARD) != RS_NULL
+          and key_pressed != controller_config_get_key(&cfg, action, CONTROLLER_KEYBOARD)
+        {
+          type_to_save = CONTROLLER_OPTIONAL_EXTRA;
+        }
+      } else { invalid_key = true; }
+    }
+  } else {
+    if type_of_control == CONTROLLER_MOUSE {
+      type_to_save = CONTROLLER_MOUSE;
+    } else {
+      if type_of_control == CONTROLLER_JOYSTICK {
+        type_to_save = CONTROLLER_JOYSTICK;
+        if controller_config_is_action_button_combo(action) {
+          m.display_combo_button_err_msg = true;
+        }
+      }
+    }
+  }
+  if !m.display_combo_button_err_msg and !esc_pressed and !invalid_key {
+    m.waiting_for_new_key_bind = false;
+    m.key_pressed_code = 0xFFFFFFFF;
+    m.start_waiting_for_key_bind = false;
+    frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
+    frontend_emit(&m, FRONTEND_EVT_CONTROLLER_SAVE);
+  }
+  type_to_save
+}
+
+/// `CheckCodesForControls` legacy config-less variant (return type only).
 pub fn frontend_check_codes_for_controls(&m: &FrontendManager, type_of_control: N32, key_pressed: N32) -> N32 {
   m.display_combo_button_err_msg = false;
   let invalid_key = false;
   let esc_pressed = false;
-  let type_to_save: N32 = type_of_control;
-  if type_of_control == 0 { // KEYBOARD
-    if key_pressed == 1000 { esc_pressed = true; }
-    else { if key_pressed != 1001 and key_pressed != 1002 and key_pressed != 1003 and key_pressed != 1009
-      and key_pressed != 1053 and key_pressed != 1054 and key_pressed != 1052 {
-      type_to_save = 0; // KEYBOARD (controller config width queried by caller)
-    } else {
-      invalid_key = true;
-    } }
-  } else { if type_of_control == 3 { // JOYSTICK
-    if m.curr_cntrl_action == 27 or m.curr_cntrl_action == 32 or m.curr_cntrl_action == 33 {
-      m.display_combo_button_err_msg = true;
+  if type_of_control == CONTROLLER_KEYBOARD {
+    if key_pressed == RS_ESC { esc_pressed = true; }
+    else {
+      if key_pressed != RS_F1 and key_pressed != RS_F2 and key_pressed != RS_F3
+        and key_pressed != RS_F9 and key_pressed != RS_LWIN
+        and key_pressed != RS_RWIN and key_pressed != RS_RALT
+      {
+      } else { invalid_key = true; }
     }
-  } }
+  } else {
+    if type_of_control == CONTROLLER_JOYSTICK {
+      if controller_config_is_action_button_combo(m.curr_cntrl_action) {
+        m.display_combo_button_err_msg = true;
+      }
+    }
+  }
   if !m.display_combo_button_err_msg and !esc_pressed and !invalid_key {
     m.key_pressed_code = key_pressed;
     m.waiting_for_new_key_bind = false;
@@ -839,7 +1075,51 @@ pub fn frontend_check_codes_for_controls(&m: &FrontendManager, type_of_control: 
     frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
     frontend_emit(&m, FRONTEND_EVT_CONTROLLER_SAVE);
   }
-  type_to_save
+  type_of_control
+}
+
+/// Resolve the current controller-config action for the selected setup row
+/// (`GetStartOptionsCntrlConfigScreens() + option` for legacy screens and the
+/// DrawControllerBound switch table for the PC keyboard controls page).
+pub fn frontend_current_control_action(&m: &FrontendManager) -> I32 {
+  if m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS {
+    controller_config_setup_action(
+      m.control_method, m.selected_cont_setup_column, m.selected_list_row,
+    )
+  } else {
+    let start: I32 = if m.curr_screen == MENUPAGE_CONTROLLER_PC_OLD3 { +34 }
+      else { if m.curr_screen == MENUPAGE_CONTROLLER_DEBUG { +35 } else { +0 } };
+    start + (m.curr_option as I32)
+  }
+}
+
+/// Update `curr_cntrl_action` from the selected keyboard-controls row/column
+/// (equivalent to DrawControllerBound's per-frame assignment).
+pub fn frontend_refresh_control_action(&m: &FrontendManager) {
+  let act = frontend_current_control_action(&m);
+  if act >= +0 { m.curr_cntrl_action = act as N32; }
+}
+
+/// Compute `m_NoEmptyBinding` for the controller setup page (any active
+/// unbound action clears the flag; -1/-2 rows are not counted).
+pub fn frontend_update_no_empty_binding(&m: &FrontendManager, &cfg: &ControllerConfig) {
+  m.no_empty_binding = true;
+  if m.curr_screen != MENUPAGE_KEYBOARD_CONTROLS { return; }
+  let n = controller_config_setup_num_options(m.control_method);
+  let col: N32 = 0;
+  while col < 2 {
+    let row: N32 = 0;
+    while row < n {
+      let act = controller_config_setup_action(m.control_method, col, row);
+      if act >= +0 {
+        if controller_config_num_settings(&cfg, act as N32) == 0 {
+          m.no_empty_binding = false;
+        }
+      }
+      row += 1;
+    }
+    col += 1;
+  }
 }
 
 /// `ProcessUserInput`.
@@ -919,7 +1199,7 @@ pub fn frontend_process_user_input(
         frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
       }
       m.hover_option = HOVEROPTION_NOT_HOVERING;
-      if m.curr_ex_layer != HOVEROPTION_LIST and m.curr_ex_layer != 21 {
+      if m.curr_ex_layer != HOVEROPTION_LIST and m.curr_ex_layer != HOVEROPTION_USESKIN {
         mut_go_back = true;
       }
     } }
@@ -987,6 +1267,7 @@ pub fn frontend_process_user_input(
       action == MENUACTION_LOADRADIO {
         if m.prefs_audio_3d_provider_index != NO_AUDIO_PROVIDER {
           frontend_switch_to_new_screen(&m, MENUPAGE_SOUND_SETTINGS, now_ms);
+          frontend_emit(&m, FRONTEND_EVT_AUDIO_PLAY_FRONTEND_TRACK);
           frontend_emit(&m, FRONTEND_EVT_AUDIO_FRONTEND_SOUND);
         }
       }
@@ -1017,7 +1298,9 @@ pub fn frontend_process_user_input(
         m.curr_ex_layer = HOVEROPTION_LIST;
       }
       action == MENUACTION_GETKEY {
-        m.curr_cntrl_action = 0; // GetStartOptionsCntrlConfigScreens() + curr_option; caller resolves
+        let start_scr: N32 = if m.curr_screen == MENUPAGE_CONTROLLER_PC_OLD3 { 34 }
+          else { if m.curr_screen == MENUPAGE_CONTROLLER_DEBUG { 35 } else { 0 } };
+        m.curr_cntrl_action = start_scr + m.curr_option;
         m.key_is_ok = true;
         m.waiting_for_new_key_bind = true;
         m.start_waiting_for_key_bind = true;
@@ -1061,7 +1344,7 @@ pub fn frontend_process_user_input(
       action == MENUACTION_PLAYERSETUP {
         frontend_emit(&m, FRONTEND_EVT_PLAYER_SKIN_BEGIN_EDIT);
         frontend_switch_to_new_screen(&m, MENUPAGE_SKIN_SELECT, now_ms);
-        m.curr_ex_layer = HOVERLIST;
+        m.curr_ex_layer = HOVEROPTION_LIST;
       }
       action == MENUACTION_RESTOREDEF {
         if m.curr_screen == MENUPAGE_SOUND_SETTINGS {
@@ -1083,10 +1366,12 @@ pub fn frontend_process_user_input(
           m.prefs_show_subtitles = 0;
           m.prefs_use_widescreen = 0;
           m.prefs_show_legends = 1;
+          m.prefs_vsync = 1;
           m.prefs_vsync_disp = 1;
           m.prefs_frame_limiter = 1;
           m.prefs_radar_mode = 0;
           m.prefs_show_hud = true;
+          m.prefs_use_widescreen = AR_AUTO;
           m.display_video_mode = m.prefs_video_mode;
           m.blur_on = false;
           frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
@@ -1099,6 +1384,7 @@ pub fn frontend_process_user_input(
           m.camera_mouse_accel_horizontal = 0.0025;
           m.disable_mouse_steering = true;
           m.control_method = CONTROL_STANDARD;
+          m.use_mouse_3rd_person = true;
           frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
         } } }
         frontend_set_helper_text(&m, 2);
@@ -1106,8 +1392,10 @@ pub fn frontend_process_user_input(
       action == MENUACTION_CTRLMETHOD {
         if m.control_method == CONTROL_CLASSIC {
           m.control_method = CONTROL_STANDARD;
+          m.use_mouse_3rd_person = true;
         } else {
           m.control_method = CONTROL_CLASSIC;
+          m.use_mouse_3rd_person = false;
         }
         frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
       }
@@ -1143,6 +1431,16 @@ pub fn frontend_process_user_input(
         let cl = if nv < +0 { +2 } else { if nv > +2 { +0 } else { nv } };
         m.prefs_radar_mode = cl as N32;
       }
+      action == MENUACTION_WIDESCREEN {
+        if change_amount > +0 {
+          m.prefs_use_widescreen += 1;
+          if m.prefs_use_widescreen >= AR_MAX { m.prefs_use_widescreen = AR_AUTO; }
+        } else {
+          if m.prefs_use_widescreen == 0 { m.prefs_use_widescreen = AR_MAX - 1; }
+          else { m.prefs_use_widescreen -= 1; }
+        }
+        frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
+      }
       action == MENUACTION_SCREENRES {
         if m.game_not_loaded {
           if change_amount > +0 { m.display_video_mode += 1; }
@@ -1167,6 +1465,7 @@ pub fn frontend_process_user_input(
       }
       action == MENUACTION_CTRLMETHOD {
         m.control_method = if m.control_method == 0 { 1 } else { 0 };
+        m.use_mouse_3rd_person = m.control_method == CONTROL_STANDARD;
         frontend_emit(&m, FRONTEND_EVT_SAVE_SETTINGS);
       }
       _ { frontend_check_slider_movement(&m, action, change_amount); }
@@ -1183,8 +1482,6 @@ pub fn frontend_process_user_input(
     }
   }
 }
-
-const HOVERLIST: N32 = 19;
 
 /// `ProcessFileActions` for loading/deleting/saving in-progress screens.
 pub fn frontend_process_file_actions(&m: &FrontendManager, now_ms: N32) {
@@ -1233,17 +1530,36 @@ pub fn frontend_process_file_actions(&m: &FrontendManager, now_ms: N32) {
   }
 }
 
-/// `DrawBackground`-driven menu fade state and auto-navigation gating
-/// (frontend draw step increments firstStartCounter/fadeAlpha).
+/// `DrawBackground` fade state (Frontend.cpp:2432-2452): every 30ms both
+/// fadeAlpha and firstStartCounter advance by 20 (the forced fade counter
+/// fills gaps when the draw loop stalls).
+pub fn frontend_update_fade_at(&m: &FrontendManager, now_ms: N32) {
+  // DrawBackground: m_nMenuFadeAlpha != 0 and >=255 sets both alpha and
+  // firstStartCounter to 255 (Frontend.cpp:2325-2328).
+  if m.menu_fade_alpha >= 255 {
+    m.menu_fade_alpha = 255;
+    m.first_start_counter = +255;
+    return;
+  }
+  if m.menu_fade_alpha < 255 {
+    let elapsed = now_ms - m.last_menu_fade_time;
+    if elapsed > 30 or m.force_fade_in_counter > 30 {
+      m.menu_fade_alpha += 20;
+      if m.first_start_counter < +255 {
+        let inc = m.first_start_counter + +20;
+        m.first_start_counter = if inc > +255 { +255 } else { inc };
+      }
+      m.last_menu_fade_time = now_ms;
+      m.force_fade_in_counter = 0;
+    }
+    m.force_fade_in_counter += 1;
+  } else { if m.menu_fade_alpha > 255 { m.menu_fade_alpha = 255; } }
+}
+
+/// Backwards-compatible per-frame fade step (simulates a 31ms frame slice).
 pub fn frontend_update_fade(&m: &FrontendManager) {
-  if !m.allow_navigation and m.first_start_counter == +255 {
-    m.allow_navigation = true;
-  }
-  if m.first_start_counter < +255 { m.first_start_counter += +1; }
-  if m.first_start_counter > +0 and m.menu_fade_alpha < 255 {
-    m.menu_fade_alpha += 4;
-    if m.menu_fade_alpha > 255 { m.menu_fade_alpha = 255; }
-  }
+  let t = m.last_menu_fade_time + 31;
+  frontend_update_fade_at(&m, t);
 }
 
 /// `ProcessList` subset for native list pages (skin/keyboard).  Returns
@@ -1262,7 +1578,7 @@ pub fn frontend_process_list(&m: &FrontendManager, &inp: &FrontendInput, now_ms:
     option_selected = true;
   }
   if inp.back_just_down and m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS and !m.field_159 {
-    if m.curr_ex_layer == HOVEROPTION_LIST or m.curr_ex_layer == HOVERLIST {
+    if m.curr_ex_layer == HOVEROPTION_LIST or m.curr_ex_layer == HOVEROPTION_USESKIN {
       m.hover_option = HOVEROPTION_NOT_HOVERING;
       m.waiting_for_new_key_bind = true;
       m.start_waiting_for_key_bind = true;
@@ -1281,17 +1597,21 @@ pub fn frontend_process_list(&m: &FrontendManager, &inp: &FrontendInput, now_ms:
     m.last_list_button_time = now_ms;
   }
   if inp.tab_just_down {
+    frontend_emit(&m, FRONTEND_EVT_AUDIO_FRONTEND_SOUND);
     m.show_mouse = false;
     if m.curr_ex_layer == HOVEROPTION_BACK { m.curr_ex_layer = HOVEROPTION_LIST; }
-    else { if m.curr_ex_layer == HOVEROPTION_LIST { m.curr_ex_layer = HOVERLIST; }
+    else { if m.curr_ex_layer == HOVEROPTION_LIST { m.curr_ex_layer = HOVEROPTION_USESKIN; }
     else { m.curr_ex_layer = HOVEROPTION_BACK; } }
-    if m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS and m.curr_ex_layer == HOVERLIST {
+    if m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS
+      and m.curr_ex_layer == HOVEROPTION_USESKIN
+    {
       m.curr_ex_layer = HOVEROPTION_BACK;
     }
   }
-  let pressed_up = inp.up_held or inp.up_just_down or inp.wheel_up;
+  let up_key = inp.up_held or inp.up_just_down;
+  let pressed_up = up_key or inp.wheel_up;
   if pressed_up {
-    m.show_mouse = false;
+    m.show_mouse = !up_key;
     m.curr_ex_layer = HOVEROPTION_LIST;
     if !m.pressed_up_on_list {
       m.pressed_up_on_list = true;
@@ -1300,9 +1620,10 @@ pub fn frontend_process_list(&m: &FrontendManager, &inp: &FrontendInput, now_ms:
       frontend_scroll_up_list_by_one(&m);
     }
   } else { m.pressed_up_on_list = false; }
-  let pressed_down = inp.down_held or inp.down_just_down or inp.wheel_down;
+  let dn_key = inp.down_held or inp.down_just_down;
+  let pressed_down = dn_key or inp.wheel_down;
   if pressed_down {
-    m.show_mouse = false;
+    m.show_mouse = !dn_key;
     m.curr_ex_layer = HOVEROPTION_LIST;
     if !m.pressed_down_on_list {
       m.pressed_down_on_list = true;
@@ -1605,12 +1926,21 @@ pub fn frontend_unload_textures(&m: &FrontendManager) {
   m.only_save_menu = false;
 }
 
-/// `DoSettingsBeforeStartingAGame` portable side effects: returns whether to
-/// start new game (always true) and marks menu requests.
+/// `DoSettingsBeforeStartingAGame` (Frontend.cpp:908-925): sync LEGACY
+/// vsync preference, clear radio favorites hook, request shutdown/restart,
+/// close the menu through SwitchMenuOnAndOff, reset timers, and return true
+/// so the boot state machine starts a new game.
 pub fn frontend_do_settings_before_starting_a_game(&m: &FrontendManager) -> Bool {
+  if m.prefs_vsync_disp != m.prefs_vsync {
+    m.prefs_vsync = m.prefs_vsync_disp;
+  }
   m.want_to_load = false;
   m.shut_down_front_end_requested = true;
   m.want_to_restart = true;
+  m.first_time = false;
   frontend_emit(&m, FRONTEND_EVT_START_NEW_GAME);
+  let now = m.frame_time_ms;
+  frontend_switch_menu_on_and_off(&m, false, false, false, now);
+  frontend_emit(&m, FRONTEND_EVT_TIMER_UPDATE);
   true
 }
