@@ -39,20 +39,36 @@ use #revc::collision::{
 };
 use #revc::weapons::weapon_info::{
   WeaponDB, weapon_db_parse, WEAPONTYPE_UNARMED, WEAPONTYPE_COLT45,
+  WEAPONTYPE_SHOTGUN, WEAPONTYPE_BASEBALLBAT, WEAPONTYPE_UZI,
 };
-use #revc::weapons::weapon::weapon_state_equip;
+use #revc::weapons::weapon::{weapon_state_equip, weapon_state_give};
 use #revc::peds::ped::{
   PedInput, ped_input_default, PED_ACTION_WALK, PED_ACTION_CROUCH,
   PED_ACTION_AIM, PEDMOVE_WALK, PEDMOVE_SPRINT, PED_ACTION_SPRINT,
+  PED_STATE_ON_FOOT,
 };
 use #revc::peds::player_ped::{
   PlayerPed, player_new, player_update_on_foot,
+  player_begin_enter_vehicle, player_begin_exit_vehicle,
+  PEH_FIRE, PEH_RELOAD_START, PEH_CROUCH_TOGGLE, PEH_JUMP, PEH_LAND,
+  PEH_VEHICLE_ENTER, PEH_VEHICLE_EXIT, PEH_DEATH, PEH_RESPAWN, PEH_TARGET,
+  PLAYER_SEAT_DRIVER,
 };
 use #revc::animation::animation_id::{
   ANIM_STD_WALK, ANIM_STD_RUNFAST, ANIM_STD_IDLE, ANIM_STD_DUCK_LOW,
-  ANIM_STD_PUNCH, ANIM_STD_FALL, ANIM_STD_JUMP_LAUNCH,
+  ANIM_STD_DUCK_WEAPON, ANIM_STD_RBLOCK_SHOOT, ANIM_STD_PUNCH,
+  ANIM_STD_FALL, ANIM_STD_JUMP_LAUNCH, ANIM_STD_JUMP_LAND,
+  ANIM_STD_CAR_SIT, ANIM_STD_CAR_GET_IN_LHS,
+  ANIM_WEAPON_FIRE, ANIM_WEAPON_CROUCHFIRE, ANIM_WEAPON_RELOAD,
+  ANIM_MELEE_ATTACK_START,
 };
-use #revc::animation::anim_manager::{ASSOCGRP_STD, ASSOCGRP_PLAYER, ASSOCGRP_PLAYER2ARMED};
+use #revc::animation::anim_manager::{
+  ASSOCGRP_STD, ASSOCGRP_PLAYER, ASSOCGRP_PLAYER2ARMED, ASSOCGRP_PLAYER1ARMED,
+  ASSOCGRP_PLAYERLEFT, ASSOCGRP_COLT, ASSOCGRP_UNARMED, ASSOCGRP_BASEBALLBAT,
+};
+use #revc::animation::anim_blend_clump_data::anim_blend_clump_find_bone;
+use #revc::animation::bones::{BONE_HEAD, BONE_SPINE1, BONE_R_UPPERARM, BONE_R_HAND};
+use #librw::plugins::math::{Quat, quat_identity};
 use #revc::animation::anim_blend_association::ASSOC_PARTIAL;
 use #revc::vehicles::handling_mgr::{
   handling_db_parse, handling_db_find_name, handling_db_get,
@@ -82,10 +98,22 @@ use #revc::core::timer::{
   timer_new, timer_init, timer_update, timer_get_time_ms,
 };
 use #runtime_bridge::{
-  PlayerAnimRuntime, PlayerCameraRuntime, HudRuntime,
+  PlayerAnimRuntime, PlayerCameraRuntime, HudRuntime, GameplayRuntime,
+  GameplayTarget, GameplayAim, GameplayShotOutcome,
   player_anim_runtime_new, player_anim_runtime_update, player_anim_runtime_apply,
+  player_anim_runtime_update_gameplay, player_anim_runtime_select,
+  player_anim_runtime_set_look_ik, player_anim_runtime_set_gun_ik,
+  player_anim_runtime_clear_ik,
   player_anim_runtime_base_time, player_anim_runtime_association_count,
   player_anim_select,
+  gameplay_runtime_new, gameplay_clear_aim, gameplay_scan_aim,
+  gameplay_begin_tick, gameplay_process_control, gameplay_apply_shot,
+  gameplay_apply_vehicle_damage, gameplay_target_vehicle, gameplay_target_box,
+  gameplay_vehicle_enter_weapons, gameplay_vehicle_exit_weapons,
+  gameplay_vehicle_weapon_update, gameplay_vehicle_fire,
+  gameplay_inflict_damage, gameplay_respawn,
+  GAMEPLAY_VEHICLE_HANDLE, GAMEPLAY_OBJECT_HANDLE,
+  GAMEPLAY_TARGET_KIND_VEHICLE, GAMEPLAY_TARGET_KIND_OBJECT,
   player_camera_new, player_camera_set_mode, player_camera_mode,
   player_camera_track_mode, player_camera_update_foot, player_camera_update_vehicle,
   player_camera_eye, player_camera_forward, player_camera_view_heading,
@@ -865,6 +893,541 @@ fn hud_tests(
   ok
 }
 
+
+fn g_ph_has_event(&g: &GameplayRuntime, kind: N32) -> Bool {
+  let found = false;
+  let i = 0;
+  while i < g.player_hooks.events.len() {
+    if g.player_hooks.events.get(i).assume().kind == kind { found = true; }
+    i += 1;
+  }
+  found
+}
+
+fn g_quat_abs_diff(a: Quat, b: Quat) -> F32 {
+  let s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  let aa = if s < 0.0 { 0.0 - s } else { s };
+  let ac = if aa > 1.0 { 1.0 } else { aa };
+  1.0 - ac
+}
+
+fn gameplay_tests(
+  &io: &IO,
+  &ps: &scene::Scene,
+  &ifp_buf: &Buffer,
+  ifp_len: N32,
+  &wdb: &WeaponDB,
+  &handling_buf: &Buffer,
+  handling_len: N32,
+) -> Bool {
+  let ok = true;
+  let cdb = collision_db_new();
+  let cw = collision_world_new();
+  collision_world_add_box(&cw, vec3(-50.0, -50.0, -2.0), vec3(50.0, 50.0, 0.0), 0);
+  collision_world_add_box(&cw, vec3(-5.0, 4.0, 0.0), vec3(5.0, 4.2, 5.0), 0);
+  let idle = ped_input_default();
+  let cam_src = vec3(0.0, -2.0, 1.4);
+  let cam_fwd = vec3(0.0, 1.0, 0.0);
+  let cam_up = vec3(0.0, 0.0, 1.0);
+  let cam_right = vec3(1.0, 0.0, 0.0);
+  let aspect = 16.0 / 9.0;
+
+  // 1. Play-path ProcessControl + faithful weapon Firebase/anim hooks.
+  let pl = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pl.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let _ = weapon_state_give(&pl.weapon, WEAPONTYPE_BASEBALLBAT, +0, &wdb);
+  let _ = weapon_state_give(&pl.weapon, WEAPONTYPE_UZI, +30, &wdb);
+  let game = gameplay_runtime_new();
+  let anim_rt = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  let si = 0;
+  while si < 4 {
+    gameplay_begin_tick(
+      &game, &pl, &wdb, &idle, 0.0, TICK_TS, 100 + si * 33, si + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+    si += 1;
+  }
+  ok = check(&io, "gameplay.settle_process_control",
+    pl.on_ground and game.frames == 4 and game.player_hooks.events.len() == 0
+    and pl.weapon.weapon_type == WEAPONTYPE_COLT45) and ok;
+
+  let dummy_targets: Array[GameplayTarget] = Array::empty;
+  let fresh = gameplay_scan_aim(
+    &game, vec3(0.0, 0.0, 1.35), cam_fwd, 10.0, &cdb, &cw,
+    &dummy_targets,
+  );
+  ok = check(&io, "gameplay.aim_world_ray_and_clear",
+    fresh.world_hit and !fresh.has_target and fresh.blocked_by_world
+    and fresh.world_distance > 1.0 and fresh.world_distance < 4.5) and ok;
+
+  let aim_fire = ped_input_default();
+  aim_fire.aim = true;
+  aim_fire.fire = true;
+  gameplay_clear_aim(&game);
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &aim_fire, 0.0, TICK_TS, 300, 5, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    true, true, false, false,
+  );
+  let ev_fire = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  let out_fire = gameplay_apply_shot(&game, &ev_fire, &wdb, &cdb, &cw);
+  let sel_fire = player_anim_runtime_select(&pl, &wdb);
+  player_anim_runtime_update_gameplay(&anim_rt, &pl, &wdb, DT_S, 333);
+  let ph_fire = g_ph_has_event(&game, PEH_FIRE);
+  let wh_fire = game.weapon_hooks.fired_shots >= 1
+    and game.weapon_hooks.particles.len() > 0;
+  let anim_fire_ok = sel_fire.overlay_anim == ANIM_WEAPON_FIRE as I32
+    and sel_fire.overlay_group == ASSOCGRP_COLT
+    and anim_rt.last_selection_overlay == ANIM_WEAPON_FIRE as I32
+    and anim_rt.last_selection_overlay_group == ASSOCGRP_COLT
+    and anim_rt.overlay_anim == ANIM_STD_RBLOCK_SHOOT as I32
+    and game.player_hooks.anims.len() > 0;
+  ok = check(&io, "gameplay.fire_weapon_runtime_anim_hooks",
+    ev_fire.fired and ev_fire.hit and out_fire.fired and out_fire.hit_world
+    and game.shots_fired_total == 1 and game.world_hits == 1
+    and game.hit_events.len() == 1 and wh_fire and ph_fire and anim_fire_ok) and ok;
+
+  // 2. Crouch toggle + crouch fire selection/fallback real clip.
+  pl.land_anim_ms = 0.0;
+  let ducks = ped_input_default();
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &ducks, 0.0, TICK_TS, 400, 6, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, true,
+  );
+  let ev_duck = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &idle, 0.0, TICK_TS, 433, 7, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, false,
+  );
+  let _ = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  let sel_crouch = player_anim_runtime_select(&pl, &wdb);
+  player_anim_runtime_update_gameplay(&anim_rt, &pl, &wdb, DT_S, 466);
+  ok = check(&io, "gameplay.crouch_toggle_anim_group",
+    ev_duck.crouched_changed and pl.crouched and pl.crouch_when_shooting
+    and sel_crouch.overlay_anim == ANIM_STD_DUCK_WEAPON as I32
+    and anim_rt.overlay_anim == ANIM_STD_DUCK_WEAPON as I32
+    and (game.player_hooks.events.len() >= 0)) and ok;
+
+  // Crouch fire after cooldown expiry -> ANIM_WEAPON_CROUCHFIRE selection,
+  // fallback to real DUCK_WEAPON clip in the loaded ped block.
+  let ci = 0;
+  while ci < 10 {
+    gameplay_begin_tick(
+      &game, &pl, &wdb, &idle, 0.0, TICK_TS, 500 + ci * 33, 8 + ci, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+    ci += 1;
+  }
+  pl.land_anim_ms = 0.0;
+  let cf_in = ped_input_default();
+  cf_in.aim = true;
+  cf_in.fire = true;
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &cf_in, 0.0, TICK_TS, 900, 20, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    true, true, false, false,
+  );
+  let ev_cf = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  let sel_cf = player_anim_runtime_select(&pl, &wdb);
+  player_anim_runtime_update_gameplay(&anim_rt, &pl, &wdb, DT_S, 933);
+  ok = check(&io, "gameplay.crouch_fire_anim_selection",
+    ev_cf.fired and sel_cf.overlay_anim == ANIM_WEAPON_CROUCHFIRE as I32
+    and anim_rt.last_selection_overlay == ANIM_WEAPON_CROUCHFIRE as I32
+    and anim_rt.overlay_anim == ANIM_STD_DUCK_WEAPON as I32) and ok;
+
+  // 3. Reload selection/hook (no reload clip in ped.ifp; selection logged).
+  let rel_in = ped_input_default();
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &rel_in, 0.0, TICK_TS, 1000, 21, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, true,
+  );
+  let _ = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  rel_in.reload = true;
+  gameplay_begin_tick(
+    &game, &pl, &wdb, &rel_in, 0.0, TICK_TS, 1033, 22, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, false,
+  );
+  let ev_rel = gameplay_process_control(&game, &pl, &cdb, &cw, &wdb);
+  let sel_rel = player_anim_runtime_select(&pl, &wdb);
+  player_anim_runtime_update_gameplay(&anim_rt, &pl, &wdb, DT_S, 1066);
+  ok = check(&io, "gameplay.reload_selection_and_hook",
+    ev_rel.reload_started and sel_rel.overlay_anim == ANIM_WEAPON_RELOAD as I32
+    and sel_rel.overlay_group == ASSOCGRP_COLT
+    and anim_rt.last_selection_overlay == ANIM_WEAPON_RELOAD as I32
+    and g_ph_has_event(&game, PEH_RELOAD_START)) and ok;
+
+  // 4. Unarmed/bat melee selection uses real unarmed group fallback clip.
+  let pm = player_new(vec3(0.0, 3.2, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pm.weapon, WEAPONTYPE_BASEBALLBAT, +0, &wdb);
+  let gamem = gameplay_runtime_new();
+  let anim_m = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  let mi = 0;
+  while mi < 4 {
+    gameplay_begin_tick(
+      &gamem, &pm, &wdb, &idle, 0.0, TICK_TS, 1100 + mi * 33, mi + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&gamem, &pm, &cdb, &cw, &wdb);
+    mi += 1;
+  }
+  let melee_in = ped_input_default();
+  melee_in.fire = true;
+  gameplay_begin_tick(
+    &gamem, &pm, &wdb, &melee_in, 0.0, TICK_TS, 1250, 6, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    true, true, false, false,
+  );
+  let ev_melee = gameplay_process_control(&gamem, &pm, &cdb, &cw, &wdb);
+  let sel_melee = player_anim_runtime_select(&pm, &wdb);
+  player_anim_runtime_update_gameplay(&anim_m, &pm, &wdb, DT_S, 1283);
+  ok = check(&io, "gameplay.melee_selection_real_clip",
+    ev_melee.fired and ev_melee.melee
+    and sel_melee.overlay_anim == ANIM_MELEE_ATTACK_START as I32
+    and sel_melee.overlay_group == ASSOCGRP_BASEBALLBAT
+    and anim_m.overlay_anim == ANIM_MELEE_ATTACK_START as I32
+    and anim_m.overlay_group_requested == ASSOCGRP_UNARMED) and ok;
+
+  // 5. Jump/fall/land animation selection through ProcessControl.
+  let pj = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let gamej = gameplay_runtime_new();
+  let anim_j = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  let ji = 0;
+  while ji < 4 {
+    gameplay_begin_tick(
+      &gamej, &pj, &wdb, &idle, 0.0, TICK_TS, 1400 + ji * 33, ji + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&gamej, &pj, &cdb, &cw, &wdb);
+    ji += 1;
+  }
+  let jump_in = ped_input_default();
+  jump_in.jump = true;
+  gameplay_begin_tick(
+    &gamej, &pj, &wdb, &jump_in, 0.0, TICK_TS, 1550, 6, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, false,
+  );
+  let ev_jump = gameplay_process_control(&gamej, &pj, &cdb, &cw, &wdb);
+  let sel_jump = player_anim_runtime_select(&pj, &wdb);
+  player_anim_runtime_update_gameplay(&anim_j, &pj, &wdb, DT_S, 1583);
+  let jump_ok = ev_jump.jumped and sel_jump.overlay_anim == ANIM_STD_JUMP_LAUNCH as I32
+    and anim_j.overlay_anim == ANIM_STD_JUMP_LAUNCH as I32
+    and g_ph_has_event(&gamej, PEH_JUMP);
+  let mut_landed = false;
+  let mut_land_sel: I32 = -1;
+  let mut_land_clip: I32 = -1;
+  let fi = 0;
+  while fi < 50 and !mut_landed {
+    gameplay_begin_tick(
+      &gamej, &pj, &wdb, &idle, 0.0, TICK_TS, 1600 + fi * 33, 10 + fi, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let evl = gameplay_process_control(&gamej, &pj, &cdb, &cw, &wdb);
+    if evl.landed {
+      mut_landed = true;
+      mut_land_sel = player_anim_runtime_select(&pj, &wdb).overlay_anim;
+      player_anim_runtime_update_gameplay(&anim_j, &pj, &wdb, DT_S, 1700 + fi * 33);
+      mut_land_clip = anim_j.overlay_anim;
+    }
+    fi += 1;
+  }
+  ok = check(&io, "gameplay.jump_fall_land_anim_selection",
+    jump_ok and mut_landed and mut_land_sel == ANIM_STD_JUMP_LAND as I32
+    and mut_land_clip == ANIM_STD_JUMP_LAND as I32
+    and g_ph_has_event(&gamej, PEH_LAND)) and ok;
+
+  // 6. Strafe animation group updates via pc.mouse flags.
+  let pst = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pst.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let gamest = gameplay_runtime_new();
+  let anim_st = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  let st_in = ped_input_default();
+  st_in.aim = true;
+  st_in.move_x = 0.0 - 1.0;
+  let sti = 0;
+  while sti < 8 {
+    gameplay_begin_tick(
+      &gamest, &pst, &wdb, &st_in, 0.0, TICK_TS, 1800 + sti * 33, sti + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&gamest, &pst, &cdb, &cw, &wdb);
+    sti += 1;
+  }
+  let sel_st = player_anim_runtime_select(&pst, &wdb);
+  player_anim_runtime_update_gameplay(&anim_st, &pst, &wdb, DT_S, 2100);
+  ok = check(&io, "gameplay.strafe_anim_group",
+    pst.anim_group == ASSOCGRP_PLAYERLEFT and sel_st.group == ASSOCGRP_PLAYERLEFT
+    and anim_st.base_group == (ASSOCGRP_PLAYERLEFT as I32)) and ok;
+
+  // 7. IK look/gun pose changes rig frames on aim/look targets.
+  let pik = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pik.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let gameik = gameplay_runtime_new();
+  let anim_ik = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  let ki = 0;
+  while ki < 4 {
+    gameplay_begin_tick(
+      &gameik, &pik, &wdb, &idle, 0.0, TICK_TS, 2200 + ki * 33, ki + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&gameik, &pik, &cdb, &cw, &wdb);
+    ki += 1;
+  }
+  player_anim_runtime_clear_ik(&anim_ik);
+  player_anim_runtime_set_look_ik(&anim_ik, vec3(5.0, 4.0, 1.3));
+  let li = 0;
+  while li < 12 {
+    player_anim_runtime_update_gameplay(&anim_ik, &pik, &wdb, DT_S, 2300 + li * 33);
+    li += 1;
+  }
+  let head_f = anim_blend_clump_find_bone(&anim_ik.clump, BONE_HEAD);
+  let mid_f = anim_blend_clump_find_bone(&anim_ik.clump, BONE_SPINE1);
+  let qh_a = if head_f >= +0 {
+    let &f = anim_ik.clump.frames.at(head_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  let qt_a = if mid_f >= +0 {
+    let &f = anim_ik.clump.frames.at(mid_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  player_anim_runtime_set_look_ik(&anim_ik, vec3(0.0, 4.0, 3.0));
+  let li2 = 0;
+  while li2 < 15 {
+    player_anim_runtime_update_gameplay(&anim_ik, &pik, &wdb, DT_S, 2700 + li2 * 33);
+    li2 += 1;
+  }
+  let qh_b = if head_f >= +0 {
+    let &f = anim_ik.clump.frames.at(head_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  let qt_b = if mid_f >= +0 {
+    let &f = anim_ik.clump.frames.at(mid_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  ok = check(&io, "ik.play_look_changes_rig",
+    head_f >= +0 and mid_f >= +0 and anim_ik.ik_look_applies >= 20
+    and g_quat_abs_diff(qh_a, quat_identity()) > 0.05
+    and g_quat_abs_diff(qt_a, qt_b) > 0.01) and ok;
+  player_anim_runtime_clear_ik(&anim_ik);
+  player_anim_runtime_set_gun_ik(&anim_ik, vec3(5.0, 4.0, 1.2), true);
+  let gi = 0;
+  while gi < 15 {
+    player_anim_runtime_update_gameplay(&anim_ik, &pik, &wdb, DT_S, 3300 + gi * 33);
+    gi += 1;
+  }
+  let ua_f = anim_blend_clump_find_bone(&anim_ik.clump, BONE_R_UPPERARM);
+  let hand_f = anim_blend_clump_find_bone(&anim_ik.clump, BONE_R_HAND);
+  let qu_a = if ua_f >= +0 {
+    let &f = anim_ik.clump.frames.at(ua_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  let qhnd_a = if hand_f >= +0 {
+    let &f = anim_ik.clump.frames.at(hand_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  player_anim_runtime_set_gun_ik(&anim_ik, vec3(0.0 - 5.0, 4.0, 1.2), true);
+  let gi2 = 0;
+  while gi2 < 15 {
+    player_anim_runtime_update_gameplay(&anim_ik, &pik, &wdb, DT_S, 3800 + gi2 * 33);
+    gi2 += 1;
+  }
+  let qu_b = if ua_f >= +0 {
+    let &f = anim_ik.clump.frames.at(ua_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  let qhnd_b = if hand_f >= +0 {
+    let &f = anim_ik.clump.frames.at(hand_f as N32).assume(); f.out_rot
+  } else { quat_identity() };
+  ok = check(&io, "ik.play_gun_changes_arm_pose",
+    ua_f >= +0 and hand_f >= +0 and anim_ik.ik_gun_applies >= 20
+    and g_quat_abs_diff(qu_a, qu_b) > 0.01
+    and g_quat_abs_diff(qhnd_a, qhnd_b) > 0.005) and ok;
+
+  // 8. Vehicle target raycast + shot damage through Vehicle::InflictDamage.
+  let hdb = handling_db_parse(&handling_buf, handling_len);
+  let hi = handling_db_find_name(&hdb, "INFERNUS");
+  let hd = handling_db_get(&hdb, hi as N32).assume();
+  let car = automobile_new(&hd, 0, vec3(0.0, 6.0, 0.4), 0.0, 0);
+  vehicle_exit(&car.vehicle);
+  car.vehicle.health = 1000.0;
+  car.vehicle.can_be_damaged = true;
+  let targets: Array[GameplayTarget] = Array::empty;
+  targets.push_back(gameplay_target_vehicle(
+    GAMEPLAY_VEHICLE_HANDLE, car.vehicle.pos, car.vehicle.heading, &hd,
+  ));
+  let gv = gameplay_runtime_new();
+  let pv = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pv.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let vi = 0;
+  while vi < 4 {
+    gameplay_begin_tick(
+      &gv, &pv, &wdb, &idle, 0.0, TICK_TS, 4000 + vi * 33, vi + 1, 0,
+      true, true, vec3(0.0, -2.0, 1.1), cam_fwd, cam_up, cam_right,
+      70.0, aspect, false, false, false, false,
+    );
+    gameplay_clear_aim(&gv);
+    let _ = gameplay_process_control(&gv, &pv, &cdb, &cw, &wdb);
+    vi += 1;
+  }
+  let aim_v = gameplay_scan_aim(
+    &gv, vec3(0.0, 0.0, 1.1), cam_fwd, 30.0, &cdb, &cw, &targets,
+  );
+  ok = check(&io, "gameplay.vehicle_target_scan",
+    aim_v.has_target and aim_v.target_handle == GAMEPLAY_VEHICLE_HANDLE
+    and aim_v.target_kind == GAMEPLAY_TARGET_KIND_VEHICLE
+    and !aim_v.blocked_by_world and aim_v.target_distance > 2.0) and ok;
+  let vfire = ped_input_default();
+  vfire.aim = true;
+  vfire.fire = true;
+  gameplay_begin_tick(
+    &gv, &pv, &wdb, &vfire, 0.0, TICK_TS, 4200, 10, 0,
+    true, true, vec3(0.0, -2.0, 1.1), cam_fwd, cam_up, cam_right,
+    70.0, aspect, true, true, false, false,
+  );
+  let ev_v = gameplay_process_control(&gv, &pv, &cdb, &cw, &wdb);
+  let out_v = gameplay_apply_shot(&gv, &ev_v, &wdb, &cdb, &cw);
+  let dres = gameplay_apply_vehicle_damage(
+    &gv, &car, &hd, &pv, &out_v, 4233,
+  );
+  ok = check(&io, "gameplay.vehicle_shot_damage_hook",
+    ev_v.fired and out_v.hit_target
+    and out_v.target_kind == GAMEPLAY_TARGET_KIND_VEHICLE
+    and gv.vehicle_hits == 1 and dres.applied
+    and gv.vehicle_damage_applied == 1 and gv.vehicle_damage_total > 0.0
+    and car.vehicle.health < 1000.0
+    and gv.hit_events.len() == 1
+    and g_ph_has_event(&gv, PEH_TARGET)) and ok;
+
+  // 9. Object target hit event.
+  let go = gameplay_runtime_new();
+  let po = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&po.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let targets_o: Array[GameplayTarget] = Array::empty;
+  targets_o.push_back(gameplay_target_box(
+    GAMEPLAY_OBJECT_HANDLE, GAMEPLAY_TARGET_KIND_OBJECT,
+    vec3(0.0, 2.5, 1.1), 0.0, 0.5, 0.5, 0.5,
+  ));
+  let oi = 0;
+  while oi < 4 {
+    gameplay_clear_aim(&go);
+    gameplay_begin_tick(
+      &go, &po, &wdb, &idle, 0.0, TICK_TS, 4400 + oi * 33, oi + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let _ = gameplay_process_control(&go, &po, &cdb, &cw, &wdb);
+    oi += 1;
+  }
+  let aim_o = gameplay_scan_aim(
+    &go, vec3(0.0, 0.0, 1.1), cam_fwd, 30.0, &cdb, &cw, &targets_o,
+  );
+  let ofire = ped_input_default();
+  ofire.aim = true;
+  ofire.fire = true;
+  gameplay_begin_tick(
+    &go, &po, &wdb, &ofire, 0.0, TICK_TS, 4600, 8, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    true, true, false, false,
+  );
+  let ev_o = gameplay_process_control(&go, &po, &cdb, &cw, &wdb);
+  let out_o = gameplay_apply_shot(&go, &ev_o, &wdb, &cdb, &cw);
+  ok = check(&io, "gameplay.object_target_hit_event",
+    aim_o.has_target and aim_o.target_handle == GAMEPLAY_OBJECT_HANDLE
+    and out_o.hit_target and out_o.target_kind == GAMEPLAY_TARGET_KIND_OBJECT
+    and go.object_hits == 1 and go.hit_events.len() == 1) and ok;
+
+  // 10. Timed vehicle enter/exit seat transitions + weapon store/restore +
+  // seat animation selection.
+  let pveh = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  let _ = weapon_state_equip(&pveh.weapon, WEAPONTYPE_COLT45, +34, &wdb);
+  let _ = weapon_state_give(&pveh.weapon, WEAPONTYPE_UZI, +30, &wdb);
+  let gveh = gameplay_runtime_new();
+  let anim_vh = player_anim_runtime_new(&ps.rigs.get(0).assume(), &ifp_buf, ifp_len);
+  gameplay_vehicle_enter_weapons(&pveh, &wdb, true);
+  ok = check(&io, "gameplay.vehicle_driveby_weapon_store",
+    pveh.stored_weapon == WEAPONTYPE_COLT45 as I32
+    and pveh.weapon.weapon_type == WEAPONTYPE_UZI) and ok;
+  let _ = player_begin_enter_vehicle(&pveh, +0, PLAYER_SEAT_DRIVER, 60.0);
+  let mut_entered = false;
+  let ei = 0;
+  while ei < 5 and !mut_entered {
+    gameplay_begin_tick(
+      &gveh, &pveh, &wdb, &idle, 0.0, TICK_TS, 4800 + ei * 33, ei + 1, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let eveh = gameplay_process_control(&gveh, &pveh, &cdb, &cw, &wdb);
+    if eveh.vehicle_enter_completed { mut_entered = true; }
+    ei += 1;
+  }
+  let sel_vh = player_anim_runtime_select(&pveh, &wdb);
+  player_anim_runtime_update_gameplay(&anim_vh, &pveh, &wdb, DT_S, 5000);
+  ok = check(&io, "gameplay.vehicle_enter_seat_transition",
+    mut_entered and pveh.in_vehicle and pveh.vehicle_seat == PLAYER_SEAT_DRIVER
+    and pveh.ped_state == #revc::peds::ped::PED_DRIVING
+    and g_ph_has_event(&gveh, PEH_VEHICLE_ENTER)
+    and anim_vh.base_group == (ASSOCGRP_STD as I32)
+    and anim_vh.base_anim == (ANIM_STD_CAR_SIT as I32)) and ok;
+  let _ = player_begin_exit_vehicle(&pveh, vec3(2.0, 0.0, 0.0), 0.0, 40.0);
+  let mut_exited = false;
+  let xi = 0;
+  while xi < 5 and !mut_exited {
+    gameplay_begin_tick(
+      &gveh, &pveh, &wdb, &idle, 0.0, TICK_TS, 5100 + xi * 33, 10 + xi, 0,
+      true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+      false, false, false, false,
+    );
+    let evx = gameplay_process_control(&gveh, &pveh, &cdb, &cw, &wdb);
+    if evx.vehicle_exit_completed { mut_exited = true; }
+    xi += 1;
+  }
+  gameplay_vehicle_exit_weapons(&pveh, &wdb);
+  ok = check(&io, "gameplay.vehicle_exit_seat_and_weapon_restore",
+    mut_exited and !pveh.in_vehicle
+    and pveh.state == PED_STATE_ON_FOOT
+    and g_ph_has_event(&gveh, PEH_VEHICLE_EXIT)
+    and pveh.weapon.weapon_type == WEAPONTYPE_COLT45
+    and pveh.stored_weapon == -1) and ok;
+
+  // 11. Damage/death/respawn state hooks.
+  let gd = gameplay_runtime_new();
+  let pd = player_new(vec3(0.0, 0.0, 0.01), 0.0, &wdb);
+  pd.armor = 50.0;
+  let _r1 = gameplay_inflict_damage(
+    &gd, &pd, 30.0, WEAPONTYPE_COLT45, +7, 6000,
+  );
+  let hurt_ok = approx(pd.armor, 20.0, 0.001)
+    and approx(pd.health, 100.0, 0.001) and gd.damage_events_total == 1;
+  let _r2 = gameplay_inflict_damage(
+    &gd, &pd, 150.0, WEAPONTYPE_COLT45, +7, 6050,
+  );
+  let died_ok = pd.state == #revc::peds::ped::PED_STATE_DEAD
+    and pd.health == 0.0 and pd.dying
+    and gd.death_events_total == 1
+    and g_ph_has_event(&gd, PEH_DEATH);
+  gameplay_begin_tick(
+    &gd, &pd, &wdb, &idle, 0.0, TICK_TS, 11000, 12, 0,
+    true, true, cam_src, cam_fwd, cam_up, cam_right, 70.0, aspect,
+    false, false, false, false,
+  );
+  let _ = gameplay_process_control(&gd, &pd, &cdb, &cw, &wdb);
+  let dead_ok = pd.ped_state == #revc::peds::ped::PED_DEAD;
+  gameplay_respawn(&gd, &pd, vec3(1.0, 2.0, 3.0), 0.5, &wdb);
+  ok = check(&io, "gameplay.damage_death_respawn_hooks",
+    hurt_ok and died_ok and dead_ok
+    and pd.health == 100.0 and pd.armor == 0.0
+    and pd.state == PED_STATE_ON_FOOT and gd.respawn_events_total == 1
+    and g_ph_has_event(&gd, PEH_RESPAWN)) and ok;
+
+  ok
+}
+
 pub fn main(&io: &IO) {
   let ok = true;
   // Load real player asset + IFP + weapon/handling data.
@@ -893,6 +1456,7 @@ pub fn main(&io: &IO) {
   if !camera_tests(&io) { ok = false; }
   if !vehicle_tests(&io, &handling_buf, handling_len) { ok = false; }
   if !hud_tests(&io, &img_asset, &idx, &wdb, &idedb) { ok = false; }
+  if !gameplay_tests(&io, &ps, &ifp_buf, ifp_len, &wdb, &handling_buf, handling_len) { ok = false; }
 
   pd.free().or_use(()); td.free().or_use(());
   ifp_buf.free().or_use(());

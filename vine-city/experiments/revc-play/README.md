@@ -127,12 +127,13 @@ Quick controls (also printed when the scene becomes ready):
 | `W`/`S` or Up/Down | accelerate / brake-reverse (vehicle), forward / back (on foot) |
 | `A`/`D` or Left/Right | steer (vehicle), strafe (on foot) |
 | Mouse move | orbit/look the chase/aim camera |
-| `F` or Enter | enter the Infernus when within 15 m, or exit when driving |
-| Left mouse | fire (on foot) |
+| `F` or Enter | timed seat enter/exit with the Infernus when within 15 m (timed entrance/exit animation, drive-by weapon store/restore) |
+| Left mouse | fire (on foot) or drive-by fire while in the Infernus |
 | Right mouse | aim (on foot; switches camera to aim mode) |
 | Shift | run (on foot) |
 | Space | handbrake (vehicle) / jump (on foot) |
 | `Q` / `E` | previous / next weapon |
+| `C` | toggle crouch (crouch-fire/crouch-reload animations) |
 | `R` | reload |
 | Escape | close window and quit |
 
@@ -166,7 +167,7 @@ cargo test --release -p hivm --lib
 
 ## Files
 
-- `play.vi` — interactive full-city free-roam scenario (capability input +
+- `play.vi` — interactive full-city free-roam scenario (R3 faithful `player_process_control` + `WeaponRuntime` via `GameplayRuntime`, timed vehicle seat transitions, weapon target/crosshair + collision/vehicle/object shot events, PedIK look/gun rig pose, damage/death/respawn hooks; capability input +
   display/surface present + native backend selector + quick-launch spawn
   argument parsing).
 - `spawn_presets.vi` — pure spawn preset table (`ocean-beach` default,

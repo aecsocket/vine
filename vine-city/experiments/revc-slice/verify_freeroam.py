@@ -33,6 +33,9 @@ CLEAR_RGB = (0x9F, 0xC5, 0xE8)
 # persistence, burst/sand wheel-ratio adjustments and wet-road/context hooks
 # deliberately changed the driven trajectory again (still 37.3m, 4 wheels
 # contact).  Previous values: 249653925, 3887357173, 1392906524.
+# Gameplay-player runtime migration (R3 PlayerControlContext/WeaponRuntime/IK)
+# intentionally preserved the deterministic freeroam trajectory/hash:
+# 850149922 unchanged.
 GOLDEN_FREEROAM_HASH = 850149922
 
 EXPECTED_LAYOUT = [
@@ -239,6 +242,32 @@ def check_runtime_wiring(r: Results, s: dict):
     r.check("runtime.freeroam_script_blips_empty_reference_consistent",
             "script_blips=0" in log,
             "default free-roam has no active script blips (no invented radar traces)")
+    r.check("runtime.gameplay_process_control_ik_weapon_wired",
+            all(tok in play for tok in (
+                "gameplay_runtime_new", "gameplay_begin_tick",
+                "gameplay_process_control", "gameplay_apply_shot",
+                "gameplay_scan_aim", "gameplay_apply_vehicle_damage",
+                "gameplay_vehicle_enter_weapons", "gameplay_vehicle_exit_weapons",
+                "gameplay_vehicle_fire", "gameplay_inflict_damage",
+                "gameplay_respawn", "player_anim_runtime_update_gameplay",
+                "player_anim_runtime_set_look_ik", "player_anim_runtime_set_gun_ik"))
+            and all(tok in freeroam for tok in (
+                "gameplay_runtime_new", "gameplay_begin_tick",
+                "gameplay_process_control", "gameplay_apply_shot",
+                "gameplay_scan_aim", "player_anim_runtime_update_gameplay",
+                "player_anim_runtime_set_look_ik",
+                "player_anim_runtime_set_gun_ik"))
+            and all(tok in bridge for tok in (
+                "player_process_control", "weapon_runtime_fire",
+                "ped_ik_apply_pose", "gameplay_apply_vehicle_damage",
+                "vehicle_inflict_damage", "player_inflict_damage",
+                "player_respawn", "gameplay_vehicle_enter_weapons",
+                "gameplay_vehicle_exit_weapons", "gameplay_raycast_target"))
+            and "freeroam_gameplay frames=216" in log
+            and "shots=4 world_hits=4" in log
+            and "ik_look=" in log and "ik_gun=" in log,
+            "play/freeroam use faithful PlayerControlContext ProcessControl + "
+            "WeaponRuntime + gameplay targets/IK hooks")
 
 def check_unit_logs(r: Results):
     for name, marker in UNIT_MARKERS:

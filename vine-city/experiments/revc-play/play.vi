@@ -22,11 +22,22 @@ use #librw::caps::present;
 use #play_input::{PlayInput, pad_from_input, ped_from_input};
 use #spawn_presets::{SpawnPreset, spawn_preset_default, spawn_preset_find};
 use #runtime_bridge::{
-  PlayerAnimRuntime, PlayerCameraRuntime, HudRuntime,
-  player_anim_runtime_new, player_anim_runtime_update, player_anim_runtime_apply,
+  PlayerAnimRuntime, PlayerCameraRuntime, HudRuntime, GameplayRuntime,
+  GameplayTarget,
+  player_anim_runtime_new, player_anim_runtime_apply,
+  player_anim_runtime_update_gameplay, player_anim_runtime_set_look_ik,
+  player_anim_runtime_set_gun_ik, player_anim_runtime_clear_ik,
   player_camera_new, player_camera_set_mode, player_camera_mode,
   player_camera_update_foot, player_camera_update_vehicle,
-  player_camera_view_heading, player_camera_render,
+  player_camera_view_heading, player_camera_eye, player_camera_forward,
+  player_camera_up, player_camera_fov, player_camera_render,
+  gameplay_runtime_new, gameplay_clear_aim, gameplay_scan_aim,
+  gameplay_begin_tick, gameplay_process_control, gameplay_apply_shot,
+  gameplay_apply_vehicle_damage, gameplay_target_vehicle,
+  gameplay_vehicle_enter_weapons, gameplay_vehicle_exit_weapons,
+  gameplay_vehicle_weapon_update, gameplay_vehicle_weapon_switch,
+  gameplay_vehicle_fire, gameplay_inflict_damage, gameplay_respawn,
+  GAMEPLAY_VEHICLE_HANDLE, GAMEPLAY_TARGET_KIND_VEHICLE,
   hud_runtime_new, hud_runtime_update, hud_runtime_load_weapon_icons,
   hud_runtime_set_player_z, hud_runtime_sync_owned_script_blips,
 };
@@ -613,6 +624,15 @@ fn play_main(&io: &IO) {
   let _ = #revc::weapons::weapon::weapon_state_equip(
     &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_COLT45, +68, &weapon_db,
   );
+  let _ = #revc::weapons::weapon::weapon_state_give(
+    &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_SHOTGUN, +20, &weapon_db,
+  );
+  let _ = #revc::weapons::weapon::weapon_state_give(
+    &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_BASEBALLBAT, +0, &weapon_db,
+  );
+  let _ = #revc::weapons::weapon::weapon_state_give(
+    &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_UZI, +50, &weapon_db,
+  );
   pl.armor = 50.0;
   let car = #revc::vehicles::automobile::automobile_new(
     &hd_inf, 0, #revc::math::vec3(spawn.car_pos.x, spawn.car_pos.y, cg + 0.6),
@@ -621,6 +641,7 @@ fn play_main(&io: &IO) {
   #revc::vehicles::automobile::vehicle_exit(&car.vehicle);
   let cam = player_camera_new(true);
   player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+  let game = gameplay_runtime_new();
 
   let opts = scene::default_render_options(width, height, scene::clear_rgba_from_rgb24(0x9FC5E8));
   let dev = #backend_select::new_backend(width, height);
@@ -636,13 +657,19 @@ fn play_main(&io: &IO) {
   // native frame uploads all streamed meshes/textures and can take several
   // seconds; doing it here means key presses made once the user sees
   // "play_ready" are not queued behind a long first render.
-  player_anim_runtime_update(&anim_rt, &pl, 0.0);
-  player_anim_runtime_apply(&anim_rt, &player_scene, 0);
   player_camera_update_foot(
     &cam, pl.pos, pl.heading, pl.aiming, false, &pad_state,
     0.0, 0.0, TICK_DELTA_MS / 50.0, 0,
     (width as F32) / (height as F32), &city.col_db, &cw,
   );
+  let cam_eye0 = player_camera_eye(&cam);
+  let cam_fwd0 = player_camera_forward(&cam);
+  let look_pt0 = #revc::math::vec3_add(
+    cam_eye0, #revc::math::vec3_scale(cam_fwd0, 10.0),
+  );
+  player_anim_runtime_set_look_ik(&anim_rt, look_pt0);
+  player_anim_runtime_update_gameplay(&anim_rt, &pl, &weapon_db, 0.0, 0);
+  player_anim_runtime_apply(&anim_rt, &player_scene, 0);
   hud_runtime_update(
     &hud_rt, &pl, &cam, &timer, &weapon_db, false,
     pl.pos.x, pl.pos.y, 0.0, pl.heading,
@@ -662,7 +689,7 @@ fn play_main(&io: &IO) {
   let running = first_res.3 == 0;
   io.println("play_first_frame pixels={first_res.0} tris={first_res.1} vis={first_res.2} status={first_res.3}");
   prog = loading::report_after(prog ^ first_res.3, loading::STAGE_READY, 1, 1);
-  io.println("play_ready preset={spawn.name} spawn=({spawn.player_pos.x},{spawn.player_pos.y},{pg}) W={width} H={height} controls=WASD/Arrows+Mouse, F/Enter=car,LMB=fire,RMB=aim,Shift=run,Space=handbrake/jump,Q/E=weapon,R=reload");
+  io.println("play_ready preset={spawn.name} spawn=({spawn.player_pos.x},{spawn.player_pos.y},{pg}) W={width} H={height} controls=WASD/Arrows+Mouse, F/Enter=car,LMB=fire/driveby,RMB=aim,Shift=run,Space=handbrake/jump,Q/E=weapon,R=reload,C=crouch");
   // Absorb events queued during city/asset loading and the startup frame,
   // then clear one-shot edges/deltas so prior key presses do not trigger
   // actions on the first interactive tick.
@@ -675,35 +702,46 @@ fn play_main(&io: &IO) {
     #revc::core::clock::clock_update(&clk, &timer, false);
     let ts = #revc::core::timer::timer_get_time_step(&timer);
     let dt_s = ts / 50.0;
+    let now_ms = #revc::core::timer::timer_get_time_ms(&timer);
+    let frame_counter = #revc::core::timer::timer_get_frame_counter(&timer);
     pin.poll(&keyboard, &mouse);
 
     let ps = pad_from_input(pin);
     #revc::core::pad::pad_advance_input(&pad_state, ps);
     let pinp = ped_from_input(pin);
 
+    // Timed seat enter/exit transitions (R3 PED_ENTER_CAR/PED_EXIT_CAR) with
+    // drive-by weapon store/restore on entry/exit.
     if pin.action() {
-      if !pl.in_vehicle {
+      if pl.state == #revc::peds::ped::PED_STATE_ON_FOOT {
         let ax = car.vehicle.pos.x - pl.pos.x;
         let ay = car.vehicle.pos.y - pl.pos.y;
         if ax * ax + ay * ay < 225.0 {
-          let _ = #revc::peds::player_ped::player_enter_vehicle(&pl, +0);
-          #revc::vehicles::automobile::vehicle_enter(&car.vehicle);
-          #revc::vehicles::vehicle::vehicle_set_status(&car.vehicle, #revc::entities::entity::STATUS_PLAYER);
-          player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_VEHICLE);
+          gameplay_vehicle_enter_weapons(&pl, &weapon_db, true);
+          let _ = #revc::peds::player_ped::player_begin_enter_vehicle(
+            &pl, +0, #revc::peds::player_ped::PLAYER_SEAT_DRIVER, 550.0,
+          );
         }
       } else {
-        let ch = car.vehicle.heading;
-        let rx = #revc::math::cos_f32(ch);
-        let ry = #revc::math::sin_f32(ch);
-        let ex = car.vehicle.pos.x - rx * 2.2;
-        let ey = car.vehicle.pos.y - ry * 2.2;
-        let eg = match #revc::collision::collision_world_ground_z(&city.col_db, &cw, ex, ey, car.vehicle.pos.z + 2.0, 30.0) {
-          Some(z) { z } None() { car.vehicle.pos.z }
-        };
-        let _ = #revc::peds::player_ped::player_exit_vehicle(&pl, #revc::math::vec3(ex, ey, eg), ch);
-        #revc::vehicles::automobile::vehicle_exit(&car.vehicle);
-        #revc::vehicles::vehicle::vehicle_set_status(&car.vehicle, #revc::entities::entity::STATUS_ABANDONED);
-        player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+        if pl.state == #revc::peds::ped::PED_STATE_IN_VEHICLE
+          or pl.in_vehicle
+        {
+          if pl.state != #revc::peds::player_ped::PED_STATE_EXIT_VEHICLE {
+            let ch = car.vehicle.heading;
+            let rx = #revc::math::cos_f32(ch);
+            let ry = #revc::math::sin_f32(ch);
+            let ex = car.vehicle.pos.x - rx * 2.2;
+            let ey = car.vehicle.pos.y - ry * 2.2;
+            let eg = match #revc::collision::collision_world_ground_z(
+              &city.col_db, &cw, ex, ey, car.vehicle.pos.z + 2.0, 30.0,
+            ) {
+              Some(z) { z } None() { car.vehicle.pos.z }
+            };
+            let _ = #revc::peds::player_ped::player_begin_exit_vehicle(
+              &pl, #revc::math::vec3(ex, ey, eg), ch, 450.0,
+            );
+          }
+        }
       }
     }
 
@@ -719,16 +757,120 @@ fn play_main(&io: &IO) {
       }
     }
 
+    let aspect = (width as F32) / (height as F32);
     let cam_heading = player_camera_view_heading(&cam);
-    let _ev = #revc::peds::player_ped::player_update_on_foot(
-      &pl, &pinp, cam_heading, &city.col_db, &cw, &weapon_db, ts,
+    let cam_eye = player_camera_eye(&cam);
+    let cam_fwd = player_camera_forward(&cam);
+    let cam_up = player_camera_up(&cam);
+    let cam_right = #revc::math::vec3_normalize(
+      #revc::math::vec3_cross(cam_fwd, cam_up),
     );
+
+    // Weapon target/crosshair scan against collision world + Infernus target.
+    let targets: Array[GameplayTarget] = Array::empty;
+    if !pl.in_vehicle {
+      targets.push_back(gameplay_target_vehicle(
+        GAMEPLAY_VEHICLE_HANDLE, car.vehicle.pos, car.vehicle.heading, &hd_inf,
+      ));
+    }
+    if !pl.in_vehicle and (pin.mouse_right or pin.mouse_left) {
+      let winfo = #revc::weapons::weapon_info::weapon_db_info(
+        &weapon_db, pl.weapon.weapon_type,
+      );
+      let range = if winfo.range > 0.0 { winfo.range } else { 50.0 };
+      let _aim = gameplay_scan_aim(
+        &game, cam_eye, cam_fwd, range, &city.col_db, &cw, &targets,
+      );
+    } else {
+      gameplay_clear_aim(&game);
+    }
+
+    gameplay_begin_tick(
+      &game, &pl, &weapon_db, &pinp, cam_heading, ts, now_ms,
+      frame_counter, 0, true, true, cam_eye, cam_fwd, cam_up, cam_right,
+      player_camera_fov(&cam), aspect, pin.mouse_left,
+      pin.mouse_left_edge, pin.mouse_right_edge, pin.crouch_edge(),
+    );
+    let ev = gameplay_process_control(
+      &game, &pl, &city.col_db, &cw, &weapon_db,
+    );
+
+    if ev.vehicle_enter_completed {
+      #revc::vehicles::automobile::vehicle_enter(&car.vehicle);
+      #revc::vehicles::vehicle::vehicle_set_status(
+        &car.vehicle, #revc::entities::entity::STATUS_PLAYER,
+      );
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_VEHICLE);
+    }
+    if ev.vehicle_exit_completed {
+      #revc::vehicles::automobile::vehicle_exit(&car.vehicle);
+      #revc::vehicles::vehicle::vehicle_set_status(
+        &car.vehicle, #revc::entities::entity::STATUS_ABANDONED,
+      );
+      gameplay_vehicle_exit_weapons(&pl, &weapon_db);
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+    }
+
+    let shot_out = gameplay_apply_shot(&game, &ev, &weapon_db, &city.col_db, &cw);
+    if shot_out.hit_target
+      and shot_out.target_kind == GAMEPLAY_TARGET_KIND_VEHICLE
+      and shot_out.target_handle == GAMEPLAY_VEHICLE_HANDLE
+    {
+      let _dres = gameplay_apply_vehicle_damage(
+        &game, &car, &hd_inf, &pl, &shot_out, now_ms,
+      );
+    }
+
+    // Fall damage + death/respawn hooks through R3 player damage gate.
+    if ev.landed and ev.landed_speed > 0.7 {
+      let fall_dmg = (ev.landed_speed - 0.7) * 80.0;
+      let _ = gameplay_inflict_damage(
+        &game, &pl, fall_dmg,
+        #revc::weapons::weapon_info::WEAPONTYPE_UNARMED, -1, now_ms,
+      );
+    }
+    if pl.state == #revc::peds::ped::PED_STATE_DEAD
+      and pl.ped_state == #revc::peds::ped::PED_DEAD
+      and now_ms > pl.death_time_ms + 6000
+    {
+      gameplay_respawn(
+        &game, &pl,
+        #revc::math::vec3(spawn.player_pos.x, spawn.player_pos.y, pg),
+        spawn.player_heading, &weapon_db,
+      );
+      let _ = #revc::weapons::weapon::weapon_state_equip(
+        &pl.weapon, #revc::weapons::weapon_info::WEAPONTYPE_COLT45, +68,
+        &weapon_db,
+      );
+      player_camera_set_mode(&cam, #revc::core::camera::CAM_MODE_ON_FOOT);
+    }
+
+    // In-vehicle drive-by weapons (weapon timers/switch/fire).
+    if pl.in_vehicle {
+      gameplay_vehicle_weapon_update(&game, &pl, &weapon_db, ts * 20.0);
+      if pin.q_edge or pin.e_edge {
+        let _ = gameplay_vehicle_weapon_switch(
+          &game, &pl, &weapon_db, pin.e_edge, pin.q_edge,
+        );
+      }
+      if pin.mouse_left
+        and pl.state != #revc::peds::player_ped::PED_STATE_EXIT_VEHICLE
+      {
+        let origin = #revc::math::vec3(
+          car.vehicle.pos.x, car.vehicle.pos.y, car.vehicle.pos.z + 0.9,
+        );
+        let _res = gameplay_vehicle_fire(
+          &game, &pl, &weapon_db, &city.col_db, &cw,
+          origin, cam_fwd, cam_eye, cam_fwd, cam_up, cam_right,
+          player_camera_fov(&cam), aspect, now_ms, +0,
+        );
+      }
+    }
+
     #revc::vehicles::automobile::automobile_process_control(
       &car, &hd_inf, &pad_state, &city.col_db, &cw, ts,
       pl.in_vehicle, true, false,
     );
-    let now_ms = #revc::core::timer::timer_get_time_ms(&timer);
-    let aspect = (width as F32) / (height as F32);
 
     if pl.in_vehicle {
       #revc::core::streaming::streaming_update(
@@ -750,14 +892,47 @@ fn play_main(&io: &IO) {
         &city.grid, &city.col_db, &cw, pl.pos.x, pl.pos.y, pl.pos.z,
       );
       player_camera_update_foot(
-        &cam, pl.pos, pl.heading, pl.aiming or pl.action == #revc::peds::ped::PED_ACTION_AIM,
+        &cam, pl.pos, pl.heading,
+        pl.aiming or pl.action == #revc::peds::ped::PED_ACTION_AIM,
         pl.move_speed > 0.005, &pad_state, pin.mouse_dx, pin.mouse_dy,
         dt_s, now_ms, aspect, &city.col_db, &cw,
       );
     }
 
+    // Ported animation runtime via faithful PlayerAnimSelection + PedIK.
     if !pl.in_vehicle {
-      player_anim_runtime_update(&anim_rt, &pl, dt_s);
+      let cam_eye2 = player_camera_eye(&cam);
+      let cam_fwd2 = player_camera_forward(&cam);
+      let look_pt = #revc::math::vec3_add(
+        cam_eye2, #revc::math::vec3_scale(cam_fwd2, 10.0),
+      );
+      player_anim_runtime_set_look_ik(&anim_rt, look_pt);
+      let armed = pl.weapon.weapon_type
+        != #revc::weapons::weapon_info::WEAPONTYPE_UNARMED;
+      let winfo2 = #revc::weapons::weapon_info::weapon_db_info(
+        &weapon_db, pl.weapon.weapon_type,
+      );
+      if armed and (pl.aiming
+        or pl.action == #revc::peds::ped::PED_ACTION_FIRE
+        or pl.action == #revc::peds::ped::PED_ACTION_AIM)
+      {
+        let gun_pt = if game.aim.has_target {
+          game.aim.target_point
+        } else {
+          #revc::math::vec3_add(
+            cam_eye2, #revc::math::vec3_scale(cam_fwd2, 10.0),
+          )
+        };
+        let arm = (winfo2.flags
+          & #revc::weapons::weapon_info::WEAPONFLAG_CANAIM_WITHARM) != 0;
+        player_anim_runtime_set_gun_ik(&anim_rt, gun_pt, arm);
+      } else {
+        player_anim_runtime_clear_ik(&anim_rt);
+        player_anim_runtime_set_look_ik(&anim_rt, look_pt);
+      }
+      player_anim_runtime_update_gameplay(
+        &anim_rt, &pl, &weapon_db, dt_s, now_ms,
+      );
       player_anim_runtime_apply(&anim_rt, &player_scene, 0);
     }
 
@@ -790,6 +965,7 @@ fn play_main(&io: &IO) {
     }
   }
 
+  io.println("play_gameplay frames={game.frames} aim_scans={game.aim_scans} shots={game.shots_fired_total} world_hits={game.world_hits} vehicle_hits={game.vehicle_hits} vehicle_damage={game.vehicle_damage_total} damage={game.damage_events_total} deaths={game.death_events_total} respawns={game.respawn_events_total} vehicle_fire={game.vehicle_fire_ticks} ik_look={anim_rt.ik_look_applies} ik_gun={anim_rt.ik_gun_applies} sel_changes={anim_rt.last_selection_count}");
   io.println("play_end ticks={tick} frames={frames} pos=({pl.pos.x},{pl.pos.y},{pl.pos.z}) car=({car.vehicle.pos.x},{car.vehicle.pos.y},{car.vehicle.pos.z}) in_vehicle={pl.in_vehicle} key_events={pin.key_events} mouse_events={pin.mouse_events} key_dropped={pin.key_dropped} mouse_dropped={pin.mouse_dropped} script_blips={hud_rt.script_blips_synced}");
   let _ = dev.backend_destroy();
   color.free().or_use(());
