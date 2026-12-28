@@ -1,0 +1,793 @@
+/// Gameplay integration tests: frontend -> Ocean Beach transition, mission
+/// runtime tick/hook output, active population/world sim with real VC data +
+/// model lookup, audio runtime state/mixer events, save/load live roundtrip
+/// and quick-launch bypass.
+///
+/// Run:
+///   ulimit -s 16384; ./target/release/hivm vine-city/experiments/revc-slice/tests_gameplay_integration.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib play_input=vine-city/experiments/revc-play/play_input.vi \
+///     --lib spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi \
+///     --lib gameplay_integration=vine-city/experiments/revc-play/gameplay_integration.vi \
+///     --lib world_sim=vine-city/experiments/revc-play/world_sim.vi \
+///     --lib audio_runtime=vine-city/experiments/revc-play/audio_runtime.vi \
+///     --lib save_runtime=vine-city/experiments/revc-play/save_runtime.vi --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #hivm::caps::Asset;
+use #kernel;
+use #provider::asset_source;
+use #librw::gta::img::ByteSource;
+use #play_input::PlayInput;
+use #spawn_presets::{spawn_preset_default, spawn_preset_ocean_beach};
+use #gameplay_integration::{
+  gi_frontend_boot_start_menu, gi_frontend_boot_quick_launch,
+  gi_frontend_step_play, gi_frontend_consume_launch, gi_frontend_launch_preset,
+  gi_frontend_apply_events, gi_frontend_wants_quit, gi_frontend_input_from_play,
+  gi_load_zon_owned, gi_mission_new, gi_mission_load_main, gi_mission_start,
+  gi_mission_sync_player, gi_mission_tick, gi_mission_apply_hud,
+  gi_mission_apply_audio, gi_mission_apply_state, gi_mission_retry_accept,
+  gi_mission_retry_reject, gi_mission_notify_wasted, gi_mission_state_name,
+  gi_populate_model_store_from_ide, gi_populate_ped_meta_from_ide,
+  gi_build_vehicle_models, gi_ide_model_name, gi_population_zone,
+};
+use #revc::core::frontend::{
+  FrontendManager, frontend_new, frontend_has_event, frontend_clear_events,
+  FRONTEND_EVT_START_NEW_GAME, FRONTEND_EVT_MENU_ACTIVATED,
+};
+use #revc::core::menu_screens::{
+  MENUPAGE_START_MENU, MENUPAGE_NEW_GAME, MENUPAGE_PAUSE_MENU,
+  MENUPAGE_OPTIONS, MENUPAGE_OUTRO,
+};
+use #revc::renderer::hud::{HudExtraState, hud_extra_default};
+use #revc::text::{Text, text_new, text_load_gxt};
+use #revc::core::zones::{
+  TheZones, ZoneInfo, zones_new, zones_create_zone, zones_post_zone_creation,
+  ZONE_DEFAULT, LEVEL_BEACH,
+};
+use #revc::math::{Vec3, vec3};
+use #revc::collision::{
+  CollisionDB, CollisionWorld, collision_db_new, collision_world_new,
+  collision_world_add_box,
+};
+use #revc::control::path_find::{
+  PathFindState, path_find_new, path_find_parse_paths_ipl,
+  path_find_prepare_path_data,
+};
+use #revc::peds::ped_type::{PedTypeTable, ped_type_table_new, ped_type_load_ped_data};
+use #revc::peds::gangs::{GangDB, gang_db_new, gang_db_initialise};
+use #revc::peds::population::{
+  PedModelMetaDB, ped_model_meta_db_new, population_load_ped_groups,
+};
+use #revc::modelinfo::model_info::ModelInfoStore;
+use #revc::vehicles::handling_mgr::{
+  HandlingDB, handling_db_parse, handling_db_get, handling_db_find_name,
+  HANDLING_INFERNUS,
+};
+use #revc::vehicles::automobile::{Automobile, automobile_new, vehicle_enter};
+use #revc::weapons::weapon_info::{WeaponDB, weapon_db_parse};
+use #revc::weapons::weapon_info::WEAPONTYPE_COLT45;
+use #revc::weapons::weapon::weapon_state_equip;
+use #revc::peds::player_ped::{PlayerPed, player_new};
+use #revc::core::player_info::{PlayerInfo, player_info_new};
+use #revc::core::stats::{Stats, stats_new};
+use #revc::renderer::radar::{
+  RadarState, radar_state_new, radar_blip_new, BLIP_COORD, RADAR_TRACE_RED,
+};
+use #revc::control::restart::{
+  Restart, restart_new, restart_add_hospital_point,
+};
+use #revc::core::streaming::{
+  CityStreamer, streaming_new, streaming_config_new,
+};
+use #revc::core::surface_table;
+use #revc::audio::audio_enums;
+use #revc::audio::audio_script_object::{
+  audio_script_object_new, audio_script_object_store_alloc,
+};
+use #revc::skel::crossplatform::{SystemTime, system_time_new};
+use #revc::save::{
+  SaveSimpleVars, save_simple_vars_new,
+  SLOT_OK, SLOT_EMPTY, SLOT_CORRUPTED, SAVESTATUS_SUCCESSFUL,
+};
+use #world_sim::{
+  WorldSim, WorldSimCtx, world_sim_config_new, world_sim_new, world_sim_ctx_new,
+  world_sim_update, world_sim_stats, world_sim_ped_snapshots,
+  world_sim_vehicle_snapshots, world_sim_snapshot_hash,
+  world_sim_ped_count, world_sim_vehicle_count,
+};
+use #revc::core::world::world_sector_index;
+use #audio_runtime::{
+  AudioRuntime, audio_runtime_new, audio_runtime_add_ped, audio_runtime_add_vehicle,
+  audio_runtime_update_player_from_ped, audio_runtime_update_vehicle_from_automobile,
+  audio_runtime_tick, audio_runtime_drain_commands, audio_runtime_mixer_state,
+  audio_runtime_stats_new, audio_runtime_engine_sample,
+  audio_runtime_engine_frequency, audio_runtime_pending_event_count,
+  audio_runtime_emit_ped_oneshot, audio_runtime_cycle_radio,
+  audio_runtime_set_radio_station, audio_runtime_queue_event,
+  audio_game_frame_new, audio_game_frame_set_camera,
+  audio_runtime_engine_emitting_volume,
+  audio_event_collision, audio_event_music_mode, audio_event_script_oneshot,
+  audio_runtime_initialised,
+};
+use #save_runtime::{
+  SaveRuntime, save_runtime_new, save_runtime_capture_simple,
+  save_runtime_capture_player_info, save_runtime_capture_ped,
+  save_runtime_capture_vehicle, save_runtime_capture_streaming,
+  save_runtime_capture_stats, save_runtime_capture_zones,
+  save_runtime_capture_radar, save_runtime_capture_restart,
+  save_runtime_capture_audio, save_runtime_save_slot, save_runtime_load_slot,
+  save_runtime_slot_status, save_runtime_slot_len, save_runtime_last_checksum,
+  save_runtime_last_bytes, save_runtime_extract_slot, save_runtime_import_slot,
+  save_runtime_parse_buffer, save_runtime_apply_simple,
+  save_runtime_apply_player_info, save_runtime_apply_ped,
+  save_runtime_apply_vehicle, save_runtime_apply_streaming,
+  save_runtime_apply_stats, save_runtime_apply_zones,
+  save_runtime_apply_radar, save_runtime_apply_restart,
+  save_runtime_apply_audio_objects, save_runtime_save_count,
+  save_runtime_load_count, save_runtime_streaming_focus,
+};
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("GI_TEST {name} ok=true"); true }
+  else { io.println("GI_TEST {name} ok=false"); false }
+}
+
+fn asset_byte_len(&a: &Asset) -> N32 {
+  match a.len() { Ok(v) { v } Err(_) { 0 } }
+}
+
+fn read_game_asset(&io: &IO, path: String) -> (Buffer, N32) {
+  let a = kernel::open_asset(&io, path);
+  let len = asset_byte_len(&a);
+  let buf = #librw::gta::img::source_read_all(&a, 0, len).assume();
+  a.release();
+  (buf, len)
+}
+
+fn frontend_press(
+  &m: &FrontendManager, which: N32, t_in: N32,
+) -> N32 {
+  let t = t_in;
+  // settle screen fade before delivering the next input edge
+  let guard: N32 = 0;
+  while m.menu_active and m.menu_fade_alpha != 255 and guard < 40 {
+    t += 40;
+    let nopin = PlayInput::new();
+    gi_frontend_step_play(&m, &nopin, t);
+    guard += 1;
+  }
+  frontend_clear_events(&m);
+  let pin = PlayInput::new();
+  if which == 1 { pin.down_edge = true; }
+  else { if which == 2 { pin.enter_edge = true; }
+  else { if which == 3 { pin.escape_edge = true; }
+  else { if which == 4 { pin.enter_up_edge = true; }
+  else { if which == 5 { pin.up_edge = true; } } } } }
+  t += 40;
+  gi_frontend_step_play(&m, &pin, t);
+  // one neutral frame arms allow_navigation
+  t += 40;
+  let nopin = PlayInput::new();
+  gi_frontend_step_play(&m, &nopin, t);
+  t
+}
+
+fn test_frontend_transition(&io: &IO) -> Bool {
+  let ok = true;
+  let m = frontend_new();
+  gi_frontend_boot_start_menu(&m, 1000);
+  let t: N32 = 1000;
+  let mut_t = t;
+  let guard: N32 = 0;
+  while (m.menu_fade_alpha != 255 or !m.allow_navigation) and guard < 60 {
+    mut_t += 40;
+    let nopin = PlayInput::new();
+    gi_frontend_step_play(&m, &nopin, mut_t);
+  }
+  ok = check(&io, "frontend.boot_start_menu",
+    m.menu_active and m.curr_screen == MENUPAGE_START_MENU
+    and m.menu_fade_alpha == 255 and m.allow_navigation) and ok;
+  // Real controller/input snapshot conversion preserves edges.
+  let epin = PlayInput::new();
+  epin.enter_edge = true;
+  epin.mouse_left_edge = true;
+  let finp = gi_frontend_input_from_play(epin);
+  ok = check(&io, "frontend.input_snapshot_map",
+    finp.enter_just_down and finp.cross_just_down and finp.mouse_left_just_down) and ok;
+  // Start menu row 0 New Game -> New Game reload screen.
+  mut_t = frontend_press(&m, 2, mut_t);
+  ok = check(&io, "frontend.new_game_screen",
+    m.curr_screen == MENUPAGE_NEW_GAME) and ok;
+  // New Game row 0 -> DoSettingsBeforeStartingAGame -> START_NEW_GAME.
+  mut_t = frontend_press(&m, 2, mut_t);
+  let ev_started = frontend_has_event(&m, FRONTEND_EVT_START_NEW_GAME);
+  let want = m.want_to_restart and !m.menu_active;
+  let launched = gi_frontend_consume_launch(&m);
+  let preset = gi_frontend_launch_preset(&m);
+  ok = check(&io, "frontend.new_game_launch_ocean_beach",
+    ev_started and want and launched and !m.game_not_loaded
+    and preset.name == "ocean-beach"
+    and preset.player_pos.x == 485.0 and preset.player_pos.y == -115.0
+    and preset.car_pos.x == 485.0 and preset.car_pos.y == -110.0) and ok;
+
+  // Quick-launch bypass skips menu and yields the same Ocean Beach preset.
+  let ql = frontend_new();
+  gi_frontend_boot_quick_launch(&ql);
+  let qpreset = gi_frontend_launch_preset(&ql);
+  ok = check(&io, "quick_launch.bypass",
+    !ql.game_not_loaded and !ql.menu_active
+    and qpreset.name == "ocean-beach"
+    and qpreset.player_pos.x == 485.0 and qpreset.player_pos.y == -115.0) and ok;
+
+  // Pause menu open via real Escape edge, navigate options, quit -> OUTRO.
+  let qpin = PlayInput::new();
+  qpin.escape_edge = true;
+  let mut_tp: N32 = 5000;
+  gi_frontend_step_play(&ql, &qpin, mut_tp);
+  let pguard: N32 = 0;
+  while (ql.menu_fade_alpha != 255 or !ql.allow_navigation) and pguard < 60 {
+    mut_tp += 40;
+    let nopin = PlayInput::new();
+    gi_frontend_step_play(&ql, &nopin, mut_tp);
+  }
+  let paused = ql.menu_active and ql.curr_screen == MENUPAGE_PAUSE_MENU;
+  // Navigate pause rows: Resume(0) -> New Game(1) -> Map(2)... Exit(6).
+  mut_tp += 40;
+  let dpin = PlayInput::new();
+  dpin.down_edge = true;
+  gi_frontend_step_play(&ql, &dpin, mut_tp);
+  let row1 = ql.curr_option;
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  let row6 = ql.curr_option;
+  mut_tp = frontend_press(&ql, 2, mut_tp);
+  // EXIT confirm: leading label skipped to NO row1; down -> YES row2.
+  mut_tp = frontend_press(&ql, 1, mut_tp);
+  mut_tp = frontend_press(&ql, 2, mut_tp);
+  let outro = gi_frontend_wants_quit(&ql) and ql.curr_screen == MENUPAGE_OUTRO;
+  ok = check(&io, "frontend.pause_options_quit",
+    paused and row1 == 1 and row6 == 6 and outro) and ok;
+
+  // Frontend events -> audio queue mapping.
+  let audio_rt = audio_runtime_new();
+  if audio_runtime_initialised(&audio_rt) {
+    let pm = frontend_new();
+    gi_frontend_boot_quick_launch(&pm);
+    let ep = PlayInput::new();
+    ep.escape_edge = true;
+    gi_frontend_step_play(&pm, &ep, 9000);
+    let consumed = gi_frontend_apply_events(&pm, &audio_rt);
+    let queued = audio_runtime_pending_event_count(&audio_rt);
+    ok = check(&io, "frontend.events_to_audio",
+      consumed > 0 and queued > 0 and pm.events.len() == 0) and ok;
+  }
+  ok
+}
+
+fn test_mission_integration(&io: &IO) -> Bool {
+  let mut_ok = true;
+  let mi = gi_mission_new();
+  let loaded = false;
+  match Buffer::from_file("vine-city/references/gtavc/data/main.scm") {
+    Err(_) { if !check(&io, "mission.load_main", false) { mut_ok = false; } }
+    Ok(scm) {
+      let len = scm.byte_len();
+      loaded = gi_mission_load_main(&mi, &scm, len);
+      scm.free().or_use(());
+    }
+  }
+  if loaded {
+    let zi = 0;
+    let zm = 0;
+    let zn = 0;
+    match Buffer::from_file("vine-city/references/gtavc/data/info.zon") {
+      Ok(b) { let zl = b.byte_len(); zi = #gameplay_integration::gi_load_zon_owned(&mi.runtime, b, zl); }
+      Err(_) { }
+    }
+    match Buffer::from_file("vine-city/references/gtavc/data/map.zon") {
+      Ok(b) { let zl = b.byte_len(); zm = #gameplay_integration::gi_load_zon_owned(&mi.runtime, b, zl); }
+      Err(_) { }
+    }
+    match Buffer::from_file("vine-city/references/gtavc/data/navig.zon") {
+      Ok(b) { let zl = b.byte_len(); zn = #gameplay_integration::gi_load_zon_owned(&mi.runtime, b, zl); }
+      Err(_) { }
+    }
+    #gameplay_integration::gi_finish_zones(&mi.runtime);
+    if !check(&io, "mission.load_zones", zi > 100 and zm > 20 and zn > 5) { mut_ok = false; }
+    let started = gi_mission_start(&mi, true);
+    if !check(&io, "mission.start_main_scm",
+      started and mi.mr.main_slot >= +0 and mi.runtime.mission_retry_stage == 0) { mut_ok = false; }
+
+    let text = text_new();
+    match Buffer::from_file("vine-city/references/gtavc/TEXT/american.gxt") {
+      Ok(tb) {
+        let tl = tb.byte_len();
+        let _ = text_load_gxt(&text, &tb, tl);
+        tb.free().or_use(());
+      }
+      Err(_) { }
+    }
+    let extra = hud_extra_default();
+    let audio_rt = audio_runtime_new();
+    let pi = player_info_new();
+    pi.money = +12345;
+    let mut_t: N32 = 0;
+    let ticks: N32 = 8;
+    let i: N32 = 0;
+    while i < ticks {
+      gi_mission_sync_player(
+        &mi, 485.0, -115.0, 9.53, 0.0, 100.0, 50.0, pi.money, 0, false,
+      );
+      gi_mission_tick(&mi, mut_t, 16.0);
+      let _ = gi_mission_apply_hud(&mi, &extra, &text);
+      let _ = gi_mission_apply_audio(&mi, &audio_rt);
+      let _ = gi_mission_apply_state(&mi, &pi);
+      mut_t += 16;
+      i += 1;
+    }
+    let unsupported = mi.mr.unsupported_count;
+    let active_scripts = mi.engine.active.len();
+    if !check(&io, "mission.real_main_ticks_hooks",
+      mi.started and mi.ticks == ticks and unsupported == 0
+      and active_scripts > 1 and mi.mr.mission_name.len() > 0
+      and mi.mr.mission_index >= +0
+      and (mi.hooks_text > 0 or mi.mr.fade_hooks.len() > 0)
+      and mi.mr.fade_hooks.len() > 0
+      and mi.mr.hud_hooks.len() > 0
+      and mi.hooks_events > 0) { mut_ok = false; }
+    if !check(&io, "mission.hooks_state_summary",
+      mi.last_event_kind >= 0 and mi.hooks_player >= 0
+      and (gi_mission_state_name(&mi) == "running"
+        or gi_mission_state_name(&mi) == "terminated")) { mut_ok = false; }
+    let pre = mi.retry_accepted + mi.retry_rejected;
+    let acc = gi_mission_retry_accept(&mi);
+    let rej = gi_mission_retry_reject(&mi);
+    if !check(&io, "mission.retry_hooks_guarded",
+      !acc and !rej and (mi.retry_accepted + mi.retry_rejected) == pre) { mut_ok = false; }
+    gi_mission_notify_wasted(&mi, mut_t);
+    if !check(&io, "mission.wasted_notify",
+      mi.mr.restart_active and mi.mr.restart_reason == 1
+      and mi.wasted_notified == 1) { mut_ok = false; }
+    let snap_summary = "ticks=" ++ (mi.ticks as String)
+      ++ " active=" ++ (active_scripts as String)
+      ++ " unsupported=" ++ (unsupported as String)
+      ++ " state=" ++ gi_mission_state_name(&mi)
+      ++ " index=" ++ (mi.mr.mission_index as String)
+      ++ " name=" ++ mi.mr.mission_name
+      ++ " text=" ++ (mi.mr.text_hooks.len() as String)
+      ++ " help=" ++ (mi.mr.help_hooks.len() as String)
+      ++ " audio=" ++ (mi.mr.audio_hooks.len() as String)
+      ++ " fade=" ++ (mi.mr.fade_hooks.len() as String)
+      ++ " hud=" ++ (mi.mr.hud_hooks.len() as String)
+      ++ " events=" ++ (mi.mr.events.len() as String);
+    io.println("GI_TEST mission_summary {snap_summary}");
+    let _ = (audio_rt, pi);
+    let _ = mi;
+  }
+  mut_ok
+}
+
+fn add_streamed_around(&sectors: &Array[I32], x: F32, y: F32) {
+  let cx = world_sector_index(x, y);
+  let gx = cx % +80;
+  let gy = cx / +80;
+  let dx: I32 = -3;
+  while dx <= +3 {
+    let dy: I32 = -3;
+    while dy <= +3 {
+      let sx = gx + dx;
+      let sy = gy + dy;
+      if sx >= +0 and sx < +80 and sy >= +0 and sy < +80 {
+        sectors.push_back(sy * +80 + sx);
+      }
+      dy += +1;
+    }
+    dx += +1;
+  }
+}
+
+fn run_ws_ticks(
+  &sim: &WorldSim, &ctx: &WorldSimCtx, &pf: &PathFindState,
+  &types: &PedTypeTable, &gangs: &GangDB, &meta: &PedModelMetaDB,
+  &weapons: &WeaponDB, &hdb: &HandlingDB, &cdb: &CollisionDB,
+  &cw: &CollisionWorld, &models: &Array[#world_sim::WorldSimVehicleModel],
+  &sectors: &Array[I32], &carflags: &Array[Bool], n: N32,
+) {
+  let t: N32 = 0;
+  while t < n {
+    ctx.frame_counter += 1;
+    ctx.time_ms += 33;
+    world_sim_update(
+      &sim, &ctx, &pf, &types, &gangs, &meta, &weapons, &hdb, &cdb, &cw,
+      &models, &sectors, &carflags,
+    );
+    t += 1;
+  }
+}
+
+fn test_population_integration(&io: &IO) -> Bool {
+  let ok = true;
+  let (ide_buf, ide_len) = read_game_asset(&io, "data/default.ide");
+  let (ped_buf, ped_len) = read_game_asset(&io, "data/ped.dat");
+  let (pedgrp_buf, pedgrp_len) = read_game_asset(&io, "data/pedgrp.dat");
+  let (weapon_buf, weapon_len) = read_game_asset(&io, "data/weapon.dat");
+  let (h_buf, h_len) = read_game_asset(&io, "data/handling.cfg");
+  let (paths_buf, paths_len) = read_game_asset(&io, "data/maps/paths.ipl");
+  let ide = #librw::gta::ide::ide_db_new();
+  match #librw::gta::ide::parse_ide(&ide_buf, ide_len, &ide) { Ok(_) { } Err(_) { } }
+  let types = ped_type_table_new();
+  ped_type_load_ped_data(&types, &ped_buf, ped_len);
+  let weapons = weapon_db_parse(&weapon_buf, weapon_len);
+  let hdb = handling_db_parse(&h_buf, h_len);
+  let gangs = gang_db_new();
+  gang_db_initialise(&gangs);
+  let store = #revc::modelinfo::model_info::model_info_store_new();
+  let (nv, np) = gi_populate_model_store_from_ide(&store, &ide, &hdb);
+  let meta = ped_model_meta_db_new();
+  let nm = gi_populate_ped_meta_from_ide(&meta, &ide);
+  let models = gi_build_vehicle_models(&store, &ide, &hdb);
+  let pf = path_find_new();
+  let parsed = path_find_parse_paths_ipl(&pf, &paths_buf, paths_len);
+  path_find_prepare_path_data(&pf);
+  ide_buf.free().or_use(());
+  ped_buf.free().or_use(());
+  weapon_buf.free().or_use(());
+  h_buf.free().or_use(());
+  paths_buf.free().or_use(());
+  ok = check(&io, "population.real_ide_paths_models",
+    nv > 100 and np > 20 and nm > 20 and models.len() > 100
+    and parsed > +20000 and pf.num_path_nodes > +5000) and ok;
+
+  let cfg = world_sim_config_new(21, 4, 3, 8, 6);
+  cfg.pop.spawn_peds_enabled = true;
+  cfg.pop.spawn_traffic_enabled = true;
+  cfg.pop.spawn_parked_enabled = false;
+  cfg.pop.max_peds_per_tick = 4;
+  cfg.pop.max_random_cars = 10;
+  let sim = world_sim_new(&cfg);
+  population_load_ped_groups(&sim.population.pop, &pedgrp_buf, pedgrp_len, &store);
+  pedgrp_buf.free().or_use(());
+  let cdb = collision_db_new();
+  let cw = collision_world_new();
+  collision_world_add_box(&cw, vec3(-2000.0, -2000.0, 0.0), vec3(2000.0, 2000.0, 9.5), 0);
+  let ctx = world_sim_ctx_new();
+  ctx.zone = gi_population_zone();
+  ctx.player.pos = vec3(485.0, -115.0, 10.2);
+  ctx.player.heading = 0.0;
+  ctx.camera_pos = vec3(485.0, -122.0, 12.0);
+  ctx.camera_forward = vec3(0.0, 1.0, 0.0);
+  ctx.camera_front_x = 0.0;
+  ctx.camera_front_y = 1.0;
+  ctx.time_ms = 10000;
+  ctx.traffic_level = 1.0;
+  ctx.ped_level = 1.0;
+  ctx.road_density = 1.0;
+  ctx.car_number_multiplier = 1.0;
+  ctx.ped_number_multiplier = 1.0;
+  let sectors: Array[I32] = Array::empty;
+  add_streamed_around(&sectors, 485.0, -115.0);
+  let carflags: Array[Bool] = Array::new(300, true);
+  run_ws_ticks(
+    &sim, &ctx, &pf, &types, &gangs, &meta, &weapons, &hdb, &cdb, &cw,
+    &models, &sectors, &carflags, 24,
+  );
+  let st = world_sim_stats(&sim);
+  let psnaps = world_sim_ped_snapshots(&sim);
+  let vsnaps = world_sim_vehicle_snapshots(&sim);
+  let pcount = world_sim_ped_count(&sim);
+  let vcount = world_sim_vehicle_count(&sim);
+  let h1 = world_sim_snapshot_hash(&sim);
+  let mut_names_ok = psnaps.len() > 0 and vsnaps.len() > 0;
+  let pi: N32 = 0;
+  while pi < psnaps.len() {
+    let s = psnaps.get(pi).assume();
+    if gi_ide_model_name(&ide, s.model_index).len() == 0 { mut_names_ok = false; }
+    pi += 1;
+  }
+  let vi: N32 = 0;
+  while vi < vsnaps.len() {
+    let s = vsnaps.get(vi).assume();
+    if gi_ide_model_name(&ide, s.model_index).len() == 0 { mut_names_ok = false; }
+    vi += 1;
+  }
+  ok = check(&io, "population.spawn_update_model_lookup",
+    (st.peds_spawned >= 1 or st.vehicles_spawned >= 1)
+    and pcount <= 4 and vcount <= 6
+    and (psnaps.len() + vsnaps.len()) >= 1
+    and mut_names_ok
+    and st.ticks > 0 and ctx.frame_counter >= 24) and ok;
+  // Deterministic second world with same seed/ticks yields the same hash.
+  let sim2 = world_sim_new(&cfg);
+  let gcopy = 0;
+  while gcopy < sim.population.pop.ped_groups.len() {
+    let pg = sim.population.pop.ped_groups.get(gcopy).assume();
+    let models_copy: Array[I32] = Array::empty;
+    let mi_c = 0;
+    while mi_c < pg.models.len() {
+      models_copy.push_back(pg.models.get(mi_c).assume());
+      mi_c += 1;
+    }
+    let wg = sim2.population.pop.ped_groups.get(gcopy).assume();
+    let mi_w = 0;
+    while mi_w < models_copy.len() {
+      wg.models.at(mi_w).assume().* = models_copy.get(mi_w).assume();
+      mi_w += 1;
+    }
+    sim2.population.pop.ped_groups.at(gcopy).assume().* = wg;
+    gcopy += 1;
+  }
+  let ctx2 = world_sim_ctx_new();
+  ctx2.zone = gi_population_zone();
+  ctx2.player.pos = vec3(485.0, -115.0, 10.2);
+  ctx2.camera_pos = vec3(485.0, -122.0, 12.0);
+  ctx2.camera_forward = vec3(0.0, 1.0, 0.0);
+  ctx2.camera_front_x = 0.0;
+  ctx2.camera_front_y = 1.0;
+  ctx2.time_ms = 10000;
+  run_ws_ticks(
+    &sim2, &ctx2, &pf, &types, &gangs, &meta, &weapons, &hdb, &cdb, &cw,
+    &models, &sectors, &carflags, 24,
+  );
+  let h2 = world_sim_snapshot_hash(&sim2);
+  let st2 = world_sim_stats(&sim2);
+  ok = check(&io, "population.deterministic_snapshot",
+    h1 != 0 and h1 == h2 and st2.peds_active == st.peds_active
+    and st2.vehicles_active == st.vehicles_active) and ok;
+  io.println("GI_TEST population_summary model_store=({nv},{np}) meta={nm} models={models.len()} path_nodes={pf.num_path_nodes} peds_spawned={st.peds_spawned} peds_active={st.peds_active} vehicles_spawned={st.vehicles_spawned} vehicles_active={st.vehicles_active} pcount={pcount} vcount={vcount} hash={h1} hash2={h2}");
+  ok
+}
+
+fn test_audio_integration(&io: &IO) -> Bool {
+  let ok = true;
+  let h_buf = Buffer::from_file("vine-city/references/gtavc/data/handling.cfg").assume();
+  let w_buf = Buffer::from_file("vine-city/references/gtavc/data/weapon.dat").assume();
+  let h_len = h_buf.byte_len();
+  let w_len = w_buf.byte_len();
+  let hdb = handling_db_parse(&h_buf, h_len);
+  let weapons = weapon_db_parse(&w_buf, w_len);
+  h_buf.free().or_use(());
+  w_buf.free().or_use(());
+  let art = audio_runtime_new();
+  ok = check(&io, "audio.runtime_init", audio_runtime_initialised(&art)) and ok;
+  let ped = player_new(vec3(485.0, -115.0, 9.5), 0.0, &weapons);
+  let _ = weapon_state_equip(&ped.weapon, WEAPONTYPE_COLT45, +68, &weapons);
+  let hd = handling_db_get(&hdb, HANDLING_INFERNUS as N32).assume();
+  let car = automobile_new(&hd, 141, vec3(485.0, -110.0, 10.1), 0.0, 0);
+  vehicle_enter(&car.vehicle);
+  car.vehicle.engine_on = true;
+  car.vehicle.driver = +0;
+  let pe = audio_runtime_add_ped(&art, +0, true);
+  let ve = audio_runtime_add_vehicle(&art, +100, 141);
+  let _ = audio_runtime_update_player_from_ped(
+    &art, +0, &ped, surface_table::SURFACE_DEFAULT,
+  );
+  let _ = audio_runtime_update_vehicle_from_automobile(
+    &art, +100, &car, &hd, true, false,
+  );
+  let frame = audio_game_frame_new();
+  frame.user_paused = false;
+  frame.player_present = true;
+  frame.player_in_vehicle = true;
+  frame.player_ped_present = true;
+  frame.player_vehicle_present = true;
+  frame.player_vehicle_model = 141;
+  frame.player_vehicle_radio_station = 0;
+  frame.wanted_level = 2;
+  frame.at_beach_for_audio = true;
+  frame.time_ms = 1000;
+  audio_game_frame_set_camera(&frame, vec3(485.0, -120.0, 12.0), 0.0);
+  // Explicit gameplay events: weapon/script one-shot, collision, radio cycle,
+  // radio station, police/crime music mode.
+  audio_runtime_emit_ped_oneshot(&art, +0, 1, 1.0);
+  audio_runtime_queue_event(&art, audio_event_script_oneshot(5, vec3(486.0, -114.0, 9.5)));
+  audio_runtime_queue_event(&art, audio_event_collision(
+    +100, false, vec3(485.0, -110.0, 10.5),
+    -1, true, vec3(486.0, -110.0, 10.0),
+    surface_table::SURFACE_DEFAULT, surface_table::SURFACE_DEFAULT, 0.5, 0.25,
+  ));
+  audio_runtime_cycle_radio(&art, +1);
+  audio_runtime_set_radio_station(&art, 2, +0);
+  audio_runtime_queue_event(&art, audio_event_music_mode(audio_enums::MUSICMODE_GAME));
+  let mut_ms: N32 = 1000;
+  let mut_cmds: N32 = 0;
+  let mut_ticks: N32 = 0;
+  while mut_ticks < 12 {
+    frame.time_ms = mut_ms;
+    frame.time_ms_pause = mut_ms;
+    audio_runtime_tick(&art, &frame, 33);
+    let cmds = audio_runtime_drain_commands(&art);
+    mut_cmds += cmds.len();
+    mut_ms += 33;
+    mut_ticks += 1;
+  }
+  let ms = audio_runtime_mixer_state(&art);
+  let eng_sample = audio_runtime_engine_sample(&art);
+  let eng_freq = audio_runtime_engine_frequency(&art);
+  let eng_vol = audio_runtime_engine_emitting_volume(&art);
+  let cond_a = pe >= +0 and ve >= +0
+    and art.stats.events_dispatched >= 4 and art.stats.one_shots_played >= 1
+    and ms.ticks == 12 and mut_cmds > 0
+    and eng_sample != audio_enums::NO_SAMPLE and eng_freq > 0
+    and ms.active_vehicles == 1 and ms.active_peds == 1
+    and ms.music_mode != audio_enums::MUSICMODE_DISABLED
+    and art.stats.radio_cycles >= 1;
+  ok = check(&io, "audio.events_engine_radio_mixer", cond_a) and ok;
+  // Radio station switch state persists through subsequent frames.
+  audio_runtime_set_radio_station(&art, 4, +0);
+  let mut_r: N32 = 0;
+  while mut_r < 4 {
+    frame.player_vehicle_radio_station = 4;
+    frame.time_ms = mut_ms;
+    audio_runtime_tick(&art, &frame, 33);
+    mut_ms += 33;
+    mut_r += 1;
+  }
+  let ms2 = audio_runtime_mixer_state(&art);
+  ok = check(&io, "audio.radio_station_switch",
+    ms2.radio_in_car == 4 or ms2.playing_track >= 0) and ok;
+  io.println("GI_TEST audio_summary ticks={ms2.ticks} events={art.stats.events_dispatched} oneshots={art.stats.one_shots_played} channels={ms2.started_channels} cmds={mut_cmds} engine_sample={eng_sample} engine_freq={eng_freq} engine_vol={eng_vol} music_mode={ms2.music_mode} radio_in_car={ms2.radio_in_car}");
+  ok
+}
+
+fn make_time() -> SystemTime {
+  let t = system_time_new();
+  t.year = 2024; t.month = 3; t.day_of_week = 5; t.day = 15;
+  t.hour = 14; t.minute = 7; t.second = 9; t.milliseconds = 0;
+  t
+}
+
+fn test_save_integration(&io: &IO) -> Bool {
+  let ok = true;
+  let h_buf = Buffer::from_file("vine-city/references/gtavc/data/handling.cfg").assume();
+  let w_buf = Buffer::from_file("vine-city/references/gtavc/data/weapon.dat").assume();
+  let h_len = h_buf.byte_len();
+  let w_len = w_buf.byte_len();
+  let hdb = handling_db_parse(&h_buf, h_len);
+  let weapons = weapon_db_parse(&w_buf, w_len);
+  h_buf.free().or_use(());
+  w_buf.free().or_use(());
+  let hd = handling_db_get(&hdb, HANDLING_INFERNUS as N32).assume();
+  let pl = player_new(vec3(485.0, -115.0, 9.53), 0.0, &weapons);
+  let _ = weapon_state_equip(&pl.weapon, WEAPONTYPE_COLT45, +68, &weapons);
+  pl.health = 88.0;
+  pl.armor = 42.0;
+  let car = automobile_new(&hd, 141, vec3(485.0, -110.0, 10.1), 0.0, 0);
+  car.vehicle.pos = vec3(490.0, -105.0, 10.1);
+  car.vehicle.health = 420.0;
+  let scfg = streaming_config_new(80.0, 120.0, 90, 45);
+  let stream = streaming_new(scfg);
+  stream.stats.focus_x = 485.0;
+  stream.stats.focus_y = -115.0;
+  stream.stats.focus_z = 9.53;
+  let stats = stats_new();
+  stats.missions_given = 3;
+  stats.people_killed_by_player = 12;
+  let zones = zones_new();
+  zones_create_zone(&zones, "BEACH", ZONE_DEFAULT, 400.0, -160.0, 0.0, 560.0, -70.0, 30.0, LEVEL_BEACH);
+  zones_post_zone_creation(&zones);
+  let radar = radar_state_new();
+  let blip = radar_blip_new(BLIP_COORD, 1.5, 2.5, 10.0, 0.0, RADAR_TRACE_RED);
+  radar.blips.push_back(blip);
+  let restart = restart_new();
+  restart_add_hospital_point(&restart, vec3(470.0, -100.0, 10.0), 0.0);
+  let pi = player_info_new();
+  pi.money = +54321;
+  pi.wb_state = 1;
+  pi.player_name = "TOMMY";
+  let sv = save_simple_vars_new();
+  sv.save_name = "QUICKSAVE";
+  sv.save_time = make_time();
+  sv.level = LEVEL_BEACH as I32;
+  sv.game_clock_hours = 13;
+  sv.game_clock_minutes = 25;
+  sv.ms_per_game_minute = 1000;
+  sv.cam_x = 485.0; sv.cam_y = -122.0; sv.cam_z = 12.0;
+  sv.curr_area = +3;
+  let audio_rt = audio_runtime_new();
+  let aobj = audio_script_object_new();
+  aobj.audio_id = 5;
+  aobj.posn = vec3(486.0, -114.0, 9.53);
+  let ah = audio_script_object_store_alloc(&audio_rt.dmaudio.objects, aobj);
+  let srt = save_runtime_new();
+  save_runtime_capture_simple(&srt, &sv);
+  save_runtime_capture_player_info(&srt, &pi);
+  save_runtime_capture_ped(&srt, &pl);
+  save_runtime_capture_vehicle(&srt, &car, true);
+  save_runtime_capture_streaming(&srt, &stream);
+  save_runtime_capture_stats(&srt, &stats);
+  save_runtime_capture_zones(&srt, &zones);
+  save_runtime_capture_radar(&srt, &radar);
+  save_runtime_capture_restart(&srt, &restart);
+  save_runtime_capture_audio(&srt, &audio_rt.dmaudio.objects);
+  let r0 = save_runtime_save_slot(&srt, +0);
+  ok = check(&io, "save.quicksave_slot0",
+    r0 == SAVESTATUS_SUCCESSFUL and save_runtime_save_count(&srt) == 1
+    and save_runtime_slot_status(&srt, 0) == SLOT_OK
+    and save_runtime_slot_len(&srt, 0) > 100000
+    and save_runtime_last_checksum(&srt) != 0
+    and save_runtime_last_bytes(&srt) > 100000 and ah >= +0) and ok;
+
+  // Mutate all live state blocks, then load slot 0 and apply to live objects.
+  pl.pos = vec3(0.0, 0.0, 0.0);
+  pl.heading = 2.0;
+  pl.health = 5.0;
+  pl.armor = 0.0;
+  car.vehicle.pos = vec3(1.0, 2.0, 3.0);
+  car.vehicle.health = 1.0;
+  pi.money = +1;
+  stats.missions_given = 0;
+  sv.game_clock_hours = 1;
+  radar.blips = Array::empty;
+  restart.hospital_restart_points.at(0).assume().* = vec3(0.0, 0.0, 0.0);
+  stream.stats.focus_x = 0.0;
+  stream.stats.focus_y = 0.0;
+  stream.stats.focus_z = 0.0;
+  let ld = save_runtime_load_slot(&srt, +0);
+  let applied = (
+    save_runtime_apply_simple(&srt, &sv)
+    and save_runtime_apply_player_info(&srt, &pi)
+    and save_runtime_apply_ped(&srt, &pl)
+    and save_runtime_apply_vehicle(&srt, &car)
+    and save_runtime_apply_streaming(&srt, &stream)
+    and save_runtime_apply_stats(&srt, &stats)
+    and save_runtime_apply_zones(&srt, &zones)
+    and save_runtime_apply_radar(&srt, &radar)
+    and save_runtime_apply_restart(&srt, &restart)
+  );
+  let audio_n = save_runtime_apply_audio_objects(&srt, &audio_rt.dmaudio);
+  let (focus_ok, focus) = save_runtime_streaming_focus(&srt);
+  ok = check(&io, "save.load_apply_roundtrip",
+    ld == SAVESTATUS_SUCCESSFUL and save_runtime_load_count(&srt) == 1
+    and applied and audio_n >= 1
+    and pl.pos.x == 485.0 and pl.pos.y == -115.0 and pl.health == 88.0
+    and pl.armor == 42.0
+    and car.vehicle.pos.x == 490.0 and car.vehicle.health == 420.0
+    and pi.money == +54321 and pi.player_name == "TOMMY"
+    and stats.missions_given == 3 and stats.people_killed_by_player == 12
+    and sv.save_name == "QUICKSAVE" and sv.game_clock_hours == 13
+    and sv.game_clock_minutes == 25
+    and radar.blips.len() == 75
+    and radar.blips.get(0).assume().in_use
+    and radar.blips.get(0).assume().x == 1.5
+    and restart.hospital_restart_points.get(0).assume().x == 470.0
+    and focus_ok and focus.x == 485.0 and focus.y == -115.0) and ok;
+
+  // Corruption handling: bad import and corrupted extracted bytes are rejected
+  // without touching the live game state.
+  let bad = Buffer::alloc(8).assume();
+  let _ = bad.write_bytes(0, [1, 2, 3, 4, 5, 6, 7, 8]);
+  let imp_bad = save_runtime_import_slot(&srt, 1, &bad, 8);
+  bad.free().or_use(());
+  let (ex_ok, ex_buf, ex_len) = save_runtime_extract_slot(&srt, 0);
+  // Flip a byte in the middle of the save data to break the checksum.
+  let old = ex_buf.load_u8(1000).or_use(0);
+  let _ = ex_buf.write_bytes(1000, [(old ^ 0xFF) & 255]);
+  let parsed_bad = save_runtime_parse_buffer(&srt, &ex_buf, ex_len);
+  let imp_bad2 = save_runtime_import_slot(&srt, 2, &ex_buf, ex_len);
+  ex_buf.free().or_use(());
+  let live_ok = pl.health == 88.0 and pi.money == +54321
+    and car.vehicle.health == 420.0;
+  ok = check(&io, "save.corruption_handling",
+    imp_bad != SAVESTATUS_SUCCESSFUL and parsed_bad != SAVESTATUS_SUCCESSFUL
+    and imp_bad2 != SAVESTATUS_SUCCESSFUL and ex_ok
+    and (save_runtime_slot_status(&srt, 1) == SLOT_EMPTY
+      or save_runtime_slot_status(&srt, 1) == SLOT_CORRUPTED)
+    and save_runtime_load_slot(&srt, +1) != SAVESTATUS_SUCCESSFUL
+    and live_ok) and ok;
+  io.println("GI_TEST save_summary slot0_bytes={save_runtime_slot_len(&srt, 0)} checksum={save_runtime_last_checksum(&srt)} saves={save_runtime_save_count(&srt)} loads={save_runtime_load_count(&srt)} corrupt_parse={parsed_bad}");
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = true;
+  if !test_frontend_transition(&io) { ok = false; }
+  if !test_mission_integration(&io) { ok = false; }
+  if !test_population_integration(&io) { ok = false; }
+  if !test_audio_integration(&io) { ok = false; }
+  if !test_save_integration(&io) { ok = false; }
+  io.println("ALL_REVC_GAMEPLAY_INTEGRATION ok={ok.show()}");
+}

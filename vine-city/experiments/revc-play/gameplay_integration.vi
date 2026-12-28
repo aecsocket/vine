@@ -1,0 +1,742 @@
+/// Gameplay integration glue for the interactive reVC play scenario.
+///
+/// Owns the cross-subsystem wiring between:
+///  - the real `FrontendManager` menu state machine and `PlayInput`
+///  - the real `main.scm` mission/game-flow runtime (`MissionIntegration`)
+///  - mission hooks -> HUD messages, subtitle/help/big-message state, audio
+///    events and player state
+///  - real IDE model/store population for `WorldSim` vehicles/peds and
+///    zone/helper text parsing used by `play.vi`
+///
+/// The module is intentionally pure/adapter level (no host IO or globals); all
+/// mutable state is passed explicitly so `tests_gameplay_integration.vi` can
+/// exercise the same code paths as `play.vi`.
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #play_input::PlayInput;
+use #spawn_presets::{SpawnPreset, spawn_preset_default};
+use #revc::core::frontend::{
+  FrontendManager, FrontendInput, frontend_input_new, frontend_process,
+  frontend_draw_frontend, frontend_update_fade_at, frontend_clear_events,
+  frontend_open_quick_launch_bypass, frontend_switch_menu_on_and_off,
+  FRONTEND_EVT_MENU_ACTIVATED, FRONTEND_EVT_MENU_DEACTIVATED,
+  FRONTEND_EVT_AUDIO_MUSIC_FRONTEND, FRONTEND_EVT_AUDIO_MUSIC_GAME,
+  FRONTEND_EVT_AUDIO_STOP_TRACK, FRONTEND_EVT_AUDIO_PLAY_FRONTEND_TRACK,
+  FRONTEND_EVT_POPULATE_SLOTS, FRONTEND_EVT_SAVE_SLOT,
+  FRONTEND_EVT_DELETE_SLOT, FRONTEND_EVT_START_NEW_GAME,
+  FRONTEND_EVT_START_LOAD_GAME, FRONTEND_EVT_SAVE_SETTINGS,
+  FRONTEND_EVT_CONTROLLER_SAVE,
+};
+use #revc::core::menu_screens::{MENUPAGE_OUTRO, MENUPAGE_START_MENU, MENUPAGE_PAUSE_MENU};
+use #revc::core::zones::{
+  zones_create_zone, zones_post_zone_creation,
+};
+use #revc::core::player_info::PlayerInfo;
+use #revc::control::mission_runtime::{
+  MissionRuntime, mission_runtime_new, mission_runtime_load_main,
+  mission_runtime_start, mission_runtime_tick, mission_runtime_enable_trace,
+  mission_runtime_set_auto_complete_streaming, mission_runtime_retry_accept,
+  mission_runtime_retry_reject, mission_runtime_notify_player_wasted,
+  mission_runtime_notify_player_busted,
+  MISSION_EVENT_MISSION_STARTED, MISSION_EVENT_MISSION_PASSED,
+  MISSION_EVENT_MISSION_FAILED, MISSION_EVENT_MISSION_GIVEN,
+  MISSION_EVENT_MISSION_CLEANUP, MISSION_EVENT_THREAD_STARTED,
+  MISSION_EVENT_THREAD_TERMINATED, MISSION_EVENT_RETRY_PROMPT,
+  MISSION_EVENT_RESTART_COMPLETED, MISSION_EVENT_UNSUPPORTED,
+};
+use #revc::control::script_types::{ScriptEngine, script_engine_new};
+use #revc::control::script_runtime::{
+  ScriptRuntime, script_runtime_new, script_runtime_player, script_runtime_ped,
+  script_runtime_set_ped, script_runtime_set_player,
+};
+use #revc::control::restart::restart_initialise;
+use #revc::renderer::hud::{
+  HudExtraState, hud_set_subtitle, hud_set_help_message, hud_set_big_message,
+};
+use #revc::text::{Text, text_get_opt};
+use #revc::peds::ped_type::{
+  NUM_PEDTYPES, PEDTYPE_CIVMALE, ped_type_find_ped_type,
+};
+use #revc::peds::population::{PedModelMetaDB, ped_model_meta_set};
+use #revc::modelinfo::base_model_info::base_model_info_set_model_name;
+use #revc::modelinfo::model_info::{
+  ModelInfoStore, model_info_put_vehicle, model_info_put_ped,
+};
+use #revc::modelinfo::vehicle_model_info::{VehicleModelInfo, vehicle_model_info_new};
+use #revc::modelinfo::ped_model_info::{PedModelInfo, ped_model_info_new};
+use #revc::vehicles::handling_mgr::{HandlingDB, handling_db_find_name};
+use #audio_runtime::{
+  AudioRuntime, audio_runtime_queue_event,
+  audio_event_script_oneshot, audio_event_script_loop_start,
+  audio_event_mission_preload, audio_event_radio_announcement,
+  audio_event_music_mode, audio_event_stop_frontend_track,
+  audio_event_frontend_track,
+};
+use #world_sim::{WorldSimVehicleModel, world_sim_vehicle_model_from_info};
+use #librw::gta::ide::{IdeDB, IdeModel, IDE_CAR, IDE_PED};
+use #librw::gta::text::{buffer_lines, split_fields, parse_n32, parse_f32, ascii_lower};
+
+// ---------------------------------------------------------------------------
+// Frontend input / boot / launch transition
+// ---------------------------------------------------------------------------
+
+/// Convert the play input snapshot into the explicit `FrontendInput` model.
+/// Held arrows/enter plus one-shot edges; WASD is intentionally not mapped so
+/// it never conflicts with menu text entry/rebinding.
+pub fn gi_frontend_input_from_play(pin: PlayInput) -> FrontendInput {
+  let f = frontend_input_new();
+  f.up_just_down = pin.up_edge;
+  f.down_just_down = pin.down_edge;
+  f.left_just_down = pin.left_edge;
+  f.right_just_down = pin.right_edge;
+  f.up_held = pin.up;
+  f.down_held = pin.down;
+  f.left_held = pin.left;
+  f.right_held = pin.right;
+  f.enter_just_down = pin.enter_edge;
+  f.enter_just_up = pin.enter_up_edge;
+  f.cross_just_down = pin.enter_edge;
+  f.cross_just_up = pin.enter_up_edge;
+  f.escape_just_down = pin.escape_edge;
+  f.back_just_down = pin.backspace_edge;
+  f.tab_just_down = pin.tab_edge;
+  f.page_up = pin.page_up_edge;
+  f.page_down = pin.page_down_edge;
+  f.home = pin.home_edge;
+  f.end = pin.end_edge;
+  f.mouse_x = pin.mouse_x;
+  f.mouse_y = pin.mouse_y;
+  f.mouse_left = pin.mouse_left;
+  f.mouse_left_just_down = pin.mouse_left_edge;
+  f.mouse_left_just_up = pin.mouse_left_up_edge;
+  f.wheel_up = pin.wheel_up_edge;
+  f.wheel_down = pin.wheel_down_edge;
+  f
+}
+
+/// Boot the frontend at the start menu (`--frontend` mode).  Uses the real
+/// `SwitchMenuOnAndOff` toggle path so events/fade state initialize exactly as
+/// an interactive menu open.
+pub fn gi_frontend_boot_start_menu(&fm: &FrontendManager, now_ms: N32) {
+  fm.game_not_loaded = true;
+  fm.menu_active = false;
+  fm.curr_screen = MENUPAGE_START_MENU;
+  fm.start_up_front_end_requested = true;
+  frontend_switch_menu_on_and_off(&fm, false, false, false, now_ms);
+}
+
+/// Boot the quick-launch path (no menu, game loaded/paused on Escape).
+pub fn gi_frontend_boot_quick_launch(&fm: &FrontendManager) {
+  fm.game_not_loaded = true;
+  fm.menu_active = true;
+  frontend_open_quick_launch_bypass(&fm);
+  fm.game_not_loaded = false;
+}
+
+/// Step the frontend state machine for one play tick (process + DrawFrontEnd
+/// state head + DrawBackground fade update).
+pub fn gi_frontend_step_play(
+  &fm: &FrontendManager, &pin: &PlayInput, now_ms: N32,
+) {
+  let inp = gi_frontend_input_from_play(pin);
+  fm.frame_time_ms = now_ms;
+  frontend_process(&fm, &inp, now_ms, 0);
+  frontend_draw_frontend(&fm);
+  frontend_update_fade_at(&fm, now_ms);
+}
+
+/// Consume a New Game / Load Game launch request.  Returns true when the game
+/// should transition from the menu into the playable Ocean Beach loop.
+pub fn gi_frontend_consume_launch(&fm: &FrontendManager) -> Bool {
+  let launch = fm.want_to_restart or fm.want_to_load;
+  if launch {
+    fm.want_to_restart = false;
+    fm.want_to_load = false;
+    fm.game_not_loaded = false;
+    fm.menu_active = false;
+  }
+  launch
+}
+
+/// Spawn preset selected by the frontend New Game flow (Ocean Beach default).
+pub fn gi_frontend_launch_preset(&fm: &FrontendManager) -> SpawnPreset {
+  let _ = fm;
+  spawn_preset_default()
+}
+
+/// True when the frontend has reached the quit/outro state.
+pub fn gi_frontend_wants_quit(&fm: &FrontendManager) -> Bool {
+  fm.curr_screen == MENUPAGE_OUTRO
+}
+
+/// Drain frontend events into explicit audio/settings actions.  Returns the
+/// number of events consumed.  Audio-side effects are queued as explicit
+/// `AudioGameEvent`s (no host audio IO).
+pub fn gi_frontend_apply_events(
+  &fm: &FrontendManager, &audio_rt: &AudioRuntime,
+) -> N32 {
+  let n = fm.events.len();
+  let i: N32 = 0;
+  while i < n {
+    let ev = fm.events.get(i).assume();
+    when {
+      ev == FRONTEND_EVT_MENU_ACTIVATED
+        or ev == FRONTEND_EVT_AUDIO_MUSIC_FRONTEND {
+        audio_runtime_queue_event(&audio_rt, audio_event_music_mode(0));
+      }
+      ev == FRONTEND_EVT_MENU_DEACTIVATED
+        or ev == FRONTEND_EVT_AUDIO_MUSIC_GAME {
+        audio_runtime_queue_event(&audio_rt, audio_event_music_mode(1));
+      }
+      ev == FRONTEND_EVT_AUDIO_STOP_TRACK {
+        audio_runtime_queue_event(&audio_rt, audio_event_stop_frontend_track());
+      }
+      ev == FRONTEND_EVT_AUDIO_PLAY_FRONTEND_TRACK {
+        let e = audio_event_frontend_track(0, true);
+        audio_runtime_queue_event(&audio_rt, e);
+      }
+      ev == FRONTEND_EVT_START_NEW_GAME
+        or ev == FRONTEND_EVT_START_LOAD_GAME
+        or ev == FRONTEND_EVT_POPULATE_SLOTS
+        or ev == FRONTEND_EVT_SAVE_SLOT
+        or ev == FRONTEND_EVT_DELETE_SLOT
+        or ev == FRONTEND_EVT_SAVE_SETTINGS
+        or ev == FRONTEND_EVT_CONTROLLER_SAVE {
+        // State transitions consumed by owner: menu activation/deactivation,
+        // save-slot populate/delete/save requests, settings/controller save.
+        // Frontend sounds are triggered from the menu code paths themselves.
+      }
+      _ { }
+    }
+    i += 1;
+  }
+  frontend_clear_events(&fm);
+  n
+}
+
+// ---------------------------------------------------------------------------
+// Zone loader (shared by play + tests; experiment-side asset adapter)
+// ---------------------------------------------------------------------------
+
+pub fn gi_load_zon_owned(&rt: &ScriptRuntime, zb: Buffer, len: N32) -> N32 {
+  let lines = buffer_lines(&zb, len);
+  zb.free().or_use(());
+  let added: N32 = 0;
+  let i: N32 = 0;
+  while i < lines.len() {
+    let line = lines.get(i).assume();
+    let trimmed = line.trim();
+    if trimmed.len() > 0 and trimmed != "zone" and trimmed != "end" {
+      let f = split_fields(trimmed);
+      if f.len() >= 9 {
+        let name = f.get(0).assume().trim();
+        let zt = parse_n32(f.get(1).assume().trim(), 0);
+        let minx = parse_f32(f.get(2).assume().trim(), 0.0);
+        let miny = parse_f32(f.get(3).assume().trim(), 0.0);
+        let minz = parse_f32(f.get(4).assume().trim(), 0.0);
+        let maxx = parse_f32(f.get(5).assume().trim(), 0.0);
+        let maxy = parse_f32(f.get(6).assume().trim(), 0.0);
+        let maxz = parse_f32(f.get(7).assume().trim(), 0.0);
+        let lev = parse_n32(f.get(8).assume().trim(), 0);
+        zones_create_zone(&rt.zones, name, zt, minx, miny, minz, maxx, maxy, maxz, lev);
+        added += 1;
+      }
+    }
+    i += 1;
+  }
+  added
+}
+
+pub fn gi_finish_zones(&rt: &ScriptRuntime) {
+  zones_post_zone_creation(&rt.zones);
+}
+
+/// Load real info.zon/map.zon/navig.zon buffers into the mission runtime zones
+/// and finalize the hierarchy.  Buffers are consumed and freed after line
+/// extraction (matches the proven harness load path and avoids lazy Buffer
+/// projection aliases).
+pub fn gi_load_zon_files(
+  &rt: &ScriptRuntime, info: Buffer, info_len: N32,
+  map: Buffer, map_len: N32, nav: Buffer, nav_len: N32,
+) -> N32 {
+  let a = gi_load_zon_owned(&rt, info, info_len);
+  let b = gi_load_zon_owned(&rt, map, map_len);
+  let c = gi_load_zon_owned(&rt, nav, nav_len);
+  gi_finish_zones(&rt);
+  a + b + c
+}
+
+// ---------------------------------------------------------------------------
+// Mission runtime integration (real main.scm + hooks)
+// ---------------------------------------------------------------------------
+
+pub struct MissionIntegration(pub {
+  mr: MissionRuntime,
+  engine: ScriptEngine,
+  runtime: ScriptRuntime,
+  loaded: Bool,
+  started: Bool,
+  ticks: N32,
+  prev_text: N32,
+  prev_help: N32,
+  prev_audio: N32,
+  prev_events: N32,
+  prev_player: N32,
+  prev_fade: N32,
+  prev_hud: N32,
+  hooks_text: N32,
+  hooks_help: N32,
+  hooks_audio: N32,
+  hooks_events: N32,
+  hooks_player: N32,
+  hooks_fade: N32,
+  hooks_hud: N32,
+  hooks_world: N32,
+  last_text_key: String,
+  last_help_key: String,
+  last_audio_sound: N32,
+  last_event_kind: N32,
+  last_event_value: N32,
+  last_event_text: String,
+  last_player_money: I32,
+  last_player_wanted: N32,
+  last_player_control: Bool,
+  last_player_wb: N32,
+  last_player_health: F32,
+  last_hud_kind: N32,
+  last_fade_active: Bool,
+  retry_prompt_seen: Bool,
+  retry_accepted: N32,
+  retry_rejected: N32,
+  wasted_notified: N32,
+});
+
+pub mod MissionIntegration {
+  pub impl : Drop[MissionIntegration] {
+    fn drop(self: MissionIntegration) {
+      let MissionIntegration({
+        mr, engine, runtime, loaded, started, ticks,
+        prev_text, prev_help, prev_audio, prev_events, prev_player, prev_fade, prev_hud,
+        hooks_text, hooks_help, hooks_audio, hooks_events, hooks_player,
+        hooks_fade, hooks_hud, hooks_world,
+        last_text_key, last_help_key, last_audio_sound,
+        last_event_kind, last_event_value, last_event_text,
+        last_player_money, last_player_wanted, last_player_control,
+        last_player_wb, last_player_health, last_hud_kind, last_fade_active,
+        retry_prompt_seen, retry_accepted, retry_rejected, wasted_notified,
+      }) = self;
+      let _ = (mr, engine, runtime, loaded, started, ticks,
+        prev_text, prev_help, prev_audio, prev_events, prev_player, prev_fade, prev_hud,
+        hooks_text, hooks_help, hooks_audio, hooks_events, hooks_player,
+        hooks_fade, hooks_hud, hooks_world,
+        last_text_key, last_help_key, last_audio_sound,
+        last_event_kind, last_event_value, last_event_text,
+        last_player_money, last_player_wanted, last_player_control,
+        last_player_wb, last_player_health, last_hud_kind, last_fade_active,
+        retry_prompt_seen, retry_accepted, retry_rejected, wasted_notified);
+    }
+  }
+}
+
+pub fn gi_mission_new() -> MissionIntegration {
+  let mr = mission_runtime_new();
+  let engine = script_engine_new();
+  let runtime = script_runtime_new();
+  restart_initialise(&runtime.restarts);
+  MissionIntegration({
+    mr, engine, runtime,
+    loaded: false, started: false, ticks: 0,
+    prev_text: 0, prev_help: 0, prev_audio: 0, prev_events: 0,
+    prev_player: 0, prev_fade: 0, prev_hud: 0,
+    hooks_text: 0, hooks_help: 0, hooks_audio: 0, hooks_events: 0,
+    hooks_player: 0, hooks_fade: 0, hooks_hud: 0, hooks_world: 0,
+    last_text_key: "", last_help_key: "", last_audio_sound: 0,
+    last_event_kind: 0, last_event_value: 0, last_event_text: "",
+    last_player_money: +0, last_player_wanted: 0,
+    last_player_control: true, last_player_wb: 0,
+    last_player_health: 100.0,
+    last_hud_kind: 0, last_fade_active: false,
+    retry_prompt_seen: false, retry_accepted: 0, retry_rejected: 0,
+    wasted_notified: 0,
+  })
+}
+
+pub fn gi_mission_load_main(
+  &mi: &MissionIntegration, &scm: &Buffer, scm_len: N32,
+) -> Bool {
+  let ok = mission_runtime_load_main(&mi.mr, &mi.engine, &mi.runtime, &scm, scm_len);
+  mi.loaded = ok;
+  ok
+}
+
+pub fn gi_mission_start(&mi: &MissionIntegration, auto_complete_streaming: Bool) -> Bool {
+  if !mi.loaded { return false; }
+  let ok = mission_runtime_start(&mi.mr, &mi.engine, &mi.runtime);
+  mi.started = ok;
+  if ok {
+    mission_runtime_enable_trace(&mi.mr, &mi.runtime, 24000);
+    mission_runtime_set_auto_complete_streaming(&mi.mr, auto_complete_streaming);
+  }
+  ok
+}
+
+/// Sync the playable PlayerPed/PlayerInfo state into the script runtime player
+/// ped so script checks (zones, objectives, health/money) see live values.
+pub fn gi_mission_sync_player(
+  &mi: &MissionIntegration,
+  pos_x: F32, pos_y: F32, pos_z: F32, heading: F32,
+  health: F32, armour: F32, money: I32, wanted: N32,
+  in_vehicle: Bool,
+) {
+  let pl = script_runtime_player(&mi.runtime, 0);
+  let ped_h = pl.ped_handle;
+  let ped = script_runtime_ped(&mi.runtime, ped_h);
+  ped.pos = #revc::math::vec3(pos_x, pos_y, pos_z);
+  ped.heading = heading;
+  ped.health = health;
+  ped.armour = armour;
+  ped.in_vehicle = in_vehicle;
+  script_runtime_set_ped(&mi.runtime, ped_h, &ped);
+  let mut_pl = script_runtime_player(&mi.runtime, 0);
+  mut_pl.money = money;
+  mut_pl.wanted_level = wanted;
+  script_runtime_set_player(&mi.runtime, 0, mut_pl);
+}
+
+pub fn gi_mission_tick(
+  &mi: &MissionIntegration, timer_ms: N32, time_step_ms: F32,
+) {
+  if !mi.loaded or !mi.started { return; }
+  mission_runtime_tick(&mi.mr, &mi.engine, &mi.runtime, timer_ms, time_step_ms);
+  mi.ticks += 1;
+}
+
+fn gi_resolve_text(&text: &Text, key: String) -> String {
+  let k = key.trim();
+  if k.len() == 0 { return ""; }
+  match text_get_opt(&text, k) {
+    Some(s) { s }
+    None() { k }
+  }
+}
+
+/// Consume new mission text/help hooks into the HUD extra state.
+pub fn gi_mission_apply_hud(
+  &mi: &MissionIntegration, &extra: &HudExtraState, &text: &Text,
+) -> N32 {
+  let applied: N32 = 0;
+  let n = mi.mr.text_hooks.len();
+  while mi.prev_text < n {
+    let t = mi.mr.text_hooks.get(mi.prev_text).assume();
+    let msg = gi_resolve_text(&text, t.key);
+    mi.last_text_key = t.key;
+    if t.kind == 3 {
+      hud_set_help_message(&extra, msg, false, false);
+      applied += 1;
+    } else {
+      if t.kind == 1 {
+        let upper = t.key.trim();
+        let style = if upper.starts_with(&"M_FAIL") or upper.starts_with(&"M_PASS")
+          or upper.starts_with(&"M_BONUS") { 0 } else { 1 };
+        let _ = hud_set_big_message(&extra, style, msg);
+        applied += 1;
+      } else {
+        hud_set_subtitle(&extra, msg);
+        applied += 1;
+      }
+    }
+    mi.prev_text += 1;
+  }
+  let hn = mi.mr.help_hooks.len();
+  while mi.prev_help < hn {
+    let h = mi.mr.help_hooks.get(mi.prev_help).assume();
+    mi.last_help_key = h.key;
+    if h.active {
+      let msg = gi_resolve_text(&text, h.key);
+      hud_set_help_message(&extra, msg, false, h.duration_ms < +0);
+    } else {
+      extra.help_message = "";
+      extra.last_help_message = "";
+      extra.help_to_print = "";
+      extra.help_state = 0;
+    }
+    mi.hooks_help += 1;
+    applied += 1;
+    mi.prev_help += 1;
+  }
+  mi.hooks_text += applied;
+  applied
+}
+
+/// Consume new mission audio hooks into the explicit `AudioRuntime` queue.
+pub fn gi_mission_apply_audio(
+  &mi: &MissionIntegration, &audio_rt: &AudioRuntime,
+) -> N32 {
+  let applied: N32 = 0;
+  let n = mi.mr.audio_hooks.len();
+  while mi.prev_audio < n {
+    let a = mi.mr.audio_hooks.get(mi.prev_audio).assume();
+    mi.last_audio_sound = a.sound_id;
+    when {
+      a.kind == 1 {
+        if a.is_loop {
+          audio_runtime_queue_event(
+            &audio_rt,
+            audio_event_script_loop_start(a.sound_id as I32, a.sound_id, a.pos),
+          );
+        } else {
+          audio_runtime_queue_event(
+            &audio_rt, audio_event_script_oneshot(a.sound_id, a.pos),
+          );
+        }
+      }
+      a.kind == 2 {
+        audio_runtime_queue_event(
+          &audio_rt, audio_event_mission_preload(0, a.text),
+        );
+      }
+      a.kind == 3 {
+        audio_runtime_queue_event(
+          &audio_rt, audio_event_radio_announcement(a.sound_id),
+        );
+      }
+      _ { }
+    }
+    mi.hooks_audio += 1;
+    applied += 1;
+    mi.prev_audio += 1;
+  }
+  applied
+}
+
+/// Consume new mission events/player/fade/HUD hooks into `PlayerInfo` and
+/// integration state.  Returns number of consumed records.
+pub fn gi_mission_apply_state(
+  &mi: &MissionIntegration, &pi: &PlayerInfo,
+) -> N32 {
+  let applied: N32 = 0;
+  let en = mi.mr.events.len();
+  while mi.prev_events < en {
+    let ev = mi.mr.events.get(mi.prev_events).assume();
+    mi.last_event_kind = ev.kind;
+    mi.last_event_value = ev.value;
+    mi.last_event_text = ev.text;
+    when {
+      ev.kind == MISSION_EVENT_MISSION_PASSED
+        or ev.kind == MISSION_EVENT_MISSION_FAILED
+        or ev.kind == MISSION_EVENT_MISSION_STARTED
+        or ev.kind == MISSION_EVENT_MISSION_GIVEN
+        or ev.kind == MISSION_EVENT_MISSION_CLEANUP
+        or ev.kind == MISSION_EVENT_RETRY_PROMPT
+        or ev.kind == MISSION_EVENT_RESTART_COMPLETED
+        or ev.kind == MISSION_EVENT_UNSUPPORTED {
+        mi.hooks_events += 1;
+      }
+      _ { }
+    }
+    applied += 1;
+    mi.prev_events += 1;
+  }
+  let pn = mi.mr.player_hooks.len();
+  while mi.prev_player < pn {
+    let h = mi.mr.player_hooks.get(mi.prev_player).assume();
+    mi.last_player_money = h.money;
+    mi.last_player_wanted = h.wanted_level;
+    mi.last_player_control = h.control_enabled;
+    mi.last_player_wb = h.wb_state;
+    mi.last_player_health = h.health;
+    if h.money != pi.money { pi.money = h.money; }
+    if h.wb_state != 0 { pi.wb_state = h.wb_state; }
+    mi.hooks_player += 1;
+    applied += 1;
+    mi.prev_player += 1;
+  }
+  mi.retry_prompt_seen = mi.mr.retry_prompt_pending;
+  let wn = mi.mr.world_hooks.len();
+  if wn > mi.hooks_world { mi.hooks_world = wn; }
+  let fn_h = mi.mr.fade_hooks.len();
+  if fn_h > mi.prev_fade {
+    let f = mi.mr.fade_hooks.get(fn_h - 1).assume();
+    mi.last_fade_active = f.active;
+    mi.hooks_fade += fn_h - mi.prev_fade;
+    mi.prev_fade = fn_h;
+  }
+  let hhn = mi.mr.hud_hooks.len();
+  if hhn > mi.prev_hud {
+    let h = mi.mr.hud_hooks.get(hhn - 1).assume();
+    mi.last_hud_kind = h.kind;
+    mi.hooks_hud += hhn - mi.prev_hud;
+    mi.prev_hud = hhn;
+  }
+  applied
+}
+
+pub fn gi_mission_retry_accept(&mi: &MissionIntegration) -> Bool {
+  if mission_runtime_retry_accept(&mi.mr, &mi.engine, &mi.runtime) {
+    mi.retry_accepted += 1;
+    mi.retry_prompt_seen = false;
+    true
+  } else { false }
+}
+
+pub fn gi_mission_retry_reject(&mi: &MissionIntegration) -> Bool {
+  if mission_runtime_retry_reject(&mi.mr, &mi.engine, &mi.runtime) {
+    mi.retry_rejected += 1;
+    mi.retry_prompt_seen = false;
+    true
+  } else { false }
+}
+
+pub fn gi_mission_notify_wasted(
+  &mi: &MissionIntegration, timer_ms: N32,
+) {
+  mission_runtime_notify_player_wasted(&mi.mr, &mi.engine, &mi.runtime, timer_ms);
+  mi.wasted_notified += 1;
+}
+
+pub fn gi_mission_notify_busted(
+  &mi: &MissionIntegration, timer_ms: N32,
+) {
+  mission_runtime_notify_player_busted(&mi.mr, &mi.engine, &mi.runtime, timer_ms);
+  mi.wasted_notified += 1;
+}
+
+pub fn gi_mission_state_name(&mi: &MissionIntegration) -> String {
+  #revc::control::mission_runtime::mission_runtime_state_name(mi.mr.mission_state)
+}
+
+/// Summary fields helper for logging (no dynamic formatting dependency).
+pub fn gi_mission_unsupported(&mi: &MissionIntegration) -> N32 {
+  mi.mr.unsupported_count
+}
+
+// ---------------------------------------------------------------------------
+// Real IDE model store / population meta / vehicle model lookup
+// ---------------------------------------------------------------------------
+
+fn gi_vehicle_class_rating(s: String) -> N32 {
+  let l = ascii_lower(s.trim());
+  if l.len() == 0 { 0 }
+  else { if l.starts_with(&"ignore") { 0 }
+  else { if l.starts_with(&"executive") { 1 }
+  else { if l.starts_with(&"big") { 2 }
+  else { if l.starts_with(&"special") { 3 }
+  else { if l.starts_with(&"leisure") { 4 }
+  else { 5 } } } } } }
+}
+
+fn gi_vehicle_type_id(&m: &IdeModel) -> I32 {
+  let l = ascii_lower(m.vehicle_type.trim());
+  if l == "boat" { +1 }
+  else { if l == "bike" { +5 }
+  else { if l == "heli" { +6 }
+  else { if l == "plane" { +7 }
+  else { +0 } } } }
+}
+
+/// Populate `ModelInfoStore` with real IDE vehicle/ped models and handling
+/// ids.  Returns `(vehicle_count, ped_count)`.
+pub fn gi_populate_model_store_from_ide(
+  &store: &ModelInfoStore, &ide: &IdeDB, &hdb: &HandlingDB,
+) -> (N32, N32) {
+  let nv: N32 = 0;
+  let np: N32 = 0;
+  let i: N32 = 0;
+  while i < ide.models.len() {
+    let m = ide.models.get(i).assume();
+    if m.kind == IDE_CAR {
+      let vi = vehicle_model_info_new();
+      base_model_info_set_model_name(&vi.clump.base, m.name);
+      vi.handling_id = handling_db_find_name(&hdb, m.handling_id);
+      vi.vehicle_type = gi_vehicle_type_id(&m);
+      vi.vehicle_class = gi_vehicle_class_rating(m.vehicle_class) as I32;
+      vi.frequency = +10;
+      vi.num_doors = +2;
+      vi.game_name = m.game_name;
+      vi.wheel_id = m.wheel_id;
+      vi.wheel_scale = m.wheel_scale;
+      if model_info_put_vehicle(&store, m.id, vi) { nv += 1; }
+    } else { if m.kind == IDE_PED {
+      let pi = ped_model_info_new();
+      base_model_info_set_model_name(&pi.clump.base, m.name);
+      let pt = ped_type_find_ped_type(m.ped_type.trim());
+      pi.ped_type = if pt < NUM_PEDTYPES { pt as I32 } else { PEDTYPE_CIVMALE as I32 };
+      pi.ped_stat_type = +11;
+      pi.anim_group = 0;
+      pi.cars_can_drive = m.cars_can_drive;
+      if model_info_put_ped(&store, m.id, pi) { np += 1; }
+    } }
+    i += 1;
+  }
+  (nv, np)
+}
+
+/// Populate `PedModelMetaDB` entries for every IDE ped model.
+pub fn gi_populate_ped_meta_from_ide(
+  &meta: &PedModelMetaDB, &ide: &IdeDB,
+) -> N32 {
+  let n: N32 = 0;
+  let i: N32 = 0;
+  while i < ide.models.len() {
+    let m = ide.models.get(i).assume();
+    if m.kind == IDE_PED {
+      let pt = ped_type_find_ped_type(m.ped_type.trim());
+      let mut_pt = if pt < NUM_PEDTYPES { pt } else { PEDTYPE_CIVMALE };
+      ped_model_meta_set(&meta, m.id as I32, mut_pt, 11, 0, m.cars_can_drive, true);
+      n += 1;
+    }
+    i += 1;
+  }
+  n
+}
+
+/// Build the `WorldSimVehicleModel` table from the populated model store.
+pub fn gi_build_vehicle_models(
+  &store: &ModelInfoStore, &ide: &IdeDB, &hdb: &HandlingDB,
+) -> Array[WorldSimVehicleModel] {
+  let out: Array[WorldSimVehicleModel] = Array::empty;
+  let i: N32 = 0;
+  while i < ide.models.len() {
+    let m = ide.models.get(i).assume();
+    if m.kind == IDE_CAR {
+      match world_sim_vehicle_model_from_info(m.id as I32, true, &store, &hdb) {
+        Some(vm) { out.push_back(vm); }
+        None() { }
+      }
+    }
+    i += 1;
+  }
+  out
+}
+
+/// Model name lookup for rendering (returns "" when unknown).
+pub fn gi_ide_model_name(&ide: &IdeDB, model_index: I32) -> String {
+  if model_index < +0 { return ""; }
+  match #librw::gta::ide::ide_find_by_id(&ide, model_index as N32) {
+    Some(m) { m.name }
+    None() { "" }
+  }
+}
+
+/// Build the synthetic city zone used by the playable Ocean Beach world sim
+/// until full zone-info density tables are loaded from `info.zon` data.
+pub fn gi_population_zone() -> #revc::core::zones::ZoneInfo {
+  let zone = #revc::core::zones::zone_info_new();
+  zone.ped_density = 10;
+  zone.car_density = 10;
+  zone.cop_threshold = 0;
+  zone.cop_ped_threshold = 0;
+  zone.ped_group = 0;
+  let i = 0;
+  while i < zone.car_threshold.len() {
+    zone.car_threshold.at(i).assume().* = 1000;
+    i += 1;
+  }
+  let g = 0;
+  while g < zone.gang_threshold.len() {
+    zone.gang_threshold.at(g).assume().* = 0;
+    zone.gang_ped_threshold.at(g).assume().* = 0;
+    g += 1;
+  }
+  zone
+}
