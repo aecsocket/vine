@@ -134,16 +134,23 @@ Notes in the main workspace `slop/REVC_VERTICAL_SLICE.md`,
   from collision yet), estimated wheel positions/radius from handling dims,
   no wheel spin visuals/buoyancy/detailed damage; legacy kinematic slice API
   retained for V0 compatibility.
-- Player/weapons: subset of on-foot actions (walk/run/sprint/crouch/jump/aim/
-  shoot/melee/reload/switch/enter/exit). `freeroam.vi` and `play.vi` now drive
-  the skinned player from the ported `revc::animation` AnimManager/
-  AnimBlendClumpData association/blend/frame-update runtime
-  (`runtime_bridge.vi`) using real `ped.ifp` clips selected from armed/action/
-  movement state; no static frame-0 IFP pose remains in those loops. Weapon-
-  specific fire/reload blocks are not in the loose ped.ifp asset so armed
-  fire keeps the armed locomotion pose. No ragdoll/swimming/special fire
-  modes. The loose `models/generic.txd` is registered as a pinned cache
-  override so generic world pavement textures resolve (the legacy
+- Player/weapons: `freeroam.vi` and `play.vi` now drive the R3 faithful
+  `player_process_control` (`PlayerControlContext` / `PlayerHooks` /
+  `PlayerAnimSelection`) and `weapon.vi` runtime (`WeaponRuntime` /
+  `WeaponFireCtx`/`WeaponHooks`: READY/FIRING fire gate, reload, melee,
+  weapon switch, fast-reload/switch rules) through `runtime_bridge.vi`'s
+  `GameplayRuntime`. The animation runtime consumes the faithful selection
+  feed and applies PedIK look/gun poses into the skinned clump (`ped.ifp`
+  real clips; unarmed melee + vehicle `CAR_sit`/`CAR_getin`/`CAR_getout` and
+  standard fire/crouch/jump/fall/land clips; absent weapon-block clips such as
+  colt45_fire fall back deterministically as documented in
+  `slop/REVC_GAMEPLAY_PLAYER.md`). `play.vi` adds timed vehicle seat
+  transitions, drive-by Uzi store/restore, vehicle/object/world weapon target
+  raycast + `Vehicle::InflictDamage` hit events, fall/death/respawn and HUD
+  wiring. `freeroam.vi` preserves the golden gameplay trajectory/hash while
+  using the same ProcessControl/weapon/animation/IK path. No ragdoll/swimming/
+  special fire modes. The loose `models/generic.txd` is registered as a pinned
+  cache override so generic world pavement textures resolve (the legacy
   `Generic.txd` copies inside `gta3.img` lack `pavebsand256`).
 - Camera: `play.vi`/`freeroam.vi` use `PlayerCameraRuntime` (ported reVC
   CameraRig/CamTrack mode processors for follow-ped/mouse, aim zoom state and
