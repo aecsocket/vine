@@ -66,6 +66,7 @@ use #revc::modelinfo::model_info::{
   ModelInfoStore, model_info_find_by_name,
 };
 use #revc::math::Mat4;
+use #revc::core::world::world_sector_index;
 
 pub const NUMPEDGROUPS: N32 = 67;
 pub const NUMMODELSPERPEDGROUP: N32 = 16;
@@ -697,6 +698,7 @@ pub struct* PopulationPlayerCtx(pub {
   has_player_vehicle: Bool,
   player_in_vehicle: Bool,
   player_vehicle_is_taxi: Bool,
+  player_vehicle_speed_2d: F32,
   road_density: F32,
   traffic_multiplier: F32,
   wanted_level: N32,
@@ -715,7 +717,8 @@ pub struct* PopulationPlayerCtx(pub {
 pub fn population_player_ctx_empty() -> PopulationPlayerCtx {
   PopulationPlayerCtx({
     has_player_vehicle: false, player_in_vehicle: false,
-    player_vehicle_is_taxi: false, road_density: 1.0,
+    player_vehicle_is_taxi: false, player_vehicle_speed_2d: 0.0,
+    road_density: 1.0,
     traffic_multiplier: 1.0, wanted_level: 0, max_cops: 0,
     num_law_enforcer_cars: +0, num_random_cars: +0,
     num_firetrucks_on_duty: +0, num_ambulances_on_duty: +0,
@@ -777,7 +780,9 @@ pub fn population_add_to_population_decision(
   let mut_max_dist = MIN_CREATION_DIST + CREATION_RANGE;
   let mut_add_cop = false;
   let mut_force_adding_cop = false;
-  let pcdm = population_ped_creation_dist_multiplier(player.has_player_vehicle, 0.0);
+  let pcdm = population_ped_creation_dist_multiplier(
+    player.has_player_vehicle, player.player_vehicle_speed_2d,
+  );
   if player.wanted_level > 2 {
     if !world.interior and (ped_rng_next(&rng) % 32) == 0 and player.has_player_vehicle {
       mut_force_adding_cop = true;
@@ -894,6 +899,11 @@ pub fn population_add_to_population_decision(
 // AddPed / AddPedInCar
 // ---------------------------------------------------------------------------
 
+fn population_place_added_ped(&p: &Ped, coors: Vec3) {
+  ped_set_pos(&p, coors);
+  ped_set_orientation(&p, 0.0, 0.0, 0.0);
+}
+
 /// CPopulation::AddPed.  Constructs the matching ped variant (civilian/cop/
 /// gang/emergency/criminal/prostitute) with weapons/delayed weapon rules and
 /// returns it; World::Add is the caller's integration step.
@@ -927,9 +937,11 @@ pub fn population_add_ped(
         c.ped.pg2.weapons.current_slot = info.weapon_slot;
       }
     }
+    population_place_added_ped(&c.ped, coors);
     return Some(c.ped);
   } else { if ped_type == PEDTYPE_COP {
     let c = cop_ped_new(mi_or_cop_type, modifier, seed, &types, &db);
+    population_place_added_ped(&c.ped, coors);
     return Some(c.ped);
   } else { if ped_type >= PEDTYPE_GANG1 and ped_type <= PEDTYPE_GANG9 {
     let c = civilian_ped_new(
@@ -947,14 +959,17 @@ pub fn population_add_ped(
       let info = weapon_db_info(&db, mut_weapon);
       c.ped.pg2.weapons.current_slot = info.weapon_slot;
     }
+    population_place_added_ped(&c.ped, coors);
     return Some(c.ped);
   } else { if ped_type == PEDTYPE_EMERGENCY or ped_type == PEDTYPE_FIREMAN {
     let e = emergency_ped_new(ped_type, seed, &types);
+    population_place_added_ped(&e.ped, coors);
     return Some(e.ped);
   } else { if ped_type == PEDTYPE_CRIMINAL or ped_type == PEDTYPE_PROSTITUTE {
     let c = civilian_ped_new(
       ped_type, mi_or_cop_type, seed, &types, &is_car_or_bike, &rng,
     );
+    population_place_added_ped(&c.ped, coors);
     return Some(c.ped);
   }}}}}
   None()
@@ -1193,4 +1208,483 @@ pub fn population_decrement_countdown(&pop: &Population) -> I32 {
     pop.countdown_to_peds_at_start -= +1;
   }
   pop.countdown_to_peds_at_start
+}
+
+// ---------------------------------------------------------------------------
+// Active CPopulation runtime lifecycle: budgets, streamed-sector coordination,
+// density/traffic levels, cheat hooks and spawn/despawn decisions.  The world
+// adapter owns the actual pools/entities; this module owns the reference
+// policy state/counters so multiple simulations stay independent.
+// ---------------------------------------------------------------------------
+
+pub const POP_REJECT_NONE: N32 = 0;
+pub const POP_REJECT_BUDGET: N32 = 1;
+pub const POP_REJECT_UNSTREAMED: N32 = 2;
+pub const POP_REJECT_CLEARANCE: N32 = 3;
+pub const POP_REJECT_GROUND: N32 = 4;
+pub const POP_REJECT_NO_PATH: N32 = 5;
+pub const POP_REJECT_POOL_FULL: N32 = 6;
+pub const POP_REJECT_DISABLED: N32 = 7;
+pub const POP_REJECT_OTHER: N32 = 8;
+
+pub struct* PopulationRuntimeConfig(pub {
+  ped_pool_size: N32,
+  vehicle_pool_size: N32,
+  max_peds: N32,
+  max_peds_interior: N32,
+  max_vehicles: N32,
+  max_random_cars: N32,
+  max_parked_cars: N32,
+  max_cops: N32,
+  max_emergency_peds: N32,
+  ped_density_multiplier: F32,
+  ped_level: F32,
+  traffic_level: F32,
+  give_peds_weapons: Bool,
+  all_random_peds_this_type: I32,
+  mad_drivers_cheat: Bool,
+  green_lights_cheat: Bool,
+  spawn_peds_enabled: Bool,
+  spawn_traffic_enabled: Bool,
+  spawn_parked_enabled: Bool,
+  require_streamed_sectors: Bool,
+  ped_spawn_interval_frames: N32,
+  vehicle_spawn_interval_frames: N32,
+  max_peds_per_tick: N32,
+  max_vehicles_per_tick: N32,
+  ped_remove_dist: F32,
+  ped_remove_dist_special: F32,
+  offscreen_vehicle_despawn: F32,
+  onscreen_vehicle_despawn: F32,
+  extended_range_despawn_mult: F32,
+  min_onscreen_spawn_dist: F32,
+  request_onscreen_spawn_dist: F32,
+  passenger_probability: F32,
+  dead_ped_accident_probability: F32,
+});
+
+pub fn population_runtime_config_default() -> PopulationRuntimeConfig {
+  PopulationRuntimeConfig({
+    ped_pool_size: 64,
+    vehicle_pool_size: 32,
+    max_peds: DEFAULT_MAX_NUMBER_OF_PEDS as N32,
+    max_peds_interior: DEFAULT_MAX_NUMBER_OF_PEDS_INTERIOR as N32,
+    max_vehicles: 12,
+    max_random_cars: 30,
+    max_parked_cars: 10,
+    max_cops: 10,
+    max_emergency_peds: 8,
+    ped_density_multiplier: 1.0,
+    ped_level: 1.0,
+    traffic_level: 1.0,
+    give_peds_weapons: false,
+    all_random_peds_this_type: -1,
+    mad_drivers_cheat: false,
+    green_lights_cheat: false,
+    spawn_peds_enabled: true,
+    spawn_traffic_enabled: true,
+    spawn_parked_enabled: true,
+    require_streamed_sectors: true,
+    ped_spawn_interval_frames: 1,
+    vehicle_spawn_interval_frames: 1,
+    max_peds_per_tick: 1,
+    max_vehicles_per_tick: 1,
+    ped_remove_dist: PED_REMOVE_DIST,
+    ped_remove_dist_special: PED_REMOVE_DIST_SPECIAL,
+    offscreen_vehicle_despawn: 40.0,
+    onscreen_vehicle_despawn: 120.0,
+    extended_range_despawn_mult: 1.5,
+    min_onscreen_spawn_dist: 100.0,
+    request_onscreen_spawn_dist: 110.0,
+    passenger_probability: 0.125,
+    dead_ped_accident_probability: 0.005,
+  })
+}
+
+pub fn population_runtime_config_copy(&src: &PopulationRuntimeConfig) -> PopulationRuntimeConfig {
+  PopulationRuntimeConfig({
+    ped_pool_size: src.ped_pool_size,
+    vehicle_pool_size: src.vehicle_pool_size,
+    max_peds: src.max_peds,
+    max_peds_interior: src.max_peds_interior,
+    max_vehicles: src.max_vehicles,
+    max_random_cars: src.max_random_cars,
+    max_parked_cars: src.max_parked_cars,
+    max_cops: src.max_cops,
+    max_emergency_peds: src.max_emergency_peds,
+    ped_density_multiplier: src.ped_density_multiplier,
+    ped_level: src.ped_level,
+    traffic_level: src.traffic_level,
+    give_peds_weapons: src.give_peds_weapons,
+    all_random_peds_this_type: src.all_random_peds_this_type,
+    mad_drivers_cheat: src.mad_drivers_cheat,
+    green_lights_cheat: src.green_lights_cheat,
+    spawn_peds_enabled: src.spawn_peds_enabled,
+    spawn_traffic_enabled: src.spawn_traffic_enabled,
+    spawn_parked_enabled: src.spawn_parked_enabled,
+    require_streamed_sectors: src.require_streamed_sectors,
+    ped_spawn_interval_frames: src.ped_spawn_interval_frames,
+    vehicle_spawn_interval_frames: src.vehicle_spawn_interval_frames,
+    max_peds_per_tick: src.max_peds_per_tick,
+    max_vehicles_per_tick: src.max_vehicles_per_tick,
+    ped_remove_dist: src.ped_remove_dist,
+    ped_remove_dist_special: src.ped_remove_dist_special,
+    offscreen_vehicle_despawn: src.offscreen_vehicle_despawn,
+    onscreen_vehicle_despawn: src.onscreen_vehicle_despawn,
+    extended_range_despawn_mult: src.extended_range_despawn_mult,
+    min_onscreen_spawn_dist: src.min_onscreen_spawn_dist,
+    request_onscreen_spawn_dist: src.request_onscreen_spawn_dist,
+    passenger_probability: src.passenger_probability,
+    dead_ped_accident_probability: src.dead_ped_accident_probability,
+  })
+}
+
+pub struct* PopulationRuntime(pub {
+  pop: Population,
+  config: PopulationRuntimeConfig,
+  active_peds: N32,
+  active_peds_in_vehicles: N32,
+  active_vehicles: N32,
+  active_random_cars: N32,
+  active_law_enforcer_cars: N32,
+  active_parked_cars: N32,
+  active_cop_peds: N32,
+  active_emergency_peds: N32,
+  ticks: N32,
+  time_ms: N32,
+  frame_counter: N32,
+  peds_spawned_total: N32,
+  vehicles_spawned_total: N32,
+  peds_removed_total: N32,
+  vehicles_removed_total: N32,
+  ped_attempts: N32,
+  vehicle_attempts: N32,
+  reject_budget: N32,
+  reject_unstreamed: N32,
+  reject_clearance: N32,
+  reject_ground: N32,
+  reject_no_path: N32,
+  reject_pool_full: N32,
+  reject_disabled: N32,
+  reject_other: N32,
+  ped_slot_recycles: N32,
+  vehicle_slot_recycles: N32,
+  last_ped_spawn_time: N32,
+  last_vehicle_spawn_time: N32,
+  streamed_sectors: Array[I32],
+});
+
+pub fn population_runtime_new(&config: &PopulationRuntimeConfig) -> PopulationRuntime {
+  let pop = population_new();
+  let rt = PopulationRuntime({
+    pop,
+    config: population_runtime_config_copy(&config),
+    active_peds: 0, active_peds_in_vehicles: 0, active_vehicles: 0,
+    active_random_cars: 0, active_law_enforcer_cars: 0,
+    active_parked_cars: 0, active_cop_peds: 0, active_emergency_peds: 0,
+    ticks: 0, time_ms: 0, frame_counter: 0,
+    peds_spawned_total: 0, vehicles_spawned_total: 0,
+    peds_removed_total: 0, vehicles_removed_total: 0,
+    ped_attempts: 0, vehicle_attempts: 0,
+    reject_budget: 0, reject_unstreamed: 0, reject_clearance: 0,
+    reject_ground: 0, reject_no_path: 0, reject_pool_full: 0,
+    reject_disabled: 0, reject_other: 0,
+    ped_slot_recycles: 0, vehicle_slot_recycles: 0,
+    last_ped_spawn_time: 0, last_vehicle_spawn_time: 0,
+    streamed_sectors: Array::empty,
+  });
+  population_runtime_apply_config(&rt, &config);
+  rt
+}
+
+/// CPopulation::Initialise plus runtime counter reset.
+pub fn population_runtime_reset(&rt: &PopulationRuntime) {
+  population_initialise(&rt.pop);
+  rt.active_peds = 0;
+  rt.active_peds_in_vehicles = 0;
+  rt.active_vehicles = 0;
+  rt.active_random_cars = 0;
+  rt.active_law_enforcer_cars = 0;
+  rt.active_parked_cars = 0;
+  rt.active_cop_peds = 0;
+  rt.active_emergency_peds = 0;
+  rt.ticks = 0;
+  rt.time_ms = 0;
+  rt.frame_counter = 0;
+  rt.peds_spawned_total = 0;
+  rt.vehicles_spawned_total = 0;
+  rt.peds_removed_total = 0;
+  rt.vehicles_removed_total = 0;
+  rt.ped_attempts = 0;
+  rt.vehicle_attempts = 0;
+  rt.reject_budget = 0;
+  rt.reject_unstreamed = 0;
+  rt.reject_clearance = 0;
+  rt.reject_ground = 0;
+  rt.reject_no_path = 0;
+  rt.reject_pool_full = 0;
+  rt.reject_disabled = 0;
+  rt.reject_other = 0;
+  rt.ped_slot_recycles = 0;
+  rt.vehicle_slot_recycles = 0;
+  rt.last_ped_spawn_time = 0;
+  rt.last_vehicle_spawn_time = 0;
+  rt.streamed_sectors = Array::empty;
+}
+
+/// Apply runtime config to the CPopulation statics equivalent.
+pub fn population_runtime_apply_config(
+  &rt: &PopulationRuntime, &cfg: &PopulationRuntimeConfig,
+) {
+  rt.config = population_runtime_config_copy(&cfg);
+  rt.pop.max_number_of_peds_in_use = cfg.max_peds as I32;
+  rt.pop.max_number_of_peds_in_use_interior = cfg.max_peds_interior as I32;
+  rt.pop.give_peds_weapons = cfg.give_peds_weapons;
+  rt.pop.all_random_peds_this_type = cfg.all_random_peds_this_type;
+  rt.pop.ped_density_multiplier = cfg.ped_density_multiplier * cfg.ped_level;
+}
+
+pub fn population_runtime_set_traffic_level(&rt: &PopulationRuntime, level: F32) {
+  rt.config.traffic_level = level;
+}
+pub fn population_runtime_set_ped_level(&rt: &PopulationRuntime, level: F32) {
+  rt.config.ped_level = level;
+  rt.pop.ped_density_multiplier = rt.config.ped_density_multiplier * level;
+}
+pub fn population_runtime_set_cheats(
+  &rt: &PopulationRuntime, mad_drivers: Bool, green_lights: Bool,
+  give_peds_weapons: Bool,
+) {
+  rt.config.mad_drivers_cheat = mad_drivers;
+  rt.config.green_lights_cheat = green_lights;
+  rt.config.give_peds_weapons = give_peds_weapons;
+  rt.pop.give_peds_weapons = give_peds_weapons;
+}
+pub fn population_runtime_set_give_peds_weapons(&rt: &PopulationRuntime, v: Bool) {
+  rt.config.give_peds_weapons = v;
+  rt.pop.give_peds_weapons = v;
+}
+pub fn population_runtime_set_all_random_peds_type(&rt: &PopulationRuntime, ty: I32) {
+  rt.config.all_random_peds_this_type = ty;
+  rt.pop.all_random_peds_this_type = ty;
+}
+pub fn population_runtime_set_streamed_sectors(
+  &rt: &PopulationRuntime, &sectors: &Array[I32],
+) {
+  while rt.streamed_sectors.len() > 0 { let _ = rt.streamed_sectors.pop_back(); }
+  let i = 0;
+  while i < sectors.len() {
+    rt.streamed_sectors.push_back(sectors.get(i).assume());
+    i += 1;
+  }
+}
+
+pub fn population_runtime_tick_begin(
+  &rt: &PopulationRuntime, time_ms: N32, frame_counter: N32,
+) {
+  rt.ticks += 1;
+  rt.time_ms = time_ms;
+  rt.frame_counter = frame_counter;
+}
+
+pub fn population_runtime_point_in_streamed_sector(
+  &rt: &PopulationRuntime, pos: Vec3,
+) -> Bool {
+  if !rt.config.require_streamed_sectors { return true; }
+  let sid = world_sector_index(pos.x, pos.y);
+  if sid < +0 { return false; }
+  let i = 0;
+  while i < rt.streamed_sectors.len() {
+    if rt.streamed_sectors.get(i).assume() == sid { return true; }
+    i += 1;
+  }
+  false
+}
+
+pub fn population_runtime_record_rejection(&rt: &PopulationRuntime, reason: N32) {
+  if reason == POP_REJECT_BUDGET { rt.reject_budget += 1; }
+  else { if reason == POP_REJECT_UNSTREAMED { rt.reject_unstreamed += 1; }
+  else { if reason == POP_REJECT_CLEARANCE { rt.reject_clearance += 1; }
+  else { if reason == POP_REJECT_GROUND { rt.reject_ground += 1; }
+  else { if reason == POP_REJECT_NO_PATH { rt.reject_no_path += 1; }
+  else { if reason == POP_REJECT_POOL_FULL { rt.reject_pool_full += 1; }
+  else { if reason == POP_REJECT_DISABLED { rt.reject_disabled += 1; }
+  else { rt.reject_other += 1; }}}}}}}
+}
+
+pub fn population_runtime_ped_budget_available(
+  &rt: &PopulationRuntime, interior: Bool,
+) -> Bool {
+  if !rt.config.spawn_peds_enabled { return false; }
+  let cap = if interior {
+    rt.config.max_peds_interior
+  } else { rt.config.max_peds };
+  if interior {
+    rt.active_peds < cap
+  } else {
+    // Exterior count excludes passengers? CPopulation total_peds subtracts
+    // passenger peds; active_peds tracks on-foot + occupied peds, while
+    // pop.total_peds is the reference counter.  Use active_peds for hard pool
+    // budget and pop.total_peds for reference density caps in decision fn.
+    rt.active_peds < cap
+  }
+}
+
+pub fn population_runtime_vehicle_budget_available(
+  &rt: &PopulationRuntime, traffic: Bool, parked: Bool,
+) -> Bool {
+  if rt.active_vehicles >= rt.config.max_vehicles { return false; }
+  if traffic and !rt.config.spawn_traffic_enabled { return false; }
+  if parked and !rt.config.spawn_parked_enabled { return false; }
+  if traffic and rt.active_random_cars >= rt.config.max_random_cars { return false; }
+  if parked and rt.active_parked_cars >= rt.config.max_parked_cars { return false; }
+  true
+}
+
+pub fn population_runtime_can_attempt_ped(&rt: &PopulationRuntime) -> Bool {
+  let iv = if rt.config.ped_spawn_interval_frames > 0 {
+    rt.config.ped_spawn_interval_frames
+  } else { 1 };
+  (rt.frame_counter % iv) == 0
+}
+pub fn population_runtime_can_attempt_vehicle(&rt: &PopulationRuntime) -> Bool {
+  let iv = if rt.config.vehicle_spawn_interval_frames > 0 {
+    rt.config.vehicle_spawn_interval_frames
+  } else { 1 };
+  (rt.frame_counter % iv) == 0
+}
+
+pub fn population_runtime_count_ped_added(
+  &rt: &PopulationRuntime, ped_type: N32, in_vehicle: Bool,
+) {
+  rt.active_peds += 1;
+  if in_vehicle { rt.active_peds_in_vehicles += 1; }
+  if ped_type == PEDTYPE_COP { rt.active_cop_peds += 1; }
+  if ped_type == PEDTYPE_EMERGENCY or ped_type == PEDTYPE_FIREMAN {
+    rt.active_emergency_peds += 1;
+  }
+  population_update_ped_count(&rt.pop, ped_type, false);
+  rt.pop.total_car_passenger_peds = rt.active_peds_in_vehicles;
+  population_update_totals(&rt.pop);
+  rt.peds_spawned_total += 1;
+  rt.last_ped_spawn_time = rt.time_ms;
+}
+
+pub fn population_runtime_count_ped_removed(
+  &rt: &PopulationRuntime, ped_type: N32, in_vehicle: Bool,
+) {
+  if rt.active_peds > 0 { rt.active_peds -= 1; }
+  if in_vehicle and rt.active_peds_in_vehicles > 0 { rt.active_peds_in_vehicles -= 1; }
+  if ped_type == PEDTYPE_COP and rt.active_cop_peds > 0 { rt.active_cop_peds -= 1; }
+  if (ped_type == PEDTYPE_EMERGENCY or ped_type == PEDTYPE_FIREMAN)
+    and rt.active_emergency_peds > 0 {
+    rt.active_emergency_peds -= 1;
+  }
+  population_update_ped_count(&rt.pop, ped_type, true);
+  rt.pop.total_car_passenger_peds = rt.active_peds_in_vehicles;
+  population_update_totals(&rt.pop);
+  rt.peds_removed_total += 1;
+}
+
+pub fn population_runtime_count_vehicle_added(
+  &rt: &PopulationRuntime, created_by: N32, is_law_enforcer: Bool, is_cop: Bool,
+) {
+  rt.active_vehicles += 1;
+  if created_by == 3 {
+    rt.active_parked_cars += 1;
+  } else { if created_by == 1 {
+    rt.active_random_cars += 1;
+    if is_law_enforcer or is_cop { rt.active_law_enforcer_cars += 1; }
+  }}
+  rt.vehicles_spawned_total += 1;
+  rt.last_vehicle_spawn_time = rt.time_ms;
+}
+
+pub fn population_runtime_count_vehicle_removed(
+  &rt: &PopulationRuntime, created_by: N32, is_law_enforcer: Bool, is_cop: Bool,
+) {
+  if rt.active_vehicles > 0 { rt.active_vehicles -= 1; }
+  if created_by == 3 {
+    if rt.active_parked_cars > 0 { rt.active_parked_cars -= 1; }
+  } else { if created_by == 1 {
+    if rt.active_random_cars > 0 { rt.active_random_cars -= 1; }
+    if (is_law_enforcer or is_cop) and rt.active_law_enforcer_cars > 0 {
+      rt.active_law_enforcer_cars -= 1;
+    }
+  }}
+  rt.vehicles_removed_total += 1;
+}
+
+
+/// CPopulation::ManagePopulation far-ped decision (explicit player/screen/
+/// death inputs).  Returns true when the ped should be removed.
+pub fn population_runtime_should_remove_ped(
+  &rt: &PopulationRuntime,
+  pos: Vec3, player_pos: Vec3, ped_type: N32,
+  in_vehicle: Bool, dead: Bool, death_time_ms: N32,
+  cull_extra_far_away: Bool, extended_range_timer: N32,
+  motion_in_accident: Bool, on_screen: Bool,
+  creation_dist_multiplier: F32, camera_generation_dist_multiplier: F32,
+) -> Bool {
+  if in_vehicle { return false; }
+  if dead and rt.time_ms > death_time_ms + 30000 {
+    return true;
+  }
+  let mut_dist = vec3_length_2d(vec3_sub(pos, player_pos));
+  if ped_type >= PEDTYPE_GANG1 and ped_type <= PEDTYPE_GANG9 {
+    mut_dist -= 30.0;
+  } else { if motion_in_accident { mut_dist = 0.0; } }
+  let pcdm = creation_dist_multiplier;
+  let special = pcdm * (rt.config.ped_remove_dist_special
+    * camera_generation_dist_multiplier);
+  let normal = pcdm * (rt.config.ped_remove_dist
+    * camera_generation_dist_multiplier);
+  if special < mut_dist or (!cull_extra_far_away and normal < mut_dist) {
+    return true;
+  }
+  let off_dist = pcdm * (MIN_CREATION_DIST + CREATION_RANGE)
+    * OFFSCREEN_CREATION_MULT;
+  if off_dist < mut_dist and rt.time_ms > extended_range_timer and !on_screen {
+    return true;
+  }
+  false
+}
+
+/// CCarCtrl::PossiblyRemoveVehicle far-vehicle decision.
+pub fn population_runtime_should_remove_vehicle(
+  &rt: &PopulationRuntime,
+  pos: Vec3, player_pos: Vec3,
+  created_by: N32, is_law_enforcer: Bool, is_ambulance: Bool,
+  is_firetruck: Bool, is_interesting: Bool, is_locked: Bool,
+  can_be_deleted: Bool, on_screen: Bool, extended_range: Bool,
+  status: N32, time_of_death: N32,
+  camera_generation_dist_multiplier: F32,
+) -> Bool {
+  if is_locked or !can_be_deleted or is_interesting { return false; }
+  let dist = vec3_length_2d(vec3_sub(pos, player_pos));
+  let mut_threshold = rt.config.offscreen_vehicle_despawn;
+  if on_screen or created_by == 3 or is_law_enforcer or is_ambulance
+    or is_firetruck {
+    mut_threshold = rt.config.onscreen_vehicle_despawn
+      * camera_generation_dist_multiplier;
+  }
+  if extended_range {
+    mut_threshold = mut_threshold * rt.config.extended_range_despawn_mult;
+  }
+  if dist > mut_threshold { return true; }
+  if status == 5 and time_of_death != 0 { // STATUS_WRECKED
+    if rt.time_ms > time_of_death + 60000 and !on_screen {
+      if vec3_length_2d(vec3_sub(pos, player_pos)) > 6.5 {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+pub fn population_runtime_set_ped_recycle(&rt: &PopulationRuntime, v: Bool) {
+  if v { rt.ped_slot_recycles += 1; }
+}
+pub fn population_runtime_set_vehicle_recycle(&rt: &PopulationRuntime, v: Bool) {
+  if v { rt.vehicle_slot_recycles += 1; }
 }

@@ -32,7 +32,10 @@ use #revc::math::{
   vec3_length, vec3_length_2d, vec3_length_sq_2d, vec2_dot, abs_f32,
   sin_f32, cos_f32, atan2_f32, PI, TWO_PI, HALF_PI,
 };
-use #revc::collision::collision_dist_to_line;
+use #revc::collision::{
+  collision_dist_to_line, collision_world_process_vertical_line,
+  CollisionDB, CollisionWorld,
+};
 use #revc::peds::ped::{
   Ped, ped_new, ped_set_ped_state, ped_set_model_index,
 };
@@ -365,6 +368,64 @@ pub fn control_ped_pool_alloc(
   occ.model_index = model_index;
   occ.render_ped_in_car = true;
   pool.peds.entries.at(slot as N32).assume().* = mut_ped;
+  pool.occupants.at(slot as N32).assume().* = occ;
+  handle
+}
+
+/// Add an already constructed Ped (population/occupant factory) into the
+/// shared ped pool as an on-foot world entity.  Returns the CPool handle or -1
+/// when the pool is full.
+pub fn control_ped_pool_add_on_foot(&pool: &ControlPedPool, ped_in: Ped) -> I32 {
+  let slot = pool_alloc_slot(&pool.peds);
+  if slot < +0 { return -1; }
+  let handle = pool_handle_for_slot(&pool.peds, slot);
+  let p = ped_in;
+  p.my_vehicle = -1;
+  p.in_vehicle = false;
+  p.render_ped_in_car = false;
+  pool.peds.entries.at(slot as N32).assume().* = p;
+  let occ = car_occupant_new(handle);
+  occ.vehicle_handle = -1;
+  occ.seat = -2;
+  occ.in_vehicle = false;
+  occ.ped_state = p.pg1.ped_state;
+  occ.ped_type = p.ped_type;
+  occ.model_index = p.physical.entity.model_index;
+  occ.render_ped_in_car = false;
+  occ.miami_vice_cop = p.pg0.miami_vice_cop;
+  pool.occupants.at(slot as N32).assume().* = occ;
+  handle
+}
+
+/// Attach an already constructed Ped as a vehicle occupant in the shared
+/// ped pool (population AddPedInCar -> SetupDriver/Passenger equivalent).
+/// Returns the CPool handle or -1 when the pool is full.
+pub fn control_ped_pool_attach_occupant(
+  &pool: &ControlPedPool,
+  ped_in: Ped,
+  vehicle_handle: I32,
+  seat: I32,
+  is_player: Bool,
+) -> I32 {
+  let slot = pool_alloc_slot(&pool.peds);
+  if slot < +0 { return -1; }
+  let handle = pool_handle_for_slot(&pool.peds, slot);
+  let p = ped_in;
+  p.my_vehicle = vehicle_handle;
+  p.in_vehicle = true;
+  p.render_ped_in_car = true;
+  ped_set_ped_state(&p, PED_DRIVING);
+  pool.peds.entries.at(slot as N32).assume().* = p;
+  let occ = car_occupant_new(handle);
+  occ.is_player = is_player;
+  occ.vehicle_handle = vehicle_handle;
+  occ.seat = seat;
+  occ.in_vehicle = true;
+  occ.ped_state = PED_DRIVING;
+  occ.ped_type = p.ped_type;
+  occ.model_index = p.physical.entity.model_index;
+  occ.render_ped_in_car = true;
+  occ.miami_vice_cop = p.pg0.miami_vice_cop;
   pool.occupants.at(slot as N32).assume().* = occ;
   handle
 }
@@ -1080,7 +1141,12 @@ pub fn car_ctrl_choose_car_model(
 ) -> I32 {
   if vehclass >= TOTAL_CUSTOM_CLASSES { return -1; }
   let req = st.num_requests_of_car_rating.get(vehclass).assume();
-  st.num_requests_of_car_rating.at(vehclass).assume().* = req + 1;
+  let req_next = req + 1;
+  if req_next >= 0 {
+    st.num_requests_of_car_rating.at(vehclass).assume().* = req_next;
+  } else {
+    st.num_requests_of_car_rating.at(vehclass).assume().* = req_next;
+  }
   let n = st.num_of_loaded_cars_of_rating.get(vehclass).assume();
   if n == 0 { return -1; }
   let base = vehclass * MAX_CAR_MODELS_IN_ARRAY;
@@ -1111,7 +1177,12 @@ pub fn car_ctrl_choose_boat_model(
   &st: &CarCtrlState, &rand: &GeneralRand, rating: N32,
 ) -> I32 {
   let req = st.num_requests_of_car_rating.get(rating).assume();
-  st.num_requests_of_car_rating.at(rating).assume().* = req + 1;
+  let req_next = req + 1;
+  if req_next >= 0 {
+    st.num_requests_of_car_rating.at(rating).assume().* = req_next;
+  } else {
+    st.num_requests_of_car_rating.at(rating).assume().* = req_next;
+  }
   car_ctrl_choose_car_model(&st, &rand, rating)
 }
 
@@ -1860,16 +1931,20 @@ pub fn car_ctrl_join_car_with_road_system_goto_coors(
 }
 
 /// CCarCtrl::PickNextNodeRandomly.
-pub fn car_ctrl_pick_next_node_randomly(
-  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand, time_ms: N32,
-) {
-  set_rand_route_seed(&v, &rand);
-  let &ap = &v.autopilot;
+pub fn car_ctrl_pick_next_node_randomly_ap(
+  &ap: &AutoPilot, route_seed: I32,
+  &pf: &PathFindState, &rand: &GeneralRand, time_ms: N32,
+) -> Bool {
+
+  if route_seed != +0 {
+    general_rand_seed(&rand, route_seed);
+  }
+  let mut_need_physics = false;
   let prev_node = ap.current_route_node;
   let cur_node = ap.next_route_node;
   let pcur = pf.path_nodes.get(cur_node as N32).assume();
   let total_links = pcur.num_links;
-  if total_links == 0 { return; }
+  if total_links == 0 { return false; }
   let cur_link = pf.car_path_links.get(ap.next_path_node_info).assume();
   let mut_lanes: N32 = 0;
   let mut_oneway = false;
@@ -1988,11 +2063,14 @@ pub fn car_ctrl_pick_next_node_randomly(
     pf.car_path_connections
       .get((mut_next_link + pcur2.first_link) as N32).assume()
   };
-  if next_link_idx < +0 { return; }
+  if next_link_idx < +0 { return false; }
   let pnext_link = pf.car_path_links.get(next_link_idx as N32).assume();
   if prev_node == ap.next_route_node {
-    v.status = STATUS_PHYSICS;
-    car_ctrl_switch_vehicle_to_real_physics(&v, time_ms);
+    mut_need_physics = true;
+    ap.car_mission = MISSION_CRUISE;
+    ap.temp_action = TEMPACT_NONE;
+    ap.anti_reverse_timer = time_ms;
+    ap.time_temp_action = time_ms;
   }
   ap.time_entered_curve =
     (ap.time_entered_curve + (ap.time_to_spend_on_current_curve as N32)) & 0xFFFFFFFF;
@@ -2046,8 +2124,21 @@ pub fn car_ctrl_pick_next_node_randomly(
   let mut_time = (scale * (1000.0 / ap.max_traffic_speed)) as I32;
   if mut_time < +10 { mut_time = +10; }
   ap.time_to_spend_on_current_curve = mut_time;
+
+  mut_need_physics
 }
 
+pub fn car_ctrl_pick_next_node_randomly(
+  &v: &ControlVehicle, &pf: &PathFindState, &rand: &GeneralRand, time_ms: N32,
+) {
+  let need_physics = car_ctrl_pick_next_node_randomly_ap(
+    &v.autopilot, v.route_seed, &pf, &rand, time_ms,
+  );
+  if need_physics {
+    v.status = STATUS_PHYSICS;
+    car_ctrl_switch_vehicle_to_real_physics(&v, time_ms);
+  }
+}
 
 fn lanes_one_way_guard(a: Bool, b: Bool) -> Bool { a and b }
 
@@ -3780,9 +3871,10 @@ pub fn car_ctrl_drag_car_to_point(
 }
 
 /// CCarCtrl::UpdateCarOnRails.
-pub fn car_ctrl_update_car_on_rails(
+pub fn car_ctrl_update_car_on_rails_with_ground(
   &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
   &rand: &GeneralRand, &ids: &CarModelIds,
+  ahead_z: F32, behind_z: F32,
 ) {
   if v.autopilot.temp_action == TEMPACT_WAIT {
     v.move_speed = vec3(0.0, 0.0, 0.0);
@@ -3830,12 +3922,847 @@ pub fn car_ctrl_update_car_on_rails(
   );
   let mut_pos = res.0;
   let mut_dir = res.1;
-  mut_pos.z = 15.0;
-  let _ = car_ctrl_drag_car_to_point(
-    &v, mut_pos,
-    if v.map_object_height_ahead != 0.0 { v.map_object_height_ahead } else { 15.0 },
-    if v.map_object_height_behind != 0.0 { v.map_object_height_behind } else { 15.0 },
-  );
+  mut_pos.z = (ahead_z + behind_z) * 0.5;
+  let _ = car_ctrl_drag_car_to_point(&v, mut_pos, ahead_z, behind_z);
   v.move_speed = vec3_scale(mut_dir, 1.0 / GAME_SPEED_TO_CARAI_SPEED);
   let _ = ids;
+}
+/// CCarCtrl::UpdateCarOnRails (default 15.0 ground fallback matching the
+/// original port; callers with explicit collision ground heights should use
+/// `car_ctrl_update_car_on_rails_with_ground`).
+pub fn car_ctrl_update_car_on_rails(
+  &v: &ControlVehicle, &world: &CarCtrlWorld, &pf: &PathFindState,
+  &rand: &GeneralRand, &ids: &CarModelIds,
+) {
+  let ahead = if v.map_object_height_ahead != 0.0 { v.map_object_height_ahead } else { 15.0 };
+  let behind = if v.map_object_height_behind != 0.0 { v.map_object_height_behind } else { 15.0 };
+  car_ctrl_update_car_on_rails_with_ground(&v, &world, &pf, &rand, &ids, ahead, behind);
+}
+
+
+// ---------------------------------------------------------------------------
+// CCarCtrl::GenerateOneRandomCar explicit pure spawn request (uses CarCtrl /
+// PathFind / collision APIs; entity allocation/occupants/world Add remain the
+// world adapter's job).
+// ---------------------------------------------------------------------------
+
+pub const TRAFFIC_REJECT_NONE: N32 = 0;
+pub const TRAFFIC_REJECT_BUDGET: N32 = 1;
+pub const TRAFFIC_REJECT_MODEL: N32 = 2;
+pub const TRAFFIC_REJECT_NO_PATH: N32 = 3;
+pub const TRAFFIC_REJECT_SPAWN_RATE: N32 = 4;
+pub const TRAFFIC_REJECT_WATER: N32 = 5;
+pub const TRAFFIC_REJECT_CLEARANCE: N32 = 6;
+pub const TRAFFIC_REJECT_GROUND: N32 = 7;
+pub const TRAFFIC_REJECT_ONSCREEN: N32 = 8;
+pub const TRAFFIC_REJECT_DIRECTION: N32 = 9;
+pub const TRAFFIC_REJECT_LANES: N32 = 10;
+
+pub struct* CarTrafficModelInfo(pub {
+  model_index: I32,
+  loaded: Bool,
+  is_boat: Bool,
+  is_bike: Bool,
+  is_car: Bool,
+  col_radius: F32,
+  bbox_min: Vec3,
+  bbox_max: Vec3,
+  height_above_road: F32,
+});
+
+pub fn car_traffic_model_info_new(
+  model_index: I32, loaded: Bool, is_boat: Bool, is_bike: Bool, is_car: Bool,
+  col_radius: F32, bbox_min: Vec3, bbox_max: Vec3, height_above_road: F32,
+) -> CarTrafficModelInfo {
+  CarTrafficModelInfo({
+    model_index, loaded, is_boat, is_bike, is_car, col_radius,
+    bbox_min, bbox_max, height_above_road,
+  })
+}
+
+fn car_traffic_model_find(
+  &models: &Array[CarTrafficModelInfo], model_index: I32,
+) -> Option[CarTrafficModelInfo] {
+  let i = 0;
+  while i < models.len() {
+    let m = models.get(i).assume();
+    if m.model_index == model_index { return Some(m); }
+    i += 1;
+  }
+  None()
+}
+
+pub struct* CarTrafficSpawnContext(pub {
+  time_ms: N32,
+  frame_counter: N32,
+  player_pos: Vec3,
+  player_speed: Vec3,
+  player_vehicle: I32,
+  player_vehicle_speed: Vec3,
+  player_vehicle_forward: Vec3,
+  camera_pos: Vec3,
+  camera_forward: Vec3,
+  camera_generation_dist_multiplier: F32,
+  zone: CarZoneInfo,
+  zone_car_density: F32,
+  road_density: F32,
+  car_density_multiplier: F32,
+  car_number_multiplier: F32,
+  loaded: Array[Bool],
+  gang_models: Array[I32],
+  gang_loaded: Array[Bool],
+  wanted: CarWantedState,
+  wanted_level: N32,
+  current_cops: N32,
+  max_cops: N32,
+  max_law_enforcer_vehicles: N32,
+  num_law_enforcer_cars: N32,
+  num_random_cars: N32,
+  num_firetrucks_on_duty: N32,
+  num_ambulances_on_duty: N32,
+  num_parked_cars: N32,
+  num_mission_cars: N32,
+  max_number_of_cars_in_use: N32,
+  interior: Bool,
+  models: Array[CarTrafficModelInfo],
+  vehicles: Array[CarNeighbor],
+  mad_drivers_cheat: Bool,
+  top_down_camera: Bool,
+  water_z: F32,
+  has_water_level: Bool,
+  camera_visible: Bool,
+});
+
+pub fn car_traffic_spawn_context_new() -> CarTrafficSpawnContext {
+  CarTrafficSpawnContext({
+    time_ms: 0, frame_counter: 0,
+    player_pos: vec3(0.0, 0.0, 0.0),
+    player_speed: vec3(0.0, 0.0, 0.0),
+    player_vehicle: -1,
+    player_vehicle_speed: vec3(0.0, 0.0, 0.0),
+    player_vehicle_forward: vec3(0.0, 1.0, 0.0),
+    camera_pos: vec3(0.0, 0.0, 0.0),
+    camera_forward: vec3(0.0, 1.0, 0.0),
+    camera_generation_dist_multiplier: 1.0,
+    zone: car_zone_info_new(),
+    zone_car_density: 0.0,
+    road_density: 1.0,
+    car_density_multiplier: 1.0,
+    car_number_multiplier: 1.0,
+    loaded: Array::empty,
+    gang_models: Array::new(NUM_GANGS, -1),
+    gang_loaded: Array::new(NUM_GANGS, false),
+    wanted: car_wanted_state_new(),
+    wanted_level: 0, current_cops: 0, max_cops: 0,
+    max_law_enforcer_vehicles: 0,
+    num_law_enforcer_cars: 0, num_random_cars: 0,
+    num_firetrucks_on_duty: 0, num_ambulances_on_duty: 0,
+    num_parked_cars: 0, num_mission_cars: 0,
+    max_number_of_cars_in_use: 12,
+    interior: false,
+    models: Array::empty,
+    vehicles: Array::empty,
+    mad_drivers_cheat: false,
+    top_down_camera: false,
+    water_z: 0.0,
+    has_water_level: false,
+    camera_visible: true,
+  })
+}
+
+pub struct* CarTrafficSpawnRequest(pub {
+  should_spawn: Bool,
+  reject_reason: N32,
+  model_index: I32,
+  car_class: N32,
+  pos: Vec3,
+  heading: F32,
+  forward: Vec3,
+  right: Vec3,
+  up: Vec3,
+  move_speed: Vec3,
+  autopilot: AutoPilot,
+  status: N32,
+  created_by: N32,
+  is_cop: Bool,
+  is_law_enforcer: Bool,
+  is_boat: Bool,
+  is_bike: Bool,
+  is_car: Bool,
+  siren_or_alarm: Bool,
+  random_seed: N32,
+  route_seed: I32,
+  cur_node: I32,
+  next_node: I32,
+  connection_id: I32,
+  position_between_nodes: F32,
+  cruise_speed: N32,
+});
+
+fn car_traffic_request_none(reason: N32, time_ms: N32) -> CarTrafficSpawnRequest {
+  CarTrafficSpawnRequest({
+    should_spawn: false,
+    reject_reason: reason,
+    model_index: -1,
+    car_class: 0,
+    pos: vec3(0.0, 0.0, 0.0),
+    heading: 0.0,
+    forward: vec3(0.0, 1.0, 0.0),
+    right: vec3(1.0, 0.0, 0.0),
+    up: vec3(0.0, 0.0, 1.0),
+    move_speed: vec3(0.0, 0.0, 0.0),
+    autopilot: auto_pilot_new(time_ms),
+    status: STATUS_SIMPLE,
+    created_by: RANDOM_VEHICLE,
+    is_cop: false, is_law_enforcer: false, is_boat: false, is_bike: false,
+    is_car: false, siren_or_alarm: false,
+    random_seed: 0, route_seed: +0,
+    cur_node: -1, next_node: -1, connection_id: -1,
+    position_between_nodes: 0.0, cruise_speed: 0,
+  })
+}
+
+fn car_traffic_blocked(
+  &vehicles: &Array[CarNeighbor], pos: Vec3, clear_radius: F32,
+) -> Bool {
+  let i = 0;
+  while i < vehicles.len() {
+    let v = vehicles.get(i).assume();
+    let d = vec3_sub(pos, v.pos);
+    let lim = clear_radius + v.bounding_radius;
+    if d.x * d.x + d.y * d.y + d.z * d.z < lim * lim {
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+fn car_traffic_on_screen(&ctx: &CarTrafficSpawnContext, pos: Vec3) -> Bool {
+  if !ctx.camera_visible { return false; }
+  let d = vec3_sub(pos, ctx.camera_pos);
+  let len = vec3_length(d);
+  if len <= 0.001 { return false; }
+  let cl = vec3_length(ctx.camera_forward);
+  if cl <= 0.001 { return false; }
+  let dot = (d.x * ctx.camera_forward.x + d.y * ctx.camera_forward.y
+    + d.z * ctx.camera_forward.z) / (len * cl);
+  dot > 0.35
+}
+
+fn car_traffic_curve_along(
+  time_ms: N32, time_entered: N32, time_to_spend: N32,
+) -> F32 {
+  if time_to_spend <= 0 { return 0.0; }
+  let elapsed = if time_ms >= time_entered {
+    time_ms - time_entered
+  } else {
+    (time_ms + (0xFFFFFFFF - time_entered) + 1) & 0xFFFFFFFF
+  };
+  (elapsed as F32) / (time_to_spend as F32)
+}
+
+/// `CPathFind::TestCoorsCloseness` (PathFind.cpp:1760-1780) for PATH_CAR.
+/// Uses nearest-node 2D distance within the `150 * GenerationDistMultiplier`
+/// reference threshold; invoking the full mutable path search inside request
+/// generation is both unnecessary for reachability here and interacts badly
+/// with the shared search-node scratch array during multi-request ticks.
+fn car_traffic_path_close(
+  &pf: &PathFindState, target: Vec3, start: Vec3, generation_mult: F32,
+) -> Bool {
+  let target_node = path_find_find_node_closest_to_coors(
+    &pf, target, PATH_CAR, 999999.88, false, false, false, false,
+  );
+  let start_node = path_find_find_node_closest_to_coors(
+    &pf, start, PATH_CAR, 999999.88, false, false, false, false,
+  );
+  if target_node < +0 or start_node < +0 { return false; }
+  if target_node == start_node { return true; }
+  let tn = pf.path_nodes.get(target_node as N32).assume();
+  let sn = pf.path_nodes.get(start_node as N32).assume();
+  if tn.group != sn.group { return false; }
+  vec3_length_2d(vec3_sub(
+    path_node_get_position(&sn), path_node_get_position(&tn),
+  )) <= 150.0 * generation_mult
+}
+
+/// CCarCtrl::GenerateOneRandomCar policy + placement through the request
+/// boundary (reference CarCtrl.cpp:134-786).  Caller creates the actual
+/// Automobile/ControlVehicle, occupants and adds it to the world.
+pub fn car_ctrl_generate_one_random_car_request(
+  &st: &CarCtrlState,
+  &ctx: &CarTrafficSpawnContext,
+  &pf: &PathFindState,
+  &rand: &GeneralRand,
+  &ids: &CarModelIds,
+  &db: &CollisionDB,
+  &w: &CollisionWorld,
+) -> CarTrafficSpawnRequest {
+  // GenerateOneRandomCar caps.
+  let traffic_mult = ctx.road_density * ctx.zone_car_density;
+  if (ctx.num_random_cars as F32)
+      >= traffic_mult * ctx.car_density_multiplier * ctx.car_number_multiplier {
+    return car_traffic_request_none(TRAFFIC_REJECT_BUDGET, ctx.time_ms);
+  }
+  let total_cars = ctx.num_firetrucks_on_duty + ctx.num_ambulances_on_duty
+    + ctx.num_parked_cars + ctx.num_mission_cars
+    + ctx.num_law_enforcer_cars + ctx.num_random_cars;
+  if total_cars >= ctx.max_number_of_cars_in_use {
+    return car_traffic_request_none(TRAFFIC_REJECT_BUDGET, ctx.time_ms);
+  }
+  let mut_car_class: N32 = 0;
+  let mut_car_model: I32 = -1;
+  let mut_is_cop = false;
+  let wanted_condition = ctx.wanted_level > 1
+    and ctx.num_law_enforcer_cars < ctx.max_law_enforcer_vehicles
+    and ctx.current_cops < ctx.max_cops
+    and !ctx.interior
+    and (ctx.wanted_level > 3
+      or (ctx.wanted_level > 2
+        and ctx.time_ms > st.last_time_law_enforcer_created + 5000)
+      or (ctx.wanted_level > 1
+        and ctx.time_ms > st.last_time_law_enforcer_created + 8000));
+  if wanted_condition {
+    mut_car_class = CAR_CLASS_COPS;
+    mut_car_model = car_ctrl_choose_police_car_model(
+      &st, &ids, &ctx.wanted, &ctx.loaded, ctx.time_ms, &rand,
+    );
+    mut_is_cop = true;
+  } else {
+    let chosen = car_ctrl_choose_model(
+      &st, &ctx.zone, &ctx.loaded, &ctx.gang_models, &ctx.gang_loaded,
+      &ids, &ctx.wanted, ctx.time_ms, &rand, 0,
+    );
+    mut_car_model = chosen.0;
+    mut_car_class = chosen.1;
+    if mut_car_model == -1
+      or (mut_car_class == CAR_CLASS_COPS and ctx.wanted_level >= 1) {
+      return car_traffic_request_none(TRAFFIC_REJECT_MODEL, ctx.time_ms);
+    }
+    if mut_car_class == CAR_CLASS_COPS { mut_is_cop = true; }
+  }
+  if mut_car_model < +0 {
+    return car_traffic_request_none(TRAFFIC_REJECT_MODEL, ctx.time_ms);
+  }
+  // Spawn side/distance selection (CarCtrl.cpp:250-372).
+  let mut_front_x: F32 = 0.0;
+  let mut_front_y: F32 = 0.0;
+  let mut_angle_limit: F32 = 0.707;
+  let _ = mut_angle_limit;
+  let mut_invert = false;
+  let mut_preferred: F32 = 40.0;
+  let mut_test_collision = true;
+  let mut_top_down = ctx.top_down_camera;
+  let cpos = ctx.camera_pos;
+  let camfx = ctx.camera_forward.x;
+  let camfy = ctx.camera_forward.y;
+  let camfz = ctx.camera_forward.z;
+  let pv_speed_mag = vec3_length(ctx.player_vehicle_speed);
+  let pv_speed_2d = (ctx.player_vehicle_speed.x * ctx.player_vehicle_speed.x
+    + ctx.player_vehicle_speed.y * ctx.player_vehicle_speed.y).sqrt();
+  let on_foot_frame = ctx.frame_counter & 1;
+  let veh_frame = ctx.frame_counter & 3;
+  if camfz < -0.9 and ctx.player_vehicle >= +0 {
+    mut_front_x = 0.707; mut_front_y = 0.707;
+    mut_angle_limit = -1.0;
+    mut_top_down = true;
+    mut_invert = true;
+    mut_preferred = 40.0 + 15.0;
+    mut_test_collision = false;
+  } else {
+    if ctx.player_vehicle < +0 {
+      if on_foot_frame == 0 {
+        mut_front_x = camfx; mut_front_y = camfy;
+        mut_angle_limit = 0.707; mut_invert = true;
+        mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+      } else {
+        mut_front_x = camfx; mut_front_y = camfy;
+        mut_angle_limit = 0.707; mut_invert = false;
+        mut_preferred = 40.0;
+      }
+    } else {
+      if pv_speed_mag > 0.4 {
+        if pv_speed_mag > 0.0 {
+          mut_front_x = ctx.player_vehicle_speed.x / pv_speed_mag;
+          mut_front_y = ctx.player_vehicle_speed.y / pv_speed_mag;
+        }
+        mut_test_collision = false;
+        if veh_frame == 0 or veh_frame == 1 {
+          mut_angle_limit = 0.85; mut_invert = true;
+          mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+        } else {
+          if veh_frame == 2 {
+            mut_angle_limit = 0.707; mut_invert = true;
+            mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+          } else {
+            mut_angle_limit = 0.707; mut_invert = false;
+            mut_preferred = 40.0;
+          }
+        }
+      } else {
+        if pv_speed_mag > 0.1 {
+          mut_front_x = ctx.player_vehicle_speed.x / pv_speed_mag;
+          mut_front_y = ctx.player_vehicle_speed.y / pv_speed_mag;
+          mut_test_collision = false;
+          if veh_frame == 0 {
+            mut_angle_limit = 0.85; mut_invert = true;
+            mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+          } else {
+            if veh_frame == 1 {
+              mut_angle_limit = 0.707; mut_invert = true;
+              mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+            } else {
+              mut_angle_limit = 0.707; mut_invert = false;
+              mut_preferred = 40.0;
+            }
+          }
+        } else {
+          mut_test_collision = true;
+          mut_front_x = camfx; mut_front_y = camfy;
+          if on_foot_frame == 0 {
+            mut_angle_limit = 0.707; mut_invert = true;
+            mut_preferred = 110.0 * ctx.camera_generation_dist_multiplier;
+          } else {
+            mut_angle_limit = 0.707; mut_invert = false;
+            mut_preferred = 40.0;
+          }
+        }
+      }
+    }
+  }
+  let _ = pv_speed_2d;
+  // GenerateCarCreationCoors.
+  let gen_res = path_find_generate_car_creation_coors(
+    &pf, &rand, ctx.player_pos.x, ctx.player_pos.y,
+    mut_front_x, mut_front_y, mut_preferred, mut_angle_limit,
+    mut_invert, mut_is_cop and ctx.wanted_level >= 1,
+  );
+  let found = match gen_res {
+    Some(v) { v } None() { return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms); }
+  };
+  let mut_pos = found.0;
+  let cur_node_id = found.1;
+  let next_node_id = found.2;
+  let mut_between = found.3;
+  let cur_node = pf.path_nodes.get(cur_node_id as N32).assume();
+  let next_node = pf.path_nodes.get(next_node_id as N32).assume();
+  let min_rate = if cur_node.spawn_rate < next_node.spawn_rate {
+    cur_node.spawn_rate
+  } else { next_node.spawn_rate };
+  let random_rate = general_rand_get(&rand) & 0xF;
+  if random_rate > min_rate {
+    return car_traffic_request_none(TRAFFIC_REJECT_SPAWN_RATE, ctx.time_ms);
+  }
+  let mut_is_boat = cur_node.b_water_path;
+  if mut_is_boat {
+    if mut_car_class == CAR_CLASS_COPS {
+      mut_car_model = ids.predator;
+      mut_car_class = CAR_CLASS_COPS_BOAT;
+      if !car_model_loaded(&ctx.loaded, mut_car_model) {
+        return car_traffic_request_none(TRAFFIC_REJECT_WATER, ctx.time_ms);
+      }
+    } else {
+      let mut_tries = 10;
+      let mut_boat: I32 = -1;
+      while mut_tries > 0 and (mut_boat == -1 or !car_model_loaded(&ctx.loaded, mut_boat)) {
+        let rating = car_ctrl_choose_boat_rating(&ctx.zone, &rand);
+        mut_boat = car_ctrl_choose_boat_model(&st, &rand, rating);
+        mut_tries -= 1;
+      }
+      if mut_tries == 0 or mut_boat == -1 {
+        return car_traffic_request_none(TRAFFIC_REJECT_MODEL, ctx.time_ms);
+      }
+      mut_car_model = mut_boat;
+    }
+    if cur_node.b_only_small_boats or next_node.b_only_small_boats {
+      if car_ctrl_boat_with_tall_mast(mut_car_model, &ids) {
+        return car_traffic_request_none(TRAFFIC_REJECT_WATER, ctx.time_ms);
+      }
+    }
+  }
+  let model_opt = car_traffic_model_find(&ctx.models, mut_car_model);
+  let model_info = match model_opt {
+    Some(m) { m }
+    None() { return car_traffic_request_none(TRAFFIC_REJECT_MODEL, ctx.time_ms); }
+  };
+  mut_is_boat = mut_is_boat or model_info.is_boat;
+  let clear_r = if mut_is_boat { 40.0 } else { 10.0 };
+  if car_traffic_blocked(&ctx.vehicles, mut_pos, clear_r) {
+    return car_traffic_request_none(TRAFFIC_REJECT_CLEARANCE, ctx.time_ms);
+  }
+  if !mut_is_boat
+    and !car_traffic_path_close(
+      &pf, ctx.player_pos, mut_pos, ctx.camera_generation_dist_multiplier,
+    ) {
+    return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms);
+  }
+  let mut_id_in_node: I32 = +0;
+  while mut_id_in_node < (cur_node.num_links as I32)
+    and path_find_connected_node(&pf, mut_id_in_node + cur_node.first_link) != next_node_id {
+    mut_id_in_node += +1;
+  }
+  if mut_id_in_node >= (cur_node.num_links as I32) {
+    return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms);
+  }
+  let connection_id = pf.car_path_connections
+    .get((mut_id_in_node + cur_node.first_link) as N32).assume();
+  if connection_id < +0 or (connection_id as N32) >= pf.car_path_links.len() {
+    return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms);
+  }
+  let path_link = pf.car_path_links.get(connection_id as N32).assume();
+  let lanes_on_current_road = if path_link.path_node_index == next_node_id {
+    path_link.num_left_lanes
+  } else { path_link.num_right_lanes };
+  if lanes_on_current_road == +0 {
+    return car_traffic_request_none(TRAFFIC_REJECT_LANES, ctx.time_ms);
+  }
+  let mut_ap = auto_pilot_new(ctx.time_ms);
+  let mut_cruise: N32 = 10;
+  let mut_status = STATUS_SIMPLE;
+  let mut_is_law = false;
+  let mut_siren = false;
+  if mut_car_class == CAR_CLASS_COPS {
+    mut_ap.temp_action = TEMPACT_NONE;
+    if ctx.wanted_level != 0 {
+      mut_cruise = car_ai_find_police_car_speed_for_wanted_level_local(
+        ctx.zone_car_density, ctx.wanted_level,
+      );
+      mut_ap.max_traffic_speed = (mut_cruise as F32) / 2.0;
+      mut_ap.car_mission = car_ai_find_police_car_mission_for_wanted_level_local(
+        &rand, ctx.wanted_level,
+      );
+      mut_ap.driving_style = DRIVINGSTYLE_AVOID_CARS;
+      mut_status = if mut_ap.car_mission == MISSION_CRUISE {
+        STATUS_SIMPLE
+      } else { STATUS_PHYSICS };
+    } else {
+      mut_cruise = general_rand_range_i32(&rand, +12, +16) as N32;
+      mut_ap.max_traffic_speed = mut_cruise as F32;
+      mut_ap.driving_style = DRIVINGSTYLE_STOP_FOR_CARS;
+      mut_ap.car_mission = MISSION_CRUISE;
+      mut_status = STATUS_SIMPLE;
+    }
+    mut_is_law = true;
+  } else {
+    if mut_car_class == CAR_CLASS_COPS_BOAT {
+      mut_ap.temp_action = TEMPACT_NONE;
+      mut_cruise = general_rand_range_i32(&rand, +4, +16) as N32;
+      mut_ap.max_traffic_speed = mut_cruise as F32;
+      mut_ap.car_mission = if ctx.wanted_level <= 1 {
+        MISSION_BLOCKPLAYER_FARAWAY
+      } else { if ctx.wanted_level <= 6 { MISSION_ATTACKPLAYER } else { MISSION_BLOCKPLAYER_FARAWAY } };
+      mut_is_law = true;
+      mut_status = STATUS_PHYSICS;
+    } else {
+      mut_cruise = general_rand_range_i32(&rand, +9, +14) as N32;
+      if mut_car_class == CAR_CLASS_EXEC {
+        mut_cruise = general_rand_range_i32(&rand, +12, +18) as N32;
+      } else { if mut_car_class == CAR_CLASS_POOR {
+        mut_cruise = general_rand_range_i32(&rand, +7, +10) as N32;
+      }}
+      let car_length_bb = model_info.bbox_max.y - model_info.bbox_min.y;
+      if car_length_bb > 10.0 or mut_car_class == CAR_CLASS_BIG {
+        mut_cruise = (mut_cruise * 3) / 4;
+      }
+      mut_ap.max_traffic_speed = mut_cruise as F32;
+      mut_ap.car_mission = MISSION_CRUISE;
+      mut_ap.temp_action = TEMPACT_NONE;
+      mut_ap.driving_style = DRIVINGSTYLE_STOP_FOR_CARS;
+    }
+  }
+  mut_ap.cruise_speed = mut_cruise;
+  mut_ap.prev_route_node = +0;
+  mut_ap.current_route_node = cur_node_id;
+  mut_ap.next_route_node = next_node_id;
+  mut_ap.next_path_node_info = connection_id as N32;
+  let lane_count = if lanes_on_current_road < +1 { +1 } else { lanes_on_current_road };
+  let start_lane = (general_rand_get(&rand) % (lane_count as N32)) as I32;
+  mut_ap.current_lane = start_lane;
+  mut_ap.next_lane = start_lane;
+  let car_length = 1.0
+    + (model_info.bbox_max.y - model_info.bbox_min.y) / 2.0;
+  let pcur_pos = path_node_get_position(&cur_node);
+  let pnext_pos = path_node_get_position(&next_node);
+  let dist_between_nodes = vec3_length_2d(vec3_sub(pnext_pos, pcur_pos));
+  if dist_between_nodes / 2.0 < car_length {
+    mut_between = 0.5;
+  } else {
+    let hi = car_length / dist_between_nodes;
+    let lo = 1.0 - car_length / dist_between_nodes;
+    if mut_between < hi { mut_between = hi; }
+    if mut_between > lo { mut_between = lo; }
+  }
+  mut_ap.next_direction = if cur_node_id >= next_node_id { +1 } else { -1 };
+  if cur_node.num_links == 1 {
+    return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms);
+  }
+  let mut_next_connection = connection_id;
+  let mut_new_link: I32 = +0;
+  let mut_guard = 0;
+  while mut_next_connection == connection_id and mut_guard < 16 {
+    mut_new_link = (general_rand_get(&rand) % cur_node.num_links) as I32;
+    mut_next_connection = pf.car_path_connections
+      .get((mut_new_link + cur_node.first_link) as N32).assume();
+    mut_guard += 1;
+  }
+  if mut_next_connection == connection_id {
+    return car_traffic_request_none(TRAFFIC_REJECT_NO_PATH, ctx.time_ms);
+  }
+  mut_ap.current_path_node_info = mut_next_connection as N32;
+  mut_ap.current_direction = if path_find_connected_node(
+    &pf, mut_new_link + cur_node.first_link,
+  ) >= cur_node_id { +1 } else { -1 };
+  let mut_fx = 0.0;
+  let mut_fy = 0.0;
+  if dist_between_nodes > 0.0 {
+    let dirv = vec3_sub(pnext_pos, pcur_pos);
+    mut_fx = dirv.x / dist_between_nodes;
+    mut_fy = dirv.y / dist_between_nodes;
+  } else { mut_fx = 1.0; mut_fy = 0.0; }
+  let mut_forward = vec3(mut_fx, mut_fy, 0.0);
+  let mut_right = vec3(mut_fy, 0.0 - mut_fx, 0.0);
+  let mut_up = vec3(0.0, 0.0, 1.0);
+  let mut_heading = general_get_atan_of_xy(0.0 - mut_fx, mut_fy);
+  // Link geometry / curve placement (reference CarCtrl.cpp:442-540).
+  // Initial link pair before optional FIX_BUGS PickNextNodeRandomly.
+  let init_cur_link = pf.car_path_links.get(mut_ap.current_path_node_info).assume();
+  let init_nxt_link = pf.car_path_links.get(mut_ap.next_path_node_info).assume();
+  let init_cur_fx = car_path_link_get_dir_x(&init_cur_link) * (mut_ap.current_direction as F32);
+  let init_cur_fy = car_path_link_get_dir_y(&init_cur_link) * (mut_ap.current_direction as F32);
+  let init_nxt_fx = car_path_link_get_dir_x(&init_nxt_link) * (mut_ap.next_direction as F32);
+  let init_nxt_fy = car_path_link_get_dir_y(&init_nxt_link) * (mut_ap.next_direction as F32);
+  let mut_cur_fx = init_cur_fx;
+  let mut_cur_fy = init_cur_fy;
+  let mut_nxt_fx = init_nxt_fx;
+  let mut_nxt_fy = init_nxt_fy;
+  let mut_pos_cur_fx = init_cur_fx;
+  let mut_pos_cur_fy = init_cur_fy;
+  let mut_pos_nxt_fx = init_nxt_fx;
+  let mut_pos_nxt_fy = init_nxt_fy;
+  let mut_cur_link = init_cur_link;
+  let mut_nxt_link = init_nxt_link;
+  if mut_between >= 0.5 {
+    // Reference FIX_BUGS branch advances route state then rebuilds the curve
+    // from the old next link (cur->next segment) to the newly picked link.
+    let _need_phys = car_ctrl_pick_next_node_randomly_ap(
+      &mut_ap, +0, &pf, &rand, ctx.time_ms,
+    );
+    mut_cur_link = pf.car_path_links.get(mut_ap.current_path_node_info).assume();
+    mut_nxt_link = pf.car_path_links.get(mut_ap.next_path_node_info).assume();
+    mut_cur_fx = car_path_link_get_dir_x(&mut_cur_link) * (mut_ap.current_direction as F32);
+    mut_cur_fy = car_path_link_get_dir_y(&mut_cur_link) * (mut_ap.current_direction as F32);
+    mut_nxt_fx = car_path_link_get_dir_x(&mut_nxt_link) * (mut_ap.next_direction as F32);
+    mut_nxt_fy = car_path_link_get_dir_y(&mut_nxt_link) * (mut_ap.next_direction as F32);
+  }
+  let link_cur_pos = vec3(
+    car_path_link_get_x(&mut_cur_link)
+      + (((mut_ap.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur_link)) * LANE_WIDTH) * mut_pos_cur_fy,
+    car_path_link_get_y(&mut_cur_link)
+      - (((mut_ap.current_lane as F32) + car_path_link_one_way_lane_offset(&mut_cur_link)) * LANE_WIDTH) * mut_pos_cur_fx,
+    0.0,
+  );
+  let link_nxt_pos = vec3(
+    car_path_link_get_x(&mut_nxt_link)
+      + (((mut_ap.next_lane as F32) + car_path_link_one_way_lane_offset(&mut_nxt_link)) * LANE_WIDTH) * mut_pos_nxt_fy,
+    car_path_link_get_y(&mut_nxt_link)
+      - (((mut_ap.next_lane as F32) + car_path_link_one_way_lane_offset(&mut_nxt_link)) * LANE_WIDTH) * mut_pos_nxt_fx,
+    0.0,
+  );
+  if mut_between < 0.5 {
+    let scale = curves_calc_speed_scale_factor(
+      link_cur_pos.x, link_cur_pos.y, link_nxt_pos.x, link_nxt_pos.y,
+      mut_cur_fx, mut_cur_fy, mut_nxt_fx, mut_nxt_fy,
+    );
+    let mut_time = (scale * (1000.0 / mut_ap.max_traffic_speed)) as I32;
+    if mut_time < +10 { mut_time = +10; }
+    mut_ap.time_to_spend_on_current_curve = mut_time;
+    let time_entered = ctx.time_ms - ((0.5 + mut_between) * (mut_time as F32)) as N32;
+    mut_ap.time_entered_curve = time_entered & 0xFFFFFFFF;
+  } else {
+    let time_entered = ctx.time_ms
+      - ((mut_between - 0.5) * (mut_ap.time_to_spend_on_current_curve as F32)) as N32;
+    mut_ap.time_entered_curve = time_entered & 0xFFFFFFFF;
+  }
+  let mut_time_out = mut_ap.time_to_spend_on_current_curve;
+  let along = car_traffic_curve_along(
+    ctx.time_ms, mut_ap.time_entered_curve, mut_time_out as N32,
+  );
+  let curve_pos = curves_calc_curve_point(
+    link_cur_pos, link_nxt_pos,
+    vec3(mut_cur_fx, mut_cur_fy, 0.0), vec3(mut_nxt_fx, mut_nxt_fy, 0.0),
+    along, mut_time_out,
+  );
+  let between_nodes = vec3_sub(pcur_pos, pnext_pos);
+  let bdist = vec3_length(between_nodes);
+  let mut_final = curve_pos.0;
+  if bdist > 0.0 {
+    mut_final = vec3_add(
+      curve_pos.0,
+      vec3_scale(between_nodes, 2.0 / bdist),
+    );
+  }
+  mut_final.z = mut_between * pnext_pos.z + (1.0 - mut_between) * pcur_pos.z;
+  let mut_ground_z: F32 = 1000000000.0;
+  if mut_is_boat {
+    if !ctx.has_water_level {
+      return car_traffic_request_none(TRAFFIC_REJECT_WATER, ctx.time_ms);
+    }
+    mut_ground_z = ctx.water_z;
+  } else {
+    match collision_world_process_vertical_line(
+      &db, &w, mut_final.x, mut_final.y, mut_final.z, 1000.0, false,
+    ) {
+      Some(hit) { mut_ground_z = hit.point.z; }
+      None() { }
+    }
+    match collision_world_process_vertical_line(
+      &db, &w, mut_final.x, mut_final.y, mut_final.z, -1000.0, false,
+    ) {
+      Some(hit) {
+        let diff_hit = hit.point.z - mut_final.z;
+        let diff_cur = mut_ground_z - mut_final.z;
+        let abs_hit = if diff_hit < 0.0 { 0.0 - diff_hit } else { diff_hit };
+        let abs_cur = if diff_cur < 0.0 { 0.0 - diff_cur } else { diff_cur };
+        if abs_hit < abs_cur { mut_ground_z = hit.point.z; }
+      }
+      None() { }
+    }
+  }
+  if mut_ground_z == 1000000000.0 {
+    return car_traffic_request_none(TRAFFIC_REJECT_GROUND, ctx.time_ms);
+  }
+  let dz = mut_ground_z - mut_final.z;
+  let abs_dz = if dz < 0.0 { 0.0 - dz } else { dz };
+  if abs_dz > 7.0 {
+    return car_traffic_request_none(TRAFFIC_REJECT_GROUND, ctx.time_ms);
+  }
+  let mut_extended = false;
+  if model_info.is_boat {
+    mut_final.z = mut_ground_z;
+    mut_extended = true;
+  } else {
+    mut_final.z = mut_ground_z + model_info.height_above_road;
+  }
+  let mut_move_speed = vec3_scale(curve_pos.1, 1.0 / GAME_SPEED_TO_CARAI_SPEED);
+  let speed_diff = vec3(
+    mut_move_speed.x - ctx.player_speed.x,
+    mut_move_speed.y - ctx.player_speed.y,
+    0.0,
+  );
+  let dist_target = vec3_sub(curve_pos.0, ctx.player_pos);
+  if speed_diff.x * dist_target.x + speed_diff.y * dist_target.y >= 0.0 {
+    return car_traffic_request_none(TRAFFIC_REJECT_DIRECTION, ctx.time_ms);
+  }
+  // On-screen / despawn range gates (CarCtrl.cpp:558-610).
+  let on_screen = car_traffic_on_screen(&ctx, mut_final);
+  let ext_mult = if mut_extended { 1.5 } else { 1.0 };
+  let dist_player = vec3_length_2d(vec3_sub(mut_final, ctx.player_pos));
+  if !on_screen {
+    if dist_player > 40.0 * ext_mult {
+      return car_traffic_request_none(TRAFFIC_REJECT_ONSCREEN, ctx.time_ms);
+    }
+  } else {
+    if dist_player > ctx.camera_generation_dist_multiplier
+        * 120.0 * ext_mult
+      or dist_player < ctx.camera_generation_dist_multiplier * 100.0 {
+      return car_traffic_request_none(TRAFFIC_REJECT_ONSCREEN, ctx.time_ms);
+    }
+    let cam_dist = vec3_length_2d(vec3_sub(ctx.camera_pos, mut_final));
+    if cam_dist < 82.5 * ctx.camera_generation_dist_multiplier or mut_top_down {
+      return car_traffic_request_none(TRAFFIC_REJECT_ONSCREEN, ctx.time_ms);
+    }
+    if mut_car_model == ids.marquis {
+      return car_traffic_request_none(TRAFFIC_REJECT_ONSCREEN, ctx.time_ms);
+    }
+  }
+  // Collision/clearance sphere checks (CarCtrl.cpp:612-630).
+  if mut_test_collision {
+    if car_traffic_blocked(&ctx.vehicles, mut_final, model_info.col_radius + 20.0) {
+      return car_traffic_request_none(TRAFFIC_REJECT_CLEARANCE, ctx.time_ms);
+    }
+  }
+  if car_traffic_blocked(&ctx.vehicles, mut_final, model_info.col_radius) {
+    return car_traffic_request_none(TRAFFIC_REJECT_CLEARANCE, ctx.time_ms);
+  }
+  // Mad drivers cheat / random mad driver status promotion.
+  let mut_mad_driver = ctx.mad_drivers_cheat;
+  if !mut_mad_driver {
+    let mut_n_mad = 6;
+    if model_info.is_bike { mut_n_mad = 30; }
+    else { if model_info.is_boat { mut_n_mad = 40; } }
+    if (general_rand_get(&rand) & 0x7F) < (mut_n_mad as N32) {
+      mut_mad_driver = true;
+    }
+  }
+  if mut_mad_driver {
+    mut_status = STATUS_PHYSICS;
+    mut_ap.driving_style = DRIVINGSTYLE_AVOID_CARS;
+    mut_ap.cruise_speed = mut_ap.cruise_speed + 10;
+  }
+  if mut_car_model == ids.caddy {
+    mut_status = STATUS_PHYSICS;
+    mut_ap.driving_style = DRIVINGSTYLE_AVOID_CARS;
+  }
+  if mut_is_law { mut_siren = true; }
+  let _ = st;
+  let _ = ids;
+  CarTrafficSpawnRequest({
+    should_spawn: true,
+    reject_reason: TRAFFIC_REJECT_NONE,
+    model_index: mut_car_model,
+    car_class: mut_car_class,
+    pos: mut_final,
+    heading: mut_heading,
+    forward: mut_forward,
+    right: mut_right,
+    up: mut_up,
+    move_speed: mut_move_speed,
+    autopilot: mut_ap,
+    status: mut_status,
+    created_by: RANDOM_VEHICLE,
+    is_cop: mut_is_cop,
+    is_law_enforcer: mut_is_law,
+    is_boat: model_info.is_boat or mut_is_boat,
+    is_bike: model_info.is_bike,
+    is_car: model_info.is_car,
+    siren_or_alarm: mut_siren,
+    random_seed: general_rand_get(&rand),
+    route_seed: general_rand_get(&rand) as I32,
+    cur_node: cur_node_id,
+    next_node: next_node_id,
+    connection_id: connection_id,
+    position_between_nodes: mut_between,
+    cruise_speed: mut_cruise,
+  })
+}
+
+// Local small mirrors of CarAI helpers used before car_ai module import cycle
+// matters: CarCtrl cannot import CarAI (CarAI already imports CarCtrl), so
+// these exact policy formulas are duplicated with reference constants.
+fn car_ai_find_police_car_speed_for_wanted_level_local(
+  _zone_car_density: F32, wanted_level: N32,
+) -> N32 {
+  if wanted_level == 0 { 14 }
+  else { if wanted_level == 1 { 25 }
+  else { if wanted_level == 2 { 34 }
+  else { if wanted_level == 3 { 30 }
+  else { if wanted_level == 4 { 40 }
+  else { if wanted_level == 5 { 42 }
+  else { if wanted_level == 6 { 44 } else { 0 }}}}}}}
+}
+
+fn car_ai_find_police_car_mission_for_wanted_level_local(
+  &rand: &GeneralRand, wanted_level: N32,
+) -> N32 {
+  if wanted_level <= 1 { MISSION_BLOCKPLAYER_FARAWAY }
+  else { if wanted_level == 2 {
+    if (general_rand_get(&rand) & 3) >= 3 { MISSION_RAMPLAYER_FARAWAY }
+    else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else { if wanted_level == 3 {
+    if (general_rand_get(&rand) & 3) >= 2 { MISSION_RAMPLAYER_FARAWAY }
+    else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else { if wanted_level >= 4 and wanted_level <= 6 {
+    if (general_rand_get(&rand) & 3) >= 1 { MISSION_RAMPLAYER_FARAWAY }
+    else { MISSION_BLOCKPLAYER_FARAWAY }
+  } else { MISSION_BLOCKPLAYER_FARAWAY }}}}
 }
