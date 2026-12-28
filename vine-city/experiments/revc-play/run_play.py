@@ -15,7 +15,10 @@ Controls:
   Space                      handbrake (vehicle) / jump (on foot)
   Q / E                      previous / next weapon
   R                          reload
-  Escape                     close window / quit
+  C                          crouch toggle
+  Escape                     pause menu (Resume/Map/Stats/Briefs/Options/Exit -> quit)
+  F5 / F9                    quick-save / quick-load slot 0
+  [ / ]                      previous / next radio station
 """
 from __future__ import annotations
 
@@ -42,7 +45,25 @@ BASE_ARGS = [
     "--lib", "play_input=vine-city/experiments/revc-play/play_input.vi",
     "--lib", "spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi",
     "--lib", "runtime_bridge=vine-city/experiments/revc-play/runtime_bridge.vi",
+    "--lib", "gameplay_integration=vine-city/experiments/revc-play/gameplay_integration.vi",
+    "--lib", "world_sim=vine-city/experiments/revc-play/world_sim.vi",
+    "--lib", "audio_runtime=vine-city/experiments/revc-play/audio_runtime.vi",
+    "--lib", "save_runtime=vine-city/experiments/revc-play/save_runtime.vi",
 ]
+
+
+def _raise_stack_for_hivm() -> None:
+    """The integrated gameplay graph is large; match the 16 MiB test stack."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        target = 16 * 1024 * 1024
+        if hard != resource.RLIM_INFINITY:
+            target = min(target, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -65,6 +86,14 @@ def main() -> int:
         "--quick-launch", nargs="?", const="ocean-beach",
         choices=["ocean-beach", "littleha"], default=None,
         help="quick-launch preset bypassing menus (default: ocean-beach)",
+    )
+    ap.add_argument(
+        "--frontend", action="store_true",
+        help="boot into the real frontend start menu (New Game/Options/Pause/Exit) instead of quick-launching",
+    )
+    ap.add_argument(
+        "--save-test", action="store_true",
+        help="exercise F5 quick-save + F9 quick-load live roundtrip on the first gameplay tick and log play_save_test",
     )
     args, extra = ap.parse_known_args()
     if not HV.exists():
@@ -94,9 +123,16 @@ def main() -> int:
             cmd += ["--loading-message", args.loading_message]
     if args.max_presents > 0:
         cmd += ["--max-presents", str(args.max_presents)]
-    cmd += ["--", "--spawn", spawn, *extra]
+    guest = ["--spawn", spawn]
+    if args.frontend:
+        guest.append("--frontend")
+    if args.save_test:
+        guest.append("--save-test")
+    cmd += ["--", *guest, *extra]
     print("+", " ".join(cmd), flush=True)
-    return subprocess.run(cmd, cwd=ROOT).returncode
+    return subprocess.run(
+        cmd, cwd=ROOT, preexec_fn=_raise_stack_for_hivm,
+    ).returncode
 
 
 if __name__ == "__main__":

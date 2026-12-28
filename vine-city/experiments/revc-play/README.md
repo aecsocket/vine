@@ -5,6 +5,51 @@ on-foot player (movement/aim/shoot/weapons), Infernus vehicle physics/collision,
 chase/aim camera, and HUD, rendered through the opt-in native HIVM software
 rasterizer and presented into a real `minifb` window.
 
+The play loop is now integrated with the real gameplay modules:
+
+- **Frontend** (`--frontend` / `--menu`): real `FrontendManager` start menu
+  (New Game -> Ocean Beach spawn, Options/Display/Controller, pause menu with
+  Map/Stats/Briefs/Options/Exit confirm, Resume via Enter-up, quit via
+  `MENUPAGE_OUTRO`). A lightweight HUD-font overlay renders the current screen
+  and selected row; keyboard navigation uses arrow keys/Enter/Escape/Backspace.
+  Default invocation (`--quick-launch ocean-beach`, also `run_play.py` default)
+  bypasses the menu as before; Escape opens the pause menu while playing.
+- **Mission/main.scm**: real `data/main.scm` loaded through the asset
+  capability with real `info/map/navig.zon` zones, `MissionRuntime` ticking
+  every gameplay frame; real mission text/help/big-message, audio, player,
+  fade/HUD hooks are consumed into HUD extra state, `AudioRuntime` events,
+  `PlayerInfo` and script blips. Mission pass/fail/retry prompt hooks are
+  handled (Enter accepts retry, Backspace rejects); player death notifies
+  mission wasted flow; mission restarts teleport the live player.
+- **Population/world sim**: `WorldSim`/`PopulationRuntime` runs each frame with
+  real `default.ide` model store/meta, `pedgrp.dat` groups, `ped.dat`,
+  `handling.cfg`, `weapon.dat` and the full real `paths.ipl` graph (9642
+  prepared nodes), active ped/vehicle pools, traffic/car AI, traffic lights,
+  wanted/cop response and collisions/ground against the streamed
+  `CollisionWorld`. A warmup of 12 deterministic ticks populates the opening
+  frame (bounded budgets: max 6 peds / 4 vehicles, pools 12/8). Nearby
+  vehicles render from real GTA IMG clumps/textures through `world::cache_load_model`
+  (bounded 8 per frame, 130 m + frustum cull); nearby on-foot peds render via
+  the skinned player-like clump with per-ped transforms (bounded 8, 80 m +
+  frustum cull). Traffic/ped boxes are valid weapon targets; shots apply
+  vehicle/ped damage, traffic vehicles can collide/damage the player, and
+  firing raises wanted level 1 so cop response can trigger.
+- **Audio**: `AudioRuntime` is created/updated each tick from live player ped,
+  Infernus automobile engine/radio, weapon/player hook one-shots, footsteps,
+  landing/traffic collisions, weapon-fire crimes and mission audio hooks;
+  radio station cycling (`[` / `]`) and mixer command draining are wired.
+  Mixer snapshots/commands are exposed for a future hardware audio backend
+  (no physical device IO yet).
+- **Save/load**: `SaveRuntime` is wired to F5 quick-save / F9 quick-load slot 0
+  (`--save-test` performs a live mutate/save/load/apply roundtrip and logs
+  `play_save_test ok=...`). Captures/applies simple vars/clock, player info,
+  PlayerPed+weapons, Automobile, streaming, stats, zones, radar, restart and
+  audio script objects; bad/corrupt imports are rejected.
+- **Test**: `vine-city/experiments/revc-slice/tests_gameplay_integration.vi`
+  covers frontend->OceanBeach transition, mission real-main ticks/hooks,
+  population spawn/update/model lookup/determinism, audio state/mixer events,
+  save/load roundtrip+corruption handling, and quick-launch bypass.
+
 ## Requirements / build
 
 From the worktree root (or the repo if this branch is integrated):
@@ -25,6 +70,17 @@ playing.
 ```sh
 python3 vine-city/experiments/revc-play/run_play.py
 ```
+
+### Frontend / menu mode
+
+```sh
+python3 vine-city/experiments/revc-play/run_play.py --frontend
+```
+
+Boots the real start menu (arrow keys select, Enter confirms, Escape/Backspace
+backs out). Choose New Game to transition to the Ocean Beach preset and start
+`main.scm` + the live loop. During play Escape opens the pause menu (Resume,
+New Game, Map, Stats, Briefs, Options, Exit -> confirm -> quit).
 
 ### Quick launch (parity branch)
 
@@ -135,7 +191,11 @@ Quick controls (also printed when the scene becomes ready):
 | `Q` / `E` | previous / next weapon |
 | `C` | toggle crouch (crouch-fire/crouch-reload animations) |
 | `R` | reload |
-| Escape | close window and quit |
+| `C` | toggle crouch |
+| Escape | pause menu (quick-launch: opens pause; Exit confirm quits) |
+| `F5` / `F9` | quick-save / quick-load slot 0 (in-memory `SaveRuntime`) |
+| `[` / `]` | previous / next radio station (queued through `AudioRuntime`) |
+| Enter / Backspace | accept / reject mission retry prompt when shown |
 
 Spawn: default quick launch is Ocean Beach — player on foot at
 `(485,-115)` facing the parked Infernus 5 m ahead at `(485,-110)` on the
@@ -158,6 +218,29 @@ Covers key/mouse event decoding, one-shot action edges, mouse delta
 accumulation, cap ring overflow counters, `pad_from_input` / `ped_from_input`
 mapping, and Ocean Beach/Littleha spawn preset lookup.
 
+Gameplay integration suite (16 MiB stack required for the combined runtime
+graph; `run_play.py` raises the child stack automatically):
+
+```sh
+ulimit -s 16384
+./target/release/hivm vine-city/experiments/revc-slice/tests_gameplay_integration.vi \
+  --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+  --lib vine-city/kernel --lib provider=vine-city/experiments/librw-world/asset_source.vi \
+  --lib play_input=vine-city/experiments/revc-play/play_input.vi \
+  --lib spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi \
+  --lib gameplay_integration=vine-city/experiments/revc-play/gameplay_integration.vi \
+  --lib world_sim=vine-city/experiments/revc-play/world_sim.vi \
+  --lib audio_runtime=vine-city/experiments/revc-play/audio_runtime.vi \
+  --lib save_runtime=vine-city/experiments/revc-play/save_runtime.vi --headless
+```
+
+Live save/load smoke:
+
+```sh
+python3 vine-city/experiments/revc-play/run_play.py --headless --max-presents 4 \
+  --quick-launch ocean-beach --save-test
+```
+
 Rust host tests (`InputFeed`, key map, window input pump, loading progress
 state/bar/stage text):
 
@@ -167,13 +250,13 @@ cargo test --release -p hivm --lib
 
 ## Files
 
-- `play.vi` — interactive full-city free-roam scenario (R3 faithful `player_process_control` + `WeaponRuntime` via `GameplayRuntime`, timed vehicle seat transitions, weapon target/crosshair + collision/vehicle/object shot events, PedIK look/gun rig pose, damage/death/respawn hooks; capability input +
-  display/surface present + native backend selector + quick-launch spawn
-  argument parsing).
+- `play.vi` — interactive full-city free-roam scenario (R3 faithful `player_process_control` + `WeaponRuntime` via `GameplayRuntime`, timed vehicle seat transitions, weapon target/crosshair + collision/vehicle/object/ped/traffic target shot events, PedIK look/gun rig pose, damage/death/respawn hooks; integrated frontend/menu overlay, real main.scm mission runtime, active population/world sim with rendered traffic/peds, live audio runtime, F5/F9 save/load; capability input + display/surface present + native backend selector + quick-launch/frontend spawn argument parsing).
+- `gameplay_integration.vi` — frontend input/boot/event glue, zone loader, mission runtime integration/hook consumers (HUD/audio/state), real IDE model-store/ped-meta/vehicle-model builders, population zone. Shared by `play.vi` and `tests_gameplay_integration.vi`.
 - `spawn_presets.vi` — pure spawn preset table (`ocean-beach` default,
   `littleha` legacy) shared by `play.vi` and tests.
 - `play_input.vi` — pure input decoder and reVC `Pad`/`PedInput` builders
-  over `#hivm::caps::{Keyboard, Mouse}` rings.
+  over `#hivm::caps::{Keyboard, Mouse}` rings (also menu navigation edges,
+  F5/F9, radio bracket keys, enter-up/backspace/tab/wheel edges).
 - `runtime_bridge.vi` — C-1 integration adapter: ported AnimManager/
   AnimBlendClumpData animation runtime -> librw HAnimRig pose bridge,
   ported CameraRig/CamTrack mode processors with explicit input/world-avoid
