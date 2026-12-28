@@ -161,6 +161,18 @@ threat/wander/IK, wanted cop reset, camera input/mode processors, frontend
 radio hitboxes, MBlur masks; tests rewritten against reference-derived
 expectations. Unit suites on merged tip all pass.
 
+### Gameplay completion wave (#1)
+
+Six gameplay branches merged into `exp/revc-parity` @ `99538579`:
+player runtime migration, frontend/full HUD, mission/game-flow runtime,
+population/world simulation, audio/save runtime, and final play integration.
+The playable slice now runs the faithful PlayerPed/weapon/IK runtime, real
+frontend/menu flow (with quick-launch bypass), real `main.scm` mission runtime,
+active bounded traffic/ped population with rendering, live audio state/mixer
+events, and live save/load. See `slop/REVC_GAMEPLAY_RESOLUTION.md` and
+`slop/REVC_GAMEPLAY_*.md`. Slice/freeroam golden hashes remain `1848565296` /
+`850149922`.
+
 ## 1. Scope and outcome of this first pass (historical)
 
 > The following §1–§10 describe the initial structural pass and its
