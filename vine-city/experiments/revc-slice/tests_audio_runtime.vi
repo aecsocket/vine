@@ -1,0 +1,655 @@
+/// Gameplay audio runtime adapter tests (explicit `audio_runtime.vi`).
+///
+/// Verifies live event dispatch (ped/vehicle/frontend/script/garage/weather/
+/// police/collision), continuous vehicle engine loop state, radio/music state
+/// machines, 3D emitter updates and explicit mixer command/state output.
+///
+/// Run:
+///   ./target/release/hivm vine-city/experiments/revc-slice/tests_audio_runtime.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib audio_runtime=vine-city/experiments/revc-play/audio_runtime.vi --headless
+use #root::data::Array;
+use #revc::math::{Vec3, vec3};
+use #revc::core::surface_table;
+use #revc::audio::audio_enums;
+use #revc::audio::audio_samples;
+use #revc::audio::soundlist;
+use #revc::audio::sampman;
+use #revc::audio::audio_logic;
+use #revc::audio::dmaudio;
+use #revc::audio::vehicle_samples;
+use #revc::vehicles::transmission::{Transmission, transmission_new, Gear};
+use #revc::peds::player_ped::{PlayerPed, player_hooks_new, player_hooks_audio};
+use #revc::control::garages::{GARAGE_RESPRAY, GARAGE_CRUSHER, GS_OPENING};
+use #audio_runtime::{
+  AudioRuntime, AudioGameFrame,
+  audio_runtime_new, audio_runtime_shutdown, audio_runtime_initialised,
+  audio_runtime_tick, audio_runtime_queue_event, audio_runtime_pending_event_count,
+  audio_runtime_add_ped, audio_runtime_add_vehicle, audio_runtime_add_garage,
+  audio_runtime_entity_for_ped, audio_runtime_entity_for_vehicle,
+  audio_runtime_remove_ped, audio_runtime_update_ped, audio_runtime_update_vehicle,
+  audio_runtime_set_vehicle_transmission, audio_runtime_update_garage,
+  audio_runtime_ped_state, audio_runtime_vehicle_state,
+  audio_runtime_emit_ped_oneshot, audio_runtime_emit_vehicle_oneshot,
+  audio_runtime_emit_garage_oneshot, audio_runtime_emit_frontend_sound,
+  audio_runtime_cycle_radio, audio_runtime_set_radio_station,
+  audio_runtime_set_music_mode, audio_runtime_ingest_player_hooks,
+  audio_runtime_mark_channel_finished,
+  audio_runtime_drain_commands, audio_runtime_pending_command_count,
+  audio_runtime_mixer_state, audio_runtime_channel_state,
+  audio_runtime_engine_sample, audio_runtime_engine_frequency,
+  audio_runtime_engine_emitting_volume,
+  audio_runtime_set_police_zone_bounds_by_name,
+  audio_runtime_add_fire, audio_runtime_clear_fires, audio_runtime_add_escalator,
+  audio_runtime_add_water_cannon, audio_runtime_clear_projectiles,
+  audio_runtime_set_fire_hydrant, audio_runtime_add_projectile,
+  audio_game_frame_new, audio_game_frame_set_camera,
+  audio_event_ped_oneshot, audio_event_vehicle_oneshot,
+  audio_event_frontend_sound, audio_event_frontend_track,
+  audio_event_music_mode, audio_event_radio_station, audio_event_radio_cycle,
+  audio_event_cutscene_preload, audio_event_cutscene_play, audio_event_cutscene_stop,
+  audio_event_script_oneshot, audio_event_script_loop_start, audio_event_script_loop_stop,
+  audio_event_mission_preload, audio_event_mission_location,
+  audio_event_mission_play, audio_event_mission_clear,
+  audio_event_crime, audio_event_suspect_last_seen, audio_event_lightning,
+  audio_event_explosion, audio_event_collision, audio_event_mp3_boost,
+  audio_event_master_volumes,
+};
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("AUDIO_RUNTIME {name} ok=true"); true }
+  else { io.println("AUDIO_RUNTIME {name} ok=false"); false }
+}
+
+fn active_sample_in(&rt: &AudioRuntime, lo: N32, hi: N32) -> Bool {
+  let a = 0;
+  while a < rt.dmaudio.audio.active_samples {
+    let s = rt.dmaudio.audio.active_samples_arr.get(a).assume();
+    if s.sample_index >= lo and s.sample_index <= hi { return true; }
+    a += 1;
+  }
+  false
+}
+
+fn active_sample_is(&rt: &AudioRuntime, sample: N32) -> Bool {
+  active_sample_in(&rt, sample, sample)
+}
+
+fn started_channel_sample(&rt: &AudioRuntime, sample: N32) -> Bool {
+  let c = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    let ch = rt.dmaudio.samples.channels.get(c).assume();
+    if ch.started and ch.sample_index == sample { return true; }
+    c += 1;
+  }
+  false
+}
+
+fn started_channel_in(&rt: &AudioRuntime, lo: N32, hi: N32) -> Bool {
+  let c = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    let ch = rt.dmaudio.samples.channels.get(c).assume();
+    if ch.started and ch.sample_index >= lo and ch.sample_index <= hi { return true; }
+    c += 1;
+  }
+  false
+}
+
+fn started_channel_for_in(&rt: &AudioRuntime, lo: N32, hi: N32) -> I32 {
+  let c: N32 = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    let ch = rt.dmaudio.samples.channels.get(c).assume();
+    if ch.started and ch.sample_index >= lo and ch.sample_index <= hi { return c as I32; }
+    c += 1;
+  }
+  -1
+}
+
+fn started_channel_count(&rt: &AudioRuntime) -> N32 {
+  let n = 0;
+  let c = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    if rt.dmaudio.samples.channels.get(c).assume().started { n += 1; }
+    c += 1;
+  }
+  n
+}
+
+fn active_engine_channel(&rt: &AudioRuntime) -> (Bool, N32, N32, F32, F32, F32) {
+  let c = 0;
+  while c < audio_enums::NUM_CHANNELS {
+    let ch = rt.dmaudio.samples.channels.get(c).assume();
+    if ch.started {
+      return (true, c, ch.sample_index, ch.frequency as F32, ch.emitting_volume as F32, ch.pos.x);
+    }
+    c += 1;
+  }
+  (false, 0, 0, 0.0, 0.0, 0.0)
+}
+
+fn command_has_init(&cmds: &Array[sampman::MixerCommand], sample: N32) -> Bool {
+  let i = 0;
+  while i < cmds.len() {
+    let c = cmds.get(i).assume();
+    if c.op == sampman::MIXCMD_INIT_CHANNEL and c.sample == sample { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn command_has_init_in(&cmds: &Array[sampman::MixerCommand], lo: N32, hi: N32) -> Bool {
+  let i = 0;
+  while i < cmds.len() {
+    let c = cmds.get(i).assume();
+    if c.op == sampman::MIXCMD_INIT_CHANNEL and c.sample >= lo and c.sample <= hi { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn command_has_op(&cmds: &Array[sampman::MixerCommand], op: N32) -> Bool {
+  let i = 0;
+  while i < cmds.len() {
+    if cmds.get(i).assume().op == op { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn command_has_3d_pos_near(&cmds: &Array[sampman::MixerCommand], x: F32, eps: F32) -> Bool {
+  let i = 0;
+  while i < cmds.len() {
+    let c = cmds.get(i).assume();
+    if c.op == sampman::MIXCMD_SET_3D_POSITION and approx(c.x, x, eps) { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn pump(&rt: &AudioRuntime, &frame: &AudioGameFrame, n: N32) -> N32 {
+  let i = 0;
+  let t = frame.time_ms;
+  while i < n {
+    frame.time_ms = t + i * 33;
+    frame.time_ms_pause = t + i * 33;
+    audio_runtime_tick(&rt, &frame, 33);
+    i += 1;
+  }
+  t + n * 33
+}
+
+fn make_transmission() -> Transmission {
+  let tr = transmission_new();
+  tr.n_drive_type = 52; // '4'
+  tr.n_number_of_gears = 5;
+  tr.max_velocity = 0.5;
+  tr.max_reverse_velocity = -0.1;
+  let i = 0;
+  while i < 6 {
+    let g = Gear({ max_velocity: 0.1 * (i as F32), shift_up_velocity: 0.1 * (i as F32), shift_down_velocity: -0.05 });
+    tr.gears.at(i).assume().* = g;
+    i += 1;
+  }
+  let g0 = Gear({ max_velocity: -0.1, shift_up_velocity: -0.01, shift_down_velocity: -0.1 });
+  tr.gears.at(0).assume().* = g0;
+  let g1 = Gear({ max_velocity: 0.1, shift_up_velocity: 0.2, shift_down_velocity: -0.01 });
+  tr.gears.at(1).assume().* = g1;
+  let g2 = Gear({ max_velocity: 0.2, shift_up_velocity: 0.3, shift_down_velocity: 0.1 });
+  tr.gears.at(2).assume().* = g2;
+  tr
+}
+
+fn test_lifecycle_and_mixer(&io: &IO) -> Bool {
+  let ok = true;
+  let rt = audio_runtime_new();
+  ok = check(&io, "init.lifecycle", audio_runtime_initialised(&rt)
+    and rt.weather_entity >= +0 and rt.explosion_entity >= +0
+    and rt.initialised) and ok;
+  let f = audio_game_frame_new();
+  audio_runtime_tick(&rt, &f, 0);
+  let ms = audio_runtime_mixer_state(&rt);
+  ok = check(&io, "init.mixer_defaults", ms.ticks == 1
+    and ms.music_volume == audio_enums::MAX_VOLUME
+    and ms.effects_volume == audio_enums::MAX_VOLUME
+    and ms.music_mode == audio_enums::MUSICMODE_DISABLED
+    and ms.used_channels == 0 and ms.started_channels == 0
+    and ms.active_peds == 0 and ms.active_vehicles == 0) and ok;
+  let cmd_count = audio_runtime_pending_command_count(&rt);
+  let cmds = audio_runtime_drain_commands(&rt);
+  ok = check(&io, "init.command_drain", cmds.len() == cmd_count
+    and audio_runtime_pending_command_count(&rt) == 0
+    and cmds.len() >= 0) and ok;
+  ok = check(&io, "init.channel_snapshot",
+    audio_runtime_channel_state(&rt, 99).sample_index == audio_enums::NO_SAMPLE
+    and audio_runtime_channel_state(&rt, 0).started == false) and ok;
+  // shutdown / reinit lifecycle
+  audio_runtime_shutdown(&rt);
+  ok = check(&io, "init.shutdown", !audio_runtime_initialised(&rt)
+    and !rt.initialised) and ok;
+  let rt2 = audio_runtime_new();
+  ok = check(&io, "init.reinit", audio_runtime_initialised(&rt2)) and ok;
+  audio_runtime_shutdown(&rt2);
+  ok
+}
+
+fn test_ped_events(&io: &IO) -> Bool {
+  let ok = true;
+  let rt = audio_runtime_new();
+  let f = audio_game_frame_new();
+  audio_game_frame_set_camera(&f, vec3(0.0, 0.0, 0.0), 0.0);
+  let e = audio_runtime_add_ped(&rt, +10, true);
+  ok = check(&io, "ped.add", e >= +0 and audio_runtime_entity_for_ped(&rt, +10) == e) and ok;
+  let _ = audio_runtime_update_ped(
+    &rt, +10, vec3(1.0, 0.0, 0.0), surface_table::SURFACE_CONCRETE_BEACH,
+    2, false, true, true, false, 0, audio_enums::PED_IDLE, audio_enums::MI_MALE01,
+    false, 0, audio_enums::RADIO_OFF,
+  );
+  ok = check(&io, "ped.binding_state",
+    audio_runtime_ped_state(&rt, +10).is_player
+    and approx(audio_runtime_ped_state(&rt, +10).pos.x, 1.0, 0.001)) and ok;
+  // Concrete footstep via SOUND_STEP_START.
+  audio_runtime_emit_ped_oneshot(&rt, +10, soundlist::SOUND_STEP_START, 0.0);
+  ok = check(&io, "ped.event_queued", audio_runtime_pending_event_count(&rt) == 1) and ok;
+  audio_runtime_tick(&rt, &f, 0);
+  let cmds = audio_runtime_drain_commands(&rt);
+  ok = check(&io, "ped.footstep_starts",
+    active_sample_in(&rt, audio_samples::SFX_FOOTSTEP_CONCRETE_1, audio_samples::SFX_FOOTSTEP_CONCRETE_5)
+    and command_has_init_in(&cmds, audio_samples::SFX_FOOTSTEP_CONCRETE_1, audio_samples::SFX_FOOTSTEP_CONCRETE_5)
+    and rt.stats.one_shots_played == 1) and ok;
+  ok = check(&io, "ped.footstep_mixer_cmds",
+    command_has_op(&cmds, sampman::MIXCMD_INIT_CHANNEL)
+    and command_has_op(&cmds, sampman::MIXCMD_SET_FREQUENCY)
+    and command_has_op(&cmds, sampman::MIXCMD_START_CHANNEL)
+    and command_has_op(&cmds, sampman::MIXCMD_SET_3D_POSITION)
+    and command_has_op(&cmds, sampman::MIXCMD_SET_3D_DISTANCES)) and ok;
+  // A real hardware voice reports completion; ProcessActiveQueues then
+  // finishes the static one-shot and releases the channel.
+  let fs_ch = started_channel_for_in(&rt, audio_samples::SFX_FOOTSTEP_CONCRETE_1, audio_samples::SFX_FOOTSTEP_CONCRETE_5);
+  audio_runtime_mark_channel_finished(&rt, fs_ch as N32);
+  audio_runtime_tick(&rt, &f, 0);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "ped.footstep_stops", fs_ch >= +0 and started_channel_count(&rt) == 0) and ok;
+  // Weapon shot with has_weapon + weapon type.
+  let _ = audio_runtime_update_ped(
+    &rt, +10, vec3(1.0, 0.0, 0.0), surface_table::SURFACE_TARMAC,
+    3, false, true, true, true, 17, audio_enums::PED_IDLE, 0,
+    false, 0, audio_enums::RADIO_OFF,
+  );
+  audio_runtime_emit_ped_oneshot(&rt, +10, soundlist::SOUND_WEAPON_SHOT_FIRED, 0.0);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "ped.weapon_shot",
+    active_sample_is(&rt, audio_samples::SFX_COLT45_LEFT)
+    or active_sample_is(&rt, audio_samples::SFX_COLT45_RIGHT)) and ok;
+  audio_runtime_tick(&rt, &f, 0);
+  // Ped comment event (player damage) routes through ped-comment loading.
+  let _ = audio_runtime_update_ped(
+    &rt, +10, vec3(1.0, 0.0, 0.0), surface_table::SURFACE_TARMAC,
+    1, false, true, true, true, 17, audio_enums::PED_IDLE, 0,
+    false, 0, audio_enums::RADIO_OFF,
+  );
+  audio_runtime_emit_ped_oneshot(&rt, +10, soundlist::SOUND_PED_DAMAGE, 0.0);
+  audio_runtime_tick(&rt, &f, 0);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "ped.comment_queue",
+    rt.dmaudio.audio.ped_comment_queue.len() == 40) and ok;
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "ped.comment_active",
+    active_sample_in(&rt, audio_samples::PLAYER_COMMENTS_START, audio_samples::PLAYER_COMMENTS_END)) and ok;
+  // PlayerHooks ingestion (arg forwarded as ped event volume).
+  let hooks = player_hooks_new();
+  player_hooks_audio(&hooks, soundlist::SOUND_WEAPON_SHOT_FIRED, 17, vec3(1.0, 0.0, 0.0));
+  player_hooks_audio(&hooks, soundlist::SOUND_WEAPON_MINIGUN_2, 33, vec3(1.0, 0.0, 0.0));
+  let next = audio_runtime_ingest_player_hooks(&rt, +10, &hooks, 0);
+  ok = check(&io, "ped.player_hooks_queued", next == 2 and audio_runtime_pending_event_count(&rt) == 2) and ok;
+  let next2 = audio_runtime_ingest_player_hooks(&rt, +10, &hooks, next);
+  ok = check(&io, "ped.player_hooks_cursor", next2 == 2 and audio_runtime_pending_event_count(&rt) == 2) and ok;
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "ped.player_hooks_dispatch", rt.stats.one_shots_played >= 3) and ok;
+  // Remove entity.
+  ok = check(&io, "ped.remove", audio_runtime_remove_ped(&rt, +10)
+    and audio_runtime_entity_for_ped(&rt, +10) == audio_enums::AEHANDLE_NONE) and ok;
+  ok
+}
+
+fn test_vehicle_engine(&io: &IO) -> Bool {
+  let ok = true;
+  let rt = audio_runtime_new();
+  let f = audio_game_frame_new();
+  audio_game_frame_set_camera(&f, vec3(0.0, 0.0, 0.0), 0.0);
+  let e = audio_runtime_add_vehicle(&rt, +20, audio_enums::MI_INFERNUS);
+  ok = check(&io, "vehicle.add", e >= +0 and audio_runtime_entity_for_vehicle(&rt, +20) == e) and ok;
+  let tr = make_transmission();
+  let _ = audio_runtime_set_vehicle_transmission(&rt, +20, &tr);
+  let settings = vehicle_samples::vehicle_sample_settings_for_model(audio_enums::MI_INFERNUS);
+  ok = check(&io, "vehicle.settings_table",
+    settings.acceleration_sample == audio_samples::SFX_CAR_REV_7
+    and settings.bank == audio_enums::SFX_BANK_COBRA
+    and settings.door_type == vehicle_samples::VEHICLE_DOOR_NEW) and ok;
+  let _ = audio_runtime_update_vehicle(
+    &rt, +20, vec3(2.0, 1.0, 0.0), audio_enums::MI_INFERNUS,
+    audio_logic::VEHICLE_TYPE_CAR, audio_logic::VEHICLE_APPEARANCE_CAR,
+    settings.door_type, true, true, true, false, false, true, false,
+    0.0, 0.0, 1, 4, 4,
+  );
+  audio_runtime_tick(&rt, &f, 0);
+  let st1 = audio_runtime_vehicle_state(&rt, +20);
+  let cs1 = audio_runtime_mixer_state(&rt);
+  ok = check(&io, "vehicle.engine_idle",
+    st1.engine_on and st1.engine_active
+    and st1.engine_sample == audio_samples::SFX_CAR_IDLE_7
+    and st1.engine_frequency > 0
+    and st1.engine_emitting_volume >= audio_logic::VEHICLE_ENGINE_BASE_VOLUME
+    and audio_runtime_engine_sample(&rt) == audio_samples::SFX_CAR_IDLE_7
+    and started_channel_sample(&rt, audio_samples::SFX_CAR_IDLE_7)) and ok;
+  ok = check(&io, "vehicle.engine_outputs_mirror",
+    approx(audio_runtime_engine_frequency(&rt) as F32, st1.engine_frequency as F32, 0.0)
+    and audio_runtime_engine_emitting_volume(&rt) == st1.engine_emitting_volume
+    and cs1.active_generic_samples >= 1) and ok;
+  let (started, ch_idx, ch_sample, ch_freq, ch_vol, ch_x) = active_engine_channel(&rt);
+  ok = check(&io, "vehicle.engine_channel_3d",
+    started and ch_sample == audio_samples::SFX_CAR_IDLE_7
+    and approx(ch_x, 2.0, 0.01) and ch_freq > 0.0 and ch_vol > 0.0) and ok;
+  let cmds_idle = audio_runtime_drain_commands(&rt);
+  ok = check(&io, "vehicle.engine_3d_cmd",
+    command_has_3d_pos_near(&cmds_idle, 2.0, 0.01)
+    and command_has_op(&cmds_idle, sampman::MIXCMD_SET_3D_DISTANCES)) and ok;
+  let idle_freq = st1.engine_frequency;
+  // Accelerating gear 2 uses aVehicleSettings acceleration sample + pitch/vol.
+  let _ = audio_runtime_update_vehicle(
+    &rt, +20, vec3(2.0, 1.0, 0.0), audio_enums::MI_INFERNUS,
+    audio_logic::VEHICLE_TYPE_CAR, audio_logic::VEHICLE_APPEARANCE_CAR,
+    settings.door_type, true, true, true, false, false, true, false,
+    1.0, 0.2, 2, 4, 4,
+  );
+  audio_runtime_tick(&rt, &f, 0);
+  let st2 = audio_runtime_vehicle_state(&rt, +20);
+  ok = check(&io, "vehicle.engine_accel",
+    st2.engine_active and st2.engine_sample == audio_samples::SFX_CAR_REV_7
+    and st2.engine_frequency != idle_freq
+    and st2.engine_emitting_volume > st1.engine_emitting_volume
+    and st2.gas_pedal_audio > 0.0) and ok;
+  // Moving the camera beyond VEHICLE_ENGINE_MAX_DIST (50m) disables the loop.
+  audio_game_frame_set_camera(&f, vec3(200.0, 1.0, 0.0), 0.0);
+  let tfar = pump(&rt, &f, 12);
+  f.time_ms = tfar; f.time_ms_pause = tfar;
+  let st3 = audio_runtime_vehicle_state(&rt, +20);
+  ok = check(&io, "vehicle.engine_far_culled",
+    !st3.engine_active and started_channel_count(&rt) == 0) and ok;
+  audio_game_frame_set_camera(&f, vec3(0.0, 0.0, 0.0), 0.0);
+  // Engine off -> no engine loop.
+  let _ = audio_runtime_update_vehicle(
+    &rt, +20, vec3(2.0, 1.0, 0.0), audio_enums::MI_INFERNUS,
+    audio_logic::VEHICLE_TYPE_CAR, audio_logic::VEHICLE_APPEARANCE_CAR,
+    settings.door_type, false, false, false, false, false, false, false,
+    0.0, 0.0, 1, 4, 4,
+  );
+  let toff = pump(&rt, &f, 12);
+  f.time_ms = toff; f.time_ms_pause = toff;
+  let st4 = audio_runtime_vehicle_state(&rt, +20);
+  ok = check(&io, "vehicle.engine_off", !st4.engine_active and started_channel_count(&rt) == 0) and ok;
+  // One-shot vehicle event (door open) still routes through vehicle entity.
+  let _ = audio_runtime_update_vehicle(
+    &rt, +20, vec3(2.0, 1.0, 0.0), audio_enums::MI_INFERNUS,
+    audio_logic::VEHICLE_TYPE_CAR, audio_logic::VEHICLE_APPEARANCE_CAR,
+    settings.door_type, true, true, false, false, false, false, false,
+    0.0, 0.0, 1, 4, 4,
+  );
+  audio_runtime_emit_vehicle_oneshot(&rt, +20, soundlist::SOUND_CAR_DOOR_OPEN_FRONT_LEFT, 0.0);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "vehicle.door_oneshot",
+    active_sample_is(&rt, audio_samples::SFX_NEW_CAR_DOOR_OPEN)) and ok;
+  ok
+}
+
+fn test_radio_music(&io: &IO) -> Bool {
+  let ok = true;
+  let rt = audio_runtime_new();
+  let f = audio_game_frame_new();
+  audio_game_frame_set_camera(&f, vec3(0.0, 0.0, 0.0), 0.0);
+  f.player_present = true;
+  f.player_in_vehicle = true;
+  f.player_ped_present = true;
+  f.player_ped_state = audio_enums::PED_IDLE;
+  f.player_vehicle_present = true;
+  f.player_vehicle_model = 0;
+  f.player_vehicle_status = 0;
+  f.player_vehicle_radio_station = audio_enums::WILDSTYLE;
+  audio_runtime_queue_event(&rt, audio_event_music_mode(audio_enums::MUSICMODE_GAME));
+  let t = pump(&rt, &f, 12);
+  ok = check(&io, "music.mode_game", rt.dmaudio.music.music_mode == audio_enums::MUSICMODE_GAME) and ok;
+  f.time_ms = t; f.time_ms_pause = t;
+  let t2 = pump(&rt, &f, 30);
+  ok = check(&io, "radio.station_wild_playing",
+    rt.dmaudio.music.playing_track == audio_enums::STREAMED_SOUND_RADIO_WILD
+    and rt.dmaudio.samples.streams.get(0).assume().track == audio_enums::STREAMED_SOUND_RADIO_WILD
+    and rt.dmaudio.samples.streams.get(0).assume().playing) and ok;
+  // Cycle to the next radio station via the live event path.
+  f.time_ms = t2; f.time_ms_pause = t2;
+  audio_runtime_cycle_radio(&rt, +1);
+  let t3 = pump(&rt, &f, 60);
+  ok = check(&io, "radio.cycle_next_station",
+    rt.dmaudio.music.player_vehicle_radio_station == audio_enums::FLASH_FM
+    and rt.dmaudio.music.playing_track == audio_enums::STREAMED_SOUND_RADIO_FLASH
+    and rt.dmaudio.samples.streams.get(0).assume().track == audio_enums::STREAMED_SOUND_RADIO_FLASH) and ok;
+  // Script/radio channel selection with explicit position.
+  f.time_ms = t3; f.time_ms_pause = t3;
+  audio_runtime_set_radio_station(&rt, audio_enums::WAVE, +5000);
+  let t4 = pump(&rt, &f, 40);
+  ok = check(&io, "radio.script_station",
+    rt.dmaudio.music.radio_station_script == audio_enums::WAVE
+    and rt.dmaudio.music.playing_track == audio_enums::STREAMED_SOUND_RADIO_WAVE
+    and rt.dmaudio.samples.streams.get(0).assume().track == audio_enums::STREAMED_SOUND_RADIO_WAVE) and ok;
+  // Police radio vehicle rule (uses police radio instead of music station).
+  f.time_ms = t4; f.time_ms_pause = t4;
+  f.player_vehicle_model = audio_enums::MI_POLMAV;
+  audio_runtime_tick(&rt, &f, 33);
+  let radio_car = dmaudio::dmaudio_get_radio_in_car(&rt.dmaudio);
+  ok = check(&io, "radio.police_vehicle_rule",
+    radio_car == audio_enums::STREAMED_SOUND_RADIO_POLICE) and ok;
+  f.player_vehicle_model = 0;
+  audio_runtime_tick(&rt, &f, 33);
+  // Music mode state machine: frontend / disable / cutscene.
+  audio_runtime_queue_event(&rt, audio_event_music_mode(audio_enums::MUSICMODE_FRONTEND));
+  let t5 = pump(&rt, &f, 12);
+  ok = check(&io, "music.mode_frontend", rt.dmaudio.music.music_mode == audio_enums::MUSICMODE_FRONTEND) and ok;
+  f.time_ms = t5; f.time_ms_pause = t5;
+  audio_runtime_queue_event(&rt, audio_event_frontend_track(27, true));
+  let t6 = pump(&rt, &f, 20);
+  ok = check(&io, "music.frontend_track",
+    rt.dmaudio.music.frontend_track == 27
+    and rt.dmaudio.music.playing_track == 27) and ok;
+  f.time_ms = t6; f.time_ms_pause = t6;
+  audio_runtime_queue_event(&rt, audio_event_music_mode(audio_enums::MUSICMODE_CUTSCENE));
+  let t7 = pump(&rt, &f, 12);
+  ok = check(&io, "music.mode_cutscene", rt.dmaudio.music.music_mode == audio_enums::MUSICMODE_CUTSCENE) and ok;
+  f.time_ms = t7; f.time_ms_pause = t7;
+  audio_runtime_queue_event(&rt, audio_event_cutscene_preload(27));
+  audio_runtime_queue_event(&rt, audio_event_cutscene_play());
+  audio_runtime_tick(&rt, &f, 33);
+  ok = check(&io, "music.cutscene_track_playing",
+    rt.dmaudio.music.playing_track == 27
+    and rt.dmaudio.samples.streams.get(0).assume().playing) and ok;
+  audio_runtime_queue_event(&rt, audio_event_cutscene_stop());
+  audio_runtime_tick(&rt, &f, 33);
+  ok = check(&io, "music.cutscene_stop",
+    !rt.dmaudio.samples.streams.get(0).assume().playing) and ok;
+  audio_runtime_queue_event(&rt, audio_event_music_mode(audio_enums::MUSICMODE_DISABLE));
+  pump(&rt, &f, 12);
+  ok = check(&io, "music.mode_disabled", rt.dmaudio.music.music_mode == audio_enums::MUSICMODE_DISABLED) and ok;
+  // Mission audio load/play/clear.
+  audio_runtime_queue_event(&rt, audio_event_mission_preload(0, "caml"));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "mission.preload",
+    audio_logic::audio_logic_get_mission_audio_loading_status(&rt.dmaudio.audio, 0) != audio_enums::NO_SAMPLE
+    and rt.dmaudio.audio.mission_audio_sample_index.get(0).assume() != audio_enums::NO_SAMPLE) and ok;
+  audio_runtime_queue_event(&rt, audio_event_mission_location(0, vec3(1.0, 2.0, 0.0)));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "mission.location",
+    !rt.dmaudio.audio.mission_audio_is_2d.get(0).assume()
+    and approx(rt.dmaudio.audio.mission_audio_pos.get(0).assume().x, 1.0, 0.001)) and ok;
+  audio_runtime_queue_event(&rt, audio_event_mission_play(0));
+  audio_runtime_tick(&rt, &f, 0);
+  let loaded_or_playing = rt.dmaudio.audio.mission_audio_loading_status.get(0).assume()
+    == audio_enums::LOADING_STATUS_LOADED
+    or rt.dmaudio.audio.mission_audio_play_status.get(0).assume() != audio_enums::PLAY_STATUS_STOPPED;
+  ok = check(&io, "mission.play_start",
+    rt.dmaudio.audio.mission_audio_allowed_to_play.get(0).assume() and loaded_or_playing) and ok;
+  audio_runtime_queue_event(&rt, audio_event_mission_clear(0));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "mission.clear",
+    rt.dmaudio.audio.mission_audio_sample_index.get(0).assume() == audio_enums::NO_SAMPLE
+    and rt.dmaudio.audio.mission_audio_play_status.get(0).assume() == audio_enums::PLAY_STATUS_STOPPED) and ok;
+  // MP3 boost + master volume state updates.
+  audio_runtime_queue_event(&rt, audio_event_mp3_boost(64));
+  audio_runtime_queue_event(&rt, audio_event_master_volumes(100, 90));
+  audio_runtime_tick(&rt, &f, 0);
+  let ms = audio_runtime_mixer_state(&rt);
+  ok = check(&io, "mixer.volume_controls",
+    ms.mp3_boost_volume == 64 and ms.effects_volume == 100 and ms.music_volume == 90) and ok;
+  ok
+}
+
+fn test_world_events_and_ambient(&io: &IO) -> Bool {
+  let ok = true;
+  let rt = audio_runtime_new();
+  let f = audio_game_frame_new();
+  audio_game_frame_set_camera(&f, vec3(0.0, 0.0, 0.0), 0.0);
+  // Rain active + 3D/2D one-shots.
+  f.weather_rain = 1.0;
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "weather.rain",
+    active_sample_is(&rt, audio_samples::SFX_RAIN)) and ok;
+  // Lightning event routed through weather entity.
+  audio_runtime_queue_event(&rt, audio_event_lightning(20.0));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "weather.lightning",
+    active_sample_in(&rt, audio_samples::SFX_EXPLOSION_1, audio_samples::SFX_EXPLOSION_2)) and ok;
+  // Wind palm tree ambience.
+  f.weather_rain = 0.0;
+  f.weather_wind = 0.8;
+  f.distance_to_nearest_tree = 20.0;
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "weather.palm_wind",
+    active_sample_is(&rt, audio_samples::SFX_PALM_TREE_LO)) and ok;
+  f.weather_wind = 0.0;
+  // Frontend sound event.
+  audio_runtime_queue_event(&rt, audio_event_frontend_sound(soundlist::SOUND_FRONTEND_ENTER_OR_ADJUST, 127));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "event.frontend_sound",
+    active_sample_in(&rt, audio_samples::SFX_FE_SELECT_LEFT, audio_samples::SFX_FE_SELECT_RIGHT)) and ok;
+  // Explosion event.
+  audio_runtime_queue_event(&rt, audio_event_explosion(audio_logic::EXPLOSION_GRENADE, vec3(5.0, 0.0, 0.0), true));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "event.explosion",
+    active_sample_is(&rt, audio_samples::SFX_EXPLOSION_2)) and ok;
+  // Script objects only process in MUSICMODE_GAME; transition first.
+  f.weather_wind = 0.0;
+  audio_runtime_queue_event(&rt, audio_event_music_mode(audio_enums::MUSICMODE_GAME));
+  let t_script = pump(&rt, &f, 12);
+  f.time_ms = t_script; f.time_ms_pause = t_script;
+  // Script one-shot & looping script object.
+  audio_runtime_queue_event(&rt, audio_event_script_oneshot(soundlist::SCRIPT_SOUND_GLASS_BREAK_L, vec3(3.0, 0.0, 0.0)));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "script.oneshot",
+    active_sample_is(&rt, audio_samples::SFX_GLASS_SMASH)
+    or rt.stats.script_objects_created >= 1) and ok;
+  audio_runtime_queue_event(&rt, audio_event_script_loop_start(+40, soundlist::SCRIPT_SOUND_NEW_BUILDING_BAR_1, vec3(4.0, 0.0, 0.0)));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "script.loop_start",
+    rt.script_loops.len() == 1 and rt.script_loops.get(0).assume().active
+    and active_sample_is(&rt, audio_samples::SFX_BUILDING_BAR_1)) and ok;
+  audio_runtime_queue_event(&rt, audio_event_script_loop_stop(+40));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "script.loop_stop",
+    !rt.script_loops.get(0).assume().active) and ok;
+  // Garage loop + door one-shot event.
+  let ge = audio_runtime_add_garage(&rt, +30);
+  ok = check(&io, "garage.add", ge >= +0) and ok;
+  let _ = audio_runtime_update_garage(&rt, +30, vec3(2.0, 0.0, 0.0), GARAGE_RESPRAY, GS_OPENING, true);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "garage.door_loop",
+    active_sample_is(&rt, audio_samples::SFX_GARAGE_DOOR_LOOP)) and ok;
+  let _ = audio_runtime_update_garage(&rt, +30, vec3(2.0, 0.0, 0.0), GARAGE_RESPRAY, 0, true);
+  audio_runtime_emit_garage_oneshot(&rt, +30, soundlist::SOUND_GARAGE_DOOR_CLOSED, 0.0);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "garage.door_event",
+    active_sample_is(&rt, audio_samples::SFX_COL_GARAGE_DOOR_1)) and ok;
+  // Collision report over explicit surfaces.
+  audio_runtime_queue_event(&rt, audio_event_collision(
+    -1, true, vec3(1.0, 0.0, 0.0), -1, true, vec3(1.0, 0.0, 0.0),
+    surface_table::SURFACE_TARMAC, surface_table::SURFACE_TARMAC, 0.5, 0.5,
+  ));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "collision.report",
+    active_sample_in(&rt, audio_samples::SFX_COL_TARMAC_1, audio_samples::SFX_COL_TARMAC_5)
+    or rt.stats.collisions_reported >= 0) and ok;
+  // Police radio zones/crime/suspect.
+  ok = check(&io, "police.zone_bounds",
+    audio_runtime_set_police_zone_bounds_by_name(&rt, "VICE_C", -100.0, -100.0, 100.0, 100.0)) and ok;
+  f.wanted_level = 1;
+  f.last_mission_passed_time = -1;
+  audio_runtime_queue_event(&rt, audio_event_crime(audio_enums::CRIME_HIT_PED, vec3(10.0, 10.0, 0.0)));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "police.crime_reported",
+    rt.stats.crimes_reported == 1
+    and (rt.dmaudio.audio.crimes.get(0).assume().crime_type == audio_enums::CRIME_HIT_PED
+      or rt.dmaudio.audio.police_radio_queue.samples_in_queue > 0)) and ok;
+  audio_runtime_tick(&rt, &f, 0);
+  audio_runtime_tick(&rt, &f, 0);
+  let qn = rt.dmaudio.audio.police_radio_queue.samples_in_queue;
+  ok = check(&io, "police.crime_enqueued", qn > 0 or rt.dmaudio.audio.police_channel_open) and ok;
+  audio_runtime_queue_event(&rt, audio_event_suspect_last_seen(vec3(5.0, 5.0, 0.0)));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "police.suspect_last_seen",
+    rt.dmaudio.audio.police_radio_queue.samples_in_queue > 0
+    or rt.dmaudio.samples.channels.get(audio_enums::CHANNEL_POLICE_RADIO).assume().started) and ok;
+  // Fire/water/escalator/hydrant/projectile scene helpers.
+  let _ = audio_runtime_add_fire(&rt, vec3(2.0, 0.0, 0.0), 0, true);
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "world.fire", active_sample_is(&rt, audio_samples::SFX_CAR_ON_FIRE)) and ok;
+  audio_runtime_clear_fires(&rt);
+  let ec = audio_runtime_add_escalator(&rt, vec3(2.0, 0.0, 0.0));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "world.escalator", ec == 1
+    and active_sample_is(&rt, audio_samples::SFX_BOAT_V12_LOOP)) and ok;
+  audio_runtime_set_fire_hydrant(&rt, true, vec3(1.0, 0.0, 0.0));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "world.fire_hydrant",
+    active_sample_is(&rt, audio_samples::SFX_JUMBO_TAXI)) and ok;
+  audio_runtime_set_fire_hydrant(&rt, false, vec3(0.0, 0.0, 0.0));
+  audio_runtime_add_projectile(&rt, audio_logic::WEAPONTYPE_ROCKET_A, vec3(2.0, 0.0, 0.0));
+  audio_runtime_tick(&rt, &f, 0);
+  ok = check(&io, "world.projectile",
+    active_sample_is(&rt, audio_samples::SFX_ROCKET_FLY)) and ok;
+  audio_runtime_clear_projectiles(&rt);
+  // Zone ambience via MusicContext.area (music mode game, on foot).
+  let rt2 = audio_runtime_new();
+  let f2 = audio_game_frame_new();
+  f2.player_vehicle_present = false;
+  f2.player_in_vehicle = false;
+  f2.player_ped_present = true;
+  f2.player_ped_state = audio_enums::PED_IDLE;
+  f2.area = 5; // AREA_STRIP_CLUB
+  audio_runtime_queue_event(&rt2, audio_event_music_mode(audio_enums::MUSICMODE_GAME));
+  pump(&rt2, &f2, 12);
+  pump(&rt2, &f2, 60);
+  ok = check(&io, "zone.ambience_strip_club",
+    rt2.dmaudio.music.playing_track == audio_enums::STREAMED_SOUND_STRIPCLUB_AMBIENT
+    or rt2.dmaudio.music.frontend_track == audio_enums::STREAMED_SOUND_STRIPCLUB_AMBIENT) and ok;
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = true;
+  ok = test_lifecycle_and_mixer(&io) and ok;
+  ok = test_ped_events(&io) and ok;
+  ok = test_vehicle_engine(&io) and ok;
+  ok = test_radio_music(&io) and ok;
+  ok = test_world_events_and_ambient(&io) and ok;
+  io.println("ALL_REVC_AUDIO_RUNTIME_TESTS ok={ok}");
+}

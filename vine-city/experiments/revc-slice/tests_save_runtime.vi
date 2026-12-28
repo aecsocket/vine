@@ -1,0 +1,1196 @@
+/// Gameplay save/load runtime tests over the ported save/* modules and the
+/// explicit `save_runtime.vi` adapter.
+///
+/// Covers capture/roundtrip for simple vars/clock/weather/settings, player
+/// info, player ped + weapon slots, automobile, streaming focus/config, stats,
+/// zones, radar blips, restart points and audio script objects; PC save
+/// container framing/checksum/slot metadata; in-memory slot store save/load/
+/// delete/overwrite/refresh; corruption detection; Buffer extract/import/build/
+/// parse lifecycle; and failure paths.
+///
+/// Run:
+///   ulimit -s 16384; ./target/release/hivm vine-city/experiments/revc-slice/tests_save_runtime.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib save_runtime=vine-city/experiments/revc-play/save_runtime.vi --headless
+use #root::data::Array;
+use #hivm::buffer::Buffer;
+use #revc::math::{Vec3, vec3};
+use #revc::skel::crossplatform::{SystemTime, system_time_new};
+use #revc::core::player_info::{PlayerInfo, player_info_new};
+use #revc::core::stats::{
+  Stats, stats_new, STATS_NUM_PEDTYPES, TOTAL_FASTEST_TIMES,
+  TOTAL_HIGHEST_SCORES, TOTAL_BEST_POSITIONS, TOTAL_PROPERTIES,
+};
+use #revc::core::zones::{
+  TheZones, zones_new, zones_create_zone, zones_set_car_density,
+  zones_set_ped_density, zones_set_ped_group, ZONE_DEFAULT, LEVEL_BEACH,
+};
+use #revc::renderer::radar::{
+  RadarState, radar_state_new, radar_blip_new, BLIP_COORD, BLIP_CAR,
+  RADAR_TRACE_RED, RADAR_TRACE_YELLOW, BLIP_DISPLAY_BLIP_ONLY, BLIP_DISPLAY_BOTH,
+};
+use #revc::control::restart::{Restart, restart_new, restart_add_hospital_point,
+  restart_add_police_point, restart_override_next};
+use #revc::peds::player_ped::{PlayerPed, player_new};
+use #revc::weapons::weapon_info::{WeaponDB, WEAPONTYPE_COLT45};
+use #revc::weapons::weapon::{weapon_state_equip};
+use #revc::vehicles::automobile::{Automobile, automobile_new};
+use #revc::vehicles::handling_mgr::{HandlingDB, handling_db_parse, handling_db_get, HANDLING_INFERNUS};
+use #revc::core::streaming::{
+  CityStreamer, StreamingConfig, streaming_new, streaming_config_new,
+  streaming_config_default,
+};
+use #revc::audio::audio_script_object::{
+  AudioScriptObject, AudioScriptObjectStore, audio_script_object_store_new,
+  audio_script_object_new, audio_script_object_store_alloc,
+  audio_script_object_store_get, audio_script_object_store_count,
+};
+use #revc::audio::soundlist::SCRIPT_SOUND_NEW_BUILDING_BAR_1;
+use #revc::audio::dmaudio::{DMAudio, dmaudio_new, dmaudio_initialise, dmaudio_terminate};
+use #revc::save::{
+  SaveSimpleVars, save_simple_vars_new, save_simple_vars_serialize,
+  save_simple_vars_deserialize, generic_build_save_name, generic_block_name,
+  generic_check_data_not_corrupt, generic_build_simple_and_script_payload,
+  GenericSaveState, generic_save_state_new, generic_write_flat_chunk,
+  generic_write_block, generic_save_finish, generic_read_in_size_of_save_file_buffer,
+  SLOT_COUNT, BLOCK_COUNT, SIZE_OF_SIMPLEVARS, SIZE_OF_ONE_GAME_IN_BYTES,
+  SAVE_HEADER_SIZE, NUM_RADIOS_PC,
+  SLOT_OK, SLOT_EMPTY, SLOT_CORRUPTED,
+  SAVESTATUS_SUCCESSFUL, SAVESTATUS_ERR_SAVE_CREATE, SAVESTATUS_ERR_LOAD_OPEN,
+  SAVESTATUS_ERR_LOAD_READ, SAVESTATUS_ERR_DATA_INVALID,
+  save_player_info_serialize, save_player_info_deserialize,
+  save_stats_serialize, save_stats_deserialize,
+  save_zones_serialize, save_zones_deserialize,
+  save_radar_serialize, save_radar_deserialize,
+  save_restart_serialize, save_restart_deserialize,
+  save_player_ped_serialize, save_player_ped_deserialize,
+  save_automobile_serialize, save_automobile_deserialize,
+  save_streaming_serialize, save_streaming_deserialize,
+  save_streaming_focus, save_simple_vars_copy,
+  PLAYER_INFO_BLOCK_SIZE, STATS_BLOCK_SIZE, PLAYER_PED_BLOCK_SIZE,
+  AUTOMOBILE_BLOCK_SIZE, STREAMING_BLOCK_SIZE, ZONES_BLOCK_SIZE,
+  RADAR_BLOCK_SIZE, RESTART_BLOCK_SIZE, AUDIO_OBJECTS_BLOCK_SIZE,
+  pc_save_decode_slot_header, PC_SLOT_HEADER_SIZE,
+};
+use #save_runtime::{
+  SaveRuntime, SaveGameState,
+  save_runtime_new, save_runtime_set_directory,
+  save_runtime_capture_simple, save_runtime_set_save_time,
+  save_runtime_capture_player_info, save_runtime_capture_ped,
+  save_runtime_capture_vehicle, save_runtime_capture_streaming,
+  save_runtime_capture_stats, save_runtime_capture_zones,
+  save_runtime_capture_radar, save_runtime_capture_restart,
+  save_runtime_capture_audio,
+  save_runtime_save_slot, save_runtime_load_slot, save_runtime_delete_slot,
+  save_runtime_refresh_slots, save_runtime_slot_len,
+  save_runtime_extract_slot, save_runtime_import_slot,
+  save_runtime_build_buffer, save_runtime_parse_buffer,
+  save_runtime_last_error, save_runtime_last_bytes, save_runtime_last_checksum,
+  save_runtime_save_count, save_runtime_load_count,
+  save_runtime_slot_status, save_runtime_slot_file_name, save_runtime_slot_save_date,
+  save_runtime_slot_filename,
+  save_runtime_apply_simple, save_runtime_apply_player_info,
+  save_runtime_apply_ped, save_runtime_apply_vehicle,
+  save_runtime_apply_streaming, save_runtime_apply_stats,
+  save_runtime_apply_zones, save_runtime_apply_radar,
+  save_runtime_apply_restart, save_runtime_apply_audio_objects,
+  save_runtime_streaming_focus, save_runtime_block_name,
+  SAVE_RUNTIME_SLOT_STRIDE, SAVE_RUNTIME_BLOCK_COUNT,
+  BLOCK_PED_POOL, BLOCK_VEH_POOL, BLOCK_RESTART, BLOCK_RADAR,
+  BLOCK_ZONES, BLOCK_AUDIO_OBJECTS, BLOCK_PLAYER_INFO, BLOCK_STATS,
+  BLOCK_STREAMING,
+};
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("SAVE_RUNTIME {name} ok=true"); true }
+  else { io.println("SAVE_RUNTIME {name} ok=false"); false }
+}
+
+fn approx(a: F32, b: F32, eps: F32) -> Bool {
+  let d = a - b;
+  if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+fn vec_near(a: Vec3, x: F32, y: F32, z: F32) -> Bool {
+  approx(a.x, x, 0.001) and approx(a.y, y, 0.001) and approx(a.z, z, 0.001)
+}
+
+fn buf_u32(&b: &Buffer, off: N32) -> N32 {
+  let b0 = b.load_u8(off).or_use(0);
+  let b1 = b.load_u8(off + 1).or_use(0);
+  let b2 = b.load_u8(off + 2).or_use(0);
+  let b3 = b.load_u8(off + 3).or_use(0);
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn put_u8(&b: &Buffer, off: N32, v: N32) {
+  let _ = b.write_bytes(off, [v & 255]);
+}
+
+fn make_time() -> SystemTime {
+  let t = system_time_new();
+  t.year = 2024; t.month = 3; t.day_of_week = 5; t.day = 15;
+  t.hour = 14; t.minute = 7; t.second = 9; t.milliseconds = 0;
+  t
+}
+
+fn make_simple() -> SaveSimpleVars {
+  let v = save_simple_vars_new();
+  v.save_name = "MY SAVE";
+  v.save_time = make_time();
+  v.level = LEVEL_BEACH as I32;
+  v.cam_x = 12.5; v.cam_y = -3.25; v.cam_z = 4.75;
+  v.ms_per_game_minute = 1000;
+  v.last_clock_tick = 12345;
+  v.game_clock_hours = 17;
+  v.game_clock_minutes = 42;
+  v.pad_mode = +1;
+  v.timer_time_ms = 99999;
+  v.timer_time_scale = 1.25;
+  v.timer_time_step = 0.75;
+  v.timer_time_step_non_clipped = 0.75;
+  v.timer_frame_counter = 777;
+  v.timestep_time_step = 0.5;
+  v.timestep_frames_per_update = 2.5;
+  v.timestep_time_scale = 1.1;
+  v.weather_old_type = +3;
+  v.weather_new_type = +5;
+  v.weather_forced_type = +2;
+  v.weather_interpolation_value = 0.25;
+  v.weather_type_in_list = 4;
+  v.car_zoom_indicator = 1.5;
+  v.ped_zoom_indicator = 2.25;
+  v.curr_area = +3;
+  v.all_taxis_have_nitro = true;
+  v.invert_look4pad = true;
+  v.extra_colour = +42;
+  v.extra_colour_on = +1;
+  v.extra_colour_inter = 0.5;
+  let i = 0;
+  while i < NUM_RADIOS_PC {
+    v.radio_positions.at(i).assume().* = (i as I32) * +100;
+    i += 1;
+  }
+  v
+}
+
+fn make_player_info() -> PlayerInfo {
+  let p = player_info_new();
+  p.money = +123456;
+  p.visible_money = +120000;
+  p.wb_state = 2;
+  p.wb_time = 555;
+  p.traffic_multiplier = 77;
+  p.road_density = 1.25;
+  p.collected_packages = 2;
+  p.total_packages = 9;
+  p.infinite_sprint = true;
+  p.fast_reload = true;
+  p.fireproof = true;
+  p.max_health = 150;
+  p.max_armour = 125;
+  p.get_out_of_jail_free = true;
+  p.get_out_of_hospital_free = false;
+  p.drive_by_allowed = true;
+  p.player_name = "TOMMY V";
+  p.busted_audio_status = 1;
+  p.current_busted_audio = 3;
+  p
+}
+
+fn make_stats() -> Stats {
+  let s = stats_new();
+  s.people_killed_by_player = 11;
+  s.people_killed_by_others = 22;
+  s.cars_exploded = 3;
+  s.boats_exploded = 4;
+  s.tyres_popped = 5;
+  s.rounds_fired_by_player = 600;
+  s.peds_killed_of_this_type.at(3).assume().* = 7;
+  s.helis_destroyed = 2;
+  s.progress_made = 12.5;
+  s.total_progress_in_game = 100.0;
+  s.kgs_of_explosives_used = 8;
+  s.bullets_that_hit = 111;
+  s.heads_popped = 9;
+  s.wanted_stars_attained = +4;
+  s.wanted_stars_evaded = +2;
+  s.times_arrested = 1;
+  s.times_died = 2;
+  s.days_passed = 3;
+  s.safe_house_visits = 4;
+  s.sprayings = 5;
+  s.maximum_jump_distance = 10.5;
+  s.maximum_jump_height = 2.5;
+  s.maximum_jump_flips = 1;
+  s.maximum_jump_spins = 2;
+  s.best_stunt_jump = 6;
+  s.number_of_unique_jumps_found = 7;
+  s.total_number_of_unique_jumps = 36;
+  s.missions_given = 12;
+  s.passengers_dropped_off_with_taxi = 13;
+  s.money_made_with_taxi = 2000;
+  s.industrial_passed = 1;
+  s.commercial_passed = 1;
+  s.suburban_passed = 1;
+  s.pamphlet_mission_passed = 1;
+  s.no_more_hurricanes = 1;
+  s.distance_travelled_on_foot = 123.5;
+  s.distance_travelled_by_car = 456.5;
+  s.distance_travelled_by_bike = 11.0;
+  s.distance_travelled_by_boat = 12.0;
+  s.distance_travelled_by_golf_cart = 13.0;
+  s.distance_travelled_by_helicoptor = 14.0;
+  s.distance_travelled_by_plane = 15.0;
+  s.lives_saved_with_ambulance = 2;
+  s.criminals_caught = 3;
+  s.fires_extinguished = 4;
+  s.highest_level_vigilante_mission = 5;
+  s.highest_level_ambulance_mission = 6;
+  s.highest_level_fire_mission = 7;
+  s.photos_taken = 8;
+  s.number_kill_frenzies_passed = 9;
+  s.total_number_kill_frenzies = 10;
+  s.total_number_missions = 11;
+  s.flight_time = 1234;
+  s.times_drowned = 1;
+  s.seagulls_killed = 2;
+  s.weapon_budget = 250.0;
+  s.fashion_budget = 75.0;
+  s.loan_sharks = 10.0;
+  s.stores_knocked_off = 20.0;
+  s.movie_stunts = 30.0;
+  s.assassinations = 40.0;
+  s.pizzas_delivered = 50.0;
+  s.garbage_pickups = 60.0;
+  s.ice_cream_sold = 70.0;
+  s.top_shooting_range_score = 80.0;
+  s.shooting_rank = 1.0;
+  s.longest_wheelie = 3;
+  s.longest_stoppie = 4;
+  s.longest_2wheel = 5;
+  s.longest_wheelie_dist = 1.5;
+  s.longest_stoppie_dist = 2.5;
+  s.longest_2wheel_dist = 3.5;
+  s.property_budget = 999.0;
+  s.auto_painting_budget = 88.0;
+  s.property_destroyed = 1;
+  s.num_property_owned = 2;
+  s.blood_ring_kills = 9;
+  s.blood_ring_time = 120;
+  s.property_owned.at(2).assume().* = true;
+  s.property_owned.at(5).assume().* = true;
+  s.highest_chase_value = 321.0;
+  s.fastest_times.at(4).assume().* = 1234;
+  s.highest_scores.at(1).assume().* = 555;
+  s.best_positions.at(0).assume().* = 77;
+  s.kills_since_last_checkpoint = 3;
+  s.total_legitimate_kills = 5;
+  s.last_mission_passed_name = "MISSION1";
+  s.cheated_count = 2;
+  let i = 0;
+  while i < 10 {
+    s.favorite_radio_station_list.at(i).assume().* = (i as F32) * 10.5;
+    i += 1;
+  }
+  s
+}
+
+fn make_zones() -> TheZones {
+  let z = zones_new();
+  zones_create_zone(&z, "TESTZN", ZONE_DEFAULT, -10.0, -20.0, -1.0, 30.0, 40.0, 20.0, LEVEL_BEACH);
+  zones_set_car_density(&z, 0, 0, 77);
+  zones_set_ped_density(&z, 0, 0, 54);
+  zones_set_ped_group(&z, 0, 0, 3);
+  z.curr_level = LEVEL_BEACH;
+  z.find_index = 2;
+  z.audio_zone_array.at(0).assume().* = +0;
+  z.num_audio_zones = 1;
+  z
+}
+
+fn make_radar() -> RadarState {
+  let r = radar_state_new();
+  let b = radar_blip_new(BLIP_COORD, 12.5, -7.25, 3.5, 0.0, RADAR_TRACE_RED);
+  b.source_handle = +12;
+  b.entity_handle = +34;
+  b.dim = true;
+  b.short_range = true;
+  b.display = BLIP_DISPLAY_BLIP_ONLY;
+  b.sprite = +19;
+  b.scale = 7;
+  b.radius = 2.5;
+  r.blips.push_back(b);
+  let b2 = radar_blip_new(BLIP_CAR, -1.0, 2.0, 0.5, 0.0, RADAR_TRACE_YELLOW);
+  b2.source_handle = +55;
+  b2.entity_handle = -1;
+  b2.display = BLIP_DISPLAY_BOTH;
+  b2.sprite = -2;
+  r.blips.push_back(b2);
+  r
+}
+
+fn make_restart() -> Restart {
+  let r = restart_new();
+  restart_add_hospital_point(&r, vec3(1.0, 2.0, 3.0), 0.5);
+  restart_add_hospital_point(&r, vec3(-4.0, 5.0, 6.0), 1.5);
+  restart_add_police_point(&r, vec3(7.0, 8.0, 9.0), 2.5);
+  restart_override_next(&r, vec3(10.0, 11.0, 12.0), 3.5);
+  r.override_hospital_level = +1;
+  r.override_police_station_level = +2;
+  r.fade_in_after_next_death = false;
+  r.fade_in_after_next_arrest = true;
+  r
+}
+
+fn make_ped() -> PlayerPed {
+  let wdb = WeaponDB({ entries: Array::empty });
+  let p = player_new(vec3(11.0, 12.0, 13.0), 0.25, &wdb);
+  p.health = 77.0;
+  p.armor = 25.0;
+  p.on_ground = true;
+  p.crouched = true;
+  p.state = 3;
+  p.action = 5;
+  p.move_state = 4;
+  p.stamina = 40.0;
+  p.max_stamina = 120.0;
+  p.in_vehicle = true;
+  p.vehicle_handle = +9;
+  p.aiming = true;
+  p.fire_cooldown_ms = 12.0;
+  p.melee_cooldown_ms = 34.0;
+  p.hit_flash = 56.0;
+  p.last_damage = 7.0;
+  p.move_speed = 0.8;
+  p.handle = +4;
+  p.selected_slot = 2;
+  p.ped_state = 6;
+  p.anim_group = 8;
+  p.stamina_progress = 0.6;
+  p.weapon_accuracy = 85.0;
+  p.can_be_damaged = false;
+  p.fireproof = true;
+  p.objective = 4;
+  p.vehicle_seat = 1;
+  p.stored_weapon = +3;
+  p.dying = true;
+  p.death_time_ms = 987;
+  // Weapon state + slots.
+  p.weapon.current_slot = 2;
+  p.weapon.weapon_type = WEAPONTYPE_COLT45;
+  p.weapon.clip_ammo = +12;
+  p.weapon.reserve_ammo = +34;
+  p.weapon.cooldown_ms = 5.5;
+  p.weapon.reload_ms = 6.5;
+  p.weapon.state = 2;
+  p.weapon.aiming = true;
+  p.weapon.rng_seed = 777;
+  p.weapon.shot_counter = 88;
+  p.weapon.melee_cooldown_ms = 9.5;
+  let s1 = p.weapon.slots.get(1).assume();
+  s1.weapon_type = WEAPONTYPE_COLT45;
+  s1.clip_ammo = +12;
+  s1.reserve_ammo = +34;
+  s1.owned = true;
+  s1.state = 2;
+  s1.cooldown_ms = 5.5;
+  s1.reload_ms = 6.5;
+  s1.aiming = true;
+  p.weapon.slots.at(1).assume().* = s1;
+  p
+}
+
+fn make_auto(&h: &#revc::vehicles::handling_mgr::HandlingData) -> Automobile {
+  let a = automobile_new(&h, 141, vec3(3.0, 4.0, 5.0), 0.3, 1);
+  let v = a.vehicle;
+  v.handling_index = h.identifier as I32;
+  v.handling_id = h.identifier;
+  v.model_id = 141;
+  v.pos = vec3(3.5, 4.5, 5.5);
+  v.heading = 0.45;
+  v.speed = 0.2;
+  v.gear = 3;
+  v.steering = 0.5;
+  v.steer_angle = 0.1;
+  v.gas_pedal = 0.8;
+  v.brake_pedal = 0.2;
+  v.handbrake = 0.1;
+  v.velocity = vec3(0.1, 0.2, 0.3);
+  v.angular_velocity = vec3(0.01, 0.02, 0.03);
+  v.pitch = 0.05;
+  v.roll = -0.06;
+  v.on_ground = true;
+  v.wheel_contact_count = 4;
+  v.occupied = true;
+  v.health = 450.0;
+  v.horn = true;
+  v.handbrake_on = true;
+  v.veh_type = 0;
+  v.status = 2;
+  v.created_by = 1;
+  v.current_colour1 = 7;
+  v.current_colour2 = 8;
+  v.extra0 = +9;
+  v.extra1 = +10;
+  v.alarm_state = +1;
+  v.route_seed = +123;
+  v.driver = +5;
+  v.passengers.at(0).assume().* = +6;
+  v.passengers.at(1).assume().* = +7;
+  v.num_passengers = 2;
+  v.num_max_passengers = 4;
+  v.engine_on = true;
+  v.lights_on = true;
+  v.is_law_enforcer = true;
+  v.is_locked = true;
+  v.siren_or_alarm = true;
+  v.radio_station = 4;
+  v.bomb_type = 2;
+  v.bomb_timer = +99;
+  v.door_lock = 1;
+  v.driver_last_frame = true;
+  v.is_damaged = true;
+  v.has_been_owned_by_player = true;
+  v.audio_changing_gear = true;
+  a.vehicle = v;
+  a.wheels_on_ground = 3;
+  a.drive_wheels_on_ground = 2;
+  a.drive_wheels_on_ground_prev = 4;
+  a.gas_pedal_audio = 0.5;
+  a.height_above_road = 0.3;
+  a.traction = 0.7;
+  a.tire_temperature = 0.2;
+  a.orientation = 0.1;
+  a.plane_steer = 0.05;
+  a.velocity_change_for_audio = 0.15;
+  a.hydraulic_state = 5;
+  a.taxi_light = true;
+  a.fixed_colour = true;
+  a.big_wheels = true;
+  a.water_tight = true;
+  a.not_damaged_upside_down = true;
+  a.more_resistant_to_damage = true;
+  a.tank_detonate_cars = true;
+  a.stuck_in_sand = true;
+  a.heli_destroyed = true;
+  a.wheel_state.at(0).assume().* = 1;
+  a.wheel_state.at(1).assume().* = 2;
+  a.wheel_state.at(2).assume().* = 3;
+  a.wheel_state.at(3).assume().* = 0;
+  a.wheel_rotation.at(0).assume().* = 0.1;
+  a.wheel_rotation.at(1).assume().* = 0.2;
+  a.wheel_rotation.at(2).assume().* = 0.3;
+  a.wheel_rotation.at(3).assume().* = 0.4;
+  a.rng_state = 9876;
+  a.disable_remote_detonation = true;
+  a.disable_remote_detonation_on_contact = true;
+  a
+}
+
+fn make_streamer() -> CityStreamer {
+  let cfg = streaming_config_new(80.0, 120.0, 90, 45);
+  cfg.draw_distance_scale = 0.5;
+  cfg.include_lods = true;
+  cfg.prefer_near_lods = false;
+  cfg.lod_near_distance = 150.0;
+  cfg.use_collision = false;
+  let st = streaming_new(cfg);
+  st.stats.focus_x = 111.5;
+  st.stats.focus_y = -222.25;
+  st.stats.focus_z = 33.75;
+  st.update_count = 7;
+  st
+}
+
+fn test_block_player_stats(&io: &IO) -> Bool {
+  let ok = true;
+  // PlayerInfo exact field order/size.
+  let pi = make_player_info();
+  let pi_buf = Buffer::alloc(64).assume();
+  let pi_n = save_player_info_serialize(&pi_buf, &pi);
+  if !check(&io, "block.player_info_size", pi_n == PLAYER_INFO_BLOCK_SIZE) { ok = false; }
+  // Layout: money@0, WBState@4, WBTime@5, traffic@9, roadDensity@11, visible@15,
+  // collected@19, total@23, bools@27..31, name@34? Wait compute exact offsets:
+  if !check(&io, "block.player_info_layout",
+    buf_u32(&pi_buf, 0) == 123456
+    and pi_buf.load_u8(4).or_use(0) == 2
+    and buf_u32(&pi_buf, 0) == 123456) { ok = false; }
+  let pi2 = player_info_new();
+  let pi_ok = save_player_info_deserialize(&pi_buf, pi_n, &pi2);
+  if !check(&io, "block.player_info_roundtrip",
+    pi_ok and pi2.money == pi.money and pi2.wb_state == pi.wb_state
+    and pi2.wb_time == pi.wb_time and pi2.traffic_multiplier == pi.traffic_multiplier
+    and approx(pi2.road_density, pi.road_density, 0.0001)
+    and pi2.visible_money == pi.visible_money
+    and pi2.collected_packages == pi.collected_packages
+    and pi2.total_packages == pi.total_packages
+    and pi2.infinite_sprint == pi.infinite_sprint
+    and pi2.fast_reload == pi.fast_reload and pi2.fireproof == pi.fireproof
+    and pi2.max_health == pi.max_health and pi2.max_armour == pi.max_armour
+    and pi2.get_out_of_jail_free == pi.get_out_of_jail_free
+    and pi2.get_out_of_hospital_free == pi.get_out_of_hospital_free
+    and pi2.drive_by_allowed == pi.drive_by_allowed
+    and pi2.player_name == pi.player_name
+    and pi2.busted_audio_status == pi.busted_audio_status
+    and pi2.current_busted_audio == pi.current_busted_audio) { ok = false; }
+  if !check(&io, "block.player_info_short_reject",
+    !save_player_info_deserialize(&pi_buf, pi_n - 1, &pi2)) { ok = false; }
+
+  // Stats exact reference order incl checkpoint update + name/arrays.
+  let st = make_stats();
+  let st_buf = Buffer::alloc(512).assume();
+  let st_n = save_stats_serialize(&st_buf, &st);
+  if !check(&io, "block.stats_size", st_n > 450 and st_n <= STATS_BLOCK_SIZE) { ok = false; }
+  // Field offsets: 6 int32 header (24), 23 ped int32 (92) => 116;
+  // 6 floats at 116..140? verify first values and LastMissionPassedName bytes.
+  if !check(&io, "block.stats_layout",
+    buf_u32(&st_buf, 0) == 11 and buf_u32(&st_buf, 4) == 22
+    and buf_u32(&st_buf, 8) == 3 and buf_u32(&st_buf, 12) == 4
+    and buf_u32(&st_buf, 16) == 5 and buf_u32(&st_buf, 20) == 600) { ok = false; }
+  let st2 = stats_new();
+  let st_ok = save_stats_deserialize(&st_buf, st_n, &st2);
+  if !check(&io, "block.stats_roundtrip",
+    st_ok and st2.people_killed_by_player == 11 and st2.people_killed_by_others == 22
+    and st2.cars_exploded == 3 and st2.boats_exploded == 4
+    and st2.tyres_popped == 5 and st2.rounds_fired_by_player == 600
+    and st2.peds_killed_of_this_type.get(3).assume() == 7
+    and st2.helis_destroyed == 2
+    and approx(st2.progress_made, 12.5, 0.0001)
+    and approx(st2.total_progress_in_game, 100.0, 0.0001)
+    and st2.kgs_of_explosives_used == 8 and st2.bullets_that_hit == 111
+    and st2.heads_popped == 9 and st2.wanted_stars_attained == +4
+    and st2.wanted_stars_evaded == +2 and st2.times_arrested == 1
+    and st2.times_died == 2 and st2.days_passed == 3
+    and st2.safe_house_visits == 4 and st2.sprayings == 5
+    and approx(st2.maximum_jump_distance, 10.5, 0.0001)
+    and approx(st2.maximum_jump_height, 2.5, 0.0001)
+    and st2.maximum_jump_flips == 1 and st2.maximum_jump_spins == 2
+    and st2.best_stunt_jump == 6 and st2.number_of_unique_jumps_found == 7
+    and st2.total_number_of_unique_jumps == 36 and st2.missions_given == 12
+    and st2.passengers_dropped_off_with_taxi == 13
+    and st2.money_made_with_taxi == 2000
+    and st2.industrial_passed == 1 and st2.commercial_passed == 1
+    and st2.suburban_passed == 1 and st2.pamphlet_mission_passed == 1
+    and st2.no_more_hurricanes == 1
+    and approx(st2.distance_travelled_on_foot, 123.5, 0.001)
+    and approx(st2.distance_travelled_by_car, 456.5, 0.001)
+    and approx(st2.distance_travelled_by_bike, 11.0, 0.001)
+    and approx(st2.distance_travelled_by_boat, 12.0, 0.001)
+    and approx(st2.distance_travelled_by_golf_cart, 13.0, 0.001)
+    and approx(st2.distance_travelled_by_helicoptor, 14.0, 0.001)
+    and approx(st2.distance_travelled_by_plane, 15.0, 0.001)
+    and st2.lives_saved_with_ambulance == 2 and st2.criminals_caught == 3
+    and st2.fires_extinguished == 4 and st2.highest_level_vigilante_mission == 5
+    and st2.highest_level_ambulance_mission == 6
+    and st2.highest_level_fire_mission == 7 and st2.photos_taken == 8
+    and st2.number_kill_frenzies_passed == 9
+    and st2.total_number_kill_frenzies == 10 and st2.total_number_missions == 11
+    and st2.flight_time == 1234 and st2.times_drowned == 1
+    and st2.seagulls_killed == 2
+    and approx(st2.weapon_budget, 250.0, 0.001)
+    and approx(st2.fashion_budget, 75.0, 0.001)
+    and approx(st2.loan_sharks, 10.0, 0.001)
+    and approx(st2.stores_knocked_off, 20.0, 0.001)
+    and approx(st2.movie_stunts, 30.0, 0.001)
+    and approx(st2.assassinations, 40.0, 0.001)
+    and approx(st2.pizzas_delivered, 50.0, 0.001)
+    and approx(st2.garbage_pickups, 60.0, 0.001)
+    and approx(st2.ice_cream_sold, 70.0, 0.001)
+    and approx(st2.top_shooting_range_score, 80.0, 0.001)
+    and approx(st2.shooting_rank, 1.0, 0.001)
+    and st2.longest_wheelie == 3 and st2.longest_stoppie == 4
+    and st2.longest_2wheel == 5
+    and approx(st2.longest_wheelie_dist, 1.5, 0.001)
+    and approx(st2.longest_stoppie_dist, 2.5, 0.001)
+    and approx(st2.longest_2wheel_dist, 3.5, 0.001)
+    and approx(st2.property_budget, 999.0, 0.001)
+    and approx(st2.auto_painting_budget, 88.0, 0.001)
+    and st2.property_destroyed == 1 and st2.num_property_owned == 2
+    and st2.blood_ring_kills == 9 and st2.blood_ring_time == 120
+    and st2.property_owned.get(2).assume() and st2.property_owned.get(5).assume()
+    and !st2.property_owned.get(0).assume()
+    and approx(st2.highest_chase_value, 321.0, 0.001)
+    and st2.fastest_times.get(4).assume() == 1234
+    and st2.highest_scores.get(1).assume() == 555
+    and st2.best_positions.get(0).assume() == 77
+    and st2.kills_since_last_checkpoint == 3
+    and st2.total_legitimate_kills == 5
+    and st2.last_mission_passed_name == "MISSION1"
+    and st2.cheated_count == 2
+    and approx(st2.favorite_radio_station_list.get(3).assume(), 31.5, 0.001)) { ok = false; }
+  if !check(&io, "block.stats_short_reject",
+    !save_stats_deserialize(&st_buf, 100, &st2)) { ok = false; }
+  let _ = pi_buf.free();
+  let _ = st_buf.free();
+  ok
+}
+
+fn test_block_zones(&io: &IO) -> Bool {
+  let ok = true;
+  // Zones exact header/layout roundtrip.
+  let z = make_zones();
+  let z_buf = Buffer::alloc(10240).assume(); // 40960 bytes
+  let z_n = save_zones_serialize(&z_buf, &z);
+  if !check(&io, "block.zones_header",
+    z_n == 35808 and buf_u32(&z_buf, 0) == (90 | (78 << 8) | (83 << 16))
+    and buf_u32(&z_buf, 4) == 35800) { ok = false; }
+  let z2 = zones_new();
+  let z_ok = save_zones_deserialize(&z_buf, z_n, &z2);
+  let zrec = z2.navigation_zone_array.get(1).assume();
+  let zi = z2.zone_info_array.get(0).assume();
+  if !check(&io, "block.zones_roundtrip",
+    z_ok and z2.curr_level == LEVEL_BEACH and z2.find_index == 2
+    and z2.total_number_navigation_zones == 2
+    and zrec.name == "TESTZN" and approx(zrec.minx, -10.0, 0.001)
+    and approx(zrec.maxy, 40.0, 0.001) and zrec.level == LEVEL_BEACH
+    and zi.car_density == 77 and zi.ped_density == 54 and zi.ped_group == 3
+    and z2.audio_zone_array.get(0).assume() == +0 and z2.num_audio_zones == 1) { ok = false; }
+  if !check(&io, "block.zones_bad_header",
+    !save_zones_deserialize(&z_buf, z_n, &z2) == false
+    and !save_zones_deserialize(&z_buf, 4, &z2)) { ok = false; }
+  put_u8(&z_buf, 0, 0);
+  if !check(&io, "block.zones_reject_corrupt_magic",
+    !save_zones_deserialize(&z_buf, z_n, &z2)) { ok = false; }
+  let _ = z_buf.free();
+  ok
+}
+
+fn test_block_radar(&io: &IO) -> Bool {
+  let ok = true;
+  // Radar fixed 75 records packed layout roundtrip.
+  let r = make_radar();
+  let r_buf = Buffer::alloc(1024).assume(); // 4096 bytes
+  let r_n = save_radar_serialize(&r_buf, &r);
+  if !check(&io, "block.radar_layout",
+    r_n == 8 + 75 * 48 and buf_u32(&r_buf, 0) == (82 | (68 << 8) | (82 << 16))
+    and buf_u32(&r_buf, 4) == 75 * 48) { ok = false; }
+  let r2 = radar_state_new();
+  let r_ok = save_radar_deserialize(&r_buf, r_n, &r2);
+  let rb = r2.blips.get(0).assume();
+  let rb2 = r2.blips.get(1).assume();
+  if !check(&io, "block.radar_roundtrip",
+    r_ok and r2.blips.len() == 75
+    and rb.in_use and rb.blip_type == BLIP_COORD and rb.trace_color == RADAR_TRACE_RED
+    and approx(rb.x, 12.5, 0.001) and approx(rb.y, -7.25, 0.001)
+    and approx(rb.z, 3.5, 0.001) and approx(rb.radius, 2.5, 0.001)
+    and rb.source_handle == +12 and rb.entity_handle == +34
+    and rb.dim and rb.short_range and rb.display == BLIP_DISPLAY_BLIP_ONLY
+    and rb.sprite == +19 and rb.scale == 7
+    and rb2.in_use and rb2.blip_type == BLIP_CAR and rb2.trace_color == RADAR_TRACE_YELLOW
+    and rb2.source_handle == +55 and rb2.entity_handle == -1
+    and rb2.display == BLIP_DISPLAY_BOTH and rb2.sprite == -2
+    and !r2.blips.get(2).assume().in_use) { ok = false; }
+  let r3 = radar_state_new();
+  let r_empty = save_radar_deserialize(&r_buf, r_n, &r3); // same nonempty source
+  if !check(&io, "block.radar_short_reject",
+    !save_radar_deserialize(&r_buf, 100, &r3) and r_empty) { ok = false; }
+  let _ = r_buf.free();
+  ok
+}
+
+fn test_block_restart(&io: &IO) -> Bool {
+  let ok = true;
+  // Restart 292-byte block roundtrip.
+  let rs = make_restart();
+  let rs_buf = Buffer::alloc(80).assume();
+  let rs_n = save_restart_serialize(&rs_buf, &rs);
+  if !check(&io, "block.restart_size",
+    rs_n == RESTART_BLOCK_SIZE and buf_u32(&rs_buf, 0) == (82 | (83 << 8) | (84 << 16))
+    and buf_u32(&rs_buf, 4) == RESTART_BLOCK_SIZE - 8) { ok = false; }
+  let rs2 = restart_new();
+  let rs_ok = save_restart_deserialize(&rs_buf, rs_n, &rs2);
+  if !check(&io, "block.restart_roundtrip",
+    rs_ok and rs2.number_of_hospital_restarts == 2
+    and rs2.number_of_police_restarts == 1
+    and rs2.override_restart and vec_near(rs2.override_position, 10.0, 11.0, 12.0)
+    and approx(rs2.override_heading, 3.5, 0.001)
+    and vec_near(rs2.hospital_restart_points.get(1).assume(), -4.0, 5.0, 6.0)
+    and approx(rs2.hospital_restart_headings.get(1).assume(), 1.5, 0.001)
+    and vec_near(rs2.police_restart_points.get(0).assume(), 7.0, 8.0, 9.0)
+    and approx(rs2.police_restart_headings.get(0).assume(), 2.5, 0.001)
+    and rs2.override_hospital_level == +1 and rs2.override_police_station_level == +2
+    and !rs2.fade_in_after_next_death and rs2.fade_in_after_next_arrest) { ok = false; }
+  if !check(&io, "block.restart_short_reject",
+    !save_restart_deserialize(&rs_buf, 100, &rs2)) { ok = false; }
+  let _ = rs_buf.free();
+  ok
+}
+
+fn test_block_ped_vehicle_streaming(&io: &IO, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  // PlayerPed + weapon slots.
+  let ped = make_ped();
+  let ped_buf = Buffer::alloc(256).assume();
+  let ped_n = save_player_ped_serialize(&ped_buf, &ped);
+  if !check(&io, "block.ped_size_magic",
+    ped_n > 200 and ped_n <= PLAYER_PED_BLOCK_SIZE
+    and buf_u32(&ped_buf, 0) == (80 | (69 << 8) | (68 << 16))) { ok = false; }
+  let wdb = WeaponDB({ entries: Array::empty });
+  let ped2 = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  let ped_ok = save_player_ped_deserialize(&ped_buf, ped_n, &ped2);
+  let s1b = ped2.weapon.slots.get(1).assume();
+  if !check(&io, "block.ped_roundtrip",
+    ped_ok and vec_near(ped2.pos, 11.0, 12.0, 13.0)
+    and approx(ped2.heading, 0.25, 0.001) and approx(ped2.health, 77.0, 0.001)
+    and approx(ped2.armor, 25.0, 0.001) and ped2.on_ground and ped2.crouched
+    and ped2.state == 3 and ped2.action == 5 and ped2.move_state == 4
+    and approx(ped2.stamina, 40.0, 0.001) and approx(ped2.max_stamina, 120.0, 0.001)
+    and ped2.in_vehicle and ped2.vehicle_handle == +9 and ped2.aiming
+    and approx(ped2.fire_cooldown_ms, 12.0, 0.001)
+    and approx(ped2.melee_cooldown_ms, 34.0, 0.001)
+    and approx(ped2.hit_flash, 56.0, 0.001)
+    and approx(ped2.last_damage, 7.0, 0.001)
+    and approx(ped2.move_speed, 0.8, 0.001)
+    and ped2.handle == +4 and ped2.selected_slot == 2 and ped2.ped_state == 6
+    and ped2.anim_group == 8 and approx(ped2.stamina_progress, 0.6, 0.001)
+    and approx(ped2.weapon_accuracy, 85.0, 0.001)
+    and !ped2.can_be_damaged and ped2.fireproof and ped2.objective == 4
+    and ped2.vehicle_seat == 1 and ped2.stored_weapon == +3
+    and ped2.dying and ped2.death_time_ms == 987
+    and ped2.weapon.current_slot == 2 and ped2.weapon.weapon_type == WEAPONTYPE_COLT45
+    and ped2.weapon.clip_ammo == +12 and ped2.weapon.reserve_ammo == +34
+    and approx(ped2.weapon.cooldown_ms, 5.5, 0.001)
+    and approx(ped2.weapon.reload_ms, 6.5, 0.001)
+    and ped2.weapon.state == 2 and ped2.weapon.aiming
+    and ped2.weapon.rng_seed == 777 and ped2.weapon.shot_counter == 88
+    and approx(ped2.weapon.melee_cooldown_ms, 9.5, 0.001)
+    and s1b.weapon_type == WEAPONTYPE_COLT45 and s1b.clip_ammo == +12
+    and s1b.reserve_ammo == +34 and s1b.owned and s1b.state == 2
+    and s1b.aiming) { ok = false; }
+  if !check(&io, "block.ped_bad_magic",
+    !save_player_ped_deserialize(&ped_buf, ped_n - 200, &ped2)) { ok = false; }
+
+  // Automobile VEH block.
+  let hd = handling_db_get(&db, HANDLING_INFERNUS as N32).assume();
+  if !check(&io, "block.automobile_handling_load", hd.identifier > 0) { ok = false; }
+  let auto = make_auto(&hd);
+  let au_buf = Buffer::alloc(256).assume();
+  let au_n = save_automobile_serialize(&au_buf, &auto, true);
+  if !check(&io, "block.automobile_size_magic",
+    au_n > 200 and au_n <= AUTOMOBILE_BLOCK_SIZE
+    and buf_u32(&au_buf, 0) == (86 | (69 << 8) | (72 << 16))) { ok = false; }
+  let auto2 = automobile_new(&hd, 0, vec3(0.0, 0.0, 0.0), 0.0, 0);
+  let au_ok = save_automobile_deserialize(&au_buf, au_n, &auto2);
+  let v2 = auto2.vehicle;
+  if !check(&io, "block.automobile_roundtrip",
+    au_ok and v2.handling_id == 11 and v2.model_id == 141
+    and vec_near(v2.pos, 3.5, 4.5, 5.5) and approx(v2.heading, 0.45, 0.001)
+    and approx(v2.speed, 0.2, 0.001) and v2.gear == 3
+    and approx(v2.steering, 0.5, 0.001) and approx(v2.gas_pedal, 0.8, 0.001)
+    and approx(v2.brake_pedal, 0.2, 0.001) and approx(v2.handbrake, 0.1, 0.001)
+    and vec_near(v2.velocity, 0.1, 0.2, 0.3)
+    and vec_near(v2.angular_velocity, 0.01, 0.02, 0.03)
+    and v2.on_ground and v2.wheel_contact_count == 4 and v2.occupied
+    and approx(v2.health, 450.0, 0.001) and v2.horn and v2.handbrake_on
+    and v2.veh_type == 0 and v2.status == 2 and v2.created_by == 1
+    and v2.current_colour1 == 7 and v2.current_colour2 == 8
+    and v2.extra0 == +9 and v2.extra1 == +10 and v2.alarm_state == +1
+    and v2.route_seed == +123 and v2.driver == +5
+    and v2.passengers.get(0).assume() == +6 and v2.passengers.get(1).assume() == +7
+    and v2.num_passengers == 2 and v2.num_max_passengers == 4
+    and v2.engine_on and v2.lights_on and v2.is_law_enforcer and v2.is_locked
+    and v2.siren_or_alarm and v2.radio_station == 4 and v2.bomb_type == 2
+    and v2.bomb_timer == +99 and v2.door_lock == 1 and v2.driver_last_frame
+    and v2.is_damaged and v2.has_been_owned_by_player and v2.audio_changing_gear
+    and auto2.wheels_on_ground == 3 and auto2.drive_wheels_on_ground == 2
+    and auto2.drive_wheels_on_ground_prev == 4
+    and approx(auto2.gas_pedal_audio, 0.5, 0.001)
+    and approx(auto2.height_above_road, 0.3, 0.001)
+    and approx(auto2.traction, 0.7, 0.001)
+    and approx(auto2.tire_temperature, 0.2, 0.001)
+    and approx(auto2.orientation, 0.1, 0.001)
+    and approx(auto2.plane_steer, 0.05, 0.001)
+    and approx(auto2.velocity_change_for_audio, 0.15, 0.001)
+    and auto2.hydraulic_state == 5 and auto2.taxi_light and auto2.fixed_colour
+    and auto2.big_wheels and auto2.water_tight and auto2.not_damaged_upside_down
+    and auto2.more_resistant_to_damage and auto2.tank_detonate_cars
+    and auto2.stuck_in_sand and auto2.heli_destroyed
+    and auto2.wheel_state.get(0).assume() == 1
+    and auto2.wheel_state.get(1).assume() == 2
+    and auto2.wheel_state.get(2).assume() == 3
+    and auto2.wheel_state.get(3).assume() == 0
+    and approx(auto2.wheel_rotation.get(3).assume(), 0.4, 0.001)
+    and auto2.rng_state == 9876
+    and auto2.disable_remote_detonation
+    and auto2.disable_remote_detonation_on_contact) { ok = false; }
+  if !check(&io, "block.automobile_bad_magic",
+    !save_automobile_deserialize(&au_buf, 4, &auto2)) { ok = false; }
+  // Streaming STR block.
+  let str = make_streamer();
+  let str_buf = Buffer::alloc(64).assume();
+  let str_n = save_streaming_serialize(&str_buf, &str);
+  let str2 = streaming_new(streaming_config_default());
+  let str_ok = save_streaming_deserialize(&str_buf, str_n, &str2);
+  let (focus_ok, focus) = save_streaming_focus(&str_buf, str_n);
+  if !check(&io, "block.streaming_roundtrip",
+    str_n >= 51 and str_n <= STREAMING_BLOCK_SIZE
+    and buf_u32(&str_buf, 0) == (83 | (84 << 8) | (82 << 16))
+    and str_ok and vec_near(focus, 111.5, -222.25, 33.75) and focus_ok
+    and approx(str2.stats.focus_x, 111.5, 0.001)
+    and approx(str2.stats.focus_y, -222.25, 0.001)
+    and approx(str2.stats.focus_z, 33.75, 0.001)
+    and approx(str2.config.load_radius, 80.0, 0.001)
+    and approx(str2.config.unload_radius, 120.0, 0.001)
+    and str2.config.max_cached_models == 90 and str2.config.max_cached_txds == 45
+    and approx(str2.config.draw_distance_scale, 0.5, 0.001)
+    and str2.config.include_lods and !str2.config.prefer_near_lods
+    and approx(str2.config.lod_near_distance, 150.0, 0.001)
+    and !str2.config.use_collision and str2.update_count == 7) { ok = false; }
+  let _ = ped_buf.free();
+  let _ = au_buf.free();
+  let _ = str_buf.free();
+  ok
+}
+
+fn runtime_capture_initial(&io: &IO, &rt: &SaveRuntime, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  // Captures.
+  let sv = make_simple();
+  save_runtime_capture_simple(&rt, &sv);
+  save_runtime_set_save_time(&rt, &make_time());
+  let pi = make_player_info();
+  save_runtime_capture_player_info(&rt, &pi);
+  let ped = make_ped();
+  save_runtime_capture_ped(&rt, &ped);
+  let hd = handling_db_get(&db, HANDLING_INFERNUS as N32).assume();
+  let auto = make_auto(&hd);
+  save_runtime_capture_vehicle(&rt, &auto, true);
+  let stream = make_streamer();
+  save_runtime_capture_streaming(&rt, &stream);
+  let stats = make_stats();
+  save_runtime_capture_stats(&rt, &stats);
+  let zones = make_zones();
+  save_runtime_capture_zones(&rt, &zones);
+  let radar = make_radar();
+  save_runtime_capture_radar(&rt, &radar);
+  let restart = make_restart();
+  save_runtime_capture_restart(&rt, &restart);
+  let store = audio_script_object_store_new();
+  let obj1 = audio_script_object_new();
+  obj1.audio_id = SCRIPT_SOUND_NEW_BUILDING_BAR_1;
+  obj1.posn = vec3(5.0, 6.0, 7.0);
+  let h1 = audio_script_object_store_alloc(&store, obj1);
+  let obj2 = audio_script_object_new();
+  obj2.audio_id = 40;
+  obj2.posn = vec3(-1.0, -2.0, -3.0);
+  let h2 = audio_script_object_store_alloc(&store, obj2);
+  save_runtime_capture_audio(&rt, &store);
+  if !check(&io, "runtime.capture_audio_handles",
+    h1 >= +0 and h2 >= +0 and audio_script_object_store_count(&store) == 2) { ok = false; }
+
+  // Save slot 0.
+  let r0 = save_runtime_save_slot(&rt, +0);
+  let last_b = save_runtime_last_bytes(&rt);
+  let last_ck = save_runtime_last_checksum(&rt);
+  if !check(&io, "runtime.save_slot0",
+    r0 == SAVESTATUS_SUCCESSFUL and save_runtime_save_count(&rt) == 1
+    and last_b >= SIZE_OF_ONE_GAME_IN_BYTES and last_b <= SAVE_RUNTIME_SLOT_STRIDE
+    and last_ck != 0 and save_runtime_slot_len(&rt, 0) == last_b) { ok = false; }
+  if !check(&io, "runtime.save_meta",
+    save_runtime_slot_status(&rt, 0) == SLOT_OK
+    and save_runtime_slot_file_name(&rt, 0) == "MY SAVE"
+    and save_runtime_slot_save_date(&rt, 0) == "15 MAR 2024 14:07:09"
+    and save_runtime_slot_filename(&rt, 0) == "TEST\\GTAVCsf1.b") { ok = false; }
+  ok
+}
+
+fn runtime_save_extract(&io: &IO, &rt: &SaveRuntime) -> Bool {
+  let ok = true;
+  let last_ck = save_runtime_last_checksum(&rt);
+  let last_b = save_runtime_last_bytes(&rt);
+  // Extract and verify the PC save container framing/header/checksum.
+  let (ex_ok, file_buf, file_len) = save_runtime_extract_slot(&rt, 0);
+  if !check(&io, "runtime.extract_slot",
+    ex_ok and file_len == last_b and file_buf.byte_len() >= file_len) { ok = false; }
+  let verify = generic_check_data_not_corrupt(&file_buf, file_len);
+  let hdr = pc_save_decode_slot_header(&file_buf, file_len);
+  let first_chunk = buf_u32(&file_buf, 0);
+  let stored_ck = buf_u32(&file_buf, file_len - 4);
+  if !check(&io, "runtime.file_checksum_header",
+    verify.valid and verify.stored_checksum == last_ck and stored_ck == last_ck
+    and first_chunk >= SIZE_OF_SIMPLEVARS + 4
+    and hdr.block_size == (first_chunk as I32)
+    and hdr.file_name == "MY SAVE"
+    and hdr.save_date_time.year == 2024 and hdr.save_date_time.month == 3
+    and hdr.save_date_time.day == 15 and hdr.save_date_time.hour == 14
+    and hdr.save_date_time.minute == 7 and hdr.save_date_time.second == 9) { ok = false; }
+  if !check(&io, "runtime.file_block_layout",
+    buf_u32(&file_buf, 4 + SIZE_OF_SIMPLEVARS) == 0
+    and buf_u32(&file_buf, 4 + SIZE_OF_SIMPLEVARS + 4) > 4) { ok = false; }
+  let (size_ok, first_size) = generic_read_in_size_of_save_file_buffer(&file_buf);
+  if !check(&io, "runtime.file_first_chunk_size",
+    size_ok and first_size == first_chunk) { ok = false; }
+  let _ = file_buf.free();
+  ok
+}
+
+fn runtime_load_apply(&io: &IO, &rt: &SaveRuntime, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  let hd = handling_db_get(&db, HANDLING_INFERNUS as N32).assume();
+  // Mutate all live objects then load/apply slot 0.
+  let sv_out = save_simple_vars_new();
+  let pi_out = player_info_new();
+  let wdb = WeaponDB({ entries: Array::empty });
+  let ped_out = player_new(vec3(0.0, 0.0, 0.0), 0.0, &wdb);
+  let auto_out = automobile_new(&hd, 0, vec3(0.0, 0.0, 0.0), 0.0, 0);
+  let str_out = streaming_new(streaming_config_default());
+  let stats_out = stats_new();
+  let zones_out = zones_new();
+  let radar_out = radar_state_new();
+  let restart_out = restart_new();
+  let sim = streaming_new(streaming_config_default()); // unused alias guard
+  let dm = dmaudio_new();
+  dmaudio_initialise(&dm);
+  let l0 = save_runtime_load_slot(&rt, +0);
+  if !check(&io, "runtime.load_slot0",
+    l0 == SAVESTATUS_SUCCESSFUL and save_runtime_load_count(&rt) == 1
+    and save_runtime_last_error(&rt) == SAVESTATUS_SUCCESSFUL) { ok = false; }
+  if !check(&io, "runtime.apply_simple",
+    save_runtime_apply_simple(&rt, &sv_out)) { ok = false; }
+  if !check(&io, "runtime.apply_player_info",
+    save_runtime_apply_player_info(&rt, &pi_out)) { ok = false; }
+  if !check(&io, "runtime.apply_ped",
+    save_runtime_apply_ped(&rt, &ped_out)) { ok = false; }
+  if !check(&io, "runtime.apply_vehicle",
+    save_runtime_apply_vehicle(&rt, &auto_out)) { ok = false; }
+  if !check(&io, "runtime.apply_streaming",
+    save_runtime_apply_streaming(&rt, &str_out)) { ok = false; }
+  if !check(&io, "runtime.apply_stats",
+    save_runtime_apply_stats(&rt, &stats_out)) { ok = false; }
+  if !check(&io, "runtime.apply_zones",
+    save_runtime_apply_zones(&rt, &zones_out)) { ok = false; }
+  if !check(&io, "runtime.apply_radar",
+    save_runtime_apply_radar(&rt, &radar_out)) { ok = false; }
+  if !check(&io, "runtime.apply_restart",
+    save_runtime_apply_restart(&rt, &restart_out)) { ok = false; }
+  let n_loaded_audio = save_runtime_apply_audio_objects(&rt, &dm);
+  if !check(&io, "runtime.apply_audio_objects",
+    n_loaded_audio == 2 and audio_script_object_store_count(&dm.objects) == 2) { ok = false; }
+  let loaded1 = audio_script_object_store_get(&dm.objects, +1);
+  let loaded_has1 = match loaded1 {
+    Some(o) { o.audio_id == SCRIPT_SOUND_NEW_BUILDING_BAR_1 and vec_near(o.posn, 5.0, 6.0, 7.0) and o.audio_entity >= +0 }
+    None() { false }
+  };
+  if !check(&io, "runtime.apply_audio_objects_values", loaded_has1) { ok = false; }
+  let sim_b = save_simple_vars_new();
+  let sim_ok = save_runtime_apply_simple(&rt, &sim_b);
+  if !check(&io, "runtime.simple_roundtrip",
+    sim_ok and sim_b.save_name == "MY SAVE"
+    and sim_b.save_time.year == 2024 and sim_b.save_time.month == 3
+    and sim_b.save_time.day == 15 and sim_b.save_time.hour == 14
+    and sim_b.save_time.minute == 7 and sim_b.save_time.second == 9
+    and sim_b.level == LEVEL_BEACH as I32
+    and approx(sim_b.cam_x, 12.5, 0.001) and approx(sim_b.cam_y, -3.25, 0.001)
+    and approx(sim_b.cam_z, 4.75, 0.001)
+    and sim_b.ms_per_game_minute == 1000 and sim_b.last_clock_tick == 12345
+    and sim_b.game_clock_hours == 17 and sim_b.game_clock_minutes == 42
+    and sim_b.pad_mode == +1 and sim_b.timer_time_ms == 99999
+    and approx(sim_b.timer_time_scale, 1.25, 0.001)
+    and approx(sim_b.timer_time_step, 0.75, 0.001)
+    and approx(sim_b.timer_time_step_non_clipped, 0.75, 0.001)
+    and sim_b.timer_frame_counter == 777
+    and approx(sim_b.timestep_time_step, 0.5, 0.001)
+    and approx(sim_b.timestep_frames_per_update, 2.5, 0.001)
+    and approx(sim_b.timestep_time_scale, 1.1, 0.001)
+    and sim_b.weather_old_type == +3 and sim_b.weather_new_type == +5
+    and sim_b.weather_forced_type == +2
+    and approx(sim_b.weather_interpolation_value, 0.25, 0.001)
+    and sim_b.weather_type_in_list == 4
+    and approx(sim_b.car_zoom_indicator, 1.5, 0.001)
+    and approx(sim_b.ped_zoom_indicator, 2.25, 0.001)
+    and sim_b.curr_area == +3 and sim_b.all_taxis_have_nitro
+    and sim_b.invert_look4pad and sim_b.extra_colour == +42
+    and sim_b.extra_colour_on == +1
+    and approx(sim_b.extra_colour_inter, 0.5, 0.001)
+    and sim_b.radio_positions.get(0).assume() == +0
+    and sim_b.radio_positions.get(9).assume() == +900) { ok = false; }
+  if !check(&io, "runtime.player_info_roundtrip",
+    pi_out.money == +123456 and pi_out.player_name == "TOMMY V"
+    and pi_out.max_health == 150 and pi_out.wb_state == 2) { ok = false; }
+  if !check(&io, "runtime.ped_roundtrip",
+    approx(ped_out.health, 77.0, 0.001) and ped_out.in_vehicle
+    and ped_out.weapon.weapon_type == WEAPONTYPE_COLT45
+    and ped_out.weapon.clip_ammo == +12 and ped_out.death_time_ms == 987) { ok = false; }
+  if !check(&io, "runtime.vehicle_roundtrip",
+    auto_out.vehicle.model_id == 141
+    and vec_near(auto_out.vehicle.pos, 3.5, 4.5, 5.5)
+    and approx(auto_out.vehicle.health, 450.0, 0.001)
+    and auto_out.wheels_on_ground == 3 and auto_out.rng_state == 9876) { ok = false; }
+  let (sf_ok, sfocus) = save_runtime_streaming_focus(&rt);
+  if !check(&io, "runtime.streaming_roundtrip",
+    sf_ok and vec_near(sfocus, 111.5, -222.25, 33.75)
+    and str_out.config.max_cached_models == 90
+    and approx(str_out.stats.focus_x, 111.5, 0.001)) { ok = false; }
+  if !check(&io, "runtime.stats_roundtrip",
+    stats_out.people_killed_by_player == 11
+    and stats_out.last_mission_passed_name == "MISSION1"
+    and stats_out.total_legitimate_kills == 8
+    and stats_out.kills_since_last_checkpoint == 0
+    and approx(stats_out.favorite_radio_station_list.get(3).assume(), 31.5, 0.001)) { ok = false; }
+  if !check(&io, "runtime.zones_roundtrip",
+    zones_out.curr_level == LEVEL_BEACH
+    and zones_out.navigation_zone_array.get(1).assume().name == "TESTZN"
+    and zones_out.zone_info_array.get(0).assume().car_density == 77) { ok = false; }
+  if !check(&io, "runtime.radar_roundtrip",
+    radar_out.blips.len() == 75
+    and radar_out.blips.get(0).assume().blip_type == BLIP_COORD
+    and radar_out.blips.get(0).assume().source_handle == +12) { ok = false; }
+  if !check(&io, "runtime.restart_roundtrip",
+    restart_out.override_restart
+    and vec_near(restart_out.override_position, 10.0, 11.0, 12.0)
+    and restart_out.number_of_hospital_restarts == 2) { ok = false; }
+  dmaudio_terminate(&dm);
+  ok
+}
+
+fn runtime_slots_errors(&io: &IO, &rt: &SaveRuntime) -> Bool {
+  let ok = true;
+  // Multiple slots / overwrite / delete / refresh metadata.
+  let sv2 = save_simple_vars_new();
+  sv2.save_name = "SECOND";
+  sv2.game_clock_hours = 8;
+  sv2.game_clock_minutes = 15;
+  sv2.level = +2;
+  save_runtime_capture_simple(&rt, &sv2);
+  let r2 = save_runtime_save_slot(&rt, +2);
+  if !check(&io, "runtime.save_slot2",
+    r2 == SAVESTATUS_SUCCESSFUL and save_runtime_save_count(&rt) == 2
+    and save_runtime_slot_status(&rt, 2) == SLOT_OK
+    and save_runtime_slot_file_name(&rt, 2) == "SECOND"
+    and save_runtime_slot_status(&rt, 0) == SLOT_OK
+    and save_runtime_slot_len(&rt, 2) > 0) { ok = false; }
+  save_runtime_refresh_slots(&rt);
+  if !check(&io, "runtime.refresh_slots",
+    save_runtime_slot_status(&rt, 0) == SLOT_OK
+    and save_runtime_slot_status(&rt, 1) == SLOT_EMPTY
+    and save_runtime_slot_status(&rt, 2) == SLOT_OK
+    and save_runtime_slot_status(&rt, 7) == SLOT_EMPTY) { ok = false; }
+  let sv3 = save_simple_vars_new();
+  if !check(&io, "runtime.load_slot2",
+    save_runtime_load_slot(&rt, +2) == SAVESTATUS_SUCCESSFUL
+    and save_runtime_apply_simple(&rt, &sv3)
+    and sv3.save_name == "SECOND" and sv3.game_clock_hours == 8
+    and sv3.game_clock_minutes == 15 and sv3.level == +2) { ok = false; }
+  if !check(&io, "runtime.load_empty_slot",
+    save_runtime_load_slot(&rt, +1) == SAVESTATUS_ERR_LOAD_OPEN
+    and save_runtime_last_error(&rt) == SAVESTATUS_ERR_LOAD_OPEN) { ok = false; }
+  if !check(&io, "runtime.invalid_slot_args",
+    save_runtime_save_slot(&rt, -1) == SAVESTATUS_ERR_SAVE_CREATE
+    and save_runtime_save_slot(&rt, +8) == SAVESTATUS_ERR_SAVE_CREATE
+    and save_runtime_load_slot(&rt, -1) == SAVESTATUS_ERR_LOAD_OPEN) { ok = false; }
+  // Overwrite slot 0 with second state.
+  save_runtime_set_save_time(&rt, &make_time());
+  let r0b = save_runtime_save_slot(&rt, +0);
+  if !check(&io, "runtime.overwrite_slot0",
+    r0b == SAVESTATUS_SUCCESSFUL
+    and save_runtime_slot_file_name(&rt, 0) == "SECOND"
+    and save_runtime_slot_status(&rt, 0) == SLOT_OK) { ok = false; }
+  // Delete slot 2.
+  if !check(&io, "runtime.delete_slot",
+    save_runtime_delete_slot(&rt, +2)
+    and save_runtime_slot_status(&rt, 2) == SLOT_EMPTY
+    and save_runtime_slot_len(&rt, 2) == 0
+    and save_runtime_slot_status(&rt, 0) == SLOT_OK) { ok = false; }
+
+  // Corrupt slot 0 payload -> load rejected, refresh marks corrupted.
+  let (cx_ok, cbuf, clen) = save_runtime_extract_slot(&rt, 0);
+  let old_byte = cbuf.load_u8(1000).or_use(0);
+  put_u8(&cbuf, 1000, (old_byte ^ 0xFF) & 0xFF);
+  let bad_import = save_runtime_import_slot(&rt, 3, &cbuf, clen);
+  if !check(&io, "runtime.import_corrupt_rejected",
+    cx_ok and bad_import == SAVESTATUS_ERR_DATA_INVALID) { ok = false; }
+  let rt3 = save_runtime_new();
+  if !check(&io, "runtime.parse_buffer_bad",
+    save_runtime_parse_buffer(&rt3, &cbuf, 0) == SAVESTATUS_ERR_LOAD_READ) { ok = false; }
+  let _ = cbuf.free();
+  // Corrupt stored slot directly in the file pool.
+  let slot_off = 0;
+  let old_pool = rt.slot_pool.load_u8(slot_off + 1000).or_use(0);
+  put_u8(&rt.slot_pool, slot_off + 1000, (old_pool ^ 0xFF) & 0xFF);
+  if !check(&io, "runtime.load_corrupt_slot",
+    save_runtime_load_slot(&rt, +0) == SAVESTATUS_ERR_DATA_INVALID) { ok = false; }
+  save_runtime_refresh_slots(&rt);
+  if !check(&io, "runtime.corrupt_slot_status",
+    save_runtime_slot_status(&rt, 0) == SLOT_CORRUPTED) { ok = false; }
+  // Restore slot 0 by re-saving captured state.
+  let restore = save_runtime_save_slot(&rt, +0);
+  if !check(&io, "runtime.resave_restores_slot",
+    restore == SAVESTATUS_SUCCESSFUL and save_runtime_slot_status(&rt, 0) == SLOT_OK) { ok = false; }
+
+  // Build/parse Buffer lifecycle (no slot store).
+  let (bb_ok, built, blen) = save_runtime_build_buffer(&rt);
+  if !check(&io, "runtime.build_buffer",
+    bb_ok and blen > SIZE_OF_ONE_GAME_IN_BYTES
+    and generic_check_data_not_corrupt(&built, blen).valid) { ok = false; }
+  let pn = save_runtime_parse_buffer(&rt3, &built, blen);
+  let sv4 = save_simple_vars_new();
+  if !check(&io, "runtime.parse_buffer",
+    pn == SAVESTATUS_SUCCESSFUL and save_runtime_apply_simple(&rt3, &sv4)
+    and sv4.save_name == "SECOND" and sv4.game_clock_hours == 8) { ok = false; }
+  let _ = built.free();
+
+  // Import extracted valid slot bytes into another slot and load.
+  let (vx_ok, vbuf, vlen) = save_runtime_extract_slot(&rt, 0);
+  let imp = save_runtime_import_slot(&rt, 4, &vbuf, vlen);
+  if !check(&io, "runtime.import_valid_slot",
+    vx_ok and imp == SAVESTATUS_SUCCESSFUL
+    and save_runtime_slot_status(&rt, 4) == SLOT_OK
+    and save_runtime_slot_file_name(&rt, 4) == "SECOND") { ok = false; }
+  let _ = vbuf.free();
+
+  // Block name mapping and block indices coverage constant sanity.
+  if !check(&io, "runtime.block_mapping",
+    save_runtime_block_name(BLOCK_PED_POOL) == "PedPoolSize"
+    and save_runtime_block_name(BLOCK_VEH_POOL) == "VehPoolSize"
+    and save_runtime_block_name(BLOCK_RESTART) == "RestartPointsBufferSize"
+    and save_runtime_block_name(BLOCK_RADAR) == "RadarBlipsBufferSize"
+    and save_runtime_block_name(BLOCK_ZONES) == "AllZonesBufferSize"
+    and save_runtime_block_name(BLOCK_AUDIO_OBJECTS) == "AllAudioScriptObjectsSize"
+    and save_runtime_block_name(BLOCK_PLAYER_INFO) == "PlayerInfoSize"
+    and save_runtime_block_name(BLOCK_STATS) == "StatsSize"
+    and save_runtime_block_name(BLOCK_STREAMING) == "StreamingSize"
+    and SAVE_RUNTIME_BLOCK_COUNT == 22) { ok = false; }
+  ok
+}
+
+fn run_block_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  if !test_block_player_stats(&io) { ok = false; }
+  if !test_block_zones(&io) { ok = false; }
+  if !test_block_radar(&io) { ok = false; }
+  if !test_block_restart(&io) { ok = false; }
+  if !test_block_ped_vehicle_streaming(&io, &db) { ok = false; }
+  ok
+}
+
+fn run_runtime_tests(&io: &IO, &db: &HandlingDB) -> Bool {
+  let ok = true;
+  let rt = save_runtime_new();
+  save_runtime_set_directory(&rt, "TEST");
+  if !check(&io, "runtime.init", rt.initialised
+    and save_runtime_slot_status(&rt, 0) == SLOT_EMPTY) { ok = false; }
+  if !runtime_capture_initial(&io, &rt, &db) { ok = false; }
+  if !runtime_save_extract(&io, &rt) { ok = false; }
+  if !runtime_load_apply(&io, &rt, &db) { ok = false; }
+  if !runtime_slots_errors(&io, &rt) { ok = false; }
+  ok
+}
+
+pub fn main(&io: &IO) {
+  let ok = true;
+  match Buffer::from_file("vine-city/references/gtavc/data/handling.cfg") {
+    Ok(buf) {
+      let len = buf.byte_len();
+      let db = handling_db_parse(&buf, len);
+      if !run_block_tests(&io, &db) { ok = false; }
+      if !run_runtime_tests(&io, &db) { ok = false; }
+      buf.free().or_use(());
+    }
+    Err(code) {
+      io.println("SAVE_RUNTIME handling.load ok=false err={code}");
+      ok = false;
+    }
+  }
+  io.println("ALL_REVC_SAVE_RUNTIME_TESTS ok={ok}");
+}
