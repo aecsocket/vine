@@ -1,0 +1,576 @@
+/// Explicit-state reVC frontend/menu flow harness.
+///
+/// Drives the real library modules without touching play.vi/runtime_bridge:
+///  - core/main + core/game + core/re3 boot requests/hook stream & INI codec
+///  - core/frontend menu state machine + menu_screens table + front_end_controls
+///    page/widget mirror + controller_config key rebinding
+///  - start menu -> options (display slider/toggle, controller method/rebind)
+///  - start new game -> Ocean Beach spawn preset via the quick-launch bypass
+///  - pause menu -> map/stats/briefs navigation, resume and quit/outro
+///
+/// Run from the worktree root:
+///   ./target/release/hivm vine-city/experiments/revc-play/frontend_harness.vi \
+///     --lib vine-city/revc --lib vine-city/librw --lib hivm/hivm \
+///     --lib spawn_presets=vine-city/experiments/revc-play/spawn_presets.vi \
+///     --headless
+use #root::data::Array;
+use #revc::core::frontend::{
+  FrontendManager, FrontendInput, frontend_new, frontend_input_new,
+  frontend_initialise, frontend_switch_to_new_screen, frontend_draw_frontend,
+  frontend_update_fade_at, frontend_user_input, frontend_process,
+  frontend_switch_menu_on_and_off, frontend_clear_events, frontend_has_event,
+  frontend_set_helper_text, frontend_do_settings_before_starting_a_game,
+  frontend_open_quick_launch_bypass, frontend_apply_control_binding_with_config,
+  frontend_current_control_action, frontend_refresh_control_action,
+  frontend_update_no_empty_binding, frontend_check_codes_for_controls_with_config,
+  frontend_get_option_count, frontend_curr_entry, frontend_get_is_menu_active,
+  FADE_0,
+  AR_AUTO, AR_16_9,
+  FRONTEND_EVT_MENU_ACTIVATED, FRONTEND_EVT_MENU_DEACTIVATED,
+  FRONTEND_EVT_LOAD_TEXTURES, FRONTEND_EVT_UNLOAD_TEXTURES,
+  FRONTEND_EVT_SAVE_SETTINGS, FRONTEND_EVT_CONTROLLER_SAVE,
+  FRONTEND_EVT_START_NEW_GAME,
+};
+use #revc::core::menu_screens::{
+  MENUPAGE_NONE, MENUPAGE_START_MENU, MENUPAGE_NEW_GAME, MENUPAGE_NEW_GAME_RELOAD,
+  MENUPAGE_OPTIONS, MENUPAGE_DISPLAY_SETTINGS, MENUPAGE_CONTROLLER_PC,
+  MENUPAGE_KEYBOARD_CONTROLS, MENUPAGE_PAUSE_MENU, MENUPAGE_MAP, MENUPAGE_STATS,
+  MENUPAGE_BRIEFS, MENUPAGE_EXIT, MENUPAGE_OUTRO,
+  CONTROL_STANDARD, CONTROL_CLASSIC,
+  MENUACTION_NOTHING, MENUACTION_LABEL, MENUACTION_RESUME, MENUACTION_CANCELGAME,
+  MENUACTION_NEWGAME, MENUACTION_MUSICVOLUME, MENUACTION_SPEAKERCONF,
+  MENUACTION_CTRLMETHOD, MENUACTION_KEYBOARDCTRLS, MENUACTION_GETKEY,
+  MENUACTION_HUD, MENUACTION_WIDESCREEN, MENUACTION_BRIGHTNESS,
+  menu_screen_entry_count, menu_screen_entry,
+};
+use #revc::core::front_end_controls::{
+  MenuPage, MenuWidget, menu_page_new, menu_page_add_menu, menu_page_get_widget,
+  menu_page_activate, menu_page_go_next, menu_page_go_prev,
+  menu_widget_new, menu_widget_activate, menu_widget_add_option,
+  menu_widget_get_selection, menu_widget_set_selection, menu_widget_select_current,
+  WIDGET_MULTICHOICE,
+};
+use #revc::core::controller_config::{
+  ControllerConfig, controller_config_new, controller_config_init_default,
+  controller_config_get_key, controller_config_set_key, controller_config_clear_settings,
+  controller_config_setup_action, controller_config_setup_num_options,
+  controller_config_num_settings, controller_config_make_actions_blank,
+  CONTROLLER_KEYBOARD, CONTROLLER_OPTIONAL_EXTRA, CONTROLLER_MOUSE, CONTROLLER_JOYSTICK,
+  RS_PADINS, RS_RCTRL, RS_NULL,
+};
+use #revc::core::game::{
+  GameState, game_new, game_initialise, game_initialise_once_before_rw,
+  game_initialise_once_before_rw_ok, game_initialise_renderware,
+  game_initialise_once_after_rw, game_initialise_when_restarting,
+  GAME_HOOK_MESSAGES_INIT, GAME_HOOK_RADAR_INIT, GAME_HOOK_SCRIPT_START_TEST,
+};
+use #revc::core::main::{
+  MainState, MainPlatformRequest, main_state_new, main_system_init,
+  main_app_event, main_game_init, main_initialise_game, main_frontend_idle,
+  RS_EVENT_INITIALIZE, RS_EVENT_RW_INITIALIZE, RS_EVENT_FRONTEND_IDLE,
+  RS_EVENT_PROCESSED_OK, MAIN_PHASE_EVENTS_READY,
+  PLATFORM_REQ_OPEN_APP_WINDOW, PLATFORM_REQ_GAME_INITIALISE,
+  PLATFORM_REQ_FRONTEND_PROCESS, PLATFORM_REQ_RENDER_MENUS,
+};
+use #revc::core::re3::{
+  Re3Ini, Re3Settings, Re3Rng, re3_ini_new, re3_ini_parse, re3_ini_put, re3_ini_get,
+  re3_ini_to_string, re3_settings_new, re3_settings_load_ini, re3_settings_store_ini,
+  re3_ini_load_controller_bindings, re3_ini_store_controller_bindings,
+  re3_ini_format_controller_action, re3_rng_new, re3_mysrand, re3_myrand,
+};
+use #spawn_presets::{
+  SpawnPreset, spawn_preset_default, spawn_preset_ocean_beach,
+};
+
+pub struct* HarnessLaunch(pub {
+  mode: String,
+  preset: SpawnPreset,
+});
+
+fn check(&io: &IO, name: String, cond: Bool) -> Bool {
+  if cond { io.println("HARNESS {name} ok=true"); true }
+  else { io.println("HARNESS {name} ok=false"); false }
+}
+
+fn has_req(&reqs: &Array[MainPlatformRequest], kind: N32) -> Bool {
+  let i: N32 = 0;
+  while i < reqs.len() {
+    if reqs.get(i).assume().kind == kind { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn has_hook(&hooks: &Array[#revc::core::game::GameHookEvent], id: N32) -> Bool {
+  let i: N32 = 0;
+  while i < hooks.len() {
+    if hooks.get(i).assume().hook == id { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn input_none() -> FrontendInput { frontend_input_new() }
+
+fn input_start() -> FrontendInput {
+  let i = frontend_input_new();
+  i.start_just_down = true;
+  i
+}
+
+fn input_down() -> FrontendInput {
+  let i = frontend_input_new();
+  i.down_just_down = true;
+  i
+}
+
+fn input_up() -> FrontendInput {
+  let i = frontend_input_new();
+  i.up_just_down = true;
+  i
+}
+
+fn input_enter() -> FrontendInput {
+  let i = frontend_input_new();
+  i.enter_just_down = true;
+  i
+}
+
+fn input_enter_up() -> FrontendInput {
+  let i = frontend_input_new();
+  i.enter_just_up = true;
+  i
+}
+
+fn input_left() -> FrontendInput {
+  let i = frontend_input_new();
+  i.left_just_down = true;
+  i
+}
+
+fn input_right() -> FrontendInput {
+  let i = frontend_input_new();
+  i.right_just_down = true;
+  i
+}
+
+fn input_escape() -> FrontendInput {
+  let i = frontend_input_new();
+  i.escape_just_down = true;
+  i
+}
+
+fn input_back() -> FrontendInput {
+  let i = frontend_input_new();
+  i.back_just_down = true;
+  i
+}
+
+/// One reference frame: Process (UserInput/FileActions/SwitchMenu) then
+/// render head (DrawFrontEnd) and DrawBackground fade update.
+fn harness_step(
+  &m: &FrontendManager,
+  &inp: &FrontendInput,
+  now_ms: N32,
+) -> N32 {
+  m.frame_time_ms = now_ms;
+  frontend_process(&m, &inp, now_ms, FADE_0);
+  frontend_draw_frontend(&m);
+  frontend_update_fade_at(&m, now_ms);
+  now_ms
+}
+
+/// Open the menu through a real start-just-down input and run the fade until
+/// navigation is enabled.
+fn open_menu(&m: &FrontendManager, start_ms: N32) -> N32 {
+  let t = start_ms;
+  let start_inp = input_start();
+  t = harness_step(&m, &start_inp, t);
+  let guard: N32 = 0;
+  while m.menu_fade_alpha != 255 or m.first_start_counter != +255 {
+    if guard > 60 { break; }
+    t += 40;
+    let nopin = input_none();
+    t = harness_step(&m, &nopin, t);
+    guard += 1;
+  }
+  // one frame with no input arms allow_navigation (UserInput check).
+  t += 40;
+  let nopin2 = input_none();
+  t = harness_step(&m, &nopin2, t);
+  t
+}
+
+fn press(&m: &FrontendManager, &inp: &FrontendInput, t: N32) -> N32 {
+  let tt = t;
+  // Reference selection is gated by menuFadeAlpha==255; settle screen-switch
+  // fades before delivering the next input edge.
+  let guard: N32 = 0;
+  while m.menu_active and m.menu_fade_alpha != 255 and guard < 30 {
+    tt += 40;
+    let nopin = input_none();
+    tt = harness_step(&m, &nopin, tt);
+    guard += 1;
+  }
+  frontend_clear_events(&m);
+  tt += 40;
+  let _ = harness_step(&m, &inp, tt);
+  tt
+}
+
+/// Build a front_end_controls MenuPage mirror of the current menu screen
+/// (one multi-choice widget with one row per menu entry; selection kept in
+/// sync with frontend.curr_option) and exercise page activation/selection.
+fn build_menu_page(&m: &FrontendManager) -> MenuPage {
+  let page = menu_page_new();
+  let w = menu_widget_new(WIDGET_MULTICHOICE);
+  w.two_state = true;
+  let sc: N32 = m.curr_screen;
+  if sc < m.screens.len() {
+    let s = m.screens.get(sc).assume();
+    let n = menu_screen_entry_count(&s);
+    let i: N32 = 0;
+    while i < n {
+      let e = menu_screen_entry(&s, i);
+      let _ = menu_widget_add_option(&w, e.entry_name, 0.0, 0.0, i == m.curr_option, false);
+      i += 1;
+    }
+  }
+  menu_widget_activate(&w, true);
+  menu_widget_set_selection(&w, m.curr_option as I32);
+  let _ = menu_page_add_menu(&page, w);
+  menu_page_activate(&page);
+  // Keep the selected row visible on the page widget after ActivatePage.
+  let cur = menu_page_get_widget(&page, 0);
+  menu_widget_set_selection(&cur, m.curr_option as I32);
+  // Replace the stored widget via a fresh page (page owns value copies).
+  let page2 = menu_page_new();
+  let _ = menu_page_add_menu(&page2, cur);
+  page2.current = +0;
+  page2.cursor = m.curr_option;
+  page2
+}
+
+fn page_selection_matches(&m: &FrontendManager) -> Bool {
+  let p = build_menu_page(&m);
+  let w = menu_page_get_widget(&p, 0);
+  menu_widget_get_selection(&w) == (m.curr_option as I32)
+}
+
+fn navigate_to(&m: &FrontendManager, row: N32, t: N32) -> N32 {
+  let tt = t;
+  let guard: N32 = 0;
+  while m.curr_option != row and guard < 24 {
+    tt = press(&m, &input_down(), tt);
+    guard += 1;
+  }
+  tt
+}
+
+fn boot_and_settings(&io: &IO) -> Bool {
+  let ok = true;
+  let g = game_new();
+  let main = main_state_new();
+  let r0 = main_system_init(&g);
+  ok = check(&io, "boot.system_init_requests", r0.len() >= 3) and ok;
+  let reqs: Array[MainPlatformRequest] = Array::empty;
+  let ev1 = main_app_event(&main, &g, RS_EVENT_INITIALIZE, false, &reqs);
+  ok = check(&io, "boot.app_event_initialize",
+    ev1 == RS_EVENT_PROCESSED_OK
+    and has_req(&reqs, PLATFORM_REQ_OPEN_APP_WINDOW)
+    and game_initialise_once_before_rw_ok(&g)) and ok;
+  let ev2 = main_app_event(&main, &g, RS_EVENT_RW_INITIALIZE, false, &reqs);
+  ok = check(&io, "boot.app_event_rw_init",
+    ev2 == RS_EVENT_PROCESSED_OK and reqs.len() >= 3) and ok;
+  main.phase = MAIN_PHASE_EVENTS_READY;
+  let init_reqs = main_initialise_game(&main, &g, "data/gta_vc.dat");
+  ok = check(&io, "boot.initialise_game_request",
+    init_reqs.len() == 3 and has_req(&init_reqs, PLATFORM_REQ_GAME_INITIALISE)) and ok;
+  let hooks = game_initialise(&g, "data/gta_vc.dat");
+  ok = check(&io, "boot.game_initialise_hooks",
+    hooks.len() > 50 and has_hook(&hooks, GAME_HOOK_MESSAGES_INIT)
+    and has_hook(&hooks, GAME_HOOK_RADAR_INIT)
+    and has_hook(&hooks, GAME_HOOK_SCRIPT_START_TEST)) and ok;
+  let fe_reqs = main_frontend_idle(&main);
+  ok = check(&io, "boot.frontend_idle_requests",
+    has_req(&fe_reqs, PLATFORM_REQ_FRONTEND_PROCESS)
+    and has_req(&fe_reqs, PLATFORM_REQ_RENDER_MENUS)) and ok;
+
+  // Re3 INI settings + controller bindings round-trip into ControllerConfig.
+  let settings = re3_settings_new();
+  let ini_text = "[Bindings]\nPED_FIREWEAPON=kbd:PADINS,2ndKbd:LCTRL\nGO_FORWARD=kbd:UP,2ndKbd:W\n[VideoMode]\nWidth=800\n";
+  let ini = re3_ini_parse(ini_text);
+  let cfg = controller_config_new();
+  controller_config_init_default(&cfg);
+  re3_ini_load_controller_bindings(&cfg, &ini);
+  let fire_k = controller_config_get_key(&cfg, 0, CONTROLLER_KEYBOARD);
+  let fwd_o = controller_config_get_key(&cfg, 3, CONTROLLER_OPTIONAL_EXTRA);
+  ok = check(&io, "re3.bindings_ini_load",
+    fire_k == RS_PADINS and fwd_o == ('W' as N32)
+    and re3_ini_format_controller_action(&cfg, 3) == "kbd:UP,2ndKbd:W") and ok;
+  let ini2 = re3_ini_new();
+  re3_ini_store_controller_bindings(&cfg, &ini2);
+  let ini3 = re3_ini_parse(re3_ini_to_string(&ini2));
+  let cfg2 = controller_config_new();
+  controller_config_init_default(&cfg2);
+  re3_ini_load_controller_bindings(&cfg2, &ini3);
+  ok = check(&io, "re3.bindings_ini_roundtrip",
+    controller_config_get_key(&cfg2, 0, CONTROLLER_KEYBOARD) == RS_PADINS
+    and controller_config_get_key(&cfg2, 3, CONTROLLER_OPTIONAL_EXTRA) == ('W' as N32)) and ok;
+  let loaded = re3_settings_load_ini(&settings, &ini);
+  let ini4 = re3_ini_new();
+  re3_settings_store_ini(&settings, &ini4);
+  let width_ok = false;
+  match re3_ini_get(&ini4, "VideoMode", "Width") {
+    Some(v) { width_ok = v == "800"; }
+    None() { }
+  }
+  ok = check(&io, "re3.settings_ini_roundtrip",
+    loaded and settings.width == 800 and width_ok) and ok;
+  let rng = re3_rng_new();
+  re3_mysrand(&rng, 1);
+  let r1 = re3_myrand(&rng);
+  ok = check(&io, "re3.rng_seed_1", r1 == 16838) and ok;
+
+  // game restart path check.
+  let rr = game_initialise_when_restarting(&g, false, true);
+  ok = check(&io, "boot.restart_hooks", rr.len() >= 5) and ok;
+  ok
+}
+
+fn menu_flow(&io: &IO) -> (Bool, HarnessLaunch) {
+  let ok = true;
+  let launch = HarnessLaunch({ mode: "none", preset: spawn_preset_ocean_beach() });
+  let m = frontend_new();
+  m.game_not_loaded = true;
+  m.prefs_mp3_available = false;
+
+  let t: N32 = 1000;
+  t = open_menu(&m, t);
+  let opened = m.menu_active and m.curr_screen == MENUPAGE_START_MENU
+    and m.allow_navigation and m.menu_fade_alpha == 255
+    and page_selection_matches(&m);
+  ok = check(&io, "menu.open_start_screen", opened) and ok;
+
+  // Start menu navigation: down/down/up/up + page mirror.
+  t = press(&m, &input_down(), t);
+  let d1 = m.curr_option;
+  t = press(&m, &input_down(), t);
+  let d2 = m.curr_option;
+  let page_d2 = page_selection_matches(&m);
+  t = press(&m, &input_up(), t);
+  let u1 = m.curr_option;
+  t = press(&m, &input_up(), t);
+  let u2 = m.curr_option;
+  ok = check(&io, "menu.start_nav",
+    d1 == 1 and d2 == 2 and u1 == 1 and u2 == 0
+    and page_d2 and page_selection_matches(&m)) and ok;
+  // Back to row 0 (New Game) then row 1 (Options).
+  t = navigate_to(&m, 1, t);
+  t = press(&m, &input_enter(), t);
+  ok = check(&io, "menu.options_screen",
+    m.curr_screen == MENUPAGE_OPTIONS and m.prev_screen == MENUPAGE_START_MENU
+    and m.curr_option == 0 and page_selection_matches(&m)) and ok;
+
+  // Options -> Display Settings (row 2).  Test slider change + toggle.
+  t = navigate_to(&m, 2, t);
+  t = press(&m, &input_enter(), t);
+  let disp_screen = m.curr_screen == MENUPAGE_DISPLAY_SETTINGS;
+  t = press(&m, &input_right(), t); // brightness 256 -> 280
+  let br = m.prefs_brightness;
+  // navigate to HUD row 9 and toggle off
+  t = navigate_to(&m, 9, t);
+  t = press(&m, &input_enter(), t);
+  let hud_off = !m.prefs_show_hud;
+  // Widescreen is changeAmount-driven under ASPECT_RATIO_SCALE: row 6.
+  t = navigate_to(&m, 6, t);
+  t = press(&m, &input_right(), t);
+  let wide1 = m.prefs_use_widescreen;
+  // leave with escape -> back to Options with option 2 restored.
+  t = press(&m, &input_escape(), t);
+  ok = check(&io, "menu.display_options",
+    disp_screen and br == 280 and hud_off and wide1 == 1
+    and m.curr_screen == MENUPAGE_OPTIONS and m.curr_option == 2) and ok;
+
+  // Options -> Controller (row 0) -> toggle control method -> keyboard controls.
+  t = navigate_to(&m, 0, t);
+  t = press(&m, &input_enter(), t);
+  let ctl_screen = m.curr_screen == MENUPAGE_CONTROLLER_PC;
+  t = press(&m, &input_enter(), t); // CTRLMETHOD row 0 standard -> classic
+  let classic = m.control_method == CONTROL_CLASSIC and !m.use_mouse_3rd_person;
+  t = press(&m, &input_enter(), t); // back to standard
+  let standard = m.control_method == CONTROL_STANDARD and m.use_mouse_3rd_person;
+  ok = check(&io, "menu.controller_method",
+    ctl_screen and classic and standard) and ok;
+
+  t = navigate_to(&m, 1, t);
+  t = press(&m, &input_enter(), t);
+  // settle the screen-switch fade and let ProcessList populate native rows.
+  let kbset: N32 = 0;
+  while m.menu_fade_alpha != 255 and kbset < 30 {
+    t += 40;
+    let kbin = input_none();
+    t = harness_step(&m, &kbin, t);
+    kbset += 1;
+  }
+  let kbno = input_none();
+  t = harness_step(&m, &kbno, t);
+  ok = check(&io, "menu.keyboard_controls_screen",
+    m.curr_screen == MENUPAGE_KEYBOARD_CONTROLS and m.total_list_row == 27
+    and m.selected_list_row == 0) and ok;
+  frontend_refresh_control_action(&m);
+  let cur_act = frontend_current_control_action(&m);
+  let cur_action_field = m.curr_cntrl_action;
+  let cfg = controller_config_new();
+  controller_config_init_default(&cfg);
+  frontend_update_no_empty_binding(&m, &cfg);
+  ok = check(&io, "controller.setup_action_map",
+    cur_act == +0 and cur_action_field == 0
+    and controller_config_setup_action(CONTROL_STANDARD, 0, 0) == +0
+    and controller_config_setup_action(CONTROL_STANDARD, 0, 14) == +11
+    and controller_config_setup_action(CONTROL_STANDARD, 0, 25) == -1
+    and controller_config_setup_action(CONTROL_CLASSIC, 0, 25) == +23
+    and controller_config_setup_action(CONTROL_STANDARD, 1, 0) == +16
+    and controller_config_setup_action(CONTROL_STANDARD, 1, 3) == +17
+    and controller_config_setup_action(CONTROL_STANDARD, 1, 24) == -2
+    and controller_config_setup_action(CONTROL_STANDARD, 1, 25) == +25
+    and controller_config_setup_num_options(CONTROL_STANDARD) == 27
+    and controller_config_setup_num_options(CONTROL_CLASSIC) == 32
+    and controller_config_num_settings(&cfg, 0) == 2
+    and m.no_empty_binding) and ok;
+
+  // Native list selection enters waiting-for-key-bind.
+  t = press(&m, &input_enter(), t);
+  ok = check(&io, "controller.waiting_for_bind",
+    m.waiting_for_new_key_bind and m.start_waiting_for_key_bind) and ok;
+  // Direct binding apply with the explicit config: PED_FIREWEAPON has primary
+  // PADINS, so a new key (K) goes to OPTIONAL_EXTRA per Frontend.cpp:650-654.
+  frontend_clear_events(&m);
+  let applied = frontend_apply_control_binding_with_config(
+    &m, &cfg, CONTROLLER_KEYBOARD, 'K' as N32,
+  );
+  let k_opt = controller_config_get_key(&cfg, 0, CONTROLLER_OPTIONAL_EXTRA);
+  let k_pri = controller_config_get_key(&cfg, 0, CONTROLLER_KEYBOARD);
+  ok = check(&io, "controller.bind_optional_extra",
+    applied and k_opt == ('K' as N32) and k_pri == RS_PADINS
+    and !m.waiting_for_new_key_bind
+    and frontend_has_event(&m, FRONTEND_EVT_CONTROLLER_SAVE)) and ok;
+  // After clearing primary, a new key binds PRIMARY.
+  controller_config_clear_settings(&cfg, 0, CONTROLLER_KEYBOARD);
+  let applied2 = frontend_apply_control_binding_with_config(
+    &m, &cfg, CONTROLLER_KEYBOARD, ('L' as N32),
+  );
+  ok = check(&io, "controller.bind_primary_after_clear",
+    applied2 and controller_config_get_key(&cfg, 0, CONTROLLER_KEYBOARD) == ('L' as N32)) and ok;
+  // ESC cancels without saving.
+  let esc_apply = frontend_apply_control_binding_with_config(
+    &m, &cfg, CONTROLLER_KEYBOARD, 1000,
+  );
+  ok = check(&io, "controller.bind_escape_noop",
+    !esc_apply and controller_config_get_key(&cfg, 0, CONTROLLER_KEYBOARD) == ('L' as N32)) and ok;
+  // Joypad combo action reports error, clears joystick setting, does not bind.
+  m.curr_cntrl_action = 32; // PED_CYCLE_TARGET_LEFT combo
+  let combo_apply = frontend_apply_control_binding_with_config(
+    &m, &cfg, CONTROLLER_JOYSTICK, 5,
+  );
+  ok = check(&io, "controller.bind_combo_error",
+    !combo_apply and m.display_combo_button_err_msg
+    and controller_config_get_key(&cfg, 32, CONTROLLER_JOYSTICK) == 0) and ok;
+  m.display_combo_button_err_msg = false;
+
+  // Back out of keyboard controls via native list back input -> controller
+  // page option 1 (entry targeting KEYBOARD_CONTROLS).
+  t = press(&m, &input_back(), t);
+  let back_ok = m.curr_screen == MENUPAGE_CONTROLLER_PC and m.curr_option == 1;
+  ok = check(&io, "controller.native_back", back_ok) and ok;
+  // Back to Options -> Start menu.
+  t = press(&m, &input_escape(), t);
+  ok = check(&io, "menu.back_to_options",
+    m.curr_screen == MENUPAGE_OPTIONS and m.curr_option == 0) and ok;
+  t = press(&m, &input_escape(), t);
+  ok = check(&io, "menu.back_to_start",
+    m.curr_screen == MENUPAGE_START_MENU) and ok;
+
+  // Start menu -> New Game -> new game reload special start path.
+  t = navigate_to(&m, 0, t);
+  t = press(&m, &input_enter(), t);
+  let new_screen = m.curr_screen == MENUPAGE_NEW_GAME;
+  t = press(&m, &input_enter(), t); // row 0 target NEW_GAME_RELOAD while not loaded
+  let new_started = m.want_to_restart and !m.menu_active
+    and frontend_has_event(&m, FRONTEND_EVT_START_NEW_GAME);
+  ok = check(&io, "menu.new_game_starts",
+    new_screen and new_started) and ok;
+  let preset_new = spawn_preset_default();
+  launch.mode = "new-game";
+  launch.preset = preset_new;
+
+  // Pause flow: game loaded -> open menu lands on PAUSE_MENU.
+  let p = frontend_new();
+  p.game_not_loaded = false;
+  let tp: N32 = 2000;
+  tp = open_menu(&p, tp);
+  ok = check(&io, "pause.open_screen",
+    p.menu_active and p.curr_screen == MENUPAGE_PAUSE_MENU
+    and p.menu_fade_alpha == 255 and page_selection_matches(&p)) and ok;
+  // Navigate pause menu options: down to Map(2), Stats(3), Briefs(4), then back
+  // to Options(5) and finally Resume(0).
+  tp = navigate_to(&p, 2, tp);
+  tp = press(&p, &input_enter(), tp); // Map screen
+  let map_ok = p.curr_screen == MENUPAGE_MAP;
+  tp = press(&p, &input_escape(), tp); // back to pause option 2
+  tp = navigate_to(&p, 3, tp);
+  tp = press(&p, &input_enter(), tp); // Stats screen
+  let stats_ok = p.curr_screen == MENUPAGE_STATS;
+  tp = press(&p, &input_back(), tp); // back
+  tp = navigate_to(&p, 4, tp);
+  tp = press(&p, &input_enter(), tp); // Briefs
+  let briefs_ok = p.curr_screen == MENUPAGE_BRIEFS;
+  tp = press(&p, &input_escape(), tp);
+  tp = navigate_to(&p, 5, tp);
+  tp = press(&p, &input_enter(), tp); // Options
+  let options_ok = p.curr_screen == MENUPAGE_OPTIONS;
+  tp = press(&p, &input_escape(), tp);
+  tp = navigate_to(&p, 0, tp);
+  tp = press(&p, &input_enter_up(), tp); // Pause row 0 uses EnterJustUp
+  let resumed = !p.menu_active;
+  ok = check(&io, "pause.nav_subpages_resume",
+    map_ok and stats_ok and briefs_ok and options_ok and resumed) and ok;
+
+  // Pause -> quit -> confirm outro.
+  tp = open_menu(&p, tp + 100);
+  tp = navigate_to(&p, 6, tp);
+  tp = press(&p, &input_enter(), tp); // Exit confirm page
+  let exit_screen = p.curr_screen == MENUPAGE_EXIT;
+  // DrawFrontEnd skips the leading label to option 1 (NO), then down -> YES.
+  tp = press(&p, &input_down(), tp);
+  let exit_yes_opt = p.curr_option;
+  tp = press(&p, &input_enter(), tp); // CANCELGAME -> OUTRO
+  let outro = p.curr_screen == MENUPAGE_OUTRO;
+  ok = check(&io, "pause.quit_outro",
+    exit_screen and exit_yes_opt == 2 and outro) and ok;
+  launch.mode = "new-game";
+
+  // Explicit quick-launch bypass: skips all menus and launches Ocean Beach.
+  let ql = frontend_new();
+  ql.game_not_loaded = true;
+  ql.menu_active = true;
+  frontend_open_quick_launch_bypass(&ql);
+  let preset = spawn_preset_ocean_beach();
+  ok = check(&io, "quick_launch.bypass",
+    !ql.game_not_loaded and !ql.menu_active
+    and preset.name == "ocean-beach"
+    and preset.player_pos.x == 485.0 and preset.player_pos.y == -115.0
+    and preset.car_pos.y == -110.0) and ok;
+  let quick_launch = HarnessLaunch({ mode: "quick-launch", preset });
+  io.println("HARNESS launch normal={launch.mode} quick={quick_launch.mode} preset={quick_launch.preset.name} player=({quick_launch.preset.player_pos.x},{quick_launch.preset.player_pos.y}) car=({quick_launch.preset.car_pos.x},{quick_launch.preset.car_pos.y})");
+  (ok, launch)
+}
+
+pub fn main(&io: &IO) {
+  let all_ok = true;
+  if !boot_and_settings(&io) { all_ok = false; }
+  let (menu_ok, launch) = menu_flow(&io);
+  if !menu_ok { all_ok = false; }
+  io.println("HARNESS launch_mode={launch.mode} preset={launch.preset.name}");
+  io.println("FRONTEND_HARNESS ok={all_ok}");
+}
